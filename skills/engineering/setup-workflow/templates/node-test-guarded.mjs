@@ -23,6 +23,13 @@
 //   flake 行為 `NODE_TEST_FLAKE_SUSPECT <path> output=<log>`：首輪 stdout 尾段（FLAKE_OUTPUT_LIMIT）另存到 <git common dir>/node-test-flake-output/<path 轉檔名>.log（followups 430：
 //   push gate log 每輪覆寫，首輪失敗輸出隨之消失；followups 419 查不到原始失敗）。同一檔只留最新一次（路徑固定，followups 的去重不受影響），超過 FLAKE_OUTPUT_TTL_MS（14 天）的檔在下次另存時刪除；
 //   不在 git repo 時放 tmpdir()，NODE_TEST_FLAKE_OUTPUT_DIR 可改位置；寫不成時不帶 output=，不影響結果。
+//   重跑全過但首輪期間 worktree 被改過時改印 `NODE_TEST_EDITED <path>`（stderr，不 actionable、不算失敗，exit code 與 flake 相同）：
+//   不另存首輪輸出、不寫 followups。原因：首輪失敗是有人（worker）正在同一 worktree 改檔，不是 flake（spay2 retro 1129b，followups 1039：
+//   fix-land.mjs 還沒寫進 `heldBranch` export → SyntaxError；followups 1043：push-pinned.sh 寫到一半 → `unexpected EOF`），誤報的 [tooling] 行每次 retro collect 都得讀 log 才能排除。
+//   判定靠 worktreeFingerprint：首輪前與重跑前各取一次 cwd 的指紋（HEAD sha，加上 `git status --porcelain=v2 -z --untracked-files=all` 列出的
+//   每個已改／未追蹤檔的狀態行、size 與 mtime），兩次不同才算 EDITED。不取 `git diff HEAD` 的內容雜湊：大 repo、大 diff 時要讀全部內容，
+//   status 靠 index 的 stat 快取、成本只跟改動檔數有關；改檔一定動到 mtime。`--durations` 寫的表不算。cwd 不是 git repo、git 不在 PATH、
+//   指令失敗或逾時時沒有指紋，照舊印 NODE_TEST_FLAKE_SUSPECT。測試自己在 cwd 留下未忽略的新檔時也會被算成 EDITED（只少一行 followups，exit 不變）。
 //   找不出失敗的檔（Node 22 沒有紀錄、載入就失敗的單檔）時直接回傳第一次的 exit code；失敗的檔超過 FLAKE_MAX_FILES 時印 `NODE_TEST_FLAKE_SKIPPED <n> …`、不重跑，視為真實失敗。
 //   有遺失時每檔印 `NODE_TEST_LOST <path> ran=<子行程跑完數> missing=<輸出中缺的數>` 到 stderr，單獨重跑該檔，
 //   印 `NODE_TEST_RERUN <path> PASS|FAIL`；全部 PASS 時 exit 0，否則 exit 1。
@@ -42,6 +49,7 @@
 //   `run() is being called recursively … skipping running files` 並略過所有測試檔，接著只看得到 `MISSING_RESULTS <path> no-record`。所以這個變數有值時，
 //   開跑前在 stderr 印一行 actionable 的 `NODE_TEST_NESTED → 子行程 env 拿掉 NODE_TEST_CONTEXT`（呼叫端 spawn 時從 env 刪掉它）；其餘行為不變。
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
@@ -290,6 +298,43 @@ export function saveFlakeOutput(path, output, dir = flakeOutputDir(), now = Date
   }
 }
 
+/**
+ * cwd 的 worktree 指紋（sha256 字串）：HEAD sha 加上 git status 列出的每個已改／未追蹤檔的狀態行、size、mtime；`exclude` 是不計入的絕對路徑。
+ * 不是 git repo、git 不在 PATH、指令失敗或逾時時回 null（呼叫端照舊判 flake）。GIT_OPTIONAL_LOCKS=0：status 不回寫 index，不和正在改檔的 worker 搶鎖。
+ */
+export function worktreeFingerprint(cwd = process.cwd(), { exclude = [] } = {}) {
+  const git = args => spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 30_000, maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
+  try {
+    const top = git(['rev-parse', '--show-toplevel']);
+    if (top.status !== 0) return null;
+    const root = top.stdout.trim();
+    const head = git(['rev-parse', '--verify', '-q', 'HEAD']);
+    const status = git(['status', '--porcelain=v2', '-z', '--untracked-files=all', '--ignore-submodules=none']);
+    if (status.status !== 0 || status.error) return null;
+    const skip = new Set(exclude.map(path => resolve(path)));
+    const hash = createHash('sha256').update(`HEAD ${head.status === 0 ? head.stdout.trim() : 'none'}\0`);
+    const entries = status.stdout.split('\0').filter(Boolean);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      // v2：`1 <XY> … <path>`、`2 <XY> … <path>` 後接原路徑、`u …`、`? <path>`；路徑是最後一欄（含空白）
+      const fields = entry.split(' ');
+      const path = entry.startsWith('? ') ? entry.slice(2) : entry.startsWith('2 ') ? fields.slice(9).join(' ')
+        : entry.startsWith('1 ') ? fields.slice(8).join(' ') : entry.startsWith('u ') ? fields.slice(10).join(' ') : null;
+      if (entry.startsWith('2 ')) i++;
+      if (path === null) continue;
+      const abs = join(root, path);
+      if (skip.has(abs)) continue;
+      let stat = 'gone';
+      try { const { size, mtimeMs } = statSync(abs); stat = `${size} ${mtimeMs}`; } catch { /* 已刪除：狀態行本身就不同 */ }
+      hash.update(`${entry}\0${stat}\0`);
+    }
+    return hash.digest('hex');
+  } catch {
+    return null;
+  }
+}
+
 /** 單獨重跑一檔；全過回 true。 */
 async function rerun(options, path) {
   const solo = await runOnce(soloOptions(options), [path], { timeoutMs: RERUN_TIMEOUT_MS });
@@ -304,6 +349,8 @@ export async function main(argv) {
   const options = withConcurrency(args.filter(arg => arg.startsWith('-')));
   if (!options.some(arg => arg.startsWith('--test-reporter='))) options.unshift('--test-reporter=spec');
   const files = args.filter(arg => !arg.startsWith('-'));
+  const fingerprintOptions = { exclude: durationsPath ? [durationsPath] : [] };
+  const before = worktreeFingerprint(process.cwd(), fingerprintOptions);
   const first = await runOnce(options, files);
   if (durationsPath) {
     try {
@@ -322,9 +369,16 @@ export async function main(argv) {
     return 1;
   }
   let status = 0;
+  // 首輪失敗、要重跑之前再取一次指紋：兩次都有且不同，代表首輪期間 worktree 被改過（spay2 retro 1129b）
+  const after = first.failed.length && before !== null ? worktreeFingerprint(process.cwd(), fingerprintOptions) : null;
+  const edited = after !== null && after !== before;
   for (const file of first.failed) {
     const path = relative(process.cwd(), file);
     if (await rerun(options, path)) {
+      if (edited) {
+        console.error(`NODE_TEST_EDITED ${path}`);
+        continue;
+      }
       const saved = saveFlakeOutput(path, first.output);
       console.error(`NODE_TEST_FLAKE_SUSPECT ${path}${saved ? ` output=${saved}` : ''}`);
       recordFlake(path, saved);
