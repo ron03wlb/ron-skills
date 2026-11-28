@@ -368,6 +368,19 @@ test('CLI：該 key 已有接手 worker（收集者分頁處理中｜，或標�
   assert.doesNotMatch(readFileSync(log, 'utf8'), /terminal create/);
 });
 
+test('CLI：pilot 還在暫停（pilot-hold pause）時暫停的 key 只印 RETRO_WAIT paused、--start 不開分頁；--reason 可含空白', t => {
+  const { root, run, log, marker } = paused(t);
+  mkdirSync(join(root, '.scratch/pilot'), { recursive: true });
+  writeFileSync(join(root, '.scratch/pilot/hold'), `${JSON.stringify({ since: 'x', reason: 'owner 暫停', kind: 'pause', by: 'owner' })}\n`);
+  assert.equal(run('--start').stdout, 'RETRO_WAIT paused 1127a 1 oldest=2.0h\n');
+  assert.equal(existsSync(log), false);
+  assert.equal(existsSync(marker), true);
+  writeFileSync(join(root, '.scratch/pilot/hold'), `${JSON.stringify({ since: 'x', reason: 'land', session: 's' })}\n`);
+  assert.match(run().stdout, /^RETRO_RESUME 1127a /, '一般 hold 不是暫停');
+  assert.equal(run('--pause', '1128a', '--reason', 'owner 暫停 pilot').status, 0);
+  assert.match(readFileSync(join(root, '.scratch/retro/1128a/paused'), 'utf8'), / owner 暫停 pilot\n$/);
+});
+
 test('CLI：暫停的 key 遇到 land 中（staged batch）也只印 RETRO_WAIT；--pause 的 key 格式錯是用法錯誤', t => {
   const { run } = paused(t, { batch: 'staged 2026-11-23' });
   assert.match(run().stdout, /^RETRO_WAIT staged 1123a 1 /);

@@ -31,7 +31,7 @@
 //     collect 行（retro-collect 的 Close 兩者都寫，落地失敗也寫）時印 RETRO_RUNNING plan-<key>；超過 4 小時沒動的計畫檔當作中斷，不擋下一次。
 //   暫停中的收集（#725：1127a 暫停在安全點，恢復後這裡印 RETRO_DUE、開新分頁送 /retro-collect，和接手 worker 撞同一批候選）：
 //     --collect-in 的 `.scratch/retro/<key>/paused`（--pause 寫，`<ISO 時刻> <原因>`；不改計畫檔格式）在、而且該 key 還沒有報告或 collect 行時，
-//     不看門檻印 RETRO_RESUME <key>（多個時取標記最早的）；安全點照樣先判斷（RETRO_WAIT）。該 key 已有接手的收集者時印 RETRO_RUNNING：
+//     不看門檻印 RETRO_RESUME <key>（多個時取標記最早的）；pilot 暫停中（hold 是 pilot-hold pause 寫的）印 RETRO_WAIT paused <key>，安全點照樣先判斷（RETRO_WAIT）。該 key 已有接手的收集者時印 RETRO_RUNNING：
 //     收集者分頁同上（#649 的判斷），或 plan-<key>.md 在標記之後、4 小時內改過（暫停時剛寫的計畫檔不算接手）。
 // stdout（一律一行）：
 //   RETRO_OFF no-trigger-entry
@@ -39,6 +39,7 @@
 //   RETRO_DUE <則數> oldest=<小時|-> → node scripts/pilot-retro-due.mjs <coordinator checkout> [--collect-in <checkout>] --start
 //   RETRO_WAIT staged <batch key> <則數> oldest=<小時|->（到期，但 land 中；下一個 tick 再看）
 //   RETRO_WAIT busy <key> <則數> oldest=<小時|->（到期，但宣告的 Retro safe point 印了 BUSY <key>）
+//   RETRO_WAIT paused <key> <則數> oldest=<小時|->（有暫停的收集，但 pilot 還在暫停；恢復後印 RETRO_RESUME）
 //   RETRO_RUNNING <handle> <則數> oldest=<小時|->（到期，但已有收集者在跑）
 //   RETRO_RESUME <key> <則數> oldest=<小時|-> → node scripts/pilot-retro-due.mjs <coordinator checkout> [--collect-in <checkout>] --start（暫停中的收集，接續它）
 //   RETRO_FAILED <原因>（tracker 或 Roster command 失敗、宣告格式錯；exit 1）
@@ -52,7 +53,7 @@
 //     並以同目錄的 pilot-decision.mjs 在 coordinator checkout 的 decisions.md 記一列（沒有那支或它失敗時 stderr 說明，照樣印 RETRO_STARTED）。
 //   --log-collect <key>：`/retro-collect` 結束時在 `.scratch/retro/triggers.log` 追加 `{"time","event":"collect","key","collected","items":[{"ref","result"}]}`，
 //     collected 是 --item 的數量；印 `RETRO_LOGGED <key> <collected>`。
-//   --pause <key>：收集暫停時（pilot-hold pause 時有收集者在跑，或收集者自己停在安全點）寫 `.scratch/retro/<key>/paused`；印 `RETRO_PAUSE_SET <key>`。
+//   --pause <key>（--reason 是一行，可含空白）：收集暫停時（pilot-hold pause 時有收集者在跑，或收集者自己停在安全點）寫 `.scratch/retro/<key>/paused`；印 `RETRO_PAUSE_SET <key>`。
 //   `<小時>` 取到小數一位。環境變數 RETRO_DUE_NOW（ISO 時刻）給測試固定現在時刻。
 //   pilot-probe.mjs 每個 tick 以 evaluate() 印同一行（帶它已抓的 Issue，不再多跑一次 gh），coordinator 不必記得另外跑這一支。
 // exit：0 印完；1 RETRO_FAILED；2 用法錯誤；4 RETRO_START_FAILED。
@@ -276,6 +277,11 @@ export function pausedCollect(collectIn) {
   return marks[0] ?? null;
 }
 
+/** coordinator checkout 的 pilot 在暫停（`.scratch/pilot/hold` 是 `kind: "pause"`，同 pilot-probe 的 pauseHold）。 */
+export function pilotPaused(checkout) {
+  try { return JSON.parse(readFileSync(join(checkout, '.scratch/pilot/hold'), 'utf8'))?.kind === 'pause'; } catch { return false; }
+}
+
 /** 暫停的 key 已有接手的收集者：收集者分頁（runningCollector，#649 的判斷），或 plan-<key>.md 在標記之後、PLAN_FRESH_HOURS 內改過。 */
 export async function resumeTakeover(collectIn, cli, paused, now) {
   const handle = await runningCollector(collectIn, cli);
@@ -322,9 +328,10 @@ export async function evaluate({ checkout, collectIn, cli, now, startCommand, is
   // 暫停中的收集不看門檻：它已認領候選，開新收集會撞同一批（#725）。
   const paused = pausedCollect(collectIn);
   if (paused) {
-    let wait;
+    // pilot 暫停中（pilot-hold pause 的 hold 檔，#724）不接續：恢復後才印 RETRO_RESUME。
+    let wait = pilotPaused(checkout) ? { reason: 'paused', key: paused.key } : null;
     try {
-      wait = safePoint(checkout, declaredSafePoint(entryText(texts, 'Retro trigger')));
+      wait ??= safePoint(checkout, declaredSafePoint(entryText(texts, 'Retro trigger')));
     } catch (error) {
       return { line: `RETRO_FAILED ${error.message}`, failed: true };
     }
@@ -384,7 +391,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (args[i] === '--start') start = true;
     else if (args[i] === '--log-collect') { logKey = args[++i]; if (!logKey || logKey.startsWith('--')) bad = true; }
     else if (args[i] === '--pause') { pauseKey = args[++i]; if (!RETRO_KEY.test(pauseKey ?? '')) bad = true; }
-    else if (args[i] === '--reason') { pauseReason = args[++i]; if (!pauseReason || pauseReason.startsWith('--') || /\s/.test(pauseReason)) bad = true; }
+    else if (args[i] === '--reason') { pauseReason = args[++i]; if (!pauseReason || pauseReason.startsWith('--') || /[\r\n]/.test(pauseReason)) bad = true; }
     else if (args[i] === '--item') {
       const item = args[++i] ?? '';
       const at = item.indexOf('=');
