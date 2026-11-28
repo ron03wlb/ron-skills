@@ -42,7 +42,7 @@ L3 讓一個常駐的 **coordinator** 接手 L2 裡由你下指令的部分：�
 | `decisions.md` | 每個決定的理由、證據、結果 |
 | `status.md` | 從 checkpoint 重產的現況，不手寫 |
 | `requests.md` | 其他 session 轉來的請求（插單、hold、stop） |
-| `sessions.md` | 每個 coordinator session 一行，給 `/retro` 找紀錄 |
+| `sessions.md` | 每個 coordinator session 一行，給 `/retro` 找紀錄；owner 暫停與恢復各附加一行 `pause`／`resume`（`pilot-hold pause`、`resume`），暫停不算退役 |
 
 這張表只說各檔案的用途。每個檔案的路徑、逐行格式與合法值（包括 `coordinator`、`hold` 與批次 checkpoint）只寫在 [`PILOT-STORE.md`](../../skills/engineering/issue-pilot/PILOT-STORE.md)，各專案的 adapter 不再另寫一份。
 
@@ -73,7 +73,7 @@ L3 的專案事實全寫在 adapter 的 `## Pilot` 段，每一條一個項目�
 | Watch | 唯讀讀取 worker 畫面的指令；最後一行 `DONE`／`STOP` 就是做完 |
 | Agent rows | 每個派出的 agent 記在哪 |
 | Probe | 每輪對帳的指令或步驟 |
-| Hold flag | 哪個合入步驟在合入前檢查 `hold` |
+| Hold flag | 哪個合入步驟在合入前檢查 `hold`；暫停與恢復的指令（`pilot-hold pause`、`resume`），以及誰可以 resume 的白名單（`Resume by:`，coordinator 不能 resume 自己） |
 | Stage | 開批次分支、依序合入 `DONE` 的成員；哪些衝突 coordinator 可以自己解，哪些改成重派 fresh worker（例如兩邊改了同一條目），重派後又衝突才開 gate；有 setup-workflow 正本時 Stage、Regression、Integrate 是一條 `pilot-land` 指令，它只自己重算副本清單（`workflow-templates.json`），其他衝突解法由專案的 `--resolver` 模組提供，沒有就停下 |
 | Regression | 在 staged SHA 跑什麼、怎樣算過；`pilot-land` 跑 `--check-command` 給的指令（預設 `bin/check`），經 `heavy-slot.mjs` 的全機共用 slot 執行，同一台機器上各 repo 的重型檢查合計不超過全機設定的 slot 數（`~/.config/orca-heavy-check/slots`，預設 2）；repo 的名額是 0（`repo-slots`，ron-skills）時改交給 `ci-run.mjs`，在 GitHub Actions 跑同一支檢查，Actions 不可用才回到本機排隊 |
 | Integrate | 合進整合分支的條件與指令；`pilot-land` 在 Regression 通過、沒有 hold、整合分支沒前進時快轉 |
