@@ -306,3 +306,85 @@ test('CLI --start：開成功時在帳本記一筆 retro session（repo 是 coor
   assert.equal(run('--start').stdout, 'RETRO_STARTED term_new\n');
   assert.match(readFileSync(ledger, 'utf8'), /^session\trepo\tretro\tterm_new\t\d{4}-/m);
 });
+
+// #725：retro-collect 1127a 暫停在安全點，恢復後這裡印 RETRO_DUE、開新分頁送 /retro-collect，和接手 worker 撞同一批候選（a8b3bc98）。
+// 暫停中的 key 由 `.scratch/retro/<key>/paused` 標記，印 RETRO_RESUME 接續它；已有接手的收集者時不印、不開。
+function paused(t, opts = {}) {
+  const fx = fixture(t, { orca: true, issues: [issue(1, 2)], ...opts });
+  mkdirSync(join(fx.root, '.scratch/retro'), { recursive: true });
+  const plan = join(fx.root, '.scratch/retro/plan-1127a.md');
+  writeFileSync(plan, '# plan 1127a\n- #700 adopted\n');
+  utimesSync(plan, (NOW - 2 * HOUR) / 1000, (NOW - 2 * HOUR) / 1000);
+  const marked = fx.run('--pause', '1127a', '--reason', 'owner-pause');
+  assert.equal(marked.status, 0, marked.stderr);
+  assert.equal(marked.stdout, 'RETRO_PAUSE_SET 1127a\n');
+  const marker = join(fx.root, '.scratch/retro/1127a/paused');
+  utimesSync(marker, (NOW - HOUR) / 1000, (NOW - HOUR) / 1000);
+  return { ...fx, plan, marker };
+}
+
+test('CLI：1127a 的計畫檔有暫停標記時印 RETRO_RESUME 1127a（不看門檻）；沒有標記的近似案例照舊', t => {
+  const { root, run, marker } = paused(t);
+  assert.match(readFileSync(marker, 'utf8'), /^\d{4}-\d\d-\d\dT\S+ owner-pause\n$/);
+  assert.equal(run().stdout, `RETRO_RESUME 1127a 1 oldest=2.0h → node scripts/pilot-retro-due.mjs ${root} --start\n`);
+  rmSync(marker);
+  assert.equal(run().stdout, 'RETRO_IDLE 1 oldest=2.0h threshold count=5 age=8h\n', '沒標記：門檻未到照舊 IDLE');
+});
+
+test('CLI：沒有暫停標記、計畫檔已中斷的近似案例照舊印 RETRO_DUE；標記的 key 已有報告或 collect 紀錄時當作過期', t => {
+  const { run, plan, marker } = paused(t, { issues: [issue(1, 9)] });
+  rmSync(marker);
+  utimesSync(plan, (NOW - 5 * HOUR) / 1000, (NOW - 5 * HOUR) / 1000);
+  assert.match(run().stdout, /^RETRO_DUE 1 oldest=9.0h → /);
+  assert.equal(run('--pause', '1127a').status, 0);
+  assert.match(run().stdout, /^RETRO_RESUME 1127a /);
+  assert.equal(run('--log-collect', '1127a', '--item', '#700=done').status, 0);
+  assert.match(run().stdout, /^RETRO_DUE 1 /, 'collect 紀錄已有 1127a：收完了，標記過期');
+});
+
+test('CLI --start：RETRO_RESUME 的 key 送出的 /retro-collect 帶接續 <key>，清掉標記、記 resume', t => {
+  const { root, run, log, marker } = paused(t);
+  const started = run('--start');
+  assert.equal(started.status, 0, started.stderr);
+  assert.equal(started.stdout, 'RETRO_STARTED term_new\n');
+  assert.match(readFileSync(`${log}.sent`, 'utf8'), /^\/retro-collect 接續 1127a/);
+  assert.equal(existsSync(marker), false, 'resume 時清除標記');
+  assert.equal(readFileSync(join(root, '.scratch/retro/collector'), 'utf8'), `${new Date(NOW).toISOString()} term_new\n`);
+  const record = JSON.parse(readFileSync(join(root, '.scratch/retro/triggers.log'), 'utf8').trim().split('\n').at(-1));
+  assert.deepEqual([record.event, record.key, record.handle], ['resume', '1127a', 'term_new']);
+});
+
+test('CLI：該 key 已有接手 worker（收集者分頁處理中｜，或標記之後計畫檔有動）時不印 RETRO_RESUME、不開新分頁', t => {
+  const { root, run, log, tab, plan, marker } = paused(t);
+  writeFileSync(join(root, '.scratch/retro/collector'), `${new Date(NOW - HOUR / 2).toISOString()} term_new\n`);
+  writeFileSync(tab, '處理中｜retro-collect');
+  assert.equal(run().stdout, 'RETRO_RUNNING term_new 1 oldest=2.0h\n');
+  assert.equal(run('--start').stdout, 'RETRO_RUNNING term_new 1 oldest=2.0h\n');
+  assert.doesNotMatch(readFileSync(log, 'utf8'), /terminal create/);
+  assert.equal(existsSync(marker), true);
+  rmSync(join(root, '.scratch/retro/collector'));
+  utimesSync(plan, (NOW - HOUR / 4) / 1000, (NOW - HOUR / 4) / 1000);
+  assert.equal(run('--start').stdout, 'RETRO_RUNNING plan-1127a 1 oldest=2.0h\n', '標記之後計畫檔有動：有人在接手');
+  assert.doesNotMatch(readFileSync(log, 'utf8'), /terminal create/);
+});
+
+test('CLI：pilot 還在暫停（pilot-hold pause）時暫停的 key 只印 RETRO_WAIT paused、--start 不開分頁；--reason 可含空白', t => {
+  const { root, run, log, marker } = paused(t);
+  mkdirSync(join(root, '.scratch/pilot'), { recursive: true });
+  writeFileSync(join(root, '.scratch/pilot/hold'), `${JSON.stringify({ since: 'x', reason: 'owner 暫停', kind: 'pause', by: 'owner' })}\n`);
+  assert.equal(run('--start').stdout, 'RETRO_WAIT paused 1127a 1 oldest=2.0h\n');
+  assert.equal(existsSync(log), false);
+  assert.equal(existsSync(marker), true);
+  writeFileSync(join(root, '.scratch/pilot/hold'), `${JSON.stringify({ since: 'x', reason: 'land', session: 's' })}\n`);
+  assert.match(run().stdout, /^RETRO_RESUME 1127a /, '一般 hold 不是暫停');
+  assert.equal(run('--pause', '1128a', '--reason', 'owner 暫停 pilot').status, 0);
+  assert.match(readFileSync(join(root, '.scratch/retro/1128a/paused'), 'utf8'), / owner 暫停 pilot\n$/);
+});
+
+test('CLI：暫停的 key 遇到 land 中（staged batch）也只印 RETRO_WAIT；--pause 的 key 格式錯是用法錯誤', t => {
+  const { run } = paused(t, { batch: 'staged 2026-11-23' });
+  assert.match(run().stdout, /^RETRO_WAIT staged 1123a 1 /);
+  assert.equal(run('--pause', '--start').status, 2);
+  assert.equal(run('--pause', '../x').status, 2);
+  assert.equal(run('--pause', '1127a', '--start').status, 2);
+});
