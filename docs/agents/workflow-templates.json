@@ -287,8 +287,8 @@
     },
     "scripts/run-codex-review.mjs": {
       "template": "skills/engineering/setup-workflow/templates/run-codex-review.mjs",
-      "commit": "004fcbb5a29959009a0b512b24687ec38a7f3fe9",
-      "sha256": "841afa345cde74f6d7c528a3a2dc561434da433fe36582a01e41551a95840e90"
+      "commit": "29b88da5b1b62bc2c53526464158f1ad9ef72950",
+      "sha256": "d06a1856bab4a0ec6c97c5fbe0f4c629ac9aaf31b0ce5d385b3d857fb8af51ef"
     },
     "scripts/session-log.mjs": {
       "template": "skills/engineering/setup-workflow/templates/session-log.mjs",
