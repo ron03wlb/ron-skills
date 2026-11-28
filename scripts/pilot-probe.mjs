@@ -146,7 +146,7 @@
 //   Memory audit（#347）：MEMORY_AUDIT_DUE <天數|?>d last=<YYYY-MM-DD|none> → node scripts/memory-audit.mjs --run（主分支的 adapter 或它 Pilot 段連到的檔
 //          宣告 `Memory audit days: <n>`，而 .scratch/pilot/memory-audit.md 最後一筆距今 n 天以上或沒有紀錄；判斷是同目錄 memory-audit.mjs 的 memoryAuditLine；
 //          沒宣告時不印；在 BEHIND_MAIN 之後）
-//   Retro trigger（CoS item 89）：RETRO_IDLE｜RETRO_DUE … → <--start 指令>｜RETRO_WAIT｜RETRO_RUNNING｜RETRO_FAILED …（主 checkout 工作樹的 adapter 有
+//   Retro trigger（CoS item 89）：RETRO_IDLE｜RETRO_DUE … → <--start 指令>｜RETRO_RESUME <key> … → <--start 指令>｜RETRO_WAIT｜RETRO_RUNNING｜RETRO_FAILED …（主 checkout 工作樹的 adapter 有
 //          `- **Retro trigger.**` 條目、同目錄有 pilot-retro-due.mjs 時，每次印它不帶 --start 的那一行，格式與判斷同那一支；沒有條目或沒有那支時不印。
 //          未收集數取這一輪 tracker 查詢已抓的 Issue（不再多跑一次 gh；那次查詢失敗、GitLab 或 Declared roster 時由 pilot-retro-due 自己查）。
 //          #552 把 Retro trigger 寫在 issue-pilot 的 Project hooks 步驟後半，adapter 沒有 Project tick hooks 的 coordinator 連同它整步跳過，
