@@ -52,6 +52,8 @@
 // - 擋下的認領者是這台機器上已交接出去的前任 coordinator（主 checkout 的 `.scratch/pilot/sessions.md` 有它的 handoff 行），
 //   而這個 session 是現任 coordinator（有 start 行、沒交接出去）時，改以前任的 session 認領，成功印 `CLAIMED <n> takeover <session>`（#135）。
 //   前任暫停、沒有 handoff 行時也算：它有帶 pid 的 start 行、該 pid 已不存在（`kill -0` 失敗）、也沒交接出去，同樣 takeover（#573：前任暫停後 transcript 一小時內都算活著，claim 一直 STOP）。
+//   sessions.md 末行是 pause 行（pilot-hold pause 寫的 `<time>   pause session …`，#724）時 pilot 在 owner 暫停中：前任不算退役也不算存活，不 takeover、
+//   也不走下面的 stale 接手，先印 `PAUSED_CLAIM <n> <機器>／<session>` 再 STOP，交 owner 決定。之後有 resume 行（或任何新行）就照常判斷。
 // - 擋下的認領者是這台機器上的 session、它的 transcript（`$CLAUDE_CONFIG_DIR` 或 `~/.claude` 底下 `projects/*/<session>.jsonl`）超過 1 小時沒有寫入：
 //   STOP 之前先印 `STALE_CLAIM <n> <機器>／<session> <最後寫入的 ISO 時間>`；帶 `--take-stale` 時改以這個 session 認領，成功印 `CLAIMED <n> stale <session>`。
 //   transcript 沒寫入不代表 session 結束（可能在等人回覆），所以只有不等人的流程（/retro-collect）才帶 --take-stale（#212：#201 的認領者認領一分鐘後被中斷）。
@@ -612,14 +614,24 @@ function mainCheckout() {
 /** pid 的行程還在時為真（`kill -0`；EPERM 表示行程在、只是不屬於這個使用者）。 */
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
 
-/** 擋下認領的是本機已交接出去、或已暫停（start 行的 pid 已不存在）的前任 coordinator，而 claim 的 session 是現任 coordinator（有 start 行、沒交接出去）時，傳回前任的 session；
- * 都照主 checkout 的 sessions.md（PILOT-STORE.md 的格式）判斷，讀不到時是 undefined。 */
-function takeoverSession(claimer, session) {
+/** 本機認領者所在主 checkout 的 sessions.md 行；認領者在別台、不在 git repo 或讀不到時 undefined。 */
+function sessionLines(claimer) {
   const [host, previous] = claimer.split('／');
   const main = host === machine() && previous ? mainCheckout() : undefined;
   if (!main) return undefined;
-  let lines;
-  try { lines = readFileSync(join(main, '.scratch/pilot/sessions.md'), 'utf8').split('\n'); } catch { return undefined; }
+  try { return readFileSync(join(main, '.scratch/pilot/sessions.md'), 'utf8').split('\n'); } catch { return undefined; }
+}
+
+/** sessions.md 末行（略過空行）是 pause 行（PILOT-STORE.md，#724）：owner 暫停中，takeover 與 stale 接手都交 owner 決定。 */
+const pausedLines = lines => /^\S+   pause session /.test(lines?.findLast(line => line.trim()) ?? '');
+const paused = claimer => pausedLines(sessionLines(claimer));
+
+/** 擋下認領的是本機已交接出去、或已暫停（start 行的 pid 已不存在）的前任 coordinator，而 claim 的 session 是現任 coordinator（有 start 行、沒交接出去）時，傳回前任的 session；
+ * 都照主 checkout 的 sessions.md（PILOT-STORE.md 的格式）判斷，讀不到或末行是 pause 時是 undefined。 */
+function takeoverSession(claimer, session) {
+  const previous = claimer.split('／')[1];
+  const lines = sessionLines(claimer);
+  if (!lines || pausedLines(lines)) return undefined;
   const retired = id => lines.some(line => line.includes(`   handoff from-session ${id} `));
   const started = id => lines.some(line => line.includes(`   session ${id}   `) || (line.endsWith('  coordinator start') && line.includes(`  ${id}  `)));
   // 暫停沒交接的前任：只認帶 pid 的 start 行（舊格式沒有 pid，無從判斷）；pid 以前任自己那行為準，`coordinator` 檔此時記的是現任的 pid。
@@ -687,6 +699,10 @@ function claim(n, tracker, session, takeStale, landed) {
   }
   const takeover = blocker && takeoverSession(blocker, session);
   let stale;
+  if (blocker && !takeover && paused(blocker)) {
+    console.log(`PAUSED_CLAIM ${n} ${blocker}`);
+    return stop(blocker);
+  }
   if (blocker && !takeover) {
     const active = transcriptActivity(blocker);
     if (active === undefined || Date.now() - active < IDLE_MS) return stop(blocker);

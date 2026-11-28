@@ -62,7 +62,7 @@
 
 - **Probe lines.** 見 [pilot-exceptions.md](pilot-exceptions.md)：Probe 印了 Probe 條目沒處理的行（如 `OVERLAP`、`MOVE`、`PARKED`、`UNPARK`、`UNPARK_FRESH`、`UNBLOCKED`、`ADAPTER_AHEAD`、`SCRIPT_AHEAD`、`HOOK_BEHIND`、`BLOCKER_OPEN_SCOPE`、`SCOPE_CHANGED`、`DEPS_PROSE`、`RESTAGE`、`REGRESSING`、`PUSH_PARKED`、`MAIN_PAUSED`）時讀。
 
-- **Hold flag.** 見 [pilot-exceptions.md](pilot-exceptions.md)：Probe 印 `HOLD`，或要設、清、看 hold 時讀。
+- **Hold flag.** 見 [pilot-exceptions.md](pilot-exceptions.md)：Probe 印 `HOLD`、`PAUSED`，或要設、清、看、暫停、恢復 hold 時讀。
 
 - **Stage.** 見 [pilot-round.md](pilot-round.md)：批次成員都 DONE 或 STOP、要 Stage、Regression、Integrate 時讀；整條用 `node scripts/adapter-line.mjs 'Stage'` 取。
 

@@ -2771,3 +2771,35 @@ test('merged 的 batch 待推、push 鎖的 pid 還活著：印 PUSHING <key> pi
   assert.ok(lines_.includes('RESUME_PUSH 11'), lines_.join('\n'));
   assert.ok(!lines_.some(line => line.startsWith('PUSHING ')), lines_.join('\n'));
 });
+
+// #724（#720-A）：743810d1 的暫停情境，owner 暫停後 coordinator 下一輪：hold 檔已是 pause（pilot-hold pause 寫的 kind pause、by），
+// Probe 照印 HOLD（既有讀者不改），多印 PAUSED <原因>，不印 Pick／Dispatch 行（POOL_READY／POOL_TRIAGE／POOL_EMPTY、UNPARK、UNPARK_FRESH、UNBLOCKED），也不印 HANDOFF_DUE。
+const PAUSE_HOLD = '{"since":"2026-11-27T14:05:00+08:00","reason":"owner 暫停：先收 retro 1127a","session":"743810d1-0000-4000-8000-000000000000","kind":"pause","by":"owner"}\n';
+const pausedFixture = (t, hold) => {
+  const ctx = fixture(t, { issues: [issue(5, ''), issue(6, '', { labels: ['needs-triage'] })] });
+  ctx.batch('94', 'dispatched 2026-11-27T13:57:05+08:00', [{ n: 94, state: 'parked after #123', candidate: SHA }]);
+  ctx.batch('123', 'closed', [{ n: 123, state: 'done', candidate: SHA }]);
+  if (hold !== undefined) writeFileSync(join(ctx.pilot, 'hold'), hold);
+  return ctx;
+};
+const pickDispatch = out => out.filter(line => /^(POOL_(READY|TRIAGE|EMPTY)\b|UNPARK(_FRESH)? |UNBLOCKED |HANDOFF_DUE\b)/.test(line));
+
+test('hold 是 pause 時印 HOLD 與 PAUSED <原因>，不印 Pick／Dispatch 行（743810d1，#724）', t => {
+  const result = pausedFixture(t, PAUSE_HOLD).probe();
+  assert.equal(result.status, 0, result.stderr);
+  const out = result.stdout.split('\n');
+  assert.deepEqual(out.slice(0, 2), ['HOLD', 'PAUSED owner 暫停：先收 retro 1127a']);
+  assert.deepEqual(pickDispatch(out), []);
+  assert.ok(out.some(line => line.startsWith('HANDOFF_COUNT ')), result.stdout);
+});
+
+for (const [name, hold] of [['沒有 hold', undefined], ['一般 hold（無 kind）', '{"since":"2026-11-27T14:05:00+08:00","reason":"等 #27 合入","session":"s"}\n'], ['舊的空檔', '']]) {
+  test(`${name}時照舊印 Pick／Dispatch 行，不印 PAUSED（#724）`, t => {
+    const result = pausedFixture(t, hold).probe();
+    assert.equal(result.status, 0, result.stderr);
+    const out = result.stdout.split('\n');
+    assert.equal(out.includes('HOLD'), hold !== undefined);
+    assert.ok(!out.some(line => line.startsWith('PAUSED')), result.stdout);
+    assert.deepEqual(pickDispatch(out), ['POOL_READY 5', 'UNPARK 94']);
+  });
+}
