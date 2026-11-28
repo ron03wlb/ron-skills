@@ -106,3 +106,107 @@ test('set-main 用法錯誤：沒有 --until、日期格式不對或不存在、
   ]) assert.equal(run(dir, ...args).status, 2, args.join(' '));
   assert.ok(!existsSync(mainPaused(dir)));
 });
+
+// #724（#720-A）：owner 暫停 pilot 沒有指令；pause 是 hold 的超集，寫同一個 hold 檔（kind pause、by），sessions.md 附加不代表退役的 pause 行。
+const sessions = dir => join(dir, '.scratch/pilot/sessions.md');
+const BATCH = [
+  '# batch 701', 'current: dispatched 2026-11-27T10:00:00+08:00', 'integration: pilot/integration @ abc1234', '',
+  '| Issue | branch | worktree | handle | started | stuck-after | state | candidate |', '|---|---|---|---|---|---|---|---|',
+  '| 701 | issue/701-x | /wt/issue-701 | term_1 | 2026-11-27T10:00:00+08:00 | 60 | running | |',
+  '| 702 | issue/702-y | /wt/issue-702 | term_2 | 2026-11-27T10:00:00+08:00 | 60 | done | 0123456789abcdef0123456789abcdef01234567 |', '',
+].join('\n');
+const ADAPTER = '# adapter\n\n## Pilot\n\n見 [pilot-exceptions.md](pilot-exceptions.md)。\n\n## Other\n';
+const withAdapter = (dir, line = '`Resume by: owner, bot, watcher`') => {
+  mkdirSync(join(dir, 'docs/agents'), { recursive: true });
+  writeFileSync(join(dir, 'docs/agents/issue-run.md'), ADAPTER);
+  writeFileSync(join(dir, 'docs/agents/pilot-exceptions.md'), `- **Hold flag.** 白名單 ${line}。\n`);
+};
+
+test('pause 寫 kind pause 與 by 的 hold、附加 sessions.md pause 行、印各 batch／worker 停點摘要（#724）', t => {
+  const dir = checkout(t);
+  mkdirSync(join(dir, '.scratch/pilot'), { recursive: true });
+  writeFileSync(sessions(dir), '2026-11-27T09:00:00+08:00   session sess-1   pid 123   coord-1\n');
+  writeFileSync(join(dir, '.scratch/pilot/batch-701.md'), BATCH);
+  writeFileSync(join(dir, '.scratch/pilot/batch-650.md'), BATCH.replace('# batch 701', '# batch 650').replace(/^current: .*$/m, 'current: closed'));
+  const result = run(dir, 'pause', 'owner 要先看 retro 1127a', '--by', 'owner');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.split('\n'), [
+    'PAUSE_SET',
+    'PAUSE_BATCH 701 dispatched 2026-11-27T10:00:00+08:00',
+    'PAUSE_WORKER 701 701 running - /wt/issue-701',
+    'PAUSE_WORKER 701 702 done 0123456789abcdef0123456789abcdef01234567 /wt/issue-702',
+    '',
+  ]);
+  const value = JSON.parse(readFileSync(hold(dir), 'utf8'));
+  assert.deepEqual(Object.keys(value), ['since', 'reason', 'session', 'kind', 'by']);
+  assert.equal(value.kind, 'pause');
+  assert.equal(value.by, 'owner');
+  assert.equal(value.reason, 'owner 要先看 retro 1127a');
+  const lines = readFileSync(sessions(dir), 'utf8').split('\n');
+  assert.equal(lines.length, 3);
+  assert.match(lines[1], /^\d{4}-\d\d-\d\dT[\d:]+([+-]\d\d:\d\d|Z)   pause session sess-1   reason owner 要先看 retro 1127a   by owner$/);
+  assert.equal(run(dir, 'show').stdout, `PAUSED ${value.since}   owner 要先看 retro 1127a   by owner\n`);
+});
+
+test('pause 用法錯誤：沒有 --by、by 不是一個詞、reason 有三個空白：exit 2，不寫檔（#724）', t => {
+  const dir = checkout(t);
+  for (const args of [
+    ['pause', 'x'],
+    ['pause', 'x', '--by'],
+    ['pause', 'x', '--by', 'a b'],
+    ['pause', 'a   b', '--by', 'owner'],
+    ['pause', '--by', 'owner'],
+  ]) assert.equal(run(dir, ...args).status, 2, args.join(' '));
+  assert.ok(!existsSync(hold(dir)));
+  assert.ok(!existsSync(sessions(dir)));
+});
+
+test('resume --by 不在 adapter 白名單（含 coordinator 自己）時 exit 4、hold 不動；在白名單時清 hold 並附加 resume 行（#724）', t => {
+  const dir = checkout(t);
+  withAdapter(dir);
+  run(dir, 'pause', '暫停', '--by', 'owner');
+  for (const by of ['coordinator', 'someone']) {
+    const refused = run(dir, 'resume', '--by', by);
+    assert.equal(refused.status, 4, by);
+    assert.equal(refused.stdout, `STOP resume-by ${by} allowed owner,bot,watcher\n`);
+    assert.ok(existsSync(hold(dir)));
+  }
+  const resumed = run(dir, 'resume', '--by', 'bot');
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.equal(resumed.stdout, 'RESUMED\n');
+  assert.ok(!existsSync(hold(dir)));
+  const lines = readFileSync(sessions(dir), 'utf8').trimEnd().split('\n');
+  assert.match(lines.at(-2), /   pause session sess-1   reason 暫停   by owner$/);
+  assert.match(lines.at(-1), /^\S+   resume session sess-1   by bot$/);
+});
+
+test('adapter 沒有 Resume by 行時白名單只有 owner（#724）', t => {
+  const dir = checkout(t);
+  run(dir, 'pause', '暫停', '--by', 'owner');
+  assert.equal(run(dir, 'resume', '--by', 'bot').status, 4);
+  assert.equal(run(dir, 'resume', '--by', 'owner').stdout, 'RESUMED\n');
+});
+
+test('resume：沒有 hold 印 NO_HOLD、一般 hold 印 NOT_PAUSED，都 exit 0、不動檔（#724）', t => {
+  const dir = checkout(t);
+  assert.equal(run(dir, 'resume', '--by', 'owner').stdout, 'NO_HOLD\n');
+  run(dir, 'set', '等 #27');
+  const plain = run(dir, 'resume', '--by', 'owner');
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal(plain.stdout, 'NOT_PAUSED\n');
+  assert.ok(existsSync(hold(dir)));
+  assert.ok(!existsSync(sessions(dir)));
+  assert.equal(run(dir, 'resume').status, 2);
+});
+
+test('clear 也能清 pause，並附加 by clear 的 resume 行；一般 hold 的 clear 不寫 sessions.md（#724）', t => {
+  const dir = checkout(t);
+  run(dir, 'pause', '暫停', '--by', 'owner');
+  assert.equal(run(dir, 'clear').stdout, 'HOLD_CLEARED\n');
+  assert.ok(!existsSync(hold(dir)));
+  assert.match(readFileSync(sessions(dir), 'utf8').trimEnd().split('\n').at(-1), /^\S+   resume session sess-1   by clear$/);
+  const other = checkout(t);
+  run(other, 'set', 'x');
+  run(other, 'clear');
+  assert.ok(!existsSync(sessions(other)));
+});
