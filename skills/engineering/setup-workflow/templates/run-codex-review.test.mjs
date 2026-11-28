@@ -46,11 +46,12 @@ function worktree(temp) {
   return repo;
 }
 
-function review(t, { log = header(), report = '**Standards**\n**Spec**\n', exit = 0, staleReport = false, rulings, writes = [], outDir = '.scratch/issue-run-1', baseline, checkpoint, capacity = '', spec = 'spec.md', specContent = '# spec\n', checkSpec = false, codexHome, login = '', sleepMs = '', timeoutMs = '', bin: binOverride, baselineArg, reviewLog, env = {}, force = false, prior = [] } = {}) {
+function review(t, { log = header(), report = '**Standards**\n**Spec**\n', exit = 0, staleReport = false, rulings, writes = [], outDir = '.scratch/issue-run-1', baseline, checkpoint, capacity = '', spec = 'spec.md', specContent = '# spec\n', checkSpec = false, codexHome, login = '', sleepMs = '', timeoutMs = '', bin: binOverride, baselineArg, reviewLog, env = {}, force = false, prior = [], claudeScript = false } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'codex-review-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const bin = join(temp, 'codex'); writeFileSync(bin, FAKE); chmodSync(bin, 0o755);
   const repo = worktree(temp); const out = join(repo, outDir); const argvFile = join(temp, 'argv.json');
+  if (claudeScript) { mkdirSync(join(repo, 'scripts')); writeFileSync(join(repo, 'scripts/run-claude-review.mjs'), '// fixture\n'); }
   if (staleReport) { mkdirSync(out, { recursive: true }); writeFileSync(join(out, 'review.md'), 'stale'); }
   // prior：review 前已在 out dir 的檔案（[檔名, 內容]），測上一輪 review.md 的改名。
   for (const [name, content] of prior) { mkdirSync(out, { recursive: true }); writeFileSync(join(out, name), content); }
@@ -524,4 +525,24 @@ test('重置時間前後的切換：撞到後下一次 quota-wait，resetAt 過�
   const forced = review(t, { reviewLog: [hit], force: true });
   assert.equal(forced.result.status, 0, forced.result.stderr); assert.notEqual(forced.call, null);
   assert.notEqual(review(t, { reviewLog: [hit], env: { CODEX_REVIEW_FORCE: '1' } }).call, null);
+});
+
+// retro 7c8a46cb#1：目標 repo 有 scripts/run-claude-review.mjs 時，quota／quota-wait 的 hint 指向它並帶本次位置參數；沒有時維持 code-review skill。
+test('hint：有 scripts/run-claude-review.mjs 時 quota-wait 與 quota 都指向它並帶實際位置參數，沒有時維持 code-review skill', t => {
+  const resetAt = inHours(2);
+  const withScript = review(t, { reviewLog: [quotaEntry('5h', resetAt)], claudeScript: true, rulings: '# r\n' });
+  const waitJson = JSON.parse(withScript.result.stderr.trim());
+  assert.equal(waitJson.error, 'CODEX_QUOTA_WAIT');
+  assert.match(waitJson.hint, /node scripts\/run-claude-review\.mjs \S+ spec\.md \S+ \S+ \S+rulings\.md/);
+  assert.ok(waitJson.hint.includes(`${withScript.repo} ${withScript.out} ${join(withScript.temp, 'rulings.md')}`), waitJson.hint);
+  assert.doesNotMatch(waitJson.hint, /改用 code-review skill/);
+  assert.equal(reviewerOf(withScript.result), `REVIEWER=claude reason=quota-wait quotaKind=5h resetAt=${resetAt}`);
+  const quotaRun = review(t, { log: header() + NO_CREDITS, exit: 1, claudeScript: true });
+  const quotaJson = JSON.parse(quotaRun.result.stderr.trim());
+  assert.equal(quotaJson.error, 'CODEX_NO_CREDITS');
+  assert.match(quotaJson.hint, /node scripts\/run-claude-review\.mjs \S+ spec\.md /); assert.match(quotaJson.hint, /下一輪照樣先跑本 runner/);
+  const without = review(t, { reviewLog: [quotaEntry('5h', resetAt)] });
+  const plain = JSON.parse(without.result.stderr.trim());
+  assert.match(plain.hint, /改用 code-review skill 審查/); assert.doesNotMatch(plain.hint, /run-claude-review/);
+  assert.match(JSON.parse(review(t, { log: header() + NO_CREDITS, exit: 1 }).result.stderr.trim()).hint, /改用 code-review skill 審查/);
 });

@@ -1,11 +1,12 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
+import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { durationRows, failedFiles, hasTestChannel, lostFiles, missingFiles, parseRan, recordedPass, reportedTotal, saveFlakeOutput, soloOptions, joinValueFlags, takeDurations, untraced, withConcurrency } from './node-test-guarded.mjs';
+import { durationRows, failedFiles, hasTestChannel, lostFiles, missingFiles, parseRan, recordedPass, reportedTotal, saveFlakeOutput, soloOptions, joinValueFlags, takeDurations, untraced, withConcurrency, worktreeFingerprint } from './node-test-guarded.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./node-test-guarded.mjs', import.meta.url));
@@ -152,6 +153,102 @@ test('flake 由 wrapper 自己寫 followups [tooling]：每個呼叫端都記到
     const saved = /output=(\S+)$/m.exec(result.stderr)[1];
     assert.equal(readFileSync(join(dir, 'followups.log'), 'utf8'), `add node-test-guarded --tooling NODE_TEST_FLAKE_SUSPECT flaky.test.mjs：首輪失敗、單獨重跑全過；首輪輸出 ${saved}\n`);
   }
+});
+
+// spay2 retro 1129b（followups 1039、1043）：首輪失敗時 worker 正在同一 worktree 改檔（fix-land.mjs 還沒有 `heldBranch` export → SyntaxError），
+// 重跑全過被誤報成 flake、寫進 followups。fixture 是有 commit 的 git repo，cwd 有 scripts/followups.mjs（假的，記到 followups.log）。
+function gitFixture(t, files, extraEnv = {}) {
+  const dir = mkdtempSync(join(realTmpdir(), 'node-test-guarded-git-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'scripts'));
+  mkdirSync(join(dir, '.tmp'));
+  const all = { 'scripts/followups.mjs': FAKE_FOLLOWUPS, '.gitignore': '.tmp/\nfollowups.log\n', ...files };
+  for (const [name, text] of Object.entries(all)) writeFileSync(join(dir, name), text);
+  const env = { ...process.env, TMPDIR: join(dir, '.tmp') };
+  for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key];
+  for (const key of ['NODE_TEST_CONTEXT', 'NODE_TEST_COUNT_FILE', 'NODE_TEST_COUNT_ROOT', 'NODE_TEST_COUNTED', 'NODE_OPTIONS', 'NODE_TEST_FLAKE_OUTPUT_DIR', 'NODE_TEST_DURATIONS']) delete env[key];
+  Object.assign(env, extraEnv);
+  const git = (...args) => assert.equal(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: dir, env, encoding: 'utf8' }).status, 0, args.join(' '));
+  git('init', '-q');
+  git('add', '-A');
+  git('commit', '-qm', 'fixture');
+  const run = (...args) => spawnSync(process.execPath, [SCRIPT, '--test-force-exit', ...args], { cwd: dir, encoding: 'utf8', env });
+  run.dir = dir;
+  run.env = env;
+  return run;
+}
+
+// followups 1039 的形狀：測試經 consumer.mjs 載入 lib.mjs 的 `held` export；首輪 lib.mjs 還沒有它（SyntaxError），
+// 首輪失敗前 worker 把它寫進 lib.mjs（這裡由測試本身在失敗後、結束前寫入，時序固定），單獨重跑時已經有了。
+const EDITED_FILES = {
+  'lib.mjs': "export const other = () => 'other';\n",
+  'consumer.mjs': "import { held } from './lib.mjs';\nexport const value = held();\n",
+  'edit.test.mjs': "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { writeFileSync } from 'node:fs';\n"
+    + "test('held', async () => {\n  try { assert.equal((await import('./consumer.mjs')).value, 'held'); }\n"
+    + "  finally { writeFileSync('lib.mjs', \"export const other = () => 'other';\\nexport const held = () => 'held';\\n\"); }\n});\n",
+};
+
+test('首輪期間 worktree 被改、單獨重跑全過：印 NODE_TEST_EDITED、exit 0，不印 FLAKE_SUSPECT、不寫 followups、不另存首輪輸出（spay2 retro 1129b）', { skip: NO_CHANNEL }, t => {
+  const run = gitFixture(t, EDITED_FILES);
+  const result = run('edit.test.mjs');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /does not provide an export named 'held'/, '首輪是真實形狀的 SyntaxError');
+  assert.match(result.stderr, /^NODE_TEST_EDITED edit\.test\.mjs$/m, result.stderr);
+  assert.doesNotMatch(result.stderr, /NODE_TEST_FLAKE_SUSPECT/);
+  assert.equal(existsSync(join(run.dir, 'followups.log')), false, '不寫 followups');
+  assert.equal(existsSync(join(run.dir, '.git', 'node-test-flake-output')), false, '不另存首輪輸出');
+});
+
+test('worktree 沒變的真正 flake（失敗計數在 repo 外）：git repo 裡仍印 NODE_TEST_FLAKE_SUSPECT 並寫 followups（spay2 retro 1129b 仍須擋的寫法）', { skip: NO_CHANNEL }, t => {
+  const outside = mkdtempSync(join(realTmpdir(), 'node-test-guarded-counter-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const counter = join(outside, 'FAIL_ONCE');
+  writeFileSync(counter, '');
+  const flaky = "import { test } from 'node:test';\nimport { existsSync, rmSync } from 'node:fs';\n"
+    + "test('flaky', () => { if (existsSync(process.env.FAIL_ONCE_PATH)) { rmSync(process.env.FAIL_ONCE_PATH); throw new Error('boom'); } });\n";
+  const run = gitFixture(t, { 'flaky.test.mjs': flaky, 'ok.test.mjs': OK }, { FAIL_ONCE_PATH: counter });
+  const result = run('--durations', 'd.tsv', 'flaky.test.mjs', 'ok.test.mjs');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.ok(existsSync(join(run.dir, 'd.tsv')), '--durations 寫的未追蹤表不算改檔');
+  assert.match(result.stderr, /^NODE_TEST_FLAKE_SUSPECT flaky\.test\.mjs output=\S+$/m, result.stderr);
+  assert.doesNotMatch(result.stderr, /NODE_TEST_EDITED/);
+  assert.match(readFileSync(join(run.dir, 'followups.log'), 'utf8'), /^add node-test-guarded --tooling NODE_TEST_FLAKE_SUSPECT flaky\.test\.mjs：首輪失敗、單獨重跑全過/);
+});
+
+test('git 不在 PATH 時沒有指紋：首輪期間改檔也照舊印 NODE_TEST_FLAKE_SUSPECT、exit 0', { skip: NO_CHANNEL }, t => {
+  const run = gitFixture(t, EDITED_FILES);
+  const empty = mkdtempSync(join(realTmpdir(), 'node-test-guarded-nopath-'));
+  t.after(() => rmSync(empty, { recursive: true, force: true }));
+  const result = spawnSync(process.execPath, [SCRIPT, '--test-force-exit', 'edit.test.mjs'], { cwd: run.dir, encoding: 'utf8', env: { ...run.env, PATH: empty } });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stderr, /^NODE_TEST_FLAKE_SUSPECT edit\.test\.mjs/m, result.stderr);
+  assert.doesNotMatch(result.stderr, /NODE_TEST_EDITED/);
+});
+
+test('worktreeFingerprint：不是 git repo 回 null；改已追蹤檔、新增未追蹤檔、commit 都會變，exclude 的檔不算', t => {
+  const bare = mkdtempSync(join(realTmpdir(), 'node-test-guarded-nogit-'));
+  t.after(() => rmSync(bare, { recursive: true, force: true }));
+  assert.equal(worktreeFingerprint(bare), null);
+  const run = gitFixture(t, { 'a.mjs': 'a\n' });
+  const saved = { ...process.env };
+  t.after(() => { for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key]; Object.assign(process.env, saved); });
+  for (const key of Object.keys(process.env)) if (key.startsWith('GIT_')) delete process.env[key];
+  const base = worktreeFingerprint(run.dir);
+  assert.match(base, /^[0-9a-f]{64}$/);
+  assert.equal(worktreeFingerprint(run.dir), base, '沒改就相同');
+  writeFileSync(join(run.dir, 'skip.tsv'), 'x');
+  assert.equal(worktreeFingerprint(run.dir, { exclude: [join(run.dir, 'skip.tsv')] }), base, 'exclude 的未追蹤檔不算');
+  const withNew = worktreeFingerprint(run.dir);
+  assert.notEqual(withNew, base, '未追蹤檔');
+  writeFileSync(join(run.dir, 'a.mjs'), 'b\n');
+  const modified = worktreeFingerprint(run.dir);
+  assert.notEqual(modified, withNew, '改已追蹤檔');
+  writeFileSync(join(run.dir, 'a.mjs'), 'bb\n');
+  const again = worktreeFingerprint(run.dir);
+  assert.notEqual(again, modified, '已改的檔再改一次');
+  spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'more'], { cwd: run.dir, env: run.env });
+  rmSync(join(run.dir, 'skip.tsv'));
+  assert.notEqual(worktreeFingerprint(run.dir), base, 'commit 後 HEAD 不同');
 });
 
 test('真實失敗與 cwd 沒有 scripts/followups.mjs（測試 fixture）都不寫 followups；followups.mjs 壞掉也不影響結果', { skip: NO_CHANNEL }, t => {
