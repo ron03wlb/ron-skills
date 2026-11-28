@@ -38,6 +38,8 @@
 //   Bare guard：同目錄有 pilot-unbare.sh（setup-workflow 正本，`<checkout> <時機>`，還原時印 UNBARE）時先跑它（時機 probe），沒有就略過。
 // stdout 每行一項，沒事的項目不印（全部正常且沒有 batch 時只印池子那一行）：
 //   主 checkout：UNBARE <checkout>（Bare guard 剛還原 core.bare）｜NOT_MAIN <分支>｜HOLD｜DIRTY <git status --short 的一行>
+//            ｜PAUSED <原因>（#724：hold 檔是 pilot-hold pause 寫的 `kind: "pause"`，緊接在 HOLD 之後；這一輪整份輸出不印 Pick／Dispatch 行
+//            POOL_READY／POOL_TRIAGE／POOL_EMPTY、UNPARK、UNPARK_FRESH、UNBLOCKED，也不印 HANDOFF_DUE；其他行照印）
 //            ｜SETTINGS_INVALID <.claude/settings[.local].json> json <錯誤>｜SETTINGS_INVALID <檔案> <allow|ask|deny>[<index>] <規則的 JSON>
 //            （#537：格式錯的權限規則讓主 checkout 新開的 Claude 停在 Settings Warning 對話框；規則格式同 check-claude-settings.mjs）
 //   adapter：ADAPTER_AHEAD <檔案> [<名稱>[,<名稱>…]] ｜ mkdir -p <主 checkout>/.scratch/pilot/adapter && [git -C <主 checkout> fetch <remote> <分支> && ]
@@ -204,6 +206,16 @@ function bareGuard(checkout, when) {
   return unbare.stdout.split('\n').filter(Boolean);
 }
 
+/** hold 檔是 pilot-hold pause 寫的（JSON 的 kind 是 pause，#724）時傳回 { reason }（沒有原因時 `(no reason)`）；沒有 hold、一般 hold、讀不懂時 undefined。 */
+export function pauseHold(checkout) {
+  let value;
+  try { value = JSON.parse(readFileSync(join(checkout, '.scratch/pilot/hold'), 'utf8')); } catch { return undefined; }
+  return value?.kind === 'pause' ? { reason: typeof value.reason === 'string' && value.reason ? value.reason : '(no reason)' } : undefined;
+}
+
+/** 暫停中（#724）不印的 Pick／Dispatch 行與 HANDOFF_DUE。 */
+const PAUSED_OMITS = /^(POOL_(READY|TRIAGE|EMPTY)\b|UNPARK(_FRESH)? |UNBLOCKED |HANDOFF_DUE\b)/;
+
 /** 主 checkout 的狀態行：Bare guard（時機 probe）、不在主分支、hold 檔、`git status --short` 的每一行。 */
 export function checkoutState(checkout, main = 'main') {
   const out = bareGuard(checkout, 'probe');
@@ -212,6 +224,8 @@ export function checkoutState(checkout, main = 'main') {
   const branch = current.stdout.trim();
   if (branch !== main) out.push(`NOT_MAIN ${branch || '(detached)'}`);
   if (existsSync(join(checkout, '.scratch/pilot/hold'))) out.push('HOLD');
+  const pause = pauseHold(checkout);
+  if (pause) out.push(`PAUSED ${pause.reason}`);
   const status = git(checkout, 'status', '--short');
   if (status.status !== 0) throw new Error(`git status exit ${status.status}：${status.stderr.trim()}`);
   for (const line of status.stdout.split('\n').filter(Boolean)) out.push(`DIRTY ${line}`);
@@ -1539,7 +1553,8 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
     mkdirSync(pilot, { recursive: true });
     writeFileSync(join(pilot, 'status.md'), statusReport(checkout, { integration, main }));
   }
-  return out;
+  // 暫停中（#724）：Pick、Dispatch 不做、Handoff 不觸發，那些行整輪不印；checkoutState 已印 PAUSED。
+  return pauseHold(checkout) ? out.filter(line => !PAUSED_OMITS.test(line)) : out;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
