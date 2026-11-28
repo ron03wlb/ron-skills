@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { durationRows, failedFiles, hasTestChannel, lostFiles, missingFiles, parseRan, recordedPass, reportedTotal, saveFlakeOutput, soloOptions, takeDurations, untraced, withConcurrency } from './node-test-guarded.mjs';
+import { durationRows, failedFiles, hasTestChannel, lostFiles, missingFiles, parseRan, recordedPass, reportedTotal, saveFlakeOutput, soloOptions, joinValueFlags, takeDurations, untraced, withConcurrency } from './node-test-guarded.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./node-test-guarded.mjs', import.meta.url));
@@ -465,4 +465,40 @@ test('NODE_TEST_CONCURRENCY=2：同時跑的測試檔不超過 2 個；不合法
   const warned = bad('b.test.mjs');
   assert.equal(warned.status, 0, warned.stdout + warned.stderr);
   assert.match(warned.stderr, /^WARN NODE_TEST_CONCURRENCY many 不是正整數，改用 6$/m);
+});
+
+// 空白分隔、帶值的 node 旗標（retro spay2 df3f8d4d#2：spay2 #1200 跑 `node-test-guarded.mjs <file> --test-name-pattern "#1200"`，
+// 舊碼把 `#1200` 當測試檔、旗標沒有值，node 印 `--test-name-pattern requires an argument`，接著 `NODE_TEST_RERUN #1200 FAIL`）。
+const PATTERNED = "import { test } from 'node:test';\ntest('#1200 picked', () => {});\ntest('other fails', () => { throw new Error('should not run'); });\n";
+
+test('空白分隔的 --test-name-pattern：下一個參數是旗標的值，只跑符合的測試（spay2 #1200 的指令形狀）', t => {
+  const run = fixture(t, { 'a.test.mjs': PATTERNED });
+  const result = run('a.test.mjs', '--test-name-pattern', '#1200');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /#1200 picked/);
+  assert.doesNotMatch(result.stdout, /other fails/);
+  assert.doesNotMatch(result.stderr, /requires an argument|NODE_TEST_RERUN/);
+});
+
+test('等號形式的 --test-name-pattern=<p> 照舊', t => {
+  const run = fixture(t, { 'a.test.mjs': PATTERNED });
+  const result = run('a.test.mjs', '--test-name-pattern=#1200');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.doesNotMatch(result.stdout, /other fails/);
+});
+
+test('joinValueFlags：帶值旗標的下一個參數併成 --name=value；等號形式、未知旗標、結尾沒有值的旗標原樣', () => {
+  assert.deepEqual(joinValueFlags(['a.test.mjs', '--test-name-pattern', '#1200']), ['a.test.mjs', '--test-name-pattern=#1200']);
+  for (const flag of ['--test-name-pattern', '--test-skip-pattern', '--test-timeout', '--test-concurrency', '--test-reporter', '--test-reporter-destination', '--test-shard']) {
+    assert.deepEqual(joinValueFlags([flag, 'v', 'b.test.mjs']), [`${flag}=v`, 'b.test.mjs']);
+  }
+  // 值本身以 - 開頭也是值（pattern 可以是 `-x`）
+  assert.deepEqual(joinValueFlags(['--test-skip-pattern', '-slow']), ['--test-skip-pattern=-slow']);
+  assert.deepEqual(joinValueFlags(['--test-name-pattern=#1200', 'a.test.mjs']), ['--test-name-pattern=#1200', 'a.test.mjs']);
+  assert.deepEqual(joinValueFlags(['--test-unknown', 'a.test.mjs']), ['--test-unknown', 'a.test.mjs']);
+  assert.deepEqual(joinValueFlags(['a.test.mjs', '--test-name-pattern']), ['a.test.mjs', '--test-name-pattern']);
+});
+
+test('空白分隔的 --test-reporter、--test-concurrency：不另加 spec 與預設併發', () => {
+  assert.deepEqual(withConcurrency(joinValueFlags(['--test-concurrency', '2']), {}), ['--test-concurrency=2']);
 });

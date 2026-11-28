@@ -8,3 +8,8 @@ import "./isolate-orca-env.mjs";
 import "./isolate-heavy-slot-env.mjs";
 // 再 import isolate-claude-env.mjs 清掉 Claude session 繼承的 CLAUDE_CODE_SESSION_ID、CLAUDE_PID：被測腳本寫出 session 值時，測試只在 Claude 裡失敗（retro spay2 d5492792#1）；要用的測試自己設。
 import "./isolate-claude-env.mjs";
+// 再清掉 pilot-capacity.mjs 讀的全機上限 PILOT_MACHINE_WORKER_CAP 與帳本路徑 PILOT_WORKERS_LEDGER：owner 在 ~/.claude/settings.json 的 env 設了上限，
+// 以預設上限 4 斷言的測試因此依賴 owner 的設定（retro spay2 2bc96a65#1：spay2 #1201 只好在 6 個測試檔頂端各自 delete）；帳本沒清時被測腳本會讀寫 owner 真實的帳本。
+// 要用這兩個變數的測試自己設（在 spawn 的 env 帶上）。
+delete process.env.PILOT_MACHINE_WORKER_CAP;
+delete process.env.PILOT_WORKERS_LEDGER;

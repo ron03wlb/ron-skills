@@ -13,7 +13,10 @@
 //   缺的檔每檔印 `MISSING_RESULTS <path> <原因>` 到 stderr，單獨重跑，重跑也要收齊才算 PASS（印 `NODE_TEST_RERUN <path> PASS|FAIL`），否則 exit 1。
 //   唯一的例外是 Node 沒有 node.test tracing channel（22）：所有紀錄都沒有事件，且探測確認 channel 不存在時，記不到名稱與是否跑完，
 //   只能逐檔核對有紀錄、exit 0，印 `NODE_TEST_UNTRACED`。channel 存在時沒有事件的檔一律算缺（測試檔在第一個測試前就結束、或根本沒有測試）。
-// 用法：node scripts/node-test-guarded.mjs [--durations <path>] <node --test 的選項（--name=value 形式）…> <測試檔…>
+// 用法：node scripts/node-test-guarded.mjs [--durations <path>] <node --test 的選項…> <測試檔…>（選項與測試檔順序不拘）
+//   帶值的 test runner 旗標（VALUE_FLAGS，取自 node 文件 Command-line options 的 --test-*）可寫成 `--name=value` 或空白分隔的 `--name value`：
+//   後者把下一個參數併成 `--name=value` 交給 node，不當測試檔（retro spay2 df3f8d4d#2：spay2 #1200 的 `node-test-guarded.mjs <file> --test-name-pattern "#1200"`
+//   原本把 `#1200` 當測試檔、旗標沒有值，node 印 `--test-name-pattern requires an argument` 並 `NODE_TEST_RERUN #1200 FAIL`）。其餘 `-` 開頭的參數照舊原樣當選項。
 //   node --test 失敗時，依子行程紀錄（failed、code）找出失敗的檔（沒有紀錄的檔也算），各單獨重跑一次（高負載下才失敗的測試，retro spay2 92fa93fe#3）：
 //   全過時每檔印 `NODE_TEST_FLAKE_SUSPECT <path>` 到 stderr、不算失敗；cwd 有 scripts/followups.mjs 時另寫一行 followups [tooling]，每個呼叫端都記到（followups 264：
 //   原本只有 push gate 會寫，batch-merge verify 與 fix-land 的 check-contracts 只留在 log）。內容相同的未處理行已存在時它不重複寫；寫不成不影響結果。重跑仍失敗印 `NODE_TEST_RERUN <path> FAIL`，回傳第一次的 exit code。
@@ -222,6 +225,21 @@ export function takeDurations(args, env = process.env) {
   return { path, rest };
 }
 
+/** 帶值的 node --test 旗標（node 文件 Command-line options 裡要接值的 --test-*）：空白分隔時下一個參數是它的值。 */
+export const VALUE_FLAGS = new Set(['--test-name-pattern', '--test-skip-pattern', '--test-timeout', '--test-concurrency', '--test-reporter',
+  '--test-reporter-destination', '--test-shard', '--test-isolation', '--test-global-setup', '--test-coverage-include', '--test-coverage-exclude',
+  '--test-coverage-branches', '--test-coverage-functions', '--test-coverage-lines']);
+
+/** 空白分隔的 `<帶值旗標> <值>` 併成 `<旗標>=<值>`（值以 - 開頭也算值）；等號形式、未知旗標、結尾沒有值的旗標原樣。 */
+export function joinValueFlags(args) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    if (VALUE_FLAGS.has(args[i]) && i + 1 < args.length) out.push(`${args[i]}=${args[++i]}`);
+    else out.push(args[i]);
+  }
+  return out;
+}
+
 export const DEFAULT_TEST_CONCURRENCY = 6;
 
 /**
@@ -281,7 +299,8 @@ async function rerun(options, path) {
 
 export async function main(argv) {
   if (process.env.NODE_TEST_CONTEXT) console.error('NODE_TEST_NESTED → 子行程 env 拿掉 NODE_TEST_CONTEXT');
-  const { path: durationsPath, rest: args } = takeDurations(argv);
+  const { path: durationsPath, rest } = takeDurations(argv);
+  const args = joinValueFlags(rest);
   const options = withConcurrency(args.filter(arg => arg.startsWith('-')));
   if (!options.some(arg => arg.startsWith('--test-reporter='))) options.unshift('--test-reporter=spec');
   const files = args.filter(arg => !arg.startsWith('-'));
