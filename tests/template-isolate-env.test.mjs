@@ -40,3 +40,17 @@ process.stdout.write(child.stdout);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), 'sess-1');
 });
+
+// retro spay2 2bc96a65#1：owner 的 ~/.claude/settings.json env 設了 PILOT_MACHINE_WORKER_CAP，以預設上限 4 斷言的測試因此依賴 owner 設定
+// （spay2 #1201 只好在 6 個測試檔頂端各自 delete）。isolate-git-env 載入時清掉它與 PILOT_WORKERS_LEDGER。
+test('isolate-git-env：繼承的 PILOT_MACHINE_WORKER_CAP、PILOT_WORKERS_LEDGER 在測試行程與子行程都看不到', () => {
+  const pilot = `
+import ${JSON.stringify(isolate)};
+import { spawnSync } from 'node:child_process';
+const child = spawnSync(process.execPath, ['-e', 'console.log(JSON.stringify([process.env.PILOT_MACHINE_WORKER_CAP ?? null, process.env.PILOT_WORKERS_LEDGER ?? null]))'], { encoding: 'utf8', env: { ...process.env } });
+process.stdout.write(JSON.stringify({ self: [process.env.PILOT_MACHINE_WORKER_CAP ?? null, process.env.PILOT_WORKERS_LEDGER ?? null], child: JSON.parse(child.stdout) }));
+`;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', pilot], { encoding: 'utf8', env: { ...process.env, PILOT_MACHINE_WORKER_CAP: '4', PILOT_WORKERS_LEDGER: '/tmp/owner-ledger.tsv' } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { self: [null, null], child: [null, null] });
+});
