@@ -814,6 +814,34 @@ for (const [why, claimer, sessions] of STOP_CASES) {
 const DEAD = '6e451c5c-21e4-47de-bf1b-83122cbcb781';
 const INTERRUPTED = '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}\n';
 
+// #724（#720-A）：sessions.md 末行是 pause 時，前任不算退役也不算存活：不 takeover、不走 stale 接手，印 PAUSED_CLAIM 交 owner 決定。
+const PAUSED = `${SUSPENDED}2026-11-27T11:00:00+08:00   pause session sess-1   reason owner 暫停   by owner\n`;
+for (const [why, sessions, transcripts] of [
+  ['前任 pid 已不存在（原本會 takeover）', PAUSED, { 'old-coord': [0.1, INTERRUPTED] }],
+  ['前任已交接出去（原本會 takeover）', `2026-10-31T09:00:00+08:00   session old-coord   pid 1   ron-skills-15\n2026-10-31T10:00:00+08:00   handoff from-session old-coord → terminal term_1   reason 合入 2 批\n2026-10-31T10:00:05+08:00   session sess-1   pid ${process.pid}   ron-skills-16\n2026-11-27T11:00:00+08:00   pause session sess-1   reason owner 暫停   by owner\n`, {}],
+  ['前任 transcript 超過 1 小時沒寫入、帶 --take-stale（原本會 stale 接手）', PAUSED.replace(`pid ${DEAD_PID}`, `pid ${process.pid}`), { 'old-coord': [3, INTERRUPTED] }],
+]) {
+  test(`claim：sessions.md 末行是 pause、${why}時印 PAUSED_CLAIM 並停下，不改 Issue（#724）`, () => {
+    const theirs = `認領：${HOST}／old-coord`;
+    const { run, calls } = fakeGh({ sessions, transcripts, views: [view({ assignees: ['ron'], comments: [['ron', theirs]] })] });
+    const result = run('claim', '7', '--session', 'sess-1', '--take-stale');
+    assert.equal(result.status, 4);
+    assert.equal(result.stdout, `PAUSED_CLAIM 7 ${theirs.slice(3)}\nSTOP 7 claimed ${theirs.slice(3)}\n`);
+    assert.deepEqual(writes(calls()), []);
+  });
+}
+
+test('claim：pause 之後有 resume 行時照舊 takeover（#724）', () => {
+  const theirs = `認領：${HOST}／old-coord`;
+  const { run } = fakeGh({ sessions: `${PAUSED}2026-11-27T12:00:00+08:00   resume session sess-1   by owner\n`, transcripts: { 'old-coord': [0.1, INTERRUPTED] }, views: [
+    view({ assignees: ['ron'], comments: [['ron', theirs]] }),
+    view({ assignees: ['ron'], comments: [['ron', theirs], ['ron', theirs]] }),
+  ] });
+  const result = run('claim', '7', '--session', 'sess-1');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'CLAIMED 7 takeover old-coord\n');
+});
+
 test('claim：本機認領者的 transcript 超過 1 小時沒寫入時，STOP 前先印 STALE_CLAIM 與最後寫入時間，不改 Issue', () => {
   const { run, calls } = fakeGh({ transcripts: { [DEAD]: [3, INTERRUPTED] }, views: [view({ assignees: ['ron'], comments: [['ron', `認領：${HOST}／${DEAD}`]] })] });
   const result = run('claim', '7', '--session', 'sess-1');
