@@ -6,6 +6,7 @@
 //
 // 用法：node scripts/pilot-retro-due.mjs <coordinator checkout> [--collect-in <checkout>] [--start]
 //       node scripts/pilot-retro-due.mjs <Retro collect checkout> --log-collect <key> [--item <Issue 或名單項>=<結果>]...
+//       node scripts/pilot-retro-due.mjs <Retro collect checkout> --pause <key> [--reason <原因>]
 //   <coordinator checkout>：`.scratch/pilot/` 與 adapter（工作樹的 docs/agents/issue-run.md 及其 Pilot 段連到、再連到的同目錄 .md）所在。
 //   --collect-in：Retro collect 條目指定 `/retro-collect` 跑的 checkout（Roster command 在這裡跑、分頁在這裡開、紀錄寫在這裡），預設同上。
 //   啟用：adapter 有 `- **Retro trigger.**` 條目；沒有時印 RETRO_OFF no-trigger-entry。門檻是同一批檔裡的宣告行 `Retro trigger: count=<n> age=<h>h`，
@@ -28,6 +29,10 @@
 //     手動開的收集者（沒經 --start、分頁標題沒有狀態前綴；CoS item 89：term_41eb9968「Retro-collect retro-candidates issues」收 20 張時這裡印了 RETRO_DUE）
 //     由計畫檔認：--collect-in 的 `.scratch/retro/plan-<key>.md` 最近 4 小時內改過，而且還沒有 `reports/<日期>-<key>.md`、triggers.log 也沒有這個 key 的
 //     collect 行（retro-collect 的 Close 兩者都寫，落地失敗也寫）時印 RETRO_RUNNING plan-<key>；超過 4 小時沒動的計畫檔當作中斷，不擋下一次。
+//   暫停中的收集（#725：1127a 暫停在安全點，恢復後這裡印 RETRO_DUE、開新分頁送 /retro-collect，和接手 worker 撞同一批候選）：
+//     --collect-in 的 `.scratch/retro/<key>/paused`（--pause 寫，`<ISO 時刻> <原因>`；不改計畫檔格式）在、而且該 key 還沒有報告或 collect 行時，
+//     不看門檻印 RETRO_RESUME <key>（多個時取標記最早的）；安全點照樣先判斷（RETRO_WAIT）。該 key 已有接手的收集者時印 RETRO_RUNNING：
+//     收集者分頁同上（#649 的判斷），或 plan-<key>.md 在標記之後、4 小時內改過（暫停時剛寫的計畫檔不算接手）。
 // stdout（一律一行）：
 //   RETRO_OFF no-trigger-entry
 //   RETRO_IDLE <則數> oldest=<小時|-> threshold count=<n> age=<h>h
@@ -35,9 +40,11 @@
 //   RETRO_WAIT staged <batch key> <則數> oldest=<小時|->（到期，但 land 中；下一個 tick 再看）
 //   RETRO_WAIT busy <key> <則數> oldest=<小時|->（到期，但宣告的 Retro safe point 印了 BUSY <key>）
 //   RETRO_RUNNING <handle> <則數> oldest=<小時|->（到期，但已有收集者在跑）
+//   RETRO_RESUME <key> <則數> oldest=<小時|-> → node scripts/pilot-retro-due.mjs <coordinator checkout> [--collect-in <checkout>] --start（暫停中的收集，接續它）
 //   RETRO_FAILED <原因>（tracker 或 Roster command 失敗、宣告格式錯；exit 1）
 //   --start：重新判斷，到期時開分頁（orca-session-split.mjs 的 openSession，新分頁、標題 `處理中｜retro-collect`，第一個 prompt `/retro-collect`），
 //     寫 `.scratch/retro/collector`，印 RETRO_STARTED <handle>；沒到期時印上面那一行、不開；開分頁失敗印 RETRO_START_FAILED <原因>（exit 4）。
+//     RETRO_RESUME 時第一個 prompt 是 `/retro-collect 接續 <key>（…）`，開成功後刪掉該 key 的 paused 標記，triggers.log 的 event 是 resume、多帶 key。
 //     開分頁走 orca-session-split.mjs 的 openCountedSession（#622）：全機帳本（pilot-capacity.mjs）已滿時不開，印 `RETRO_START_FAILED capacity <合計>/<上限> [<repo>=<n>...] +1`；
 //     開成功時記一筆 `retro` session 列，repo 是 coordinator checkout 的目錄名（同 Probe 的 `--capacity <repo>`），由 Probe 每輪刷新或在收集者結束時清掉。
 //     開成功時（CoS item 89：自動觸發沒接上卻沒人發現，要留證據）也在 --collect-in 的 `.scratch/retro/triggers.log`（JSONL）追加一行
@@ -45,11 +52,12 @@
 //     並以同目錄的 pilot-decision.mjs 在 coordinator checkout 的 decisions.md 記一列（沒有那支或它失敗時 stderr 說明，照樣印 RETRO_STARTED）。
 //   --log-collect <key>：`/retro-collect` 結束時在 `.scratch/retro/triggers.log` 追加 `{"time","event":"collect","key","collected","items":[{"ref","result"}]}`，
 //     collected 是 --item 的數量；印 `RETRO_LOGGED <key> <collected>`。
+//   --pause <key>：收集暫停時（pilot-hold pause 時有收集者在跑，或收集者自己停在安全點）寫 `.scratch/retro/<key>/paused`；印 `RETRO_PAUSE_SET <key>`。
 //   `<小時>` 取到小數一位。環境變數 RETRO_DUE_NOW（ISO 時刻）給測試固定現在時刻。
 //   pilot-probe.mjs 每個 tick 以 evaluate() 印同一行（帶它已抓的 Issue，不再多跑一次 gh），coordinator 不必記得另外跑這一支。
 // exit：0 印完；1 RETRO_FAILED；2 用法錯誤；4 RETRO_START_FAILED。
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { trackerKind } from './lib/hosts.mjs';
@@ -63,9 +71,11 @@ export const COLLECTOR_FILE = '.scratch/retro/collector';
 export const TRIGGERS_LOG = '.scratch/retro/triggers.log';
 export const TRACKER_LIMIT = 1000;
 export const PLAN_FRESH_HOURS = 4;
+export const PAUSED_FILE = 'paused';
+const RETRO_KEY = /^[0-9A-Za-z][0-9A-Za-z_-]*$/;
 const ADAPTER = 'docs/agents/issue-run.md';
 const HOUR = 3_600_000;
-const USAGE = '用法：node scripts/pilot-retro-due.mjs <coordinator checkout> [--collect-in <checkout>] [--start]｜<checkout> --log-collect <key> [--item <ref>=<result>]...';
+const USAGE = '用法：node scripts/pilot-retro-due.mjs <coordinator checkout> [--collect-in <checkout>] [--start]｜<checkout> --log-collect <key> [--item <ref>=<result>]...｜<checkout> --pause <key> [--reason <原因>]';
 
 /** adapter 檔：issue-run.md，加上它 Pilot 段連到的同目錄 .md，再加上那些檔連到的同目錄 .md（spay2 的 Retro collect 在第二層）。[{ file, content }] */
 export function adapterTexts(root) {
@@ -200,6 +210,7 @@ export function dueLine(result, threshold, startCommand) {
   if (result.state === 'IDLE') return `RETRO_IDLE ${tail} threshold count=${threshold.count} age=${threshold.ageHours}h`;
   if (result.state === 'WAIT') return `RETRO_WAIT ${result.waitReason ?? 'staged'} ${result.staged} ${tail}`;
   if (result.state === 'RUNNING') return `RETRO_RUNNING ${result.running} ${tail}`;
+  if (result.state === 'RESUME') return `RETRO_RESUME ${result.resume} ${tail} → ${startCommand}`;
   return `RETRO_DUE ${tail} → ${startCommand}`;
 }
 
@@ -233,20 +244,46 @@ export async function runningCollector(collectIn, cli) {
   }
 }
 
-/** 還在收集的計畫檔：最近 PLAN_FRESH_HOURS 內改過、沒有報告、triggers.log 沒有 collect 行的 `plan-<key>.md`，回 `plan-<key>`；沒有時 null。 */
-export function planInProgress(collectIn, now) {
+/** key → 已收完（有 `reports/<日期>-<key>.md`，或 triggers.log 有這個 key 的 collect 行；retro-collect 的 Close 兩者都寫，落地失敗也寫）。 */
+function finishedKey(collectIn) {
   const dir = join(collectIn, '.scratch/retro');
-  if (!existsSync(dir)) return null;
   const reports = existsSync(join(dir, 'reports')) ? readdirSync(join(dir, 'reports')) : [];
   const log = existsSync(join(collectIn, TRIGGERS_LOG)) ? readFileSync(join(collectIn, TRIGGERS_LOG), 'utf8') : '';
   const logged = new Set(log.split('\n').flatMap(line => {
     try { const record = JSON.parse(line); return record.event === 'collect' ? [record.key] : []; } catch { return []; }
   }));
+  return key => reports.some(report => report.endsWith(`-${key}.md`)) || logged.has(key);
+}
+
+/** 還在收集的計畫檔：最近 PLAN_FRESH_HOURS 內改過、沒有報告、triggers.log 沒有 collect 行的 `plan-<key>.md`，回 `plan-<key>`；沒有時 null。 */
+export function planInProgress(collectIn, now) {
+  const dir = join(collectIn, '.scratch/retro');
+  if (!existsSync(dir)) return null;
+  const finished = finishedKey(collectIn);
   const plans = readdirSync(dir).map(name => ({ name, key: name.match(/^plan-(.+)\.md$/)?.[1] })).filter(({ key }) => key)
     .map(plan => ({ ...plan, mtime: statSync(join(dir, plan.name)).mtimeMs })).sort((a, b) => b.mtime - a.mtime);
-  const live = plans.find(({ key, mtime }) => now - mtime < PLAN_FRESH_HOURS * HOUR
-    && !reports.some(report => report.endsWith(`-${key}.md`)) && !logged.has(key));
+  const live = plans.find(({ key, mtime }) => now - mtime < PLAN_FRESH_HOURS * HOUR && !finished(key));
   return live ? `plan-${live.key}` : null;
+}
+
+/** 暫停中的收集（#725）：`.scratch/retro/<key>/paused` 在、該 key 還沒收完的，標記最早的那個 { key, at: ms }；沒有時 null。 */
+export function pausedCollect(collectIn) {
+  const dir = join(collectIn, '.scratch/retro');
+  if (!existsSync(dir)) return null;
+  const finished = finishedKey(collectIn);
+  const marks = readdirSync(dir).filter(key => RETRO_KEY.test(key) && existsSync(join(dir, key, PAUSED_FILE)) && !finished(key))
+    .map(key => ({ key, at: statSync(join(dir, key, PAUSED_FILE)).mtimeMs })).sort((a, b) => a.at - b.at || a.key.localeCompare(b.key));
+  return marks[0] ?? null;
+}
+
+/** 暫停的 key 已有接手的收集者：收集者分頁（runningCollector，#649 的判斷），或 plan-<key>.md 在標記之後、PLAN_FRESH_HOURS 內改過。 */
+export async function resumeTakeover(collectIn, cli, paused, now) {
+  const handle = await runningCollector(collectIn, cli);
+  if (handle) return handle;
+  const plan = join(collectIn, '.scratch/retro', `plan-${paused.key}.md`);
+  if (!existsSync(plan)) return null;
+  const mtime = statSync(plan).mtimeMs;
+  return mtime > paused.at && now - mtime < PLAN_FRESH_HOURS * HOUR ? `plan-${paused.key}` : null;
 }
 
 /** 未收集的 retro：[{ id, createdAt }]；失敗時 throw（訊息是 RETRO_FAILED 的原因）。
@@ -282,6 +319,20 @@ export async function evaluate({ checkout, collectIn, cli, now, startCommand, is
   } catch (error) {
     return { line: `RETRO_FAILED ${error.message}`, failed: true };
   }
+  // 暫停中的收集不看門檻：它已認領候選，開新收集會撞同一批（#725）。
+  const paused = pausedCollect(collectIn);
+  if (paused) {
+    let wait;
+    try {
+      wait = safePoint(checkout, declaredSafePoint(entryText(texts, 'Retro trigger')));
+    } catch (error) {
+      return { line: `RETRO_FAILED ${error.message}`, failed: true };
+    }
+    const running = wait ? null : await resumeTakeover(collectIn, cli, paused, now);
+    const base = retroDue({ items, threshold, now });
+    const result = { ...base, state: wait ? 'WAIT' : running ? 'RUNNING' : 'RESUME', staged: wait?.key ?? null, running, waitReason: wait?.reason, trigger: 'resume', resume: paused.key };
+    return { line: dueLine(result, threshold, startCommand), result, threshold };
+  }
   // 安全點只在到期時判斷：宣告的指令可能要讀整個 pilot 狀態（spay2 #1227）。
   let wait = null;
   if (retroDue({ items, threshold, now }).state === 'DUE') {
@@ -307,12 +358,13 @@ export function appendTrigger(collectIn, record) {
 /** 開分頁成功後的紀錄：triggers.log 一行、decisions.md 一列（同目錄的 pilot-decision.mjs）。回 decisions 失敗的原因或 null。 */
 export function recordStart({ checkout, collectIn, now, result, threshold, handle }) {
   const oldestHours = result.oldest === null ? null : Math.floor(result.oldest / HOUR * 10) / 10;
-  appendTrigger(collectIn, { time: new Date(now).toISOString(), event: 'start', trigger: result.trigger, uncollected: result.count, oldestHours, handle, threshold });
+  const resume = result.state === 'RESUME' ? { key: result.resume } : {};
+  appendTrigger(collectIn, { time: new Date(now).toISOString(), event: resume.key ? 'resume' : 'start', ...resume, trigger: result.trigger, uncollected: result.count, oldestHours, handle, threshold });
   const decision = join(dirname(fileURLToPath(import.meta.url)), 'pilot-decision.mjs');
   if (!existsSync(decision)) return 'no-pilot-decision';
   const run = spawnSync(process.execPath, [decision, checkout,
-    '--decision', `retro-collect 自動觸發，開分頁 ${handle}`,
-    '--reason', `RETRO_DUE ${result.trigger} ${result.count} oldest=${hours(result.oldest)}（門檻 count=${threshold.count} age=${threshold.ageHours}h）`,
+    '--decision', resume.key ? `retro-collect 接續暫停的 ${resume.key}，開分頁 ${handle}` : `retro-collect 自動觸發，開分頁 ${handle}`,
+    '--reason', resume.key ? `RETRO_RESUME ${resume.key} ${result.count} oldest=${hours(result.oldest)}` : `RETRO_DUE ${result.trigger} ${result.count} oldest=${hours(result.oldest)}（門檻 count=${threshold.count} age=${threshold.ageHours}h）`,
     '--evidence', `${join(collectIn, TRIGGERS_LOG)}`,
     '--result', `RETRO_STARTED ${handle}`], { encoding: 'utf8' });
   return run.status === 0 ? null : `pilot-decision exit ${run.status}：${(run.stderr || run.stdout).trim().split('\n').at(-1) ?? ''}`;
@@ -324,11 +376,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let collectArg;
   let start = false;
   let logKey;
+  let pauseKey;
+  let pauseReason;
   const logItems = [];
   let bad = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--start') start = true;
     else if (args[i] === '--log-collect') { logKey = args[++i]; if (!logKey || logKey.startsWith('--')) bad = true; }
+    else if (args[i] === '--pause') { pauseKey = args[++i]; if (!RETRO_KEY.test(pauseKey ?? '')) bad = true; }
+    else if (args[i] === '--reason') { pauseReason = args[++i]; if (!pauseReason || pauseReason.startsWith('--') || /\s/.test(pauseReason)) bad = true; }
     else if (args[i] === '--item') {
       const item = args[++i] ?? '';
       const at = item.indexOf('=');
@@ -341,9 +397,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   // --item 只跟 --log-collect；--log-collect 不和判斷用的 --start、--collect-in 混用。
   const logMisuse = logKey === undefined ? logItems.length > 0 : start || collectArg !== undefined;
-  if (bad || positional.length !== 1 || logMisuse) {
+  // --reason 只跟 --pause；--pause 不和其他模式混用。
+  const pauseMisuse = pauseKey === undefined ? pauseReason !== undefined : start || collectArg !== undefined || logKey !== undefined || logItems.length > 0;
+  if (bad || positional.length !== 1 || logMisuse || pauseMisuse) {
     console.error(USAGE);
     process.exit(2);
+  }
+  if (pauseKey !== undefined) {
+    const now = process.env.RETRO_DUE_NOW ? Date.parse(process.env.RETRO_DUE_NOW) : Date.now();
+    const dir = join(resolve(positional[0]), '.scratch/retro', pauseKey);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, PAUSED_FILE), `${new Date(now).toISOString()} ${pauseReason ?? '-'}\n`);
+    console.log(`RETRO_PAUSE_SET ${pauseKey}`);
+    process.exit(0);
   }
   if (logKey !== undefined) {
     const now = process.env.RETRO_DUE_NOW ? Date.parse(process.env.RETRO_DUE_NOW) : Date.now();
@@ -357,7 +423,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const cli = process.env.ORCA_CLI_COMMAND;
   const startCommand = `node scripts/pilot-retro-due.mjs ${positional[0]}${collectArg ? ` --collect-in ${collectArg}` : ''} --start`;
   const { line, result, failed, threshold } = await evaluate({ checkout, collectIn, cli, now, startCommand });
-  if (!start || result?.state !== 'DUE') {
+  if (!start || !['DUE', 'RESUME'].includes(result?.state)) {
     console.log(line);
     process.exit(failed ? 1 : 0);
   }
@@ -365,7 +431,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log('RETRO_START_FAILED no-orca（沒有 ORCA_CLI_COMMAND；請人在主 checkout 輸入 /retro-collect）');
     process.exit(4);
   }
-  const opened = await openCountedSession({ cli }, { title: 'retro-collect', prompt: '/retro-collect', main: collectIn, newTab: true }, { repo: basename(checkout), kind: 'retro' });
+  const prompt = result.state === 'RESUME'
+    ? `/retro-collect 接續 ${result.resume}（暫停的收集：讀 .scratch/retro/plan-${result.resume}.md，從還沒做完的行接著做，不開新的收集）`
+    : '/retro-collect';
+  const opened = await openCountedSession({ cli }, { title: 'retro-collect', prompt, main: collectIn, newTab: true }, { repo: basename(checkout), kind: 'retro' });
   if (opened.recordError) console.error(`WARN capacity-record ${opened.recordError} → ${recordFix({ repo: basename(checkout), kind: 'retro', ...opened })}`);
   if (opened.stop) {
     console.log(`RETRO_START_FAILED ${opened.stop}`);
@@ -373,6 +442,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   mkdirSync(join(collectIn, '.scratch/retro'), { recursive: true });
   writeFileSync(join(collectIn, COLLECTOR_FILE), `${new Date(now).toISOString()} ${opened.handle}\n`);
+  if (result.state === 'RESUME') rmSync(join(collectIn, '.scratch/retro', result.resume, PAUSED_FILE), { force: true });
   const recordError = recordStart({ checkout, collectIn, now, result, threshold, handle: opened.handle });
   if (recordError) console.error(`decisions.md 沒記到（${recordError}）；triggers.log 已記`);
   console.log(`RETRO_STARTED ${opened.handle}`);
