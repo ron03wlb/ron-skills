@@ -20,7 +20,8 @@
 //     4. lastOutputAt 距今至少 10 分鐘。例外（#728）：Orca 的 lastOutputAt 會被狀態列／footer 重繪不斷刷新，畫面明明閒置卻永遠 `not-idle 0..9m`
 //        （待關閉的分頁因此多開了約 2 小時）。lastOutputAt 不到 10 分鐘時不立刻跳過，先過第 5 條畫面判斷；畫面閒置（screenBusy 回 null）
 //        而且畫面上最後一行 `✻ <Verb>ed for … · done <h:mm AM|PM>` 的時刻（當地時間、now 當天；晚於 now 當作昨天）距今至少 10 分鐘，
-//        就當閒置照常處理。沒有 `done` 行、或畫面忙碌（`esc to interrupt` 等），維持 `not-idle <分>m`。
+//        就當閒置照常處理。沒有 `done` 行、或 done 不到 10 分鐘，維持 `not-idle <分>m`；被第 5 條畫面判斷擋下時兩個原因都印
+//        `not-idle <分>m <screen-busy|screen-draft <前 40 字>|screen-no-prompt>`（#734），UNCLEAR 看後一個。
 //     5. 畫面閒置（`terminal read --screen` 的最後 40 行）：沒有 `esc to interrupt`、沒有工作中的 spinner 或 `…ing…` 行、
 //        有一行空的 `❯` 提示列（含輸入框邊框 `│ ❯   │` 的寫法），而且 draft（未送出的輸入）是空的。
 //        例外（#713）：Orca 的 draft 會留著啟動時送的 prompt，畫面輸入框卻是空的。draft 等於這個分頁記下的啟動 prompt（tab-state.mjs 的
@@ -35,7 +36,7 @@
 //   TAB_RETRO_SENT <handle> <標題>
 //   TAB_CLOSED <handle> <標題>
 //   TAB_SKIP <handle> <原因>：self、coordinator、working、no-state、split-pane、already-sent <ISO>、not-idle <分>m、idle-unknown、
-//     screen-busy、screen-no-prompt、screen-draft、screen-unreadable <錯誤>、retro-uncollected <DONE|PENDING> <session8>、roster-failed、shared-tab <handle,…>
+//     screen-busy、screen-no-prompt、screen-draft <draft 前 40 字>、not-idle <分>m <畫面原因>、screen-unreadable <錯誤>、retro-uncollected <DONE|PENDING> <session8>、roster-failed、shared-tab <handle,…>
 //   TAB_FAILED <handle> <retro-send|close> <原因>（沒記入 sent，下個 tick 再試）
 //   TAB_SWEEP_FAILED <原因>（no-orca、terminal-list、roster、coordinator-unknown；exit 0。state <錯誤>：tab-sweep.json 寫不進去，印在 SUMMARY 前；
 //     sessions <錯誤>：sessions.md 讀不到，不動任何分頁，其後印全為 0 的 SUMMARY，#660）
@@ -45,7 +46,8 @@
 // 寫入（--dry-run 都不寫，動作行尾加 ` dry-run`）：
 //   `.scratch/pilot/decisions.md`（同目錄 pilot-decision.mjs）：TAB_RETRO_SENT、TAB_CLOSED、TAB_FAILED、TAB_SWEEP_FAILED、TAB_SWEEP_OFF 各一列，
 //     每輪最後的 SUMMARY 也記一列（全是 TAB_SKIP 時也記：看守靠它分得出「跑了但沒事」與「沒跑」，#646）；
-//     看不清楚而跳過的（UNCLEAR：idle-unknown、screen-unreadable、screen-no-prompt、roster-failed）也記一列，同一 handle 同一原因只記一次（noted）。
+//     看不清楚而跳過的（UNCLEAR：idle-unknown、screen-unreadable、screen-no-prompt、roster-failed）與被草稿擋下的（screen-draft，帶前 40 字，#734）
+//     也記一列，同一 handle 同一原因只記一次（noted）。
 //   `.scratch/pilot/tab-sweep.json`：`{ "enabled": true|false, "sent": { "<handle>": { "at", "title" } }, "noted": { "<handle>": "<原因>" } }`；
 //     不存在時當作 enabled；已不在 terminal list 的 handle 從 sent、noted 移除。
 // 環境變數：ORCA_CLI_COMMAND（沒有時 TAB_SWEEP_FAILED no-orca）、ORCA_TERMINAL_HANDLE（自己）、TAB_SWEEP_NOW（ISO，測試固定現在時刻）。
@@ -267,12 +269,13 @@ export async function sweep({ main, orca, roster = null, record = () => {}, self
   };
   const counts = { sent: 0, closed: 0, skipped: 0, failed: 0 };
   const noted = {};
-  const skip = (handle, reason) => {
+  const skip = (handle, reason, key = reason.split(' ')[0]) => {
     counts.skipped++;
-    const key = reason.split(' ')[0];
-    if (UNCLEAR.includes(key)) {
+    // screen-draft 也記一列（帶 draft 前 40 字），下次被草稿擋住時從 decisions.md 看得出是什麼（#734）
+    if (UNCLEAR.includes(key) || key === 'screen-draft') {
       noted[handle] = key;
-      emit(`TAB_SKIP ${handle} ${reason}`, state.noted[handle] === key ? null : '看不清楚就跳過；同一分頁同一原因只記一次');
+      const why = key === 'screen-draft' ? '有未送出的草稿就跳過，記下前 40 字；同一分頁同一原因只記一次' : '看不清楚就跳過；同一分頁同一原因只記一次';
+      emit(`TAB_SKIP ${handle} ${reason}`, state.noted[handle] === key ? null : why);
     } else emit(`TAB_SKIP ${handle} ${reason}`);
   };
   for (const action of actions) {
@@ -286,7 +289,12 @@ export async function sweep({ main, orca, roster = null, record = () => {}, self
       continue;
     }
     const busy = screenBusy((screen?.tail ?? []).slice(-SCREEN_LINES), screen?.draft, launched(handle));
-    if (busy) { skip(handle, action.recent ?? busy); continue; }
+    if (busy) {
+      // recent 的分頁兩個原因都印，UNCLEAR 看畫面的原因（#734：只印 not-idle 時看不出是畫面擋下的）
+      const why = busy === 'screen-draft' ? `${busy} ${draftExcerpt(screen?.draft)}` : busy;
+      skip(handle, action.recent ? `${action.recent} ${why}` : why, busy);
+      continue;
+    }
     if (action.recent) {
       const doneAt = lastDoneAt((screen?.tail ?? []).slice(-SCREEN_LINES), now);
       if (doneAt === null || now - doneAt < IDLE_MS) { skip(handle, action.recent); continue; }
@@ -336,6 +344,9 @@ export async function sweep({ main, orca, roster = null, record = () => {}, self
     '每輪都記一列（全是 TAB_SKIP 也記），看守分得出跑了但沒事與沒跑（#646）');
   return { lines, state };
 }
+
+/** draft 的前 40 字（單行化）：screen-draft 的結果行帶著它，下次被擋時看得出草稿是什麼（#734）。 */
+export const draftExcerpt = draft => Array.from(String(draft ?? '').trim().replace(/\s+/g, ' ')).slice(0, 40).join('');
 
 const firstLine = error => String(error?.message ?? error).split('\n')[0].replaceAll('|', '/');
 

@@ -302,8 +302,8 @@
     },
     "scripts/tab-sweep.mjs": {
       "template": "skills/engineering/setup-workflow/templates/tab-sweep.mjs",
-      "commit": "eddf8bd9975cf4a69928e3bae65d188b1877920c",
-      "sha256": "81785a1d2c89086dec5d7b2ce528137add3700f0cca0ad556308fa563db3626f"
+      "commit": "a2feb611cc427b952da637ece16c76089894fcba",
+      "sha256": "04ccd53476cb8236d1fed7873d1d67d6a34fda2125dd094defc158ea2dfdf4e8"
     },
     "scripts/token-usage.mjs": {
       "template": "skills/engineering/setup-workflow/templates/token-usage.mjs",
