@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { IDLE_MS, STATE_FILE, coordinatorHandle, inMain, rosterRows, screenBusy, sweep } from './tab-sweep.mjs';
+import { IDLE_MS, STATE_FILE, coordinatorHandle, inMain, lastDoneAt, rosterRows, screenBusy, sweep } from './tab-sweep.mjs';
 import { ORCA_SAMPLES, mergeSample, orcaReplySource } from './test/fake-orca.mjs';
 import { scriptClosure } from './test/script-deps.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
@@ -408,4 +408,43 @@ else fail('unknown');
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
+});
+
+// #728：Orca 的 lastOutputAt 被狀態列重繪不斷刷新（not-idle 0..9m），畫面其實閒置、done 時刻已超過 10 分鐘：照常處理。
+const DONE_SCREEN = [
+  '✻ Brewed for 2m 4s · done 4:43 PM', '  ...', '  分頁標題已改為 待關閉｜retro-collect，可以關了。', '✻ Churned for 59s · done 5:08 PM',
+  '                                       new task? /clear to save 148.1k tokens', '──────────────', '❯', '──────────────', '  ⏵⏵ auto mode on (shift+tab to cycle)',
+];
+const localNow = (hour, minute) => new Date(2026, 10, 25, hour, minute).getTime();
+
+test('lastOutputAt 不到 10 分鐘但畫面閒置、最後一行 done 已 ≥10 分鐘：關掉；done 不到 10 分鐘、忙碌畫面、沒有 done 行都維持 not-idle', async () => {
+  for (const minutes of [0, 5, 9]) {
+    const now = localNow(17, 30);
+    const main = fixture();
+    try {
+      const terminals = [term('term_c', { lastOutputAt: now - minutes * 60_000 })];
+      const titles = { term_c: '待關閉｜retro-collect' };
+      const closed = await run(main, { now, fake: fakeOrca({ terminals, titles, screens: { term_c: DONE_SCREEN } }) });
+      assert.ok(closed.lines.includes('TAB_CLOSED term_c 待關閉｜retro-collect'), closed.lines.join('\n'));
+      const early = await run(main, { now: localNow(17, 12), fake: fakeOrca({ terminals: [term('term_c', { lastOutputAt: localNow(17, 12) - minutes * 60_000 })], titles, screens: { term_c: DONE_SCREEN } }) });
+      assert.ok(early.lines.includes(`TAB_SKIP term_c not-idle ${minutes}m`), early.lines.join('\n'));
+      assert.deepEqual(sendsAndCloses(early.calls), []);
+      const busyScreen = ['✻ Churned for 59s · done 4:00 PM', 'esc to interrupt', '❯'];
+      const busy = await run(main, { now, fake: fakeOrca({ terminals, titles, screens: { term_c: busyScreen } }) });
+      assert.ok(busy.lines.includes(`TAB_SKIP term_c not-idle ${minutes}m`), busy.lines.join('\n'));
+      const noDone = await run(main, { now, fake: fakeOrca({ terminals, titles, screens: { term_c: IDLE_SCREEN } }) });
+      assert.ok(noDone.lines.includes(`TAB_SKIP term_c not-idle ${minutes}m`), noDone.lines.join('\n'));
+    } finally {
+      rmSync(main, { recursive: true, force: true });
+    }
+  }
+});
+
+test('lastDoneAt：取最後一行 done、12 AM／12 PM、晚於 now 當昨天、沒有 done 行回 null', () => {
+  const at = (h, m, d = 25) => new Date(2026, 10, d, h, m).getTime();
+  assert.equal(lastDoneAt(DONE_SCREEN, at(17, 30)), at(17, 8));
+  assert.equal(lastDoneAt(['✻ Worked for 3s · done 12:05 AM'], at(0, 30)), at(0, 5), '剛過午夜：今天 00:05');
+  assert.equal(lastDoneAt(['✻ Worked for 3s · done 12:05 AM'], at(0, 2)), at(0, 5, 24), '00:05 晚於 now：昨天');
+  assert.equal(lastDoneAt(['✻ Worked for 3s · done 12:20 PM'], at(13, 0)), at(12, 20));
+  assert.equal(lastDoneAt(['✻ Cogitated for 46s', '❯'], at(13, 0)), null);
 });

@@ -102,8 +102,8 @@
     },
     "scripts/doc-excerpt.mjs": {
       "template": "skills/engineering/setup-workflow/templates/doc-excerpt.mjs",
-      "commit": "3568ca5b825edfcb87002953286aec1e2e8597fa",
-      "sha256": "851de0ee7c23645722f6086ffc0c3a861b0367a868248c9884333bb4670a36df"
+      "commit": "eddf8bd9975cf4a69928e3bae65d188b1877920c",
+      "sha256": "f72707f154bec39279918058b3a25bebbb127661ad97464d1a85a2f3e7fb5866"
     },
     "scripts/gh-tracker.mjs": {
       "template": "skills/engineering/setup-workflow/templates/gh-tracker.mjs",
@@ -302,8 +302,8 @@
     },
     "scripts/tab-sweep.mjs": {
       "template": "skills/engineering/setup-workflow/templates/tab-sweep.mjs",
-      "commit": "724cc419c7d1f6132ebf28f2b27fffa094465aa6",
-      "sha256": "138c0399fee379b851611217585345a61057d452f159429f36178551262fa7a6"
+      "commit": "eddf8bd9975cf4a69928e3bae65d188b1877920c",
+      "sha256": "81785a1d2c89086dec5d7b2ce528137add3700f0cca0ad556308fa563db3626f"
     },
     "scripts/token-usage.mjs": {
       "template": "skills/engineering/setup-workflow/templates/token-usage.mjs",
