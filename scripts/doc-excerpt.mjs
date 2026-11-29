@@ -2,22 +2,33 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 // setup-workflow 正本。在單行很長的文件裡只取比對處前後的字：docs/agents/*.md 的條目都是單行（**Probe lines.** 約 5 KB），直接 grep 會印整行。
 // `grep -o '.\\{0,60\\}<詞>.\\{0,60\\}'` 在 ugrep 報 `exceeds complexity limits`、exit 2（#295，兩個 session 都踩到），所以不靠 grep 的引擎。
-// 用法：node scripts/doc-excerpt.mjs <regex> <檔案或目錄>... [--width <n>]（前後各取 n 個字，預設 60）
+// 用法：node scripts/doc-excerpt.mjs [--width <n>] [--] <regex> <檔案或目錄>...（前後各取 n 個字，預設 60）
+//   第一個位置參數就是 regex，即使以 `-` 開頭（`'--pause'` 可直接用）；只有 `--width <n>` 是選項；`--` 之後全是位置參數（連 `--width` 也是）。
+//   regex 先以 `gu` 編譯，失敗再退回 `g`（`\-` 在 u 旗標下是非法跳脫，#729）；兩者都失敗印 `DOC_EXCERPT_BAD_REGEX <regex>: <錯誤>` 到 stderr、exit 2，不再只印用法。
 //   目錄參數遞迴讀底下的 *.md（略過 node_modules、.git、.scratch；#586：`doc-excerpt.mjs RECORDED docs skills` 原本只印 EISDIR）；檔案參數照舊，不限副檔名。
 // stdout：每個有相符的行印一行 `<檔案>:<行號>: …<前後文>…`。同一行的多處相符，前後文重疊或相鄰的併成一段，不相鄰的各段以 `…` 串接在同一行
-//   （#528：一行 18 KB 的 **Probe lines.** 命中八次，原本各印一份大半重疊的前後文）。exit：0 有相符；1 沒有；2 用法錯誤或讀不到檔。
+//   （#528：一行 18 KB 的 **Probe lines.** 命中八次，原本各印一份大半重疊的前後文）。exit：0 有相符；1 沒有；2 用法錯誤（stderr 以 `DOC_EXCERPT_USAGE ` 起頭）、regex 不合法或讀不到檔。
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 
 const args = process.argv.slice(2);
-const at = args.indexOf('--width');
-const width = at < 0 ? 60 : Number(args[at + 1]);
-if (at >= 0) args.splice(at, 2);
-const [pattern, ...files] = args;
-let regex;
-try { regex = pattern && new RegExp(pattern, 'gu'); } catch { regex = undefined; }
-if (!regex || !files.length || !Number.isInteger(width) || width < 0) {
-  console.error('用法：node scripts/doc-excerpt.mjs <regex> <檔案或目錄>... [--width <n>]');
+let width = 60;
+const positional = [];
+for (let i = 0; i < args.length; i += 1) {
+  if (args[i] === '--') { positional.push(...args.slice(i + 1)); break; }
+  if (args[i] === '--width') { width = Number(args[i + 1]); i += 1; } else positional.push(args[i]);
+}
+const [pattern, ...files] = positional;
+const USAGE = 'DOC_EXCERPT_USAGE 用法：node scripts/doc-excerpt.mjs [--width <n>] [--] <regex> <檔案或目錄>...';
+if (!pattern || !files.length || !Number.isInteger(width) || width < 0) {
+  console.error(USAGE);
   process.exit(2);
+}
+let regex;
+try { regex = new RegExp(pattern, 'gu'); } catch (unicodeError) {
+  try { regex = new RegExp(pattern, 'g'); } catch {
+    console.error(`DOC_EXCERPT_BAD_REGEX ${pattern}: ${unicodeError.message}`);
+    process.exit(2);
+  }
 }
 const SKIP = new Set(['node_modules', '.git', '.scratch']);
 const expand = path => {
