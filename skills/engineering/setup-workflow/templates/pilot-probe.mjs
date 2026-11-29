@@ -25,7 +25,8 @@
 //            $PILOT_MACHINE_WORKER_CAP 空白時在這之前印 CAPACITY_ENV_MISSING PILOT_MACHINE_WORKER_CAP，照預設 4 算（#396）。
 //            寫帳本之前先維護帳本裡 <repo> 的 session 列（#622：orca-session-split.mjs --capacity 記的 fix unit 與 /retro-collect 收集者）：
 //            讀各 handle 的 terminal，已 exited 或分頁已不在（terminal_handle_stale）就刪掉，還在跑就刷新時間；Orca 讀不到時不動（2 小時沒刷新的自然不計）；
-//            split 還在開分頁的預留列（handle `pending:` 開頭）不讀。
+//            split 還在開分頁的預留列（handle `pending:` 開頭）不讀；
+//            retro 列的 handle 等於 collect-in 的 `.scratch/retro/collector` 紀錄、且啟動後已收完（reports 或 triggers.log collect 行）時，分頁還活著也刪（#736）。
 //            session 列算進合計，CAPACITY_FULL 把它們列成 `<repo>:<kind>=<n>`。不印額外的行。
 //            <repo> 空白或帶 tab、換行，或上限不是正整數時是用法錯誤（exit 2）。
 //   --handoff-after <n>（#368）：交接門檻，本 coordinator session 合入幾批就交接（adapter 的 Defaults 帶入），預設 2；不是正整數時是用法錯誤（exit 2）。
@@ -1422,16 +1423,30 @@ export async function retroLines(ctx, checkout, { collectIn, issues } = {}) {
   return result || failed ? [line] : [];
 }
 
+/** #736：同目錄 pilot-retro-due.mjs 的收集者紀錄判斷 `handle => 已收完`；沒有那支或沒有紀錄時 undefined。 */
+async function collectedRetro(collectIn) {
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'pilot-retro-due.mjs');
+  if (!existsSync(script)) return undefined;
+  const { COLLECTOR_FILE, collectedSince } = await import(pathToFileURL(script).href);
+  const record = join(collectIn, COLLECTOR_FILE);
+  if (!existsSync(record)) return undefined;
+  const [at, recorded] = readFileSync(record, 'utf8').trim().split(/\s+/);
+  return handle => handle === recorded && collectedSince(collectIn, Date.parse(at));
+}
+
 /**
  * 帳本裡 repo 的 session 列（#622）：terminal 已 exited 或分頁已不在的刪掉，還在跑的刷新時間；讀不到 Orca（沒有 cli、其他錯誤）的不動。
  * 先刷新再刪：改寫帳本時會清掉超過 2 小時的 session 列，還在跑的要先刷新才不會被一起清掉。傳回 `{ live, gone }`（handle 陣列）。
  */
-export async function maintainSessions(ctx, repo, file = ledgerPath(), now = new Date()) {
+export async function maintainSessions(ctx, repo, file = ledgerPath(), now = new Date(), { collectIn } = {}) {
   const live = [];
   const gone = [];
-  if (!ctx.cli) return { live, gone };
+  // #736：retro 列的收集者已收完（collector 紀錄的 handle 相同，啟動後 reports／triggers.log 有收完紀錄），分頁還活著也不佔容量；不需要 Orca。
+  const collected = collectIn ? await collectedRetro(collectIn) : undefined;
   // 預留列（`pending:`，split 還在開分頁）沒有 terminal 可讀，不碰；格式壞的 session 列（running 是 NaN）不計、也不讀。
-  for (const { handle } of sessionRows(readLedger(file)).filter(row => row.repo === repo && row.running === 1 && !row.handle.startsWith(PENDING))) {
+  for (const { handle, kind } of sessionRows(readLedger(file)).filter(row => row.repo === repo && row.running === 1 && !row.handle.startsWith(PENDING))) {
+    if (kind === 'retro' && collected?.(handle)) { gone.push(handle); continue; }
+    if (!ctx.cli) continue;
     try {
       const terminal = (await orca(ctx, 'terminal', 'read', '--terminal', handle, '--screen')).terminal ?? {};
       (terminal.status === 'exited' ? gone : live).push(handle);
@@ -1459,7 +1474,7 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
   const out = [...checkoutState(checkout, main), ...(source.fetchError ? [`FETCH_FAILED adapter-ref ${source.fetchError}`] : []), ...ahead, ...scriptsAhead(checkout, ahead, { integration, main }), ...hookBehind(checkout, { integration, main }), ...openRows(pilot), ...tracker.lines];
   if (apply) out.push(...applyParentFixes(checkout, tracker.fixes));
   // session 列（#622）在數成員之前維護：它要等 Orca，放在數完與寫帳本之間會拉長兩者的間隔（Wait then act）。
-  if (capacity) await maintainSessions(ctx, capacity);
+  if (capacity) await maintainSessions(ctx, capacity, undefined, undefined, { collectIn: retroCollectIn ?? checkout });
   const landing = [];
   const batches = [];
   let running = 0;
