@@ -352,6 +352,24 @@ test('--capacity：自己 repo 的 session 列，exited 與分頁已不在的清
   assert.ok(!lines(result).some(line => /^(CAPACITY_FULL|OVER_CAP)/.test(line)), result.stdout);
 });
 
+// #736：收集者已收完（reports 有檔或 triggers.log 有 collect 行）但分頁還活著，retro session 列不能繼續佔容量。
+for (const [name, done] of [['已收完', true], ['還沒收完', false]]) {
+  test(`--capacity：retro session 列，collector 紀錄的 handle 相符且${name}時${done ? '清掉（即使 terminal 還在跑）' : '保留'}（#736）`, t => {
+    const { probe, repo } = fixture(t, { screens: { term_retro: { status: 'running', tail: ['❯'] } } });
+    const ledger = join(repo, '..', 'pilot-workers.tsv');
+    const started = new Date(Date.now() - 30 * 60000).toISOString();
+    mkdirSync(join(repo, '.scratch/retro/reports'), { recursive: true });
+    writeFileSync(join(repo, '.scratch/retro/collector'), `${started} term_retro\n`);
+    if (done) writeFileSync(join(repo, '.scratch/retro/reports/2026-11-29-1129a.md'), 'x\n');
+    writeFileSync(ledger, `session\tacme\tretro\tterm_retro\t${new Date(Date.parse(started) + 60000).toISOString()}\n`);
+    const result = probe({ args: ['--capacity', 'acme'], extraEnv: { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '1' } });
+    assert.equal(result.status, 0, result.stderr);
+    const rows = readFileSync(ledger, 'utf8').split('\n').filter(Boolean);
+    assert.equal(rows.some(row => row.includes('\tterm_retro\t')), !done, rows.join('\n'));
+    assert.equal(lines(result).some(line => /^CAPACITY_FULL/.test(line)), !done, result.stdout);
+  });
+}
+
 test('--capacity：session 列算進合計，剛好滿時 CAPACITY_FULL 列出 <repo>:<kind>', t => {
   const { probe, repo } = fixture(t, { screens: { term_fix: { status: 'running', tail: ['❯'] } } });
   const ledger = join(repo, '..', 'pilot-workers.tsv');
