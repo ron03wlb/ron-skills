@@ -245,7 +245,7 @@ test('殘留的啟動 prompt 不擋關分頁，真的草稿仍 TAB_SKIP screen-d
       remember: (handle, prompt) => remembered.push(`${handle} ${prompt}`),
     });
     assert.ok(lines.includes('TAB_CLOSED term_launch 待關閉｜Loop issue-pilot command'), lines.join('\n'));
-    assert.ok(lines.includes('TAB_SKIP term_typed screen-draft'), '有記錄但 draft 不等於它');
+    assert.ok(lines.includes('TAB_SKIP term_typed screen-draft /loop /issue-pilot'), '有記錄但 draft 不等於它；結果行帶 draft 前 40 字（#734）');
     assert.ok(lines.includes('TAB_CLOSED term_bare 待關閉｜bare'), '沒有記錄：/ 開頭單行加空提示列');
     assert.ok(lines.includes('TAB_SKIP term_future not-idle 0m'));
     assert.ok(!lines.some(line => /not-idle -/.test(line)));
@@ -431,7 +431,7 @@ test('lastOutputAt 不到 10 分鐘但畫面閒置、最後一行 done 已 ≥10
       assert.deepEqual(sendsAndCloses(early.calls), []);
       const busyScreen = ['✻ Churned for 59s · done 4:00 PM', 'esc to interrupt', '❯'];
       const busy = await run(main, { now, fake: fakeOrca({ terminals, titles, screens: { term_c: busyScreen } }) });
-      assert.ok(busy.lines.includes(`TAB_SKIP term_c not-idle ${minutes}m`), busy.lines.join('\n'));
+      assert.ok(busy.lines.includes(`TAB_SKIP term_c not-idle ${minutes}m screen-busy`), busy.lines.join('\n'));
       const noDone = await run(main, { now, fake: fakeOrca({ terminals, titles, screens: { term_c: IDLE_SCREEN } }) });
       assert.ok(noDone.lines.includes(`TAB_SKIP term_c not-idle ${minutes}m`), noDone.lines.join('\n'));
     } finally {
@@ -447,4 +447,70 @@ test('lastDoneAt：取最後一行 done、12 AM／12 PM、晚於 now 當昨天�
   assert.equal(lastDoneAt(['✻ Worked for 3s · done 12:05 AM'], at(0, 2)), at(0, 5, 24), '00:05 晚於 now：昨天');
   assert.equal(lastDoneAt(['✻ Worked for 3s · done 12:20 PM'], at(13, 0)), at(12, 20));
   assert.equal(lastDoneAt(['✻ Cogitated for 46s', '❯'], at(13, 0)), null);
+});
+
+// #734：#728 落地後，收集完的收集者分頁（處理中｜、已有 report）done 12:30 已過 57 分鐘，13:27 仍印 `not-idle 3m`。
+// 存檔畫面本身會判閒置；被畫面擋下時原因被 `not-idle` 蓋掉，看不出是哪個。畫面取自該分頁的真實 tail（節錄）。
+const COLLECTOR_SCREEN = [
+  '✻ Churned for 2m 44s · done 12:28 PM',
+  '● 三張 Issue 都已收完並合入 main：commit a2feb61，PR #733。PR 用 Closes 關掉了 #729、#728、#726，三張都留言寫了結果。合入前完整 bin/check 通過，CI 的 4',
+  '  項檢查也都過了。',
+  '  - 記錄： 這次收集已寫進 triggers.log（RETRO_LOGGED 1129c 3）。',
+  '  報告檔：/home/ron/code/ron-skills/.scratch/retro/reports/2026-11-29-1129c.md',
+  '✻ Sautéed for 42s · done 12:30 PM',
+  '                                                                                                                    new task? /clear to save 121.1k tokens',
+  '────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────',
+  '❯ ',
+  '────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────',
+  '  ⏵⏵ auto mode on (shift+tab to cycle)',
+];
+
+test('收集者分頁（處理中｜、有 report）lastOutputAt 3 分鐘前、done 12:30、now 13:27：draft 空或是記下的 /retro-collect 就關；其他草稿印 not-idle 3m screen-draft <前 40 字>', async () => {
+  const now = new Date(2026, 10, 29, 13, 27).getTime();
+  const collector = drafts => fakeOrca({
+    terminals: [term('term_collect', { lastOutputAt: now - 3 * 60_000 })],
+    titles: { term_collect: '處理中｜retro-collect 1129c' }, screens: { term_collect: COLLECTOR_SCREEN }, drafts,
+  });
+  const main = fixture();
+  try {
+    mkdirSync(join(main, '.scratch/retro/reports'), { recursive: true });
+    writeFileSync(join(main, '.scratch/retro/collector'), `${new Date(now - 2 * 3_600_000).toISOString()} term_collect\n`);
+    const report = join(main, '.scratch/retro/reports/2026-11-29-1129c.md');
+    writeFileSync(report, 'x');
+    utimesSync(report, (now - 3_600_000) / 1000, (now - 3_600_000) / 1000);
+    const launched = () => ['/retro-collect'];
+    const empty = await run(main, { now, launched, fake: collector({}) });
+    assert.deepEqual(sendsAndCloses(empty.calls), ['terminal close --terminal term_collect --tab'], empty.lines.join('\n'));
+    assert.ok(empty.lines.includes('TAB_CLOSED term_collect 處理中｜retro-collect 1129c'));
+    const residue = await run(main, { now, launched, fake: collector({ term_collect: '/retro-collect' }) });
+    assert.ok(residue.lines.includes('TAB_CLOSED term_collect 處理中｜retro-collect 1129c'), residue.lines.join('\n'));
+    const typed = '先別關這個分頁，我還要看一下報告\n第二行：再對照 decisions.md 的那幾列';
+    const drafted = await run(main, { now, launched, fake: collector({ term_collect: typed }) });
+    assert.deepEqual(sendsAndCloses(drafted.calls), []);
+    const excerpt = Array.from(typed.replace(/\s+/g, ' ')).slice(0, 40).join('');
+    assert.ok(drafted.lines.includes(`TAB_SKIP term_collect not-idle 3m screen-draft ${excerpt}`), drafted.lines.join('\n'));
+    const rows = result => result.recorded.map(r => r.split(' — ')[0]).filter(r => !r.startsWith('SUMMARY '));
+    assert.deepEqual(rows(drafted), [`TAB_SKIP term_collect not-idle 3m screen-draft ${excerpt}`], '草稿摘要記進 decisions');
+    const again = await run(main, { now, launched, fake: collector({ term_collect: typed }) });
+    assert.deepEqual(rows(again), [], '同一分頁同一原因只記一次');
+  } finally {
+    rmSync(main, { recursive: true, force: true });
+  }
+});
+
+test('recent 分頁被畫面擋下時兩個原因都印；screen-no-prompt 照 UNCLEAR 記進 decisions，不被 not-idle 吃掉', async () => {
+  const now = localNow(17, 30);
+  const main = fixture();
+  try {
+    const terminals = [term('term_n', { lastOutputAt: now - 2 * 60_000 }), term('term_b', { lastOutputAt: now - 2 * 60_000 })];
+    const titles = { term_n: '待關閉｜n', term_b: '待關閉｜b' };
+    const screens = { term_n: ['✻ Churned for 59s · done 5:08 PM', '❯ 打一半'], term_b: ['✻ Churned for 59s · done 5:08 PM', 'esc to interrupt', '❯'] };
+    const { lines, recorded } = await run(main, { now, fake: fakeOrca({ terminals, titles, screens }) });
+    assert.ok(lines.includes('TAB_SKIP term_n not-idle 2m screen-no-prompt'), lines.join('\n'));
+    assert.ok(lines.includes('TAB_SKIP term_b not-idle 2m screen-busy'), lines.join('\n'));
+    assert.deepEqual(recorded.map(r => r.split(' — ')[0]).filter(r => !r.startsWith('SUMMARY ')), ['TAB_SKIP term_n not-idle 2m screen-no-prompt']);
+    assert.deepEqual(JSON.parse(readFileSync(join(main, STATE_FILE), 'utf8')).noted, { term_n: 'screen-no-prompt' });
+  } finally {
+    rmSync(main, { recursive: true, force: true });
+  }
 });
