@@ -57,3 +57,28 @@ test('目錄參數遞迴讀底下的 *.md，略過 node_modules／.git／.scratc
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, `${dir}/docs/a.md:1: x RECORDED y\n${dir}/docs/sub/b.md:1: RECORDED\n${single}:1: RECORDED\n`);
 });
+
+test('pattern 以 - 開頭、-- 結束選項、\\- 跳脫與壞 regex（#729）', t => {
+  const dir = mkdtempSync(join(realTmpdir(), 'excerpt-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'a.md');
+  writeFileSync(file, 'x --pause y\n用 --width 設寬\n');
+  const hit = `${file}:1: x --pause y\n`;
+
+  // 真實過往案例：`\-\-pause` 在 u 旗標下非法，原本只印用法 exit 2
+  const escaped = run('\\-\\-pause', file);
+  assert.equal(escaped.status, 0, escaped.stderr);
+  assert.equal(escaped.stdout, hit);
+  assert.equal(run('--pause', file).stdout, hit);
+  assert.equal(run('--', '--pause', file).stdout, hit);
+  assert.equal(run('--width', '3', '--', '--width', file).stdout, `${file}:2: 用 --width 設寬\n`);
+  assert.equal(run('--', '--width', file).stdout, `${file}:2: 用 --width 設寬\n`);
+
+  const bad = run('(', file);
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /^DOC_EXCERPT_BAD_REGEX \(: /);
+  const usage = run('x');
+  assert.equal(usage.status, 2);
+  assert.match(usage.stderr, /^DOC_EXCERPT_USAGE /);
+  assert.match(run('x', file, '--width', 'abc').stderr, /^DOC_EXCERPT_USAGE /);
+});

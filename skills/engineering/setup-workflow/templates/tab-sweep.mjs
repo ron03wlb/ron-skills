@@ -17,7 +17,10 @@
 //        停在 `處理中｜`，但啟動之後 `.scratch/retro/reports/` 已有檔、或 `.scratch/retro/triggers.log` 已有 collect 行時，收集已完成，
 //        當作待關閉（狀態列殘留的「1 shell still running」「← 1 agent」不算在跑；同 pilot-retro-due.mjs 的 collectedSince）。
 //     3. 是分頁的第一個 pane（split 出來的 pane 不代表分頁）；待 Retro 而且沒送過（`.scratch/pilot/tab-sweep.json` 的 sent）。
-//     4. lastOutputAt 距今至少 10 分鐘。
+//     4. lastOutputAt 距今至少 10 分鐘。例外（#728）：Orca 的 lastOutputAt 會被狀態列／footer 重繪不斷刷新，畫面明明閒置卻永遠 `not-idle 0..9m`
+//        （待關閉的分頁因此多開了約 2 小時）。lastOutputAt 不到 10 分鐘時不立刻跳過，先過第 5 條畫面判斷；畫面閒置（screenBusy 回 null）
+//        而且畫面上最後一行 `✻ <Verb>ed for … · done <h:mm AM|PM>` 的時刻（當地時間、now 當天；晚於 now 當作昨天）距今至少 10 分鐘，
+//        就當閒置照常處理。沒有 `done` 行、或畫面忙碌（`esc to interrupt` 等），維持 `not-idle <分>m`。
 //     5. 畫面閒置（`terminal read --screen` 的最後 40 行）：沒有 `esc to interrupt`、沒有工作中的 spinner 或 `…ing…` 行、
 //        有一行空的 `❯` 提示列（含輸入框邊框 `│ ❯   │` 的寫法），而且 draft（未送出的輸入）是空的。
 //        例外（#713）：Orca 的 draft 會留著啟動時送的 prompt，畫面輸入框卻是空的。draft 等於這個分頁記下的啟動 prompt（tab-state.mjs 的
@@ -55,6 +58,7 @@ import { orca as orcaCall } from './orca-session-send.mjs';
 import { launchPrompts, recordLaunchPrompt, recordedTitle, tabTitleOf } from './tab-state.mjs';
 
 export const IDLE_MS = 10 * 60_000;
+const DONE_LINE = /✻\s+\S+\s+for\s.*·\s*done\s+(\d{1,2}):(\d{2})\s*([AP])M\b/iu;
 /**
  * 工作中的 spinner 行（與 orca-session-send.mjs 的 SPINNER 同式）。自己帶一份：採用的 repo 可能以本地版 orca-session-send.mjs 為例外
  * （spay2 的本地版沒有匯出 SPINNER），本腳本只向它要 `orca({ cli, signal }, ...args)`。
@@ -112,6 +116,24 @@ export function screenBusy(tail, draft = '', launched = []) {
 }
 
 /**
+ * 畫面上最後一行 `✻ <Verb>ed for … · done <h:mm AM|PM>` 的時刻（ms，當地時間、now 當天；晚於 now 就是昨天，#728）；沒有時 null。
+ * @param {string|string[]} tail
+ * @param {number} now
+ */
+export function lastDoneAt(tail, now) {
+  const lines = (Array.isArray(tail) ? tail : [tail ?? '']).flatMap(line => String(line).split('\n'));
+  const match = lines.map(line => DONE_LINE.exec(line)).filter(Boolean).at(-1);
+  if (!match) return null;
+  const hour = Number(match[1]) % 12 + (match[3].toUpperCase() === 'P' ? 12 : 0);
+  const minute = Number(match[2]);
+  if (Number(match[1]) < 1 || Number(match[1]) > 12 || minute > 59) return null;
+  const date = new Date(now);
+  date.setHours(hour, minute, 0, 0);
+  if (date.getTime() > now) date.setDate(date.getDate() - 1);
+  return date.getTime();
+}
+
+/**
  * 已收完的收集者 handle（#649）：`.scratch/retro/collector`（`<ISO 時刻> <handle>`）的啟動時刻之後，reports/ 有 mtime ≥ 該時刻的檔，
  * 或 triggers.log 有 time ≥ 該時刻的 collect 行；否則 null。與 pilot-retro-due.mjs 的 collectedSince 同一條規則，自己帶一份理由同 SPINNER。
  */
@@ -163,9 +185,10 @@ export function sweepPlan({ terminals, main, self = null, coordinator = null, ti
     if (retro && sent[handle]) return skip(`already-sent ${sent[handle].at}`);
     if (!Number.isFinite(terminal.lastOutputAt)) return skip('idle-unknown');
     const idle = now - terminal.lastOutputAt;
-    // lastOutputAt 晚於 now（時鐘差、剛輸出）時 idle 為負，仍跳過，但分鐘數不印負的（#713）
-    if (idle < IDLE_MS) return skip(`not-idle ${Math.max(0, Math.floor(idle / 60_000))}m`);
-    return { kind: retro ? 'retro' : 'close', handle, title, terminal };
+    // lastOutputAt 晚於 now（時鐘差、剛輸出）時 idle 為負，分鐘數不印負的（#713）
+    // 不到 10 分鐘不立刻跳過：標成 recent，由畫面階段用 done 時刻判斷（#728）；沒過時才印 not-idle
+    const recent = idle < IDLE_MS ? `not-idle ${Math.max(0, Math.floor(idle / 60_000))}m` : undefined;
+    return { kind: retro ? 'retro' : 'close', handle, title, terminal, ...(recent ? { recent } : {}) };
   });
   return { actions, other: terminals.length - mine.length };
 }
@@ -263,7 +286,11 @@ export async function sweep({ main, orca, roster = null, record = () => {}, self
       continue;
     }
     const busy = screenBusy((screen?.tail ?? []).slice(-SCREEN_LINES), screen?.draft, launched(handle));
-    if (busy) { skip(handle, busy); continue; }
+    if (busy) { skip(handle, action.recent ?? busy); continue; }
+    if (action.recent) {
+      const doneAt = lastDoneAt((screen?.tail ?? []).slice(-SCREEN_LINES), now);
+      if (doneAt === null || now - doneAt < IDLE_MS) { skip(handle, action.recent); continue; }
+    }
     if (action.kind === 'close') {
       const roster = rosterOnce();
       if (roster === null) { skip(handle, 'roster-failed'); continue; }
