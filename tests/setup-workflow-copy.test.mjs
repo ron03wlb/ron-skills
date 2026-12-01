@@ -339,24 +339,30 @@ test('#746：雙引號的靜態、副作用、動態 import 與 new URL 都算�
       "const bad = 'import \"./gone-string.mjs\";';",
       "const alsoBad = `x ${'y'} import(\"./gone-template.mjs\")`;",
       "const single = 'await import(\"./gone-single.mjs\")';",
+      "const apos = \"it's\"; const AD = await import('./apos-dq.mjs');",
+      "const tick = `don't`; const AT = await import(\"./apos-bt.mjs\");",
       '',
     ].join('\n'),
     'side.mjs': '// side effect\n',
     'static.mjs': 'export const s = 1;\n',
     'dyn.mjs': '// dynamic\n',
     'url.mjs': '// url\n',
+    'apos-dq.mjs': '// after an apostrophe in a double-quoted string\n',
+    'apos-bt.mjs': '// after an apostrophe in a template literal\n',
   });
   git(source, 'add', '.');
   git(source, 'commit', '-qm', 'double quotes');
   const result = run(copier, target, '--dry-run', 'q');
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split('\n'), [
+    'COPY scripts/apos-bt.mjs',
+    'COPY scripts/apos-dq.mjs',
     'COPY scripts/dyn.mjs',
     'COPY scripts/q.mjs',
     'COPY scripts/side.mjs',
     'COPY scripts/static.mjs',
     'COPY scripts/url.mjs',
-    'PLANNED 5',
+    'PLANNED 7',
   ]);
 });
 
