@@ -15,7 +15,7 @@
 //       --staged：正本已 `git add`、還沒 commit 時用（本 repo 的副本要和正本同一個 commit，bin/check 才過）：工作樹與 index 不同才擋，
 //       COPY／UPDATE／DIFF 的副本在清單記現在的 HEAD；SAME 且清單 sha256 一致的項目整筆不動（#436：連帶的相依副本只改 commit，清單多出無關 diff、和同批 worker 衝突）。
 //       --register：只在目標是 ron-skills 本身時可用（其他目標 exit 2），把明列但清單沒有的範本登記進清單（template、commit、sha256 由腳本算）再照常複製，
-//       每個登記的檔先印一行 `REGISTER <副本路徑>`；只登記明列的檔，它帶入的未登記相依照樣 SKIP_UNLISTED，要一起登記就也明列（#420）。
+//       每個登記的檔先印一行 `REGISTER <副本路徑>`；只登記明列的檔，它帶入的未登記相依照樣不複製（合計印一行 `SKIP_UNLISTED_DEPS <n>`），要一起登記就也明列（#420）。
 // 輸出每檔一行 `COPY|SAME|UPDATE|DIFF <副本路徑>`（UPDATE、DIFF 後接 unified diff，--staged 的 UPDATE 不接：diff 已在 git diff --cached；
 //   UPDATE 是 sha256 與清單記錄一致、沒手改過的舊副本，直接覆寫），其下視情況多一行：
 //   `MODE <副本路徑> <舊>→<新>`：既有副本的權限位元（八進位，例如 755→644）和正本不同，複製時改成正本的（#526：
@@ -34,7 +34,7 @@
 // `正本不存在：templates/<檔>` 是相依時接 `（templates/<引用檔>:<行>）`（retro spay2 ff00a288#1(b)：只寫缺的檔名，要自己 grep 是誰引用的）；
 //   actionable：改掉該行的引用，或在範本加 `// copy-templates: requires` 宣告真正的相依。
 // 目標 repo 就是 ron-skills 本身（目標裡有 skills/engineering/setup-workflow/scripts/copy-templates.mjs）時，只處理清單已列的副本，
-//   其餘每檔印 `SKIP_UNLISTED <templates/ 下的檔名>（新範本：明列它並加 --register 登記）`、不複製也不記清單（retro spay2 ff00a288#4：recopy 為 ron-skills
+//   其餘每檔印 `SKIP_UNLISTED <templates/ 下的檔名>（新範本：明列它並加 --register 登記）`、不複製也不記清單；只有明列的檔逐檔印，命令列沒明列、只是被帶入的未登記相依合計印一行 `SKIP_UNLISTED_DEPS <n>（帶入的未登記相依；要登記就明列它們並加 --register）`，不逐檔列出（#755：36 行相依淹沒真正的結果）（retro spay2 ff00a288#4：recopy 為 ron-skills
 //   沒追蹤的範本建了 scripts/claude-hook-git-bypass.mjs 與清單項，要手動 rm 還原）。是這次新增的範本就加 --register 重跑（#420）；不是就不用動手。
 //   ron-skills 本身另同步 tests/helpers/ 下的正本鏡像（MIRRORS：test/fake-orca.mjs、test/real-tmpdir.mjs、test/fixtures/orca/**；不記清單，
 //   tests/fake-orca.test.mjs 守一致）：每次都比對，不同的印 `COPY|UPDATE <鏡像路徑>` 並覆寫（鏡像不手改，沒有 DIFF；--staged 照樣不接 diff），
@@ -285,7 +285,9 @@ const mirrors = !selfTarget ? [] : MIRRORS.filter(([from]) => existsSync(join(TE
 /** 權限位元的八進位字串（例如 755）。 */
 const modeOf = path => (statSync(path).mode & 0o777).toString(8);
 for (const file of [...skipped].sort()) console.log(`EXCLUDE ${join('scripts', file)}`);
-for (const file of unlisted) console.log(`SKIP_UNLISTED ${file}（新範本：明列它並加 --register 登記）`);
+for (const file of unlisted.filter(file => named.has(file))) console.log(`SKIP_UNLISTED ${file}（新範本：明列它並加 --register 登記）`);
+const unlistedDeps = unlisted.filter(file => !named.has(file)).length;
+if (unlistedDeps) console.log(`SKIP_UNLISTED_DEPS ${unlistedDeps}（帶入的未登記相依；要登記就明列它們並加 --register）`);
 for (const file of registered) console.log(`REGISTER ${join('scripts', file)}`);
 const diffs = [];
 for (const { file, dest, target, state } of plan) {
