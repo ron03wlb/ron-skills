@@ -426,6 +426,46 @@ test('accept：SHA 不是分支 HEAD、分支不存在、成員不是 running／
   assert.equal(run('accept', '372-373', '372', 'xyz').status, 2);
 });
 
+// investing#709（#740）：候選 876a84dd 已 done，Operator 在 gate 後於同一分支補 commit efacecf9，accept 印 STOP state done、move 印 same-batch，只能 sed 手改。
+/** gitFixture 再在 `issue/372-x` 補一個 commit（gate 之後的後代），另開與舊 candidate 分岔的 `issue/373-x`；old 是補之前的分支 HEAD。 */
+function descendantFixture(t, rows) {
+  const fx = gitFixture(t, {});
+  const git = (...args) => spawnSync('git', ['-C', fx.dir, ...args], { encoding: 'utf8', env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))) }).stdout.trim();
+  const commit = (branch, message) => {
+    git('checkout', '-q', branch);
+    git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', message);
+    git('checkout', '-q', 'main');
+    return git('rev-parse', branch);
+  };
+  const old = fx.head;
+  git('branch', 'issue/373-x', 'main');
+  const fork = commit('issue/373-x', 'fork');
+  const head = commit('issue/372-x', 'after gate');
+  const text = batchText('372-373', 'dispatched 2026-11-19T10:00:00+08:00', rows({ old, fork, head }));
+  writeFileSync(join(fx.pilot, 'batch-372-373.md'), text);
+  return { ...fx, old, fork, head, text };
+}
+
+test('accept：done 成員、新 SHA 是分支 HEAD 且是舊 candidate 的後代時換成新完整 SHA、state 仍 done，印 (was <old>)', t => {
+  const { run, read, old, head } = descendantFixture(t, ({ old }) => [row(372, 'done', old), row(373, 'stop')]);
+  const result = run('accept', '372-373', '372', head.slice(0, 8));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, `ACCEPTED 372-373 372 ${head} (was ${old})\n`);
+  assert.equal(read('372-373'), batchText('372-373', 'dispatched 2026-11-19T10:00:00+08:00', [row(372, 'done', head), row(373, 'stop')]));
+});
+
+test('accept：done 成員的新 SHA 不是舊 candidate 的後代、不是分支 HEAD 時照舊 STOP，不改檔', t => {
+  // 373 的舊 candidate 是 372 的舊 HEAD，分支 issue/373-x 從 main 分岔：HEAD 不是它的後代。
+  const { run, read, old, fork, head, text } = descendantFixture(t, ({ old }) => [row(372, 'done', old), row(373, 'done', old)]);
+  let result = run('accept', '372-373', '373', fork);
+  assert.equal(result.status, 4, result.stderr);
+  assert.equal(result.stdout, 'STOP 373 state done\n');
+  result = run('accept', '372-373', '372', old);
+  assert.equal(result.status, 4, result.stderr);
+  assert.equal(result.stdout, `STOP 372 sha ${head}\n`);
+  assert.equal(read('372-373'), text);
+});
+
 // review（#356 P2）：resume 後的 running 成員被 move 搬走時，resumed 行要跟著到新檔，Probe 才不會在新檔讀回畫面上的舊結果行。
 test('move 把成員最後一行 resumed 帶到新檔；別的成員的 resumed 行不帶', t => {
   const text = `${batchText('5-6', 'dispatched 2026-11-18T10:00:00+08:00', [row(5, 'running'), row(6, 'running')])}resumed: #6 2026-11-18T11:00:00+08:00 STOP 6 old\nresumed: #5 2026-11-18T11:00:00+08:00 STOP 5 older\nresumed: #5 2026-11-18T12:00:00+08:00 DONE 5 ${A}\n`;
