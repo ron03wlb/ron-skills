@@ -394,6 +394,36 @@ test('running 成員仍在工作或讀不到畫面：STOP member <n> running 並
   assert.equal(bare.stdout.trim().split('\n').at(-1), 'STOP member 133 running (STUCK no-orca)，先跑 pilot-probe.mjs --apply');
 });
 
+// #743（investing retro 1201b）：consumer 的 worker checkpoint 不在預設路徑、只有表格列。--worker-state 與 probe 同義，
+// running 成員的分頁已結束時從那裡讀到 candidate；operator-questions 關卡也讀同一個路徑。
+test('--worker-state：分頁已結束的 running 成員從自訂路徑的表格式 checkpoint 讀到 DONE from-state；沒帶時照舊 STOP', t => {
+  const f = fixture(t, { members: [{ n: 133, state: 'running', started: recent(), files: { 'a.txt': 'a\n' } }] });
+  const sha = git(f.repo, 'rev-parse', 'issue/133-x');
+  const cli = fakeOrca(f.temp, { term_133: { status: 'exited', tail: [] } });
+  write(f.temp, { 'notes/issue-133/state.md': '| ticket | kind | blockers | branch | notes | state | candidate |\n|---|---|---|---|---|---|---|\n'
+    + `| 133 | code (docs) | none | issue/133-x | … | candidate | ${sha} |\n` });
+  const run = (...args) => spawnSync('node', [script, f.key, ...args], { cwd: f.repo, encoding: 'utf8', env: { ...env, FAKE_CHECK_LOG: join(f.temp, 'check.log'), ORCA_CLI_COMMAND: cli } });
+  const before = f.read();
+  const stuck = run();
+  assert.equal(stuck.status, 4, stuck.stdout + stuck.stderr);
+  assert.equal(stuck.stdout.trim().split('\n').at(-1), 'STOP member 133 running (STUCK exited)，先跑 pilot-probe.mjs --apply');
+  assert.equal(f.read(), before);
+  const result = run('--worker-state', join(f.temp, 'notes/issue-<n>/state.md'));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const out = result.stdout.trim().split('\n');
+  assert.equal(out[0], `WORKER 133 DONE ${sha} from-state`);
+  assert.match(out.at(-1), /^MERGED 133 [0-9a-f]{40}$/);
+});
+
+test('--worker-state：operator-questions 關卡讀自訂路徑的 checkpoint', t => {
+  const f = fixture(t, { members: [{ n: 432, files: { 'a.txt': 'a\n' } }] });
+  write(f.temp, { 'notes/issue-432/state.md': '## rulings\n- [confirm] 來源用 A；Issue 沒指定；source 驗收 2；rejected B\n' });
+  const stopped = f.land(f.key, '--worker-state', join(f.temp, 'notes/issue-<n>/state.md'));
+  assert.equal(stopped.status, 4, stopped.stdout + stopped.stderr);
+  assert.equal(stopped.last, 'STOP operator-questions 432 1');
+  assert.equal(f.checks(), '');
+});
+
 // 畫面是 STOP 時照 --apply 寫回 stop，接著和以前一樣 STOP member <n> stop（stop 成員要先 move）。
 test('running 成員的畫面最後是 STOP <n> <cause>：寫回 stop 後 STOP member <n> stop', t => {
   const f = fixture(t, { members: [{ n: 133, state: 'running', started: recent(), files: { 'a.txt': 'a\n' } }] });
