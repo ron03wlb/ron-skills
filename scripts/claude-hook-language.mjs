@@ -13,6 +13,10 @@
 // - Stop（或未帶 hook_event_name）：檢查最後一個使用者輪（或本 hook 最後一次提示，見下）之後的所有文字段；PostToolUse 尚未掛上時仍有覆蓋，
 //   PostToolUse 提示過的段落不再提一次。
 // 同一條規則也擋簡體字：CJK 比例分不出繁簡，session f236b357 有三段以「这」開頭（jsonl 第 293、610、646 行）都放行（#284）。
+// 同一條規則也擋捏造的 harness 標記（#745）：investing session 0c852ffa（#707 worker）jsonl 第 535 行，審查子代理還沒回來時
+// worker 自己寫出 `<system-reminder>` 開頭的 `Background task completed (Standards axis). Result:` 段落後呼叫 `echo waiting`，
+// 只因為碰巧是英文才被擋，中文版會放行。反引號與 fenced code 外出現 system-reminder／task-notification 標籤，或行首
+// `Background task completed (`／`:` 就 exit 2（不論語言、子代理也擋，先於語言規則），要求撤回並等真正的通知；提示前綴是「標記檢查：」。
 // harness 合成的訊息（用量上限「You've hit your weekly limit · resets 3am」、API Error 等）不是模型輸出：transcript 中這類 assistant 項目
 // 帶 isApiErrorMessage／apiError 或 model `<synthetic>`，整筆略過；結構欄位缺漏時再以固定句型比對文字。
 // Stop 只看最後一次語言檢查提示（Stop hook feedback 或 PostToolUse 的 hook_blocking_error）之後的文字：提示過的段落不再重提，
@@ -82,6 +86,25 @@ export function simplifiedChars(text) {
   return [...new Set(plain.match(SIMPLIFIED) ?? [])];
 }
 
+// harness 才會產生的標記（#745）：只移除 fenced code 與反引號行內碼（STRIP 的路徑規則會吃掉結尾標籤的 /system-reminder），
+// 標籤不論開頭或結尾都算；`Background task completed` 只認行首（容許前置空白）且緊接 ` (` 或 `:`，句中敘述不算。
+const CODE = STRIP.slice(0, 2);
+const MARKERS = [
+  [/<\/?system-reminder>/, '<system-reminder>'],
+  [/<\/?task-notification>/, '<task-notification>'],
+  [/^[ \t]*Background task completed(?: \(|:)/m, 'Background task completed'],
+];
+
+/**
+ * 一段文字裡未被引用的 harness 專用標記（依 MARKERS 順序、不重複）；反引號與 fenced code 裡的不算。
+ * @param {string} text assistant text block
+ * @returns {string[]}
+ */
+export function fabricatedMarkers(text) {
+  const plain = CODE.reduce((s, re) => s.replace(re, ' '), text);
+  return MARKERS.filter(([re]) => re.test(plain)).map(([, name]) => name);
+}
+
 // harness 固定句型（只比對短訊息開頭，避免略過模型自己提到這些字的段落）
 const HARNESS = [
   /^You(?:['’]ve| have) (?:hit|reached) your\b[^\n]*\blimit\b/i,
@@ -90,7 +113,8 @@ const HARNESS = [
   /^API Error\b/,
 ];
 const HARNESS_MAX = 300;
-const NOTICE = '語言檢查：';
+const NOTICES = ['語言檢查：', '標記檢查：'];
+const hasNotice = text => NOTICES.some(notice => text.includes(notice));
 
 /** harness 合成的 assistant 項目：isApiErrorMessage、apiError 或 model `<synthetic>`（2026-10-23 某 transcript 的 weekly limit 即此形狀）。 */
 export function isSyntheticEntry(entry) {
@@ -116,18 +140,18 @@ function isPreToolNotice(block) {
   if (block?.type !== 'tool_result' || block.is_error !== true) return false;
   const text = typeof block.content === 'string' ? block.content
     : Array.isArray(block.content) ? block.content.map(part => part?.text ?? '').join('') : '';
-  return PRE_TOOL_ERROR.test(text) && text.includes(NOTICE);
+  return PRE_TOOL_ERROR.test(text) && hasNotice(text);
 }
 
 /** 本 hook 先前的提示：Stop hook feedback（meta 使用者訊息）、PostToolUse 的 hook_blocking_error attachment，或 PreToolUse 擋下的 tool_result。 */
 function isLanguageNotice(entry) {
   if (entry.type === 'user' && entry.isMeta) {
     const content = entry.message?.content;
-    return typeof content === 'string' && content.startsWith('Stop hook feedback:') && content.includes(NOTICE);
+    return typeof content === 'string' && content.startsWith('Stop hook feedback:') && hasNotice(content);
   }
   if (entry.type === 'user' && Array.isArray(entry.message?.content)) return entry.message.content.some(isPreToolNotice);
   return entry.type === 'attachment' && entry.attachment?.type === 'hook_blocking_error'
-    && JSON.stringify(entry.attachment.blockingError ?? '').includes(NOTICE);
+    && hasNotice(JSON.stringify(entry.attachment.blockingError ?? ''));
 }
 
 /** 使用者輪的開始：使用者或系統送來的訊息（不含 tool_result 與 meta）。 */
@@ -289,12 +313,19 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const english = input.agent_id ? [] : texts.filter(isMostlyEnglish);
   const simplified = texts.filter(text => simplifiedChars(text).length);
   const where = preTool || postTool ? '這次工具呼叫前' : '本輪';
-  const blocked = preTool ? '工具未執行，改用繁體中文說明後再呼叫。' : '';
-  const deny = message => {
+  const blocked = after => (preTool ? `工具未執行，${after}後再呼叫。` : '');
+  const deny = (message, after = '改用繁體中文說明') => {
     log({ at: new Date().toISOString(), hook_event_name: event || 'Stop', session_id: input.session_id ?? null, tool: input.tool_name ?? null });
-    process.stderr.write(`${message}${blocked}\n`);
+    process.stderr.write(`${message}${blocked(after)}\n`);
     process.exit(2);
   };
+  // 捏造的 harness 標記先報（#745）：不論語言、子代理也擋，與英文同時命中時以這條為準
+  const fabricated = texts.filter(text => fabricatedMarkers(text).length);
+  if (fabricated.length) {
+    const markers = [...new Set(fabricated.flatMap(fabricatedMarkers))].join('、');
+    deny(`標記檢查：${where}有 ${fabricated.length} 段文字含 harness 才會產生的標記（${markers}），不是你能寫的。`
+      + '撤回這段（說明那不是真的通知），等真正的通知送到再繼續；要提到這些標記時放進反引號。', '撤回這段');
+  }
   if (simplified.length && !english.length) {
     const chars = [...new Set(simplified.flatMap(simplifiedChars))].join('、');
     deny(`語言檢查：${where}有 ${simplified.length} 段使用者可見文字用了簡體字（${chars}）。使用者可見訊息一律以繁體中文撰寫；請改用繁體中文重新說明這些內容。`);
