@@ -2,7 +2,7 @@ diff --git a/SKILL.md b/SKILL.md
 index 83183e0..1cdf127 100644
 --- a/SKILL.md
 +++ b/SKILL.md
-@@ -59,6 +59,22 @@ Each smell reads *what it is* → *how to fix*; match it against the diff:
+@@ -59,6 +59,24 @@ Each smell reads *what it is* → *how to fix*; match it against the diff:
  
  Issue both sub-agent calls together, in the foreground, and aggregate the reports they return.
  
@@ -17,6 +17,8 @@ index 83183e0..1cdf127 100644
 +**Test results.** Add to both briefs the test commands the caller ran and their exit codes, and: "Review the diff only; rerun no test — the caller already ran these. With no test results given, you may run one single test file." (spay2 retro 00588b5c#1: a Spec sub-agent reran three test files the worker had already passed, hit the 110–120 s tool limit twice in 390 s, and reported no result.)
 +
 +**Evidence reruns.** Add to the Spec brief: "Changes to an evidence JSON's `sourceVersion`, counts, or `inputs` made by `rerun-evidence.mjs --apply` are expected; do not report them as scope creep." (spay2 retro cdff9918#3: a Spec sub-agent flagged a rerun's count update 1014→1016 as scope creep.)
++
++**Deferred evidence reruns.** When the repo has `scripts/pinned-sources.mjs`, add to both briefs: "An evidence report that `pinned-sources.mjs` names in an `EVIDENCE_INPUT` line, or that an `Evidence-rerun:` line names, is rerun, rehashed, and regenerated into the site after the last review round. Until then its stale inputs, `sourceVersion`, or hash, and a `check-spay4-generated-fresh.mjs` failure on it, are not findings." Without `scripts/pinned-sources.mjs`, leave this sentence out. (spay2 retro 949db7b4#1: Codex review of spay2 #1289 reported the not-yet-rehashed `issue404-identity.json` as a P2, counted among the STOP findings that opened gate G203; earlier c34c3d44#2 and 81aa6dfe#1 on #1207 and #1206.)
 +
 +**Parsed tool output.** Add to the Spec brief: "A finding against code that parses a tool's output must be reproduced with that tool's real output on this machine: paste the command and its output. A finding built on a sample you wrote yourself is marked as a guess and rated no higher than P3." (spay2 retro c3b3a383#2: a Spec sub-agent derived a P2 "the parent suite is listed as failed" from its own synthetic output; real Node v24.21 output of `node scripts/node-test-guarded.mjs` with nested failures lists only the two child tests, so fixing it would have added an unneeded filter.)
 +
