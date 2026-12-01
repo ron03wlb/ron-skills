@@ -2850,3 +2850,18 @@ for (const [name, hold] of [['沒有 hold', undefined], ['一般 hold（無 kind
     assert.deepEqual(pickDispatch(out), ['POOL_READY 5', 'UNPARK 94']);
   });
 }
+
+// investing retro 1201b（#744）：#515 結論無 diff、已由 consumer 的結案指令關掉，那列是 stop；probe 只印 MOVE，coordinator 手刪那列才印 STAGEABLE 515。
+test('batch 一列 stop、一列 done：probe 印 MOVE 不印 STAGEABLE；pilot-batch close-nochange 收掉 stop 列後印 STAGEABLE', t => {
+  const { batch, probe, pilotBatch } = fixture(t);
+  batch('515', 'dispatched 2026-12-01T10:00:00+08:00', [{ n: 515, state: 'stop' }, { n: 662, state: 'done', candidate: SHA }]);
+  const before = lines(probe());
+  assert.ok(before.includes('MOVE 515 662'), before.join('\n'));
+  assert.ok(!before.some(line => line.startsWith('STAGEABLE ')), before.join('\n'));
+  const closed = pilotBatch('close-nochange', '515', '515');
+  assert.equal(closed.status, 0, closed.stdout + closed.stderr);
+  assert.equal(closed.stdout, 'CLOSED_NOCHANGE 515 515\n');
+  const after = lines(probe());
+  assert.ok(after.includes('STAGEABLE 515'), after.join('\n'));
+  assert.ok(!after.some(line => line.startsWith('MOVE ')), after.join('\n'));
+});

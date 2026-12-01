@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FAST, orcaReplySource } from './test/fake-orca.mjs';
@@ -526,4 +526,50 @@ test('move：讀不到畫面時照舊搬成 running、stderr 印 WARN move；--s
   assert.equal(fx.run('move', '371-372', '371', '--state', 'stop').stdout, 'MOVED 371-372 371 batch-371 closed\n');
   assert.match(fx.read('371'), /\| stop \| \|\n/);
   assert.equal(readFileSync(fx.log, 'utf8').split('\n').filter(line => line.includes('--terminal term_371')).length, 0);
+});
+
+// investing retro 1201b（#744）：#515 結論無 diff、coordinator 以 consumer 的結案指令關掉 Issue，手改那列成 stop 後 probe 不印 STAGEABLE 515，只能手刪那列。
+test('close-nochange：stop 或 done 成員改成 moved nochange、其他格與其他成員不動，印 CLOSED_NOCHANGE；重跑不寫檔、同樣成功', t => {
+  const before = batchText('515-662', 'dispatched 2026-12-01T10:00:00+08:00', [row(515, 'stop'), row(662, 'done', A)]);
+  const { run, read, pilot } = fixture(t, { '515-662': before });
+  const result = run('close-nochange', '515-662', '515');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'CLOSED_NOCHANGE 515-662 515\n');
+  const after = batchText('515-662', 'dispatched 2026-12-01T10:00:00+08:00', [row(515, 'moved nochange'), row(662, 'done', A)]);
+  assert.equal(read('515-662'), after);
+  const file = join(pilot, 'batch-515-662.md');
+  utimesSync(file, new Date(0), new Date(0));
+  const again = run('close-nochange', '515-662', '515');
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.stdout, 'CLOSED_NOCHANGE 515-662 515\n');
+  assert.equal(read('515-662'), after);
+  assert.equal(statSync(file).mtimeMs, 0);
+  // done 成員（worker 印了 DONE，候選卻沒有 diff）也收，candidate 格不動。
+  const done = fixture(t, { '700-701': batchText('700-701', 'dispatched 2026-12-01T10:00:00+08:00', [row(700, 'done', B), row(701, 'done', A)]) });
+  assert.equal(done.run('close-nochange', '700-701', '700').stdout, 'CLOSED_NOCHANGE 700-701 700\n');
+  assert.equal(done.read('700-701'), batchText('700-701', 'dispatched 2026-12-01T10:00:00+08:00', [row(700, 'moved nochange', B), row(701, 'done', A)]));
+});
+
+test('close-nochange：batch 只有這個成員時 current: 寫成 closed moved', t => {
+  const { run, read } = fixture(t, { 515: batchText('515', 'dispatched 2026-12-01T10:00:00+08:00', [row(515, 'stop')]) });
+  const result = run('close-nochange', '515', '515');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'CLOSED_NOCHANGE 515 515 closed\n');
+  assert.equal(read('515'), batchText('515', 'closed moved', [row(515, 'moved nochange')]));
+});
+
+test('close-nochange：running、parked、已移走、不存在、重複列與沒有 batch 檔時 STOP、exit 4，檔案不動；用法錯誤 exit 2', t => {
+  const text = batchText('515-662', 'dispatched 2026-12-01T10:00:00+08:00', [row(515, 'running'), row(662, 'done', A), row(663, 'parked after #662', B), row(664, 'moved batch-664'), row(665, 'stop'), row(665, 'stop')]);
+  const { run, read } = fixture(t, { '515-662': text });
+  for (const [n, line] of [['515', 'STOP 515 state running'], ['663', 'STOP 663 state parked after #662'], ['664', 'STOP 664 state moved batch-664'], ['999', 'STOP 999 state missing'], ['665', 'STOP 665 rows 2']]) {
+    const result = run('close-nochange', '515-662', n);
+    assert.equal(result.status, 4, `${n}: ${result.stdout}${result.stderr}`);
+    assert.equal(result.stdout, `${line}\n`);
+  }
+  assert.equal(read('515-662'), text);
+  const missing = run('close-nochange', '700', '700');
+  assert.equal(missing.status, 4);
+  assert.equal(missing.stdout, 'STOP 700 missing\n');
+  assert.equal(run('close-nochange', '515-662').status, 2);
+  assert.equal(run('close-nochange', '515-662', '515', 'extra').status, 2);
 });
