@@ -192,8 +192,8 @@
     },
     "scripts/pilot-batch.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-batch.mjs",
-      "commit": "ea180e20d6c50eeb5371cb05ae4bdd05619500e4",
-      "sha256": "04be7685a225d11705cfcb31d2838f24e48e052237de0b19a356de88da700908"
+      "commit": "16edb76b73697e0b4952fce892e11dec55b27e75",
+      "sha256": "3a84729fb1d58f1d3b709e4b15de11cad4c30265d9df9569912c074234af44b2"
     },
     "scripts/pilot-capacity.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-capacity.mjs",
