@@ -120,14 +120,16 @@ function forFixture(t) {
   return home;
 }
 
-test('for 清單裡沒有相符檔案的 glob 被抓到，帶 (N) 或真的有相符檔案的放行', t => {
+test('for 清單裡沒有相符檔案的 glob 被抓到（帶 (N) 也擋），真的有相符檔案的放行', t => {
   const home = forFixture(t);
   const opts = { cwd: home, home };
   assert.deepEqual(forGlobWords(F236), ['~/Documents/Workspace/*/mec-wiki']);
   assert.deepEqual(unmatchedForGlobs(F236, opts), ['~/Documents/Workspace/*/mec-wiki']);
+  // Bash 工具的 zsh 設了 nobareglobqual，`(N)` 不是限定詞，沒有相符時一樣 NOMATCH 中止（#742）。
+  assert.deepEqual(unmatchedForGlobs(F236.replace('*/mec-wiki', '*/mec-wiki(N)'), opts), ['~/Documents/Workspace/*/mec-wiki']);
   for (const command of [
-    F236.replace('*/mec-wiki', '*/mec-wiki(N)'),
     'for f in *.test.mjs; do echo "$f"; done',
+    'for f in *.test.mjs(N); do echo "$f"; done',
     'for f in ~/Documents/*/mec-wiki; do echo "$f"; done',
     "for f in 'no*such'; do echo \"$f\"; done",
     'for f in $DIR/*.nope; do echo "$f"; done',
@@ -144,11 +146,23 @@ test('for 清單裡沒有相符檔案的 glob 被抓到，帶 (N) 或真的有�
   assert.deepEqual(unmatchedForGlobs('for f in *.hidden.test.mjs; do echo x; done', opts), ['*.hidden.test.mjs']);
 });
 
-test('原指令經 hook 被擋（exit 2），訊息提示 (N) 與 find', () => {
+test('原指令經 hook 被擋（exit 2），訊息提示 find、不提示 (N)', () => {
   const result = bash(F236.replaceAll('~/Documents/Workspace', '/no/such/dir'));
   assert.equal(result.status, 2);
-  assert.match(result.stderr, /no\/such\/dir\/\*\/mec-wiki\(N\)/);
+  assert.match(result.stderr, /no\/such\/dir\/\*\/mec-wiki/);
   assert.match(result.stderr, /find/);
+  assert.doesNotMatch(result.stderr, /\(N\)/);
+});
+
+// investing session 5fdc895b、8af24da8：照舊建議加 `(N)` 後仍印 `no matches found: …(N)`，Bash 工具的 zsh 設了 nobareglobqual（#742）。
+test('帶 (N) 且沒有相符檔案的 glob 照擋（exit 2），建議 find、不建議 (N)', () => {
+  for (const command of ['ls /nonexistent-dir/*.md(N)', 'for f in /nonexistent-dir/*.md(N); do echo "$f"; done']) {
+    const result = bash(command);
+    assert.equal(result.status, 2, command);
+    assert.match(result.stderr, /\/nonexistent-dir\/\*\.md/, command);
+    assert.match(result.stderr, /find/, command);
+    assert.doesNotMatch(result.stderr, /\(N\)/, command);
+  }
 });
 
 // session 8d8ec702 jsonl 第 183 行的原指令：zsh 裡 `${PIPESTATUS[0]}` 展開成空字串，印 `exit=`（#238）。
@@ -178,10 +192,13 @@ test('一般參數的 glob：放行與擋下的邊界', t => {
   assert.deepEqual(unmatchedArgGlobs('ls scripts/*x* | wc -l', opts), ['scripts/*x*']);
   assert.deepEqual(unmatchedArgGlobs("cd ~/repo; ls /no/such/*", opts), ['/no/such/*']);
   assert.deepEqual(unmatchedArgGlobs('cd ~/repo && ls scripts/*x*', opts), ['scripts/*x*'], '~/ 開頭的 cd 目標也解析');
+  assert.deepEqual(unmatchedArgGlobs('ls scripts/*x*(N)', opts), ['scripts/*x*'], 'nobareglobqual 下 (N) 不是限定詞（#742）');
+  writeFileSync(join(home, 'repo/scripts/has-x.mjs'), '');
+  assert.deepEqual(unmatchedArgGlobs('ls scripts/*x*(N)', opts), [], '帶 (N) 但有相符檔案的放行');
+  rmSync(join(home, 'repo/scripts/has-x.mjs'));
   for (const command of [
     "ls 'scripts/*x*'",
     'ls scripts/\\*x\\*',
-    'ls scripts/*x*(N)',
     'A=scripts/*x* node a.mjs',
     'ls $DIR/*x*',
     'ls {a,b}*x*',

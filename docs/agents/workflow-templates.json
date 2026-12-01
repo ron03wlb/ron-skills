@@ -97,8 +97,8 @@
     },
     "scripts/claude-hook-zsh-equals.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-zsh-equals.mjs",
-      "commit": "c8c1073789afc5bd32ea9ac7454e45f01ffbefa5",
-      "sha256": "75bc8779be34971456618e0f6f498e7d0138afc21e0b75681afac8dde80c60a0"
+      "commit": "d70b2c458c68c798725d9e102c861f2c265e1f46",
+      "sha256": "b7d9850d125f0a2be92e368346e73b7dfe79417e8f1a5de329efba47d0b90e2e"
     },
     "scripts/doc-excerpt.mjs": {
       "template": "skills/engineering/setup-workflow/templates/doc-excerpt.mjs",
