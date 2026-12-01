@@ -148,8 +148,9 @@ const MIRRORS = [['test/fake-orca.mjs', 'tests/helpers/fake-orca.mjs'], ['test/r
 /** text 中 index 所在的行號（1 起）。 */
 const lineAt = (text, index) => text.slice(0, index).split('\n').length;
 /**
- * 動態 import 只認程式碼：註解行（`//`、`*`、`/*` 開頭）與同一行前面有未閉合 `'`／`"`／`` ` `` 字串的出現不算
- * （`'` 自 #746 起算：引數也可用雙引號後，`'… import("./x") …'` 寫得出來）
+ * 動態 import 只認程式碼：註解行（`//`、`*`、`/*` 開頭）與同一行前面有未閉合 `'`／`"`／`` ` `` 字串的出現不算。
+ * 由左往右追目前在哪種引號裡，別種引號在字串內不算（#746：引數也可用雙引號後，`'… import("./x") …'` 寫得出來，
+ * 而逐種計數會讓 `"it's"` 後面同一行真正的 import 被當成在字串裡）。
  * （retro spay2 ff00a288#1(a)：claude-hook-git-bypass 的註解與測試 fixture 字串含 `import('./scripts/batch-watch.mjs')`，recopy 失敗兩次）。
  * 測試真的要動態載入的檔照常用 import，fixture 字串裡要帶的檔改寫 `// copy-templates: requires` 宣告。
  */
@@ -157,8 +158,14 @@ const inCode = (text, index) => {
   const start = text.lastIndexOf('\n', index - 1) + 1;
   const before = text.slice(start, index);
   if (/^\s*(?:\/\/|\/\*|\*)/.test(before)) return false;
-  const plain = before.replace(/\\./g, '');
-  return ["'", '"', '`'].every(quote => plain.split(quote).length % 2 === 1);
+  let quote = null;
+  for (let i = 0; i < before.length; i++) {
+    const char = before[i];
+    if (char === '\\') i++;
+    else if (quote) { if (char === quote) quote = null; }
+    else if (char === "'" || char === '"' || char === '`') quote = char;
+  }
+  return quote === null;
 };
 
 /**
