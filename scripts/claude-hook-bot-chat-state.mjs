@@ -7,15 +7,19 @@
 //
 // 狀態對應：
 // - UserPromptSubmit（Ron 或排程送進一則訊息、開始一輪）→ 處理中。
-// - Stop（一輪結束）：Home 聊天（`bot chats` 那列 home 為 true）維持處理中：它不會被關，一輪結束就是在等下一則訊息，
-//   照 GLOSSARY「處理中」包含停下來等使用者；其他聊天（排程開的 `… run N`、orchestration 開的）→ 待關閉：bot 聊天不跑 /retro，
-//   跟只回答問題的 session 一樣不經待 Retro。之後再有訊息進來，UserPromptSubmit 會換回處理中。
+// - Stop（一輪結束）：只有「一輪就做完、不會有人接著問」的聊天 → 待關閉：排程開的（標題帶 Orca 取的 `… run N`）、
+//   orchestration 開的（最後一則提問是別的 agent 寄來的信，`──── From: …`）；bot 聊天不跑 /retro，跟只回答問題的 session 一樣不經待 Retro。
+//   其他一律維持處理中：Home 聊天不會被關，使用者自己開的聊天一輪結束是在等他的下一則訊息，照 GLOSSARY「處理中」包含停下來等使用者。
+//   之後再有訊息進來，UserPromptSubmit 會換回處理中；使用者接著在排程聊天裡發話，最後一則提問不再是排程的 prompt，但標題仍帶 `run N`，
+//   所以仍照排程聊天算（一輪結束待關閉，下一則訊息再換回處理中）。
 // 標題只換前綴，原標題的主體（Orca 自動取的 `Home`、`每晚 20:30 … run 1` 等）原樣保留；已經是要的標題就不呼叫 rename。
 //
-// 速度與安靜：hook 本身只讀 stdin、記下這次事件的序號，就把改名交給 detached 子行程、立即 exit 0，不等 Orca（`bot chats`、`chat rename`
+// 速度與安靜：UserPromptSubmit 只讀 stdin、記下這次事件的序號，就把改名交給 detached 子行程、立即 exit 0，不等 Orca（`bot chats`、`chat rename`
 // 各要一兩秒）；stdout、stderr 一律不輸出（UserPromptSubmit 的 stdout 會進 context）。子行程改名前確認序號仍是這個聊天最新的事件，
-// 短的一輪裡 Stop 的子行程先跑完時，UserPromptSubmit 的子行程就不再把待關閉蓋回處理中。
-// 用法（settings 裡）：node <本檔>；子行程：node <本檔> --run <事件> <序號>。
+// 短的一輪裡 Stop 先跑完時，UserPromptSubmit 的子行程就不再把待關閉蓋回處理中。
+// Stop 不能交給 detached 子行程：排程對話一結束，Orca 約 1 秒內對這個 session 底下的行程送 SIGTERM（2026-12-01 實測：子行程起來 1 秒後收到
+// SIGTERM、改名沒送出，排程對話就停在處理中，事項 #114），所以 Stop 在 hook 行程裡等改名做完（`bot chats` + `chat rename` 實測約 0.2 秒、上限是 Orca 呼叫的總預算）才 exit 0。
+// 用法（settings 裡）：node <本檔>；UserPromptSubmit 的子行程：node <本檔> --run <事件> <序號>。
 import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -34,10 +38,16 @@ export function botChatTarget(env, cwd) {
   return `chat:${env.ORCA_AGENT_SESSION_ID}`;
 }
 
-/** 事件與聊天是不是 Home 決定的狀態；不處理的事件為 null。 */
-export function stateFor(event, home) {
+/** 一輪做完就可以關的聊天：排程開的（標題帶 `run N`）或 orchestration 開的（最後一則提問是別的 agent 寄來的信）；Home 與使用者開的聊天不是。 */
+export function closesAfterTurn(row) {
+  if (!row || row.home === true || typeof row.title !== 'string') return false;
+  return /\brun \d+\s*$/.test(stripState(row.title)) || /^──── From: /.test(row.lastAsked ?? '');
+}
+
+/** 事件與聊天是不是一輪做完就可以關的聊天（`closable`）決定的狀態；不處理的事件為 null。 */
+export function stateFor(event, closable) {
   if (event === 'UserPromptSubmit') return WORKING;
-  if (event === 'Stop') return home ? WORKING : CLOSABLE;
+  if (event === 'Stop') return closable ? CLOSABLE : WORKING;
   return null;
 }
 
@@ -65,7 +75,7 @@ function botChat(cli, id, signal) {
 export async function run(handle, event, seq) {
   const ctx = orcaContext();
   const row = await botChat(ctx.cli, handle.slice('chat:'.length), ctx.signal);
-  const state = row && typeof row.title === 'string' ? stateFor(event, row.home === true) : null;
+  const state = row && typeof row.title === 'string' ? stateFor(event, closesAfterTurn(row)) : null;
   if (!state || withState(row.title, state) === row.title || readSeq(handle) !== seq) return null;
   return setState(ctx, handle, state, stripState(row.title));
 }
@@ -79,7 +89,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     } else {
       const input = JSON.parse(readFileSync(0, 'utf8'));
       const handle = botChatTarget(process.env, input.cwd);
-      if (handle && stateFor(input.hook_event_name, false)) {
+      if (handle && input.hook_event_name === 'Stop') {
+        const token = `${Date.now()}-${process.pid}-Stop`;
+        mkdirSync(seqDir(), { recursive: true });
+        writeFileSync(seqFile(handle), token);
+        await run(handle, 'Stop', token).catch(() => null);
+      } else if (handle && stateFor(input.hook_event_name, false)) {
         const token = `${Date.now()}-${process.pid}-${input.hook_event_name}`;
         mkdirSync(seqDir(), { recursive: true });
         writeFileSync(seqFile(handle), token);
