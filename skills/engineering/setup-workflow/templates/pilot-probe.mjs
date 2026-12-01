@@ -84,6 +84,11 @@
 //   blocker 範圍（#359）：BLOCKER_OPEN_SCOPE <n> #<m> <label>（blocked 桶的 #n，本 repo 開著的 blocker #m 已落地在整合分支（landedOn）、掛 ready-for-agent、
 //               needs-triage 或 ready-for-human，而且 #m 不在 landed 桶（沒指派）或本文最後編輯晚於最後一次指派：#n 不算可派，`(landed …)` 只代表 #m 的舊範圍做完；
 //               判斷是 issue-pool 的 blockerOpenScope，與 blocked 行同一份 blocker 資料；依 #n、blocker 順序，在 HUMAN_LANDED 之後；沒有整合分支或 gh 失敗時不印）
+//   外部 blocker 已同步（#747）：EXTERNAL_FIX_SYNCED <n> <repo>#<m>（ready 桶與開著的 batch 成員 #n 的外部 blocker #m（原生 blockedBy 已關閉的，或本文 `Blocked by:` 行的
+//               `<owner>/<repo>#<m>`，只看主分支副本清單 `docs/agents/workflow-templates.json` 的 source repo）已關閉，修正 commit（timeline 關閉前最後一個 source repo 的
+//               referenced commit）動到清單裡某些副本的 template，而每個對得上的副本釘住的 commit 都等於或晚於它（GitHub compare 是 ahead／identical）：
+//               修正已隨範本同步，coordinator 以 No-change decision 結案、不派 worker）｜EXTERNAL_FIX_UNKNOWN <n> <repo>#<m> <錯誤>（查 GitHub API 失敗，例如 rate limit）；
+//               依 #n、blocker 順序，在 BLOCKER_OPEN_SCOPE 之後；同一個 blocker 只查一次；沒有清單、沒有 referenced commit、對不上副本時不印
 //   母單（#164）：PARENT_LABEL <n>（開著、或已關閉卻有開著子單的母單，沒有 `parent` label 或還掛 triage label）｜
 //               PARENT_REOPEN <n>（開著的子單的母單 #n 在同一個 repo、已關閉）；各依號碼、每張一次
 //   running 成員：WORKER <n> DONE <sha>｜WORKER <n> STOP <cause>｜WORKER <n> RUNNING <分鐘>｜WORKER <n> dispatching（handle 空：--unit 正在派的預留列，不讀 terminal、算在跑，#590）｜
@@ -689,6 +694,67 @@ export function blockerOpenScopeLines(issues, repo, landed, skipLabels = []) {
   return blockerOpenScope(issues, { repo, landed, skipLabels }).map(({ n, m, label }) => `BLOCKER_OPEN_SCOPE ${n} #${m} ${label}`);
 }
 
+/** setup-workflow 副本清單（copy-templates.mjs 寫的 `docs/agents/workflow-templates.json`）。 */
+export const TEMPLATE_MANIFEST = 'docs/agents/workflow-templates.json';
+/** 清單內文解析成物件；空字串（沒有這個檔）或壞掉的 JSON 是 undefined，EXTERNAL_FIX_* 不查。 */
+export function templateManifest(text) {
+  try { return text ? JSON.parse(text) : undefined; } catch { return undefined; }
+}
+/** compare `<修正>...<釘住>` 的 status：釘住的 commit 等於或晚於修正。 */
+const SYNCED_STATUS = new Set(['ahead', 'identical']);
+
+/** 本文 `Blocked by:` 行寫的 `<owner>/<repo>#<m>`，依出現順序（#747：consumer 常只在本文寫外部 blocker）。 */
+const bodyBlockers = body => [...String(body ?? '').matchAll(/Blocked by:([^\n]*)/gi)]
+  .flatMap(([, rest]) => [...rest.matchAll(/([\w.-]+\/[\w.-]+)#(\d+)/g)].map(([, nameWithOwner, m]) => ({ nameWithOwner, number: Number(m) })));
+
+/**
+ * 外部 blocker 的修正已隨範本同步（#747，investing#515：外部 blocker 早已關閉、修正 `8172aba` 早已在副本釘住的 `75d98fe` 裡，worker 花約 10 輪才確認無 diff）。
+ * 對象是 pool() 的 ready 桶與 `batched`（開著的 batch 成員）；blocker 取原生 blockedBy 已關閉的節點與本文 `Blocked by:` 行的 ref（狀態另查），只看副本清單 `source` 那個 repo 的。
+ * 修正 commit 是 blocker timeline 最後一個 `closed` 事件之前最後一個 commit 屬於 source repo 的 `referenced` 事件（`closed` 的 commit_id 常是 null）；沒有就不印。
+ * 修正動到的檔對得上清單某些副本的 `template`，而每個對得上的副本釘住的 commit 對修正的 compare 是 ahead／identical 才印 `EXTERNAL_FIX_SYNCED <n> <repo>#<m>`；
+ * 對不上任何副本也不印。gh 失敗印 `EXTERNAL_FIX_UNKNOWN <n> <repo>#<m> <錯誤>`。同一個 blocker 一次呼叫內只查一次。`gh(...args)` 傳回 stdout、失敗時 throw。
+ */
+export function externalFixLines(issues, repo, { batched = new Set(), skipLabels = [], manifest, gh } = {}) {
+  const source = manifest?.source;
+  const copies = Object.values(manifest?.copies ?? {});
+  if (!source || source === repo || !copies.length) return [];
+  const name = source.split('/').pop();
+  const ready = new Set(pool(issues, { repo, skipLabels }).filter(({ bucket }) => bucket === 'ready').map(({ issue }) => issue.number));
+  const api = (path, jq, ...rest) => gh('api', path, ...rest, '--jq', jq);
+  const ownCommit = url => String(url ?? '').toLowerCase().includes(`/repos/${source.toLowerCase()}/commits/`);
+  const synced = (m, knownClosed) => {
+    if (!knownClosed && api(`repos/${source}/issues/${m}`, '.state').trim() !== 'closed') return false;
+    const events = api(`repos/${source}/issues/${m}/timeline`, '.[] | {event, commit_id, commit_url}', '--paginate')
+      .split('\n').filter(Boolean).map(line => JSON.parse(line));
+    const closed = events.map(({ event }) => event).lastIndexOf('closed');
+    const fix = events.slice(0, closed + 1).filter(({ event, commit_id, commit_url }) => event === 'referenced' && commit_id && ownCommit(commit_url)).at(-1)?.commit_id;
+    if (closed < 0 || !fix) return false;
+    const files = new Set(JSON.parse(api(`repos/${source}/commits/${fix}`, '[.files[].filename]')));
+    const pinned = [...new Set(copies.filter(({ template }) => files.has(template)).map(({ commit }) => commit))];
+    return pinned.length > 0 && pinned.every(pin => SYNCED_STATUS.has(api(`repos/${source}/compare/${fix}...${pin}`, '.status').trim()));
+  };
+  const results = new Map();
+  const result = (m, knownClosed) => {
+    if (!results.has(m)) {
+      try { results.set(m, synced(m, knownClosed) ? 'synced' : null); }
+      catch (error) { results.set(m, { error: String(error.message).split('\n')[0] }); }
+    }
+    return results.get(m);
+  };
+  return issues.filter(issue => ready.has(issue.number) || batched.has(String(issue.number)))
+    .sort((a, b) => a.number - b.number)
+    .flatMap(issue => {
+      const native = (issue.blockedBy?.nodes ?? []).filter(node => node.repository?.nameWithOwner === source);
+      const blockers = new Map(native.map(({ number, state }) => [number, state]));
+      for (const { nameWithOwner, number } of bodyBlockers(issue.body)) if (nameWithOwner === source && !blockers.has(number)) blockers.set(number, undefined);
+      return [...blockers].filter(([, state]) => state !== 'OPEN').flatMap(([m, state]) => {
+        const found = result(m, state === 'CLOSED');
+        if (found === 'synced') return [`EXTERNAL_FIX_SYNCED ${issue.number} ${name}#${m}`];
+        return found?.error ? [`EXTERNAL_FIX_UNKNOWN ${issue.number} ${name}#${m} ${found.error}`] : [];
+      });
+    });
+}
+
 /** 整合分支的 commit（新的先，每個是 [sha, 主旨]），給 landedOn；分支不存在時 undefined。 */
 function integrationLanded(checkout, integration) {
   if (!rev(checkout, `refs/heads/${integration}`)) return undefined;
@@ -700,10 +766,10 @@ function integrationLanded(checkout, integration) {
 }
 
 /**
- * 主 checkout 所在 repo 開著的 Issue 的 DEPS_PROSE、COUNTERPART_BARE、HUMAN_NO_GATE、HUMAN_LANDED、PARENT_* 與池子摘要行（同一次查詢），以及 PARENT_* 對應的 tracker 寫入（不在這裡寫）；
- * `gates` 是 gates.md 開著的 gate（openGates），`resolved` 是已 resolved 的 gate（resolvedGates，HUMAN_NO_GATE 用），`landed` 是整合分支的 landedOn（沒有時不印 HUMAN_LANDED）。gh 失敗時只有 DEPS_PROSE_FAILED 與 POOL_FAILED 兩行，不中斷其他檢查。
+ * 主 checkout 所在 repo 開著的 Issue 的 DEPS_PROSE、COUNTERPART_BARE、HUMAN_NO_GATE、HUMAN_LANDED、BLOCKER_OPEN_SCOPE、EXTERNAL_FIX_*、PARENT_* 與池子摘要行（同一次查詢），以及 PARENT_* 對應的 tracker 寫入（不在這裡寫）；
+ * `manifest` 是主分支的副本清單（templateManifest，EXTERNAL_FIX_* 用，#747），`gates` 是 gates.md 開著的 gate（openGates），`resolved` 是已 resolved 的 gate（resolvedGates，HUMAN_NO_GATE 用），`landed` 是整合分支的 landedOn（沒有時不印 HUMAN_LANDED）。gh 失敗時只有 DEPS_PROSE_FAILED 與 POOL_FAILED 兩行，不中斷其他檢查。
  */
-export function trackerLines(checkout, batched = new Set(), projects = new Set(), gates = [], landed, skipLabels = [], resolved = []) {
+export function trackerLines(checkout, batched = new Set(), projects = new Set(), gates = [], landed, skipLabels = [], resolved = [], manifest) {
   try {
     const repo = gh(checkout, 'repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner').trim();
     const [owner, name] = repo.split('/');
@@ -714,7 +780,7 @@ export function trackerLines(checkout, batched = new Set(), projects = new Set()
       ({ hasNextPage: more, endCursor: cursor } = page.pageInfo);
     }
     const { lines, fixes } = parentFixes(issues, repo);
-    return { lines: [...depsProse(issues, repo, skipLabels), ...counterpartLines(issues, repo, batched, projects, skipLabels), ...humanNoGateLines(issues, repo, gates, resolved), ...humanLandedLines(issues, repo, landed), ...blockerOpenScopeLines(issues, repo, landed, skipLabels), ...lines, poolLine(issues, repo, batched, skipLabels)], fixes, issues };
+    return { lines: [...depsProse(issues, repo, skipLabels), ...counterpartLines(issues, repo, batched, projects, skipLabels), ...humanNoGateLines(issues, repo, gates, resolved), ...humanLandedLines(issues, repo, landed), ...blockerOpenScopeLines(issues, repo, landed, skipLabels), ...externalFixLines(issues, repo, { batched, skipLabels, manifest, gh: (...args) => gh(checkout, ...args) }), ...lines, poolLine(issues, repo, batched, skipLabels)], fixes, issues };
   } catch (error) {
     return { lines: [`DEPS_PROSE_FAILED ${error.message}`, `POOL_FAILED ${error.message}`], fixes: [], issues: [] };
   }
@@ -1494,7 +1560,9 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
   const projects = declaredProjects(show(checkout, `refs/heads/${main}`, ADAPTER));
   const gates = openGates(readStore(pilot, 'gates.md'));
   const held = heldIssues(gates);
-  const tracker = trackerLines(checkout, batched, projects, gates, integrationLanded(checkout, integration), skipLabels, resolvedGates(readStore(pilot, 'gates.md')));
+  // 副本清單同樣取主分支的（#747）：主分支有的副本才算外部 blocker 的修正已同步。
+  const manifest = templateManifest(show(checkout, `refs/heads/${main}`, TEMPLATE_MANIFEST));
+  const tracker = trackerLines(checkout, batched, projects, gates, integrationLanded(checkout, integration), skipLabels, resolvedGates(readStore(pilot, 'gates.md')), manifest);
   const source = adapterRef(checkout, `refs/heads/${main}`, integration);
   const ahead = adapterAhead(checkout, { integration, main, source });
   const out = [...checkoutState(checkout, main), ...(source.fetchError ? [`FETCH_FAILED adapter-ref ${source.fetchError}`] : []), ...ahead, ...scriptsAhead(checkout, ahead, { integration, main }), ...hookBehind(checkout, { integration, main }), ...openRows(pilot), ...tracker.lines];

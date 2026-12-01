@@ -8,7 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { FAST, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { copyScripts } from './test/script-deps.mjs';
-import { ALWAYS_LINES, applyResults, changedUnits, parseBatch, savedResult, stageLines, stateResult, workerState } from './pilot-probe.mjs';
+import { ALWAYS_LINES, applyResults, changedUnits, externalFixLines, parseBatch, savedResult, stageLines, stateResult, workerState } from './pilot-probe.mjs';
 
 const script = new URL('./pilot-probe.mjs', import.meta.url).pathname;
 // pre-commit hook 匯出的 GIT_DIR 等會讓暫存 repo 的 git 指令寫到本 repo。
@@ -2864,4 +2864,78 @@ test('batch 一列 stop、一列 done：probe 印 MOVE 不印 STAGEABLE；pilot-
   const after = lines(probe());
   assert.ok(after.includes('STAGEABLE 515'), after.join('\n'));
   assert.ok(!after.some(line => line.startsWith('MOVE ')), after.join('\n'));
+});
+
+// #747：外部 blocker（副本來源 repo 的 Issue）已關閉、修正 commit 已是副本釘住 commit 的祖先時印 EXTERNAL_FIX_SYNCED。
+// fake gh 回放 GitHub REST 回應（--jq 之後的輸出），不連網；api 以路徑為鍵，沒有的路徑當成 HTTP 404。
+const FIX = '8172aba0a3517729ea807ab91727b9d3d46f9f6e';
+const PIN = '75d98fe0000000000000000000000000000000aa';
+// 等價於 investing#515 被 templates#421 擋住：範本來源 repo 換成假名。
+const SOURCE = 'acme/templates';
+const externalWorld = (overrides = {}) => ({
+  [`repos/${SOURCE}/issues/421/timeline`]: [
+    { event: 'referenced', commit_id: FIX, commit_url: `https://api.github.com/repos/${SOURCE}/commits/${FIX}` },
+    { event: 'closed', commit_id: null, commit_url: null },
+  ].map(event => JSON.stringify(event)).join('\n') + '\n',
+  [`repos/${SOURCE}/commits/${FIX}`]: JSON.stringify(['skills/engineering/setup-workflow/templates/claude-hook-tab-state.test.mjs']) + '\n',
+  [`repos/${SOURCE}/compare/${FIX}...${PIN}`]: 'ahead\n',
+  ...overrides,
+});
+const fakeGh = (world, calls = []) => (...args) => {
+  calls.push(args);
+  const path = args[1];
+  const reply = world[path];
+  if (reply === undefined || reply instanceof Error) throw reply ?? new Error(`gh api ${path} 失敗：HTTP 404: Not Found`);
+  return reply;
+};
+const externalManifest = {
+  source: SOURCE,
+  copies: {
+    'scripts/claude-hook-tab-state.mjs': { template: 'skills/engineering/setup-workflow/templates/claude-hook-tab-state.mjs', commit: PIN },
+    'scripts/claude-hook-tab-state.test.mjs': { template: 'skills/engineering/setup-workflow/templates/claude-hook-tab-state.test.mjs', commit: PIN },
+  },
+};
+const consumerIssue = (blockers = [{ number: 421, state: 'CLOSED', repository: { nameWithOwner: SOURCE } }], extra = {}) => ({
+  number: 515, title: 'tab-state', body: '', labels: { nodes: [{ name: 'ready-for-agent' }] }, assignees: { nodes: [] },
+  blockedBy: { nodes: blockers }, blocking: { nodes: [] }, comments: { nodes: [] }, timelineItems: { nodes: [] },
+  closedByPullRequestsReferences: { nodes: [] }, subIssuesSummary: { total: 0 }, ...extra,
+});
+
+test('externalFixLines：外部 blocker 已關閉、修正 commit 是副本釘住 commit 的祖先時印 EXTERNAL_FIX_SYNCED（#747，investing#515 的情形）', () => {
+  const lines = externalFixLines([consumerIssue()], 'acme/app', { manifest: externalManifest, gh: fakeGh(externalWorld()) });
+  assert.deepEqual(lines, ['EXTERNAL_FIX_SYNCED 515 templates#421']);
+});
+
+test('externalFixLines：外部 blocker 開著、沒有 referenced commit、修正不動副本、釘住的 commit 早於修正，都不印（#747）', () => {
+  const run = (world, issue = consumerIssue()) => externalFixLines([issue], 'acme/app', { manifest: externalManifest, gh: fakeGh(world) });
+  const timeline = events => ({ [`repos/${SOURCE}/issues/421/timeline`]: events.map(event => JSON.stringify(event)).join('\n') + '\n' });
+  // 原生 blocker 還開著：Issue 不在 ready 桶，batch 成員也不查。
+  assert.deepEqual(externalFixLines([consumerIssue([{ number: 421, state: 'OPEN', repository: { nameWithOwner: SOURCE } }])], 'acme/app',
+    { batched: new Set(['515']), manifest: externalManifest, gh: fakeGh(externalWorld()) }), []);
+  // 只寫在本文的 blocker 還開著。
+  assert.deepEqual(run(externalWorld({ [`repos/${SOURCE}/issues/421`]: 'open\n' }), consumerIssue([], { body: 'Blocked by: acme/templates#421\n' })), []);
+  assert.deepEqual(run(externalWorld(timeline([{ event: 'closed', commit_id: null }]))), [], '沒有 referenced commit');
+  assert.deepEqual(run(externalWorld(timeline([{ event: 'referenced', commit_id: FIX, commit_url: `https://api.github.com/repos/acme/app/commits/${FIX}` }, { event: 'closed', commit_id: null }]))), [], '別的 repo 提到該單的 commit 不是修正');
+  assert.deepEqual(run(externalWorld(timeline([{ event: 'closed', commit_id: null }, { event: 'referenced', commit_id: FIX, commit_url: `https://api.github.com/repos/${SOURCE}/commits/${FIX}` }]))), [], '關閉之後才提到的 commit 不算');
+  assert.deepEqual(run(externalWorld({ [`repos/${SOURCE}/commits/${FIX}`]: '["README.md"]\n' })), [], '修正動的檔不在清單');
+  for (const status of ['behind', 'diverged']) assert.deepEqual(run(externalWorld({ [`repos/${SOURCE}/compare/${FIX}...${PIN}`]: `${status}\n` })), [], status);
+});
+
+test('externalFixLines：只寫在本文 Blocked by 的外部 blocker 也查；同一個 blocker 只查一次；batch 成員也查（#747）', () => {
+  const calls = [];
+  const issues = [consumerIssue([], { body: '## 關聯\n\nBlocked by: acme/templates#421\n' }), consumerIssue(undefined, { number: 600, labels: { nodes: [] } })];
+  const lines = externalFixLines(issues, 'acme/app', { batched: new Set(['600']), manifest: externalManifest, gh: fakeGh(externalWorld({ [`repos/${SOURCE}/issues/421`]: 'closed\n' }), calls) });
+  assert.deepEqual(lines, ['EXTERNAL_FIX_SYNCED 515 templates#421', 'EXTERNAL_FIX_SYNCED 600 templates#421']);
+  assert.equal(calls.filter(args => args[1].endsWith('/timeline')).length, 1, JSON.stringify(calls));
+});
+
+test('externalFixLines：gh 失敗印 EXTERNAL_FIX_UNKNOWN，其他 Issue 照查；沒有清單或 blocker 不是清單 source 時不查（#747）', () => {
+  const other = consumerIssue([{ number: 9, state: 'CLOSED', repository: { nameWithOwner: SOURCE } }], { number: 700 });
+  const world = externalWorld({ [`repos/${SOURCE}/issues/9/timeline`]: new Error('gh api repos/acme/templates/issues/9/timeline 失敗：HTTP 403: API rate limit exceeded') });
+  assert.deepEqual(externalFixLines([other, consumerIssue()], 'acme/app', { manifest: externalManifest, gh: fakeGh(world) }),
+    ['EXTERNAL_FIX_SYNCED 515 templates#421', 'EXTERNAL_FIX_UNKNOWN 700 templates#9 gh api repos/acme/templates/issues/9/timeline 失敗：HTTP 403: API rate limit exceeded']);
+  const calls = [];
+  assert.deepEqual(externalFixLines([consumerIssue()], 'acme/app', { manifest: undefined, gh: fakeGh(world, calls) }), []);
+  assert.deepEqual(externalFixLines([consumerIssue([{ number: 421, state: 'CLOSED', repository: { nameWithOwner: 'acme/lib' } }])], 'acme/app', { manifest: externalManifest, gh: fakeGh(world, calls) }), []);
+  assert.deepEqual(calls, []);
 });
