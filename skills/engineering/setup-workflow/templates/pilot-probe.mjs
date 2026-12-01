@@ -168,7 +168,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { changedUnits } from './lib/changed-units.mjs';
 import { mergeConflicts } from './lib/merge-tree.mjs';
-import { batchMembers, CheckpointLocked, gateLines, heldIssues, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, regressingMark, requestBatchKey, tableCells, updateCheckpoint } from './lib/pilot-store.mjs';
+import { batchMembers, CheckpointLocked, checkpointCandidate, gateLines, heldIssues, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, readWorkerCheckpoint, regressingMark, requestBatchKey, tableCells, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
 import { SPINNER, orca } from './orca-session-send.mjs';
 import { PENDING, check as capacityCheck, closeSession, envMissingLines, ledgerPath, machineCap, readLedger, report, sessionRows, touchSessions, validRepo } from './pilot-capacity.mjs';
 import { POOL_FIELDS, blockerOpenScope, landedOn, mainPause, pool, prerequisiteOf } from './issue-pool.mjs';
@@ -861,21 +861,19 @@ export function savedResult(pilot, member) {
   return resultLine([line], member.n, member.resumed);
 }
 
-/** worker checkpoint 的預設路徑（issue-run ADAPTER.md 的預設 checkpoint）；`--worker-state` 可換，`<worktree>`、`<n>` 是成員列的 worktree 與號碼。 */
-export const WORKER_STATE = '<worktree>/.scratch/issue-run-<n>/state.md';
+// worker checkpoint 的預設路徑在 lib/pilot-store.mjs（pilot-land 也讀），這裡轉出給 pilot-watch 等既有的 import。
+export { WORKER_STATE };
 
 /**
- * 分頁已結束卻沒有結果行時，從 worker 的 checkpoint 讀結果（#466 第 2 項，investing#445）：檔案裡最後一行 `State:`（行首可有 `- `／`* `）
- * 是 `done, candidate <sha>`，而且 sha 等於成員 worktree 的 HEAD（前綴相符）時傳回完整的 HEAD；其他情況（檔案或 worktree 不在、最後的 State 不是 done、
+ * 分頁已結束卻沒有結果行時，從 worker 的 checkpoint 讀結果（#466 第 2 項，investing#445）：checkpoint 記的 candidate（lib/pilot-store.mjs 的
+ * checkpointCandidate：最後的 `State: done, candidate <sha>` 行，或第一格是成員號碼、`candidate`／`done` 格後面是 SHA 的表格列，#743）
+ * 等於成員 worktree 的 HEAD（前綴相符）時傳回完整的 HEAD；其他情況（檔案或 worktree 不在、最後的 State 不是 done、
  * worker 之後又 commit 了）傳回 undefined。
  */
 export function stateResult(member, pattern = WORKER_STATE) {
   if (!member.worktree || !existsSync(member.worktree)) return undefined;
-  const file = pattern.replaceAll('<worktree>', member.worktree).replaceAll('<n>', member.n);
-  let text;
-  try { text = readFileSync(file, 'utf8'); } catch { return undefined; }
-  const last = [...text.matchAll(/^[ \t]*(?:[-*][ \t]+)?State:[ \t]*(.*)$/gm)].at(-1)?.[1];
-  const sha = last?.match(/^done,\s*candidate\s+([0-9a-f]{7,40})\b/)?.[1];
+  const text = readWorkerCheckpoint(member, pattern);
+  const sha = text === undefined ? undefined : checkpointCandidate(text, member.n);
   if (!sha) return undefined;
   const head = git(member.worktree, 'rev-parse', '--verify', '-q', 'HEAD');
   const full = head.status === 0 ? head.stdout.trim() : '';

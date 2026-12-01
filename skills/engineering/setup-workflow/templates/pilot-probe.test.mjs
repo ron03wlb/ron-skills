@@ -8,7 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { FAST, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { copyScripts } from './test/script-deps.mjs';
-import { ALWAYS_LINES, applyResults, changedUnits, parseBatch, savedResult, stageLines, workerState } from './pilot-probe.mjs';
+import { ALWAYS_LINES, applyResults, changedUnits, parseBatch, savedResult, stageLines, stateResult, workerState } from './pilot-probe.mjs';
 
 const script = new URL('./pilot-probe.mjs', import.meta.url).pathname;
 // pre-commit hook 匯出的 GIT_DIR 等會讓暫存 repo 的 git 指令寫到本 repo。
@@ -228,6 +228,35 @@ test('--worker-state：checkpoint 路徑照 <worktree>、<n> 佔位符展開（i
   const result = probe({ args: ['--worker-state', join(temp, 'notes/issue-<n>/state.md')] });
   assert.equal(result.status, 0, result.stderr);
   assert.ok(lines(result).includes(`WORKER 445 DONE ${head} from-state`), result.stdout);
+});
+
+// #743（investing retro 1201b）：issue-run 的 checkpoint 常只有表格列（`| 707 | … | candidate | <sha> |`）、沒有 `State:` 行，
+// stateResult 讀不到，probe 只印 STUCK exited。表格列第一格是成員號碼、某格恰為 candidate／done 時取下一格當 SHA，仍要等於 worktree HEAD。
+test('stateResult：沒有 State 行時讀表格列的 candidate／done 欄；HEAD 不同時 undefined；兩種並存取最後出現者', t => {
+  const { repo, git } = fixture(t);
+  const head = git('rev-parse', 'HEAD');
+  const file = join(repo, '.scratch/issue-run-707/state.md');
+  mkdirSync(join(repo, '.scratch/issue-run-707'), { recursive: true });
+  const read = text => { writeFileSync(file, text); return stateResult({ n: '707', worktree: repo }); };
+  const header = '| ticket | kind | blockers | branch | notes | state | candidate |\n|---|---|---|---|---|---|---|\n';
+  assert.equal(read(`${header}| 707 | code (docs) | none | issue/707-x | … | candidate | ${head} |\n`), head);
+  assert.equal(read(`${header}| 707 | code | none | issue/707-x | … | done | ${head.slice(0, 8)} |\n`), head);
+  // worker 之後又 commit：表格的 SHA 不是 HEAD。
+  assert.equal(read(`${header}| 707 | code (docs) | none | issue/707-x | … | candidate | ${SHA} |\n`), undefined);
+  // 別張單的列、還沒有 candidate 的列、SHA 格不是十六進位都不算。
+  assert.equal(read(`${header}| 708 | code | none | issue/708-x | … | candidate | ${head} |\n`), undefined);
+  assert.equal(read(`${header}| 707 | code | none | issue/707-x | … | building | |\n`), undefined);
+  assert.equal(read(`${header}| 707 | code | none | issue/707-x | … | candidate | 3220f4be… |\n`), undefined);
+  // 既有 State 行不變；並存時以最後出現者為準。
+  assert.equal(read(`State: done, candidate ${head}\n`), head);
+  // Windows 寫出的 CRLF 檔：State 行與表格列都照讀。
+  assert.equal(read(`# x\r\nState: done, candidate ${head}\r\n`), head);
+  assert.equal(read(`${header}| 707 | code | none | issue/707-x | … | candidate | ${head} |\r\n`.replaceAll('\n', '\r\n')), head);
+  assert.equal(read(`${header}| 707 | code | none | issue/707-x | … | candidate | ${head} |\n\nState: stop, review findings\n`), undefined);
+  assert.equal(read(`State: stop, review findings\n\n${header}| 707 | code | none | issue/707-x | … | candidate | ${head} |\n`), head);
+  assert.equal(read(`${header}| 707 | code | none | issue/707-x | … | candidate | ${SHA} |\nState: done, candidate ${head}\n`), head);
+  assert.equal(read(`State: done, candidate ${head}\n${header}| 707 | code | none | issue/707-x | … | building | |\n`), undefined);
+  assert.equal(read('| 707 | 壞掉的列\n'), undefined);
 });
 
 test('超過 stuck-after 印 STUCK，還沒超過印 RUNNING <分鐘>；讀不到 terminal 也算 STUCK', t => {
