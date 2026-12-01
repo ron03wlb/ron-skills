@@ -338,6 +338,7 @@ test('#746：雙引號的靜態、副作用、動態 import 與 new URL 都算�
       '// import "./gone-comment.mjs";',
       "const bad = 'import \"./gone-string.mjs\";';",
       "const alsoBad = `x ${'y'} import(\"./gone-template.mjs\")`;",
+      "const single = 'await import(\"./gone-single.mjs\")';",
       '',
     ].join('\n'),
     'side.mjs': '// side effect\n',
