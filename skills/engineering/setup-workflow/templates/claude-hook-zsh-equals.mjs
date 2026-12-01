@@ -11,7 +11,9 @@
 // 不是檔案，zsh 一樣印 `no matches found` 中止（session cbef7b39，#218）。
 // for 清單：`for d in ~/a/*/x; do` 的 glob 沒有相符檔案時，NOMATCH 中止整串指令，連清單之後的 `echo done` 都不會跑，agent 看到沒有輸出就回報「找不到」
 // （session f236b357 jsonl 第 207 行：`~/Documents/Workspace/mec-wiki` 明明存在，#284）。多半有相符檔案的 `for f in tests/*.test.mjs` 不該擋，所以 hook 實際比對檔案系統，
-// 只擋此刻沒有相符檔案的；帶 `(N)` 限定、`setopt nullglob`、含變數或大括號（看不出會展開成什麼）、指令裡有 `cd` 時的相對路徑（不知道當時的目錄）都放行。
+// 只擋此刻沒有相符檔案的；`setopt nullglob`、含變數或大括號（看不出會展開成什麼）、指令裡有 `cd` 時的相對路徑（不知道當時的目錄）都放行。
+// 帶 `(N)` 的不放行：Bash 工具的 zsh 設了 `nobareglobqual`，`(N)` 不是限定詞，沒有相符時一樣 NOMATCH 中止（investing session 5fdc895b、8af24da8，#742）；
+// 比對時看的是 `(N)` 之前的 glob。
 // 一般參數（#287）：`grep -l x scripts/*health* 2>/dev/null` 沒有相符檔案時一樣 NOMATCH 中止（session 3cf4e67c jsonl 第 196 行），而且 2>/dev/null 救不了。和 for 清單一樣比對檔案系統，有相符的放行；
 // bash 把沒有相符的 glob 原樣傳給指令，無害。`case`、`noglob` 看不出是不是 glob，放行。
 // 指令開頭只有一個 `cd <字面絕對路徑>` 時，相對路徑以該路徑解析（#287 的兩條指令都以 `cd /Users/…` 開頭）；其他 cd、pushd 看不出當時的目錄，相對路徑放行。
@@ -48,12 +50,12 @@ export function nomatchWords(command) {
   return scan(command).nomatch;
 }
 
-/** `for … in` 清單裡沒加引號、含 `*`／`?`、沒帶 `(N)` 限定的字（依出現順序）。 */
+/** `for … in` 清單裡沒加引號、含 `*`／`?` 的字（依出現順序；`(N)` 後綴不算在字裡）。 */
 export function forGlobWords(command) {
   return scan(command).forGlobs;
 }
 
-/** 一般參數（不在 for 清單、`--opt=` 或 ref 字裡）沒加引號、含 `*`／`?`、沒帶 `(N)` 限定的字（依出現順序）。 */
+/** 一般參數（不在 for 清單、`--opt=` 或 ref 字裡）沒加引號、含 `*`／`?` 的字（依出現順序；`(N)` 後綴不算在字裡）。 */
 export function argGlobWords(command) {
   return scan(command).argGlobs;
 }
@@ -200,11 +202,10 @@ function scan(command) {
     if (startsWithEquals && word.length > 1 && depth === 0) found.push(word);
     if (glob && depth === 0) nomatch.push(word);
     if (word && depth === 0) {
-      const qualified = /^\([^)]*N[^)]*\)/.test(command.slice(i, i + 16));
-      if (wild && !glob && forList !== 3 && !qualified && !/^\w+=/.test(word)) argGlobs.push(word);
+      if (wild && !glob && forList !== 3 && !/^\w+=/.test(word)) argGlobs.push(word);
       if (forList === 3) {
         if (word === 'do') forList = 0;
-        else if (wild && !qualified) forGlobs.push(word);
+        else if (wild) forGlobs.push(word);
       } else if (forList === 2) forList = word === 'in' ? 3 : 0;
       else if (forList === 1) forList = 2;
       else if (word === 'for' && atCommand) forList = 1;
@@ -354,12 +355,12 @@ if (isMain) {
   if (args.length) lines.push(
     `沒加引號的 glob 此刻沒有相符的檔案：${args.map(w => `\`${w}\``).join('、')}。`,
     'zsh 的 NOMATCH 會中止整串指令，`2>/dev/null` 也救不了，後面的指令都不跑（#287）。',
-    `不是要展開就加引號；可能沒有相符時改成 \`${args[0]}(N)\` 或改用 \`find\`。`,
+    '不是要展開就加引號；可能沒有相符時改用 `find <目錄> -name \'<pattern>\'`。Bash 工具的 zsh 設了 `nobareglobqual`，glob 限定詞無效（#742）。',
   );
   if (unmatchedFor.length) lines.push(
     `for 清單裡的 glob 此刻沒有相符的檔案：${unmatchedFor.map(w => `\`${w}\``).join('、')}。`,
     'zsh 的 NOMATCH 會中止整串指令，清單之後的指令都不跑、也沒有輸出；這不代表要找的東西不存在（#284）。',
-    `改成 \`${unmatchedFor[0]}(N)\`（沒有相符時展開成空），或改用 \`find\`。`,
+    '改用 `find <目錄> -name \'<pattern>\'` 列出再逐一處理；Bash 工具的 zsh 設了 `nobareglobqual`，glob 限定詞無效（#742）。',
   );
   if (modifiers.length) lines.push(
     `zsh 會把沒加大括號的 \`$name:\` 後接的字母當成修飾字：${modifiers.map(m => `\`${m.word}\``).join('、')}（\`:e\` 取副檔名、\`:h\` 取目錄、\`:t\` 取檔名…）。`,
