@@ -148,7 +148,9 @@ const MIRRORS = [['test/fake-orca.mjs', 'tests/helpers/fake-orca.mjs'], ['test/r
 /** text 中 index 所在的行號（1 起）。 */
 const lineAt = (text, index) => text.slice(0, index).split('\n').length;
 /**
- * 動態 import 只認程式碼：註解行（`//`、`*`、`/*` 開頭）與同一行前面有未閉合 `"`／`` ` `` 字串的出現不算
+ * 動態 import 只認程式碼：註解行（`//`、`*`、`/*` 開頭）與同一行前面有未閉合 `'`／`"`／`` ` `` 字串的出現不算。
+ * 由左往右追目前在哪種引號裡，別種引號在字串內不算（#746：引數也可用雙引號後，`'… import("./x") …'` 寫得出來，
+ * 而逐種計數會讓 `"it's"` 後面同一行真正的 import 被當成在字串裡）。
  * （retro spay2 ff00a288#1(a)：claude-hook-git-bypass 的註解與測試 fixture 字串含 `import('./scripts/batch-watch.mjs')`，recopy 失敗兩次）。
  * 測試真的要動態載入的檔照常用 import，fixture 字串裡要帶的檔改寫 `// copy-templates: requires` 宣告。
  */
@@ -156,14 +158,21 @@ const inCode = (text, index) => {
   const start = text.lastIndexOf('\n', index - 1) + 1;
   const before = text.slice(start, index);
   if (/^\s*(?:\/\/|\/\*|\*)/.test(before)) return false;
-  const plain = before.replace(/\\./g, '');
-  return ['"', '`'].every(quote => plain.split(quote).length % 2 === 1);
+  let quote = null;
+  for (let i = 0; i < before.length; i++) {
+    const char = before[i];
+    if (char === '\\') i++;
+    else if (quote) { if (char === quote) quote = null; }
+    else if (char === "'" || char === '"' || char === '`') quote = char;
+  }
+  return quote === null;
 };
 
 /**
  * 檔案引用的同目錄相對檔，以及它讀取的整個 fixtures 目錄。
  * - shell：`"$(dirname "$0")/<檔名>"`。
- * - JS：行首的靜態 import／export（多行 import 的 `} from` 行也算）、動態 `import('./…')`、`new URL('./…')`。
+ * - JS：行首的靜態 import／export（多行 import 的 `} from` 行與沒有 from 的副作用 import 也算）、動態 `import('./…')`、`new URL('./…')`。
+ *   單引號與雙引號都算（#746：isolate-git-env.mjs 的 `import "./isolate-claude-env.mjs";` 曾漏帶），反引號不算。
  *   import 只認行首，字串或註解裡的 import 不算（#277：check-portability.test.mjs 的 fixture 字串）。
  * - fixtures：`'fixtures/<名稱>'`，以及 template literal 的 `` new URL(`./…/fixtures/<名稱>/${…}`) ``（#277：issue-pool.test.mjs）。
  * - 宣告：註解行 `// copy-templates: requires <檔名> ...`（shell 用 `#`），列出執行時一定要在旁邊的同目錄檔（#281）。
@@ -177,11 +186,11 @@ function references(file) {
     .flatMap(m => m[1].trim().split(/\s+/).map(name => ref(name, m.index)));
   if (file.endsWith('.sh')) return [...required, ...[...text.matchAll(/"\$\(dirname "\$0"\)\/([\w.-]+)"/g)].map(m => ref(m[1], m.index))];
   const patterns = [
-    [/^\s*(?:(?:import|export)\b[^'"`;]*?\bfrom|\}\s*from|import)\s*'(\.\/[^']+)'/gm],
-    [/\bimport\(\s*'(\.\/[^']+)'\s*\)/g, inCode],
-    [/new URL\(\s*'(\.\/[^']+)'/g],
+    [/^\s*(?:(?:import|export)\b[^'"`;]*?\bfrom|\}\s*from|import)\s*(['"])(\.\/(?:(?!\1).)+)\1/gm],
+    [/\bimport\(\s*(['"])(\.\/(?:(?!\1).)+)\1\s*\)/g, inCode],
+    [/new URL\(\s*(['"])(\.\/(?:(?!\1).)+)\1/g],
   ];
-  const refs = [...required, ...patterns.flatMap(([pattern, keep]) => [...text.matchAll(pattern)].filter(m => !keep || keep(text, m.index)).map(m => ref(m[1], m.index)))];
+  const refs = [...required, ...patterns.flatMap(([pattern, keep]) => [...text.matchAll(pattern)].filter(m => !keep || keep(text, m.index)).map(m => ref(m[2], m.index)))];
   const dirs = [
     ...[...text.matchAll(/'(fixtures\/[^'/]+)'/g)].map(m => [m[1], m.index]),
     ...[...text.matchAll(/new URL\(\s*`\.\/((?:[^`$/]+\/)*fixtures\/[^`$/]+)\//g)].map(m => [m[1], m.index]),
