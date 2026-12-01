@@ -325,6 +325,58 @@ test('動態 import 只認程式碼：註解行與字串裡的 import(\'./…\')
   assert.equal(missing.stderr.trim(), 'copy-templates: 正本不存在：templates/gone.mjs（templates/h.mjs:2）');
 });
 
+// #746（investing retro 1201b）：templates/test/isolate-git-env.mjs 的 `import "./isolate-claude-env.mjs";` 沒被帶入，consumer 測試 ERR_MODULE_NOT_FOUND。
+test('#746：雙引號的靜態、副作用、動態 import 與 new URL 都算相依；註解與字串裡的仍不算', t => {
+  const { source, target, copier } = fixture(t);
+  const templates = join(source, 'skills/engineering/setup-workflow/templates');
+  write(templates, {
+    'q.mjs': [
+      'import "./side.mjs";',
+      'import { s } from "./static.mjs";',
+      'const DYN = await import("./dyn.mjs");',
+      'const URL_REF = new URL("./url.mjs", import.meta.url);',
+      '// import "./gone-comment.mjs";',
+      "const bad = 'import \"./gone-string.mjs\";';",
+      "const alsoBad = `x ${'y'} import(\"./gone-template.mjs\")`;",
+      '',
+    ].join('\n'),
+    'side.mjs': '// side effect\n',
+    'static.mjs': 'export const s = 1;\n',
+    'dyn.mjs': '// dynamic\n',
+    'url.mjs': '// url\n',
+  });
+  git(source, 'add', '.');
+  git(source, 'commit', '-qm', 'double quotes');
+  const result = run(copier, target, '--dry-run', 'q');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n'), [
+    'COPY scripts/dyn.mjs',
+    'COPY scripts/q.mjs',
+    'COPY scripts/side.mjs',
+    'COPY scripts/static.mjs',
+    'COPY scripts/url.mjs',
+    'PLANNED 5',
+  ]);
+});
+
+test('#746：真正的範本 isolate-git-env 帶上它雙引號 import 的 isolate-*；pilot-probe.test 帶上 pilot-retro-due，--no-tests 不帶', () => {
+  const temp = mkdtempSync(join(realTmpdir(), 'setup-workflow-copy-real-'));
+  try {
+    git(temp, 'init', '-q', '-b', 'main');
+    const isolate = run(script, temp, '--dry-run', 'test/isolate-git-env.mjs');
+    assert.equal(isolate.status, 0, isolate.stderr);
+    for (const name of ['isolate-orca-env', 'isolate-heavy-slot-env', 'isolate-claude-env']) assert.match(isolate.stdout, new RegExp(`^COPY scripts/test/${name}\\.mjs$`, 'm'));
+    const probe = run(script, temp, '--dry-run', 'pilot-probe.mjs');
+    assert.equal(probe.status, 0, probe.stderr);
+    assert.match(probe.stdout, /^COPY scripts\/pilot-retro-due\.mjs$/m);
+    const bare = run(script, temp, '--dry-run', '--no-tests', 'pilot-probe.mjs');
+    assert.equal(bare.status, 0, bare.stderr);
+    assert.doesNotMatch(bare.stdout, /pilot-retro-due/);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
 // retro spay2 ff00a288#4：對 ron-skills 本身 recopy 時建了它沒追蹤的 scripts/claude-hook-git-bypass.mjs 與清單項。
 test('目標是 ron-skills 本身時只處理清單已列的副本，其餘印 SKIP_UNLISTED、不複製也不記清單', t => {
   const { source, copier } = fixture(t);

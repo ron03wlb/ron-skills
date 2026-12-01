@@ -1,4 +1,6 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
+// Retro trigger 的測試要 pilot-retro-due.mjs 在旁邊；pilot-probe.mjs 只把它當選用檔，所以宣告在測試檔（#746）。
+// copy-templates: requires pilot-retro-due.mjs
 import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
