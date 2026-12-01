@@ -246,6 +246,44 @@ export const isOpenRequest = line => Boolean(line.trim()) && !line.startsWith('#
 /** Markdown 表格一列的各欄（去掉首尾的 `|` 與空白）；不是表格列時回空陣列。 */
 export const tableCells = line => line.split('|').slice(1, -1).map(cell => cell.trim());
 
+/** worker checkpoint 的預設路徑（issue-run ADAPTER.md 的預設 checkpoint）；`--worker-state` 可換，`<worktree>`、`<n>` 是成員列的 worktree 與號碼。 */
+export const WORKER_STATE = '<worktree>/.scratch/issue-run-<n>/state.md';
+
+/**
+ * 成員的 worker checkpoint 內容（pilot-probe 的 stateResult 與 pilot-land 的 operator-questions 關卡共用，#743）：路徑是 pattern
+ * 的 `<worktree>`、`<n>` 換成成員列的 worktree 與號碼；成員沒有 worktree 或檔案讀不到時 undefined。
+ */
+export function readWorkerCheckpoint(member, pattern = WORKER_STATE) {
+  if (!member.worktree) return undefined;
+  try {
+    return readFileSync(pattern.replaceAll('<worktree>', member.worktree).replaceAll('<n>', member.n), 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * worker checkpoint 記的 candidate SHA（7–40 碼十六進位），沒有時 undefined。兩種寫法，以檔案裡最後出現的為準：
+ * `State:` 行（行首可有 `- `／`* `）是 `done, candidate <sha>` 時取 sha，其他 State 行表示沒有結果（#466）；
+ * issue-run 的表格列（第一格是成員號碼 `n`）有一格恰為 `candidate` 或 `done`、下一格是 SHA（可包在反引號裡）時取那一格，號碼相符卻沒有這兩格的列表示沒有結果（#743：consumer 的 checkpoint 沒有 State 行）。
+ */
+export function checkpointCandidate(text, n) {
+  let found;
+  for (const line of String(text).split(/\r?\n/)) {
+    const state = line.match(/^[ \t]*(?:[-*][ \t]+)?State:[ \t]*(.*)$/)?.[1];
+    if (state !== undefined) {
+      found = state.match(/^done,\s*candidate\s+([0-9a-f]{7,40})\b/)?.[1];
+      continue;
+    }
+    if (!line.trimStart().startsWith('|')) continue;
+    const cells = tableCells(line.trim());
+    if (cells[0] !== String(n)) continue;
+    const at = cells.findIndex((cell, i) => i > 0 && (cell === 'candidate' || cell === 'done') && /^`?[0-9a-f]{7,40}`?$/.test(cells[i + 1] ?? ''));
+    found = at > 0 ? cells[at + 1].replaceAll('`', '') : undefined;
+  }
+  return found;
+}
+
 const isMemberRow = line => tableCells(line).length >= 8 && /^\d+$/.test(tableCells(line)[0]);
 
 /**

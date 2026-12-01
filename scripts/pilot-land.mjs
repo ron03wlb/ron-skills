@@ -6,11 +6,12 @@
 //   --check-command <指令>  Regression 指令，在 stage worktree 以 sh 執行（預設 bin/check）；
 //   --integration <分支>    整合分支（預設 pilot/integration）；stage 分支一律是 pilot/stage-<key>；
 //   --main <分支>           sync-main 要跟上的 origin/<分支>（預設 main）；
-//   --resolver <模組>       可選的專案衝突解法模組，相對本檔所在目錄的上一層（副本在 scripts/，就是 repo 根），或絕對路徑；不存在就是用法錯誤。
+//   --resolver <模組>       可選的專案衝突解法模組，相對本檔所在目錄的上一層（副本在 scripts/，就是 repo 根），或絕對路徑；不存在就是用法錯誤；
+//   --worker-state <路徑>   worker checkpoint 的路徑，與 pilot-probe.mjs 同義（`<worktree>`、`<n>` 換成成員列的 worktree 與號碼，預設 `<worktree>/.scratch/issue-run-<n>/state.md`，#743）。
 // 全部在 stage worktree 做（分支是整合分支或 pilot/stage-* 的那個 worktree；沒有就用 Orca 建 pilot-stage，再跑旁邊的 pilot-unbare.sh 當 Bare guard）：
 //   running     成員列還有 running 時先用 Probe 的 workerState（pilot-probe.mjs）讀一次畫面（#361：pilot-watch 已印 DONE、checkpoint 還記 running）：
 //               每個 running 成員都讀到結果行時印 `WORKER <n> DONE <sha>`／`WORKER <n> STOP <cause>`，照 probe --apply 寫回成員列（done 與 candidate、stop）再繼續；
-//               terminal 已結束時與 Probe 一樣讀 worker checkpoint（只看預設路徑 `<worktree>/.scratch/issue-run-<n>/state.md`），讀到時印 `WORKER <n> DONE <sha> from-state`、照 DONE 寫回（#466）；
+//               terminal 已結束時與 Probe 一樣讀 worker checkpoint（`--worker-state` 的路徑；`State:` 行或表格列的 candidate，#743），讀到時印 `WORKER <n> DONE <sha> from-state`、照 DONE 寫回（#466）；
 //               有一個還在工作、讀不到 terminal 或沒有 ORCA_CLI_COMMAND 時印 `STOP member <n> running (<WORKER 狀態>)，先跑 pilot-probe.mjs --apply`，成員列都不改。
 //   先同步      要重新 stage（不是 RESUME）、主 checkout 有 origin remote 時，load 關卡之後先照 sync-main 讓整合分支包含 origin/<主分支>（#366）：
 //               已包含不印任何行；落後或分叉時同步後印 `SYNCED <sha> ff|<CHECK_PASS 行>`，再從新的 tip stage；
@@ -26,7 +27,7 @@
 //   held 關卡   成員都 done 之後、load 關卡之前：<主 checkout>/.scratch/pilot/gates.md 開著的 gate 以 `- hold：#<n>` hold 住 done 成員 #n
 //               （pilot-gate open --hold）時印 `STOP held <n> <gate id>`（依成員列順序取第一個），stage worktree、checkpoint 與整合分支都不動；
 //               gate resolve 之後重跑同一行（#367：investing#320 等 G28 時仍可被 stage）。RESUME 也經過這一關。
-//   operator-questions 關卡  held 關卡之後：done 成員 #n 的 issue-run checkpoint（成員列 worktree 下的 `.scratch/issue-run-<n>/state.md`）有
+//   operator-questions 關卡  held 關卡之後：done 成員 #n 的 issue-run checkpoint（`--worker-state` 的路徑，預設成員列 worktree 下的 `.scratch/issue-run-<n>/state.md`）有
 //               `[confirm]` ruling 行（行首，前面可有 `- `），而 gates.md 沒有任何 gate（開著或已 resolved）的 Issue 指向 #n 時，
 //               印 `STOP operator-questions <n> <confirm 行數>`（依成員列順序取第一個），什麼都不動；開 gate（pilot-gate open）後重跑同一行
 //               （#406：investing#432 帶著沒人答的 Operator 問題落地，下游 #434 照 Pool 規則派工後停在 STOP decision）。checkpoint 不在時不檢查。RESUME 也經過這一關。
@@ -118,17 +119,17 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CI_PENDING_EXIT, CI_UNAVAILABLE_EXIT } from './ci-run.mjs';
 import { slotCommand, slotDelegatedLine, slotTimeoutLine } from './heavy-slot.mjs';
-import { acquireLanding, batchMembers, CheckpointLocked, dropRegressing, exitIfLocked, gateIssues, heldIssues, openGates, postlandEntries, runInStageWorktree, updateCheckpoint } from './lib/pilot-store.mjs';
+import { acquireLanding, batchMembers, CheckpointLocked, dropRegressing, exitIfLocked, gateIssues, heldIssues, openGates, postlandEntries, readWorkerCheckpoint, runInStageWorktree, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
 
-const USAGE = '用法：node scripts/pilot-land.mjs <batch key> [--branch retro/<x>] [--check-command <指令>] [--integration <分支>] [--main <分支>] [--resolver <模組>] [--load-max <n>] | sync-main [同上選項，不含 --branch] | push --title <標題> [同 sync-main 的選項]（--branch 時 key 是 req-<n>；門檻預設 $PILOT_LOAD_MAX，再來 3 × 核心數；在主 checkout 跑；沒有 stage worktree 時要 ORCA_CLI_COMMAND）';
+const USAGE = '用法：node scripts/pilot-land.mjs <batch key> [--branch retro/<x>] [--check-command <指令>] [--integration <分支>] [--main <分支>] [--resolver <模組>] [--load-max <n>] [--worker-state <路徑>] | sync-main [同上選項，不含 --branch] | push --title <標題> [同 sync-main 的選項]（--branch 時 key 是 req-<n>；門檻預設 $PILOT_LOAD_MAX，再來 3 × 核心數；在主 checkout 跑；沒有 stage worktree 時要 ORCA_CLI_COMMAND）';
 const LOAD = /^\d+(\.\d+)?$/;
 const MANIFEST = 'docs/agents/workflow-templates.json';
 const here = dirname(fileURLToPath(import.meta.url));
 // 從 pre-commit hook 或 worktree 呼叫時繼承的 GIT_DIR 等會讓 git -C 讀寫到別的 repo。
 const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE'].includes(key)));
 
-/** 專案值：命令列解析完填入。resolver 是載入後的模組（沒有時是空物件）；loadWait、loadPoll 是 load 關卡最多等幾秒、隔幾秒重讀（$PILOT_LOAD_WAIT_SECONDS、$PILOT_LOAD_POLL_SECONDS）。 */
-const config = { check: 'bin/check', integration: 'pilot/integration', main: 'main', resolver: {}, loadWait: 480, loadPoll: 15, ciTimeout: '1800' };
+/** 專案值：命令列解析完填入。resolver 是載入後的模組（沒有時是空物件）；workerState 是 worker checkpoint 的路徑樣式（--worker-state）；loadWait、loadPoll 是 load 關卡最多等幾秒、隔幾秒重讀（$PILOT_LOAD_WAIT_SECONDS、$PILOT_LOAD_POLL_SECONDS）。 */
+const config = { check: 'bin/check', integration: 'pilot/integration', main: 'main', resolver: {}, loadWait: 480, loadPoll: 15, ciTimeout: '1800', workerState: WORKER_STATE };
 
 /** 停下：訊息就是 `STOP ` 後面那段。 */
 class Stop extends Error {}
@@ -531,7 +532,7 @@ async function readRunning(file, key) {
   if (!running.length) return;
   const results = [];
   for (const member of running) {
-    const state = await workerState({ cli: process.env.ORCA_CLI_COMMAND }, member);
+    const state = await workerState({ cli: process.env.ORCA_CLI_COMMAND, workerState: config.workerState }, member);
     const { kind, sha } = workerResult(state);
     if (!kind) throw new Stop(`member ${member.n} running (${state})，先跑 pilot-probe.mjs --apply`);
     // 帶讀取的 handle：列已換成重派的預留列或新分頁時不寫（#590，applyResults）。
@@ -554,8 +555,8 @@ const confirmRulings = text => (text.match(/^[ \t]*(?:[-*][ \t]+)?\[confirm\]/gm
 function operatorQuestions(members, gated) {
   for (const m of members) {
     if (!/^\d+$/.test(String(m.n)) || gated.has(String(m.n)) || !m.worktree) continue;
-    const file = join(m.worktree, `.scratch/issue-run-${m.n}/state.md`);
-    const count = existsSync(file) ? confirmRulings(readFileSync(file, 'utf8')) : 0;
+    const text = readWorkerCheckpoint(m, config.workerState);
+    const count = text === undefined ? 0 : confirmRulings(text);
     if (count) return { n: m.n, count };
   }
   return undefined;
@@ -811,11 +812,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const options = {};
   let bad = false;
   for (let i = 0; i < rest.length; i += 2) {
-    const name = new Map(Object.entries({ '--branch': 'request', '--title': 'title', '--load-max': 'loadMax', '--check-command': 'check', '--integration': 'integration', '--main': 'main', '--resolver': 'resolver' })).get(rest[i]);
+    const name = new Map(Object.entries({ '--branch': 'request', '--title': 'title', '--load-max': 'loadMax', '--check-command': 'check', '--integration': 'integration', '--main': 'main', '--resolver': 'resolver', '--worker-state': 'workerState' })).get(rest[i]);
     if (!name || name in options || rest[i + 1] === undefined) bad = true;
     else options[name] = rest[i + 1];
   }
-  const { request, title, check = config.check, integration = config.integration, main = config.main, resolver } = options;
+  const { request, title, check = config.check, integration = config.integration, main = config.main, resolver, workerState = config.workerState } = options;
   // --title 只給 push，push 一定要有。
   if ((key === 'push') !== (title !== undefined) || (title !== undefined && !title.trim())) bad = true;
   if ((key === 'sync-main' || key === 'push') && !bad) runInStageWorktree(import.meta.url, process.argv.slice(2), { integration });
@@ -827,13 +828,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const loadPoll = process.env.PILOT_LOAD_POLL_SECONDS || String(config.loadPoll);
   const ciTimeout = process.env.PILOT_CI_TIMEOUT_S || config.ciTimeout;
   if (bad || !/^[a-z0-9][a-z0-9-]*$/.test(key ?? '') || !LOAD.test(loadMax) || !LOAD.test(loadWait) || !LOAD.test(loadPoll) || !LOAD.test(ciTimeout) || !check.trim()
-    || !branchName.test(integration) || integration.startsWith('pilot/stage-') || !branchName.test(main)
+    || !branchName.test(integration) || integration.startsWith('pilot/stage-') || !branchName.test(main) || !workerState.trim()
     || (resolverPath !== undefined && !existsSync(resolverPath))
     || (request !== undefined && !(/^req-\d+$/.test(key) && /^retro\/[a-z0-9][a-z0-9-]*$/.test(request)))) {
     console.error(USAGE);
     process.exit(2);
   }
-  Object.assign(config, { check, integration, main, loadWait: Number(loadWait), loadPoll: Number(loadPoll), ciTimeout: ciTimeout });
+  Object.assign(config, { check, integration, main, workerState, loadWait: Number(loadWait), loadPoll: Number(loadPoll), ciTimeout: ciTimeout });
   if (resolverPath) config.resolver = await import(pathToFileURL(resolverPath).href);
   try {
     holdLanding(key);
