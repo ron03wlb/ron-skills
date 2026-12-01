@@ -27,14 +27,16 @@
 //          Probe 與 pilot-watch 讀到最後一個結果行就是它時不算結果（畫面或累積輸出殘留的舊 STOP／DONE 不再被 --apply 寫回），之後出現的新結果行照常寫回。
 //   accept 採用 worker 已回報的 candidate（#338 第 1 項：coordinator 代決 STOP decision、選了候選的做法）：成員要是 running 或 stop，
 //          <sha> 要等於成員分支（branch 欄）在 checkout 的 HEAD；寫 state done、candidate 完整 SHA，Probe 下一輪照常印 STAGEABLE。
+//          done 成員也收（#740：Operator 在 gate 後於同一分支補的 commit）：舊 candidate 要在 repo 裡、是新 HEAD 的祖先，才換成新完整 SHA、state 仍 done；
+//          舊 candidate 不在 repo 裡或不是祖先時 `STOP <n> state done`，<sha> 不是 HEAD 時同上 `STOP <n> sha …`。
 //   搬完舊 batch 的成員全是 moved 時，把 `current:` 寫成 `closed moved`（重跑已做完的 move 也補寫，pilot-dispatch --fresh 共用同一個函式，#205）。
 // stdout：`MOVED <key> <n> batch-<n>`，舊 batch 因此關閉時行尾加 ` closed`，照畫面結果行寫了新列時前面多一行 `APPLIED <n> done <完整 sha>` 或 `APPLIED <n> stop`；park 就地改時印 `PARKED_MEMBER <n> after #<m>`（改寫已 parked 的成員時加 ` (was #<k>)`）；`UNPARKED <n>`；
-//   `RESUMED <key> <n>`；`ACCEPTED <key> <n> <完整 sha>`。
+//   `RESUMED <key> <n>`；`ACCEPTED <key> <n> <完整 sha>`（done 成員換 candidate 時加 ` (was <舊 sha>)`）。
 //   重跑已做完的 move／park 照樣印同一行（中斷在寫新檔與改舊行之間時只補完舊行，目標檔已有這個成員就不重寫）。
 //   重跑以目標檔已有這個成員為準，不核對那一列的 state（probe --apply 可能已改過它）：中斷後要換成另一個子命令或 --state 時，先看目標檔。
 //   STOP（檔案不動）：`STOP <key> missing`（沒有 batch-<key>.md）、`STOP <n> rows <列數>`（成員列不是剛好一列）、`STOP <n> same-batch`（move 的 <key> 就是 <n>）、
 //   `STOP <n> members <數目>`（就地 park 的 batch 還有別的成員）、`STOP <n> state <state>`（park 的成員不是 done（就地 park 也收 parked）、unpark 的不是 parked、move／park 的成員已移到別處）、`STOP <n> target batch-<n>.md`（目標檔已存在卻沒有這個成員）、
-//   `STOP <n> unapplied-result <結果行>`（move 見上）、`STOP <n> state missing`（resume／accept 的成員不在 batch 裡）、resume 的成員不是 stop／done 或 accept 的不是 running／stop 時 `STOP <n> state <state>`、
+//   `STOP <n> unapplied-result <結果行>`（move 見上）、`STOP <n> state missing`（resume／accept 的成員不在 batch 裡）、resume 的成員不是 stop／done 或 accept 的不是 running／stop／done 時 `STOP <n> state <state>`（accept 的 done 成員見上）、
 //   `STOP <n> orca <錯誤碼>`／`STOP <n> send <handle>`／`STOP <n> tui-timeout <handle>`（resume 讀不到畫面或沒送達；tui-timeout 的就緒由 Orca 的 tui-idle 判斷，本 repo 不重判，#593）、`STOP <n> sha <分支 HEAD|missing>`（accept 的 SHA 不是分支 HEAD、分支不存在）、`STOP <n> delivered <原因>`（resume 送達 note 後鎖內重檢失敗，例如 `delivered state running`：note 已送到，不要重跑）。
 //   讀改寫都在 batch-<key>.md 與 batch-<n>.md 的 checkpoint 鎖內（lib/pilot-store.mjs 的 withCheckpointLock，#345）：逾時印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，什麼都沒寫。
 // exit：0 成功；4 STOP；3 CHECKPOINT_LOCKED；2 用法錯誤（--reason 不能空白、含換行、三個連續空白或 `|`；--note 不能空白或含換行；resume 沒有 ORCA_CLI_COMMAND；accept 的 <sha> 不是 7–40 碼十六進位）。
@@ -246,15 +248,22 @@ async function resume(file, key, n, note, ctx) {
   });
 }
 
-/** accept：成員 running 或 stop，<sha> 要是成員分支的 HEAD；寫 done 與完整 SHA。 */
+/**
+ * accept：成員 running 或 stop，<sha> 要是成員分支的 HEAD；寫 done 與完整 SHA。
+ * done 成員（#740：gate 後在同一分支補的 commit）另要舊 candidate 在 repo 裡、是新 HEAD 的祖先；換成新 SHA、state 仍 done，結果行加 ` (was <old>)`。
+ */
 function accept(checkout, file, key, n, sha) {
-  const { batch, i, cells } = memberRow(file, key, n, ['running', 'stop']);
+  const { batch, i, cells } = memberRow(file, key, n, ['running', 'stop', 'done']);
+  const done = stateOf(batch.lines[i]) === 'done';
+  const old = done && /^[0-9a-f]{7,40}$/.test(cells[7] ?? '') ? rev(checkout, `${cells[7]}^{commit}`) : '';
+  if (done && !old) throw new Stop(`${n} state done`);
   const head = rev(checkout, `refs/heads/${cells[1]}^{commit}`);
   if (!head) throw new Stop(`${n} sha missing`);
   if (rev(checkout, `${sha}^{commit}`) !== head) throw new Stop(`${n} sha ${head}`);
+  if (done && spawnSync('git', ['-C', checkout, 'merge-base', '--is-ancestor', old, head]).status !== 0) throw new Stop(`${n} state done`);
   batch.lines[i] = setCells(batch.lines[i], 'done', head);
   writeCheckpoint(file, batch.lines.join('\n'));
-  return `ACCEPTED ${key} ${n} ${head}`;
+  return `ACCEPTED ${key} ${n} ${head}${done ? ` (was ${old})` : ''}`;
 }
 
 /** `--<name> <value>` 旗標：只認 `names`，每個最多一次，值不能缺或以 `--` 開頭。 */
