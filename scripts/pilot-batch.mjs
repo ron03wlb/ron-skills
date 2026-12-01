@@ -7,6 +7,7 @@
 //       node scripts/pilot-batch.mjs <checkout> unpark <n>
 //       node scripts/pilot-batch.mjs <checkout> resume <key> <n> --note <text>（需要 ORCA_CLI_COMMAND）
 //       node scripts/pilot-batch.mjs <checkout> accept <key> <n> <sha>
+//       node scripts/pilot-batch.mjs <checkout> close-nochange <key> <n>
 //   move   把 batch-<key> 的成員 #n 搬到 batch-<n>.md：表頭（標題換成 `# batch <n>`、current:、integration:）與成員行照抄，
 //          `--state stop` 時新行的 state 寫 stop、candidate 清空；舊行的 state 改成 `moved batch-<n>`，其他格不動。成員最後一行 `resumed:`（見 resume）與它的每一行 `postland:`（#502）也抄到新檔。
 //          沒帶 --state、成員是 running、有 ORCA_CLI_COMMAND 時（#437：watcher 已印 DONE、Probe 還沒寫回就搬，新列仍是 running，pilot-land 只會 STOP member running），
@@ -29,14 +30,17 @@
 //          <sha> 要等於成員分支（branch 欄）在 checkout 的 HEAD；寫 state done、candidate 完整 SHA，Probe 下一輪照常印 STAGEABLE。
 //          done 成員也收（#740：Operator 在 gate 後於同一分支補的 commit）：舊 candidate 要在 repo 裡、是新 HEAD 的祖先，才換成新完整 SHA、state 仍 done；
 //          舊 candidate 不在 repo 裡或不是祖先時 `STOP <n> state done`，<sha> 不是 HEAD 時同上 `STOP <n> sha …`。
-//   搬完舊 batch 的成員全是 moved 時，把 `current:` 寫成 `closed moved`（重跑已做完的 move 也補寫，pilot-dispatch --fresh 共用同一個函式，#205）。
+//   close-nochange 收尾 No-change decision 的成員（#744：結論無 diff、coordinator 已用 consumer 的結案指令關掉 Issue；手改成 stop 的列讓 probe 只印 MOVE、不印 STAGEABLE）：
+//          成員要是 stop 或 done，state 改成 `moved nochange`，其他格與其他成員不動；probe 與 pilot-land 照既有規則略過 moved 成員，其餘成員照常 STAGEABLE。
+//          已是 `moved nochange` 時重跑不寫檔、照印同一行（batch 全員 moved 卻沒關時補寫 closed moved）。
+//   搬完舊 batch 的成員全是 moved 時，把 `current:` 寫成 `closed moved`（重跑已做完的 move 也補寫，pilot-dispatch --fresh 共用同一個函式，#205；close-nochange 同）。
 // stdout：`MOVED <key> <n> batch-<n>`，舊 batch 因此關閉時行尾加 ` closed`，照畫面結果行寫了新列時前面多一行 `APPLIED <n> done <完整 sha>` 或 `APPLIED <n> stop`；park 就地改時印 `PARKED_MEMBER <n> after #<m>`（改寫已 parked 的成員時加 ` (was #<k>)`）；`UNPARKED <n>`；
-//   `RESUMED <key> <n>`；`ACCEPTED <key> <n> <完整 sha>`（done 成員換 candidate 時加 ` (was <舊 sha>)`）。
+//   `RESUMED <key> <n>`；`ACCEPTED <key> <n> <完整 sha>`（done 成員換 candidate 時加 ` (was <舊 sha>)`）；`CLOSED_NOCHANGE <key> <n>`（batch 因此關閉時行尾加 ` closed`）。
 //   重跑已做完的 move／park 照樣印同一行（中斷在寫新檔與改舊行之間時只補完舊行，目標檔已有這個成員就不重寫）。
 //   重跑以目標檔已有這個成員為準，不核對那一列的 state（probe --apply 可能已改過它）：中斷後要換成另一個子命令或 --state 時，先看目標檔。
 //   STOP（檔案不動）：`STOP <key> missing`（沒有 batch-<key>.md）、`STOP <n> rows <列數>`（成員列不是剛好一列）、`STOP <n> same-batch`（move 的 <key> 就是 <n>）、
 //   `STOP <n> members <數目>`（就地 park 的 batch 還有別的成員）、`STOP <n> state <state>`（park 的成員不是 done（就地 park 也收 parked）、unpark 的不是 parked、move／park 的成員已移到別處）、`STOP <n> target batch-<n>.md`（目標檔已存在卻沒有這個成員）、
-//   `STOP <n> unapplied-result <結果行>`（move 見上）、`STOP <n> state missing`（resume／accept 的成員不在 batch 裡）、resume 的成員不是 stop／done 或 accept 的不是 running／stop／done 時 `STOP <n> state <state>`（accept 的 done 成員見上）、
+//   `STOP <n> unapplied-result <結果行>`（move 見上）、`STOP <n> state missing`（resume／accept／close-nochange 的成員不在 batch 裡）、resume／close-nochange 的成員不是 stop／done 或 accept 的不是 running／stop／done 時 `STOP <n> state <state>`（accept 的 done 成員見上）、
 //   `STOP <n> orca <錯誤碼>`／`STOP <n> send <handle>`／`STOP <n> tui-timeout <handle>`（resume 讀不到畫面或沒送達；tui-timeout 的就緒由 Orca 的 tui-idle 判斷，本 repo 不重判，#593）、`STOP <n> sha <分支 HEAD|missing>`（accept 的 SHA 不是分支 HEAD、分支不存在）、`STOP <n> delivered <原因>`（resume 送達 note 後鎖內重檢失敗，例如 `delivered state running`：note 已送到，不要重跑）。
 //   讀改寫都在 batch-<key>.md 與 batch-<n>.md 的 checkpoint 鎖內（lib/pilot-store.mjs 的 withCheckpointLock，#345）：逾時印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，什麼都沒寫。
 // exit：0 成功；4 STOP；3 CHECKPOINT_LOCKED；2 用法錯誤（--reason 不能空白、含換行、三個連續空白或 `|`；--note 不能空白或含換行；resume 沒有 ORCA_CLI_COMMAND；accept 的 <sha> 不是 7–40 碼十六進位）。
@@ -48,7 +52,7 @@ import { orca, sendToSession } from './orca-session-send.mjs';
 import { resultMatch, resultText, scrollbackMatch } from './pilot-probe.mjs';
 
 const USAGE = '用法：node scripts/pilot-batch.mjs <checkout> move <key> <n> [--state stop] | <checkout> park <key> <n> --after <m> [--fresh] --reason <原因> | <checkout> unpark <n>'
-  + ' | <checkout> resume <key> <n> --note <text> | <checkout> accept <key> <n> <sha>';
+  + ' | <checkout> resume <key> <n> --note <text> | <checkout> accept <key> <n> <sha> | <checkout> close-nochange <key> <n>';
 
 class Stop extends Error {}
 
@@ -266,6 +270,17 @@ function accept(checkout, file, key, n, sha) {
   return `ACCEPTED ${key} ${n} ${head}${done ? ` (was ${old})` : ''}`;
 }
 
+/** close-nochange（#744）：stop／done 成員寫 `moved nochange`，其他格不動；已是 `moved nochange` 時不寫檔（全員 moved 卻沒關時只補 closed moved）。 */
+function closeNochange(file, key, n) {
+  const NOCHANGE = 'moved nochange';
+  const { batch, i } = memberRow(file, key, n, ['stop', 'done', NOCHANGE]);
+  const changed = stateOf(batch.lines[i]) !== NOCHANGE;
+  if (changed) batch.lines[i] = setCells(batch.lines[i], NOCHANGE);
+  const closed = closeIfAllMoved(batch.lines);
+  if (changed || closed) writeCheckpoint(file, batch.lines.join('\n'));
+  return `CLOSED_NOCHANGE ${key} ${n}${closed ? ' closed' : ''}`;
+}
+
 /** `--<name> <value>` 旗標：只認 `names`，每個最多一次，值不能缺或以 `--` 開頭。 */
 function flags(args, names) {
   const values = {};
@@ -331,6 +346,11 @@ if (command === 'move') {
   if (!isKey(key) || !isNumber(n) || !/^[0-9a-f]{7,40}$/.test(sha ?? '') || more.length) usage(USAGE);
   files = [join(pilot, `batch-${key}.md`)];
   run = () => accept(checkout, files[0], key, n, sha);
+} else if (command === 'close-nochange') {
+  const [key, n, ...more] = rest;
+  if (!isKey(key) || !isNumber(n) || more.length) usage(USAGE);
+  files = [join(pilot, `batch-${key}.md`)];
+  run = () => closeNochange(files[0], key, n);
 } else usage(USAGE);
 
 try {

@@ -995,3 +995,19 @@ test('STOP 結束（例如 STOP hold）也移除 landing.pid', t => {
   assert.equal(result.last, 'STOP hold', result.stdout + result.stderr);
   assert.ok(!existsSync(join(f.repo, '.scratch/pilot/landing.pid')));
 });
+
+// #744：No-change decision 的成員（已結案、無 diff）用 pilot-batch close-nochange 收成 `moved nochange` 後，pilot-land 不把它當 pending，只 stage done 成員。
+test('stop 成員經 pilot-batch close-nochange 收尾後不再 STOP member，done 成員照常 MERGED', t => {
+  const f = fixture(t, { members: [{ n: 515, state: 'stop', files: { 'nochange.txt': 'x\n' } }, { n: 662, files: { 'b.txt': 'b\n' } }] });
+  const blocked = f.land(f.key);
+  assert.equal(blocked.status, 4, blocked.stdout + blocked.stderr);
+  assert.equal(blocked.last, 'STOP member 515 stop');
+  const batchScript = fileURLToPath(new URL('./pilot-batch.mjs', import.meta.url));
+  const closed = spawnSync('node', [batchScript, f.repo, 'close-nochange', f.key, '515'], { encoding: 'utf8', env: { ...env, ORCA_CLI_COMMAND: '' } });
+  assert.equal(closed.stdout, `CLOSED_NOCHANGE ${f.key} 515\n`, closed.stderr);
+  const result = f.land(f.key);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.last, new RegExp(`^MERGED ${f.key} [0-9a-f]{40}$`));
+  assert.equal(git(f.repo, 'show', 'pilot/integration:b.txt'), 'b');
+  assert.notEqual(spawnSync('git', ['-C', f.repo, 'cat-file', '-e', 'pilot/integration:nochange.txt'], { env }).status, 0);
+});
