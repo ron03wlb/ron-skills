@@ -77,8 +77,8 @@
     },
     "scripts/claude-hook-language.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-language.mjs",
-      "commit": "3260cc30f94b9a83bbe320553609dcf322f392a5",
-      "sha256": "da660975dd1da0abd9c31f3544e79ce28291af663e82b48bce5c8b88fa87c88b"
+      "commit": "7dac13d0fe26b44506b7ebce7293e86cc71d0ed4",
+      "sha256": "4eb84792d0113418aca8791183b26e365e9ca179c395bc92997a41e2fef0a8e9"
     },
     "scripts/claude-hook-main-checkout.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-main-checkout.mjs",
