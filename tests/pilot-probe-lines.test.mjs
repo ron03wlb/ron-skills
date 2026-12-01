@@ -12,8 +12,8 @@ const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8'
 const TEMPLATES = 'skills/engineering/setup-workflow/templates';
 const PROBE = `${TEMPLATES}/pilot-probe.mjs`;
 
-// 程式裡同樣寫法、但不是輸出行開頭的字面值：tracker 的狀態值、git 的 ref、要清掉的環境變數名稱。
-export const NOT_LINE_KEYWORDS = new Set(['CLOSED', 'HEAD', 'GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']);
+// 程式裡同樣寫法、但不是輸出行開頭的字面值：tracker 的狀態值（OPEN 是 #747 的外部 blocker 狀態）、git 的 ref、要清掉的環境變數名稱。
+export const NOT_LINE_KEYWORDS = new Set(['CLOSED', 'OPEN', 'HEAD', 'GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']);
 
 // 其他三支各自的排除表（#594）：同樣寫法、但不是該腳本輸出行開頭的字面值。
 export const SCRIPT_NOT_LINE_KEYWORDS = {
