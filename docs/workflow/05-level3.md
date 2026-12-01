@@ -48,7 +48,7 @@ L3 讓一個常駐的 **coordinator** 接手 L2 裡由你下指令的部分：�
 
 在其他 session 輸入 `/issue-pilot <n>`、`/issue-pilot hold`、`/issue-pilot stop`，請求會轉給正在跑的 coordinator，不會多開一個。
 
-**交棒**：coordinator 刻意短命。合入幾批（ron-skills 是 2 批；批數讀 Probe 的 `HANDOFF_COUNT`，前任派的不算，印 `HANDOFF_DUE` 才到）、context 到 adapter 的門檻（預設 200000 token；Probe 每輪印 `HANDOFF_CONTEXT`，到了印 `HANDOFF_DUE context=<n>`，量不到時印 WARN，由 coordinator 自己判斷）或遇到 compaction 後，沒有前景工作（還在跑的前景指令、寫到一半的狀態檔、正在 inline 做的 stage、開著等人回答的問題）就在這一輪結束時交接；push gate、regression、land、worker 這些背景工作不算不安全點，不停也不等，把 task id、指令與預期結果寫進交接那筆 `decisions.md`，由下一任看完結果。有前景工作時最多延後一輪，延後時照常挑單、派工、stage，下一輪仍到期就一定交接（曾有 coordinator 為背景工作一再延後，ready 的單堆著卻沒有 worker）。交接時它停掉自己等待用的背景工作（watcher、regression waiter、idle wait）、在新的 session 接手 `/loop /issue-pilot`，舊 session 退役。退役的 session 收到合入請求（例如 retro-collector 送來的）時不合入，回覆現任 coordinator 的名稱（`coordinator` 檔的 `name`）。
+**交棒**：coordinator 刻意短命。合入幾批（ron-skills 是 2 批；批數讀 Probe 的 `HANDOFF_COUNT`，前任派的不算，印 `HANDOFF_DUE` 才到）、context 到 adapter 的門檻（預設 200000 token；Probe 每輪印 `HANDOFF_CONTEXT`，到了印 `HANDOFF_DUE context=<n>`，量不到時印 WARN，由 coordinator 自己判斷）或遇到 compaction 後，沒有前景工作（還在跑的前景指令、寫到一半的狀態檔、正在 inline 做的 stage、開著等人回答的問題）就在這一輪結束時交接；push gate、regression、land、worker 這些背景工作不算不安全點，不停也不等，把 task id、指令與預期結果寫進交接那筆 `decisions.md`，由下一任看完結果。有前景工作時最多延後一輪，延後時照常挑單、派工、stage，下一輪仍到期就一定交接（曾有 coordinator 為背景工作一再延後，ready 的單堆著卻沒有 worker）。交接當輪也照常挑單、派工，只停新的 stage；這一輪派出、還沒有 watcher 的 batch 寫進交接那筆 `decisions.md`，由下一任第一輪 Reconcile 起 watcher（#750）。交接時它停掉自己等待用的背景工作（watcher、regression waiter、idle wait）、在新的 session 接手 `/loop /issue-pilot`，舊 session 退役。退役的 session 收到合入請求（例如 retro-collector 送來的）時不合入，回覆現任 coordinator 的名稱（`coordinator` 檔的 `name`）。
 
 ## adapter 的 Pilot 段
 
