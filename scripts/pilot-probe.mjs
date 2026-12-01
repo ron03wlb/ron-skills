@@ -458,7 +458,7 @@ const DONE_CHECK_TIMEOUT = 10000;
 
 /**
  * 開著的 `## G<n>` 段落 gate 的完成偵測與截止時間（#741），依檔案順序、每個 gate 先 done-check 再 deadline：
- * `- done-check：<command>` 在 checkout 根目錄以 `sh -c` 跑，exit 0 印 `GATE_DONE_DETECTED G<n>`（逾時、失敗或跑不起來都不印；只是通知，不 resolve）；
+ * `- done-check：<command>` 在 checkout 根目錄以 `sh -c` 跑，exit 0 印 `GATE_DONE_DETECTED G<n>`（逾時（強制結束）、失敗或跑不起來都不印；只是通知，不 resolve）；
  * `- deadline：<time>` 能解析時印 `GATE_DEADLINE G<n> <剩餘整分鐘>`（無條件進位，到期或過期是 0）。表格列沒有這兩欄。
  */
 export function gateWatchLines(text, checkout, { at = new Date(), timeout = DONE_CHECK_TIMEOUT } = {}) {
@@ -466,7 +466,9 @@ export function gateWatchLines(text, checkout, { at = new Date(), timeout = DONE
     const field = name => body.match(new RegExp(`^- ${name}[：:][ \\t]*(.*\\S)[ \\t]*$`, 'm'))?.[1];
     const out = [];
     const check = field('done-check');
-    if (check && spawnSync('sh', ['-c', check], { cwd: checkout, stdio: 'ignore', timeout }).status === 0) out.push(`GATE_DONE_DETECTED ${id}`);
+    // 逾時用 9（SIGKILL）：忽略 SIGTERM 的指令會讓預設的 SIGTERM 等到它自己結束，結束碼還可能是 0；有 error（逾時、起不來）就不算成立。
+    const run = check && spawnSync('sh', ['-c', check], { cwd: checkout, stdio: 'ignore', timeout, killSignal: 9 });
+    if (run && !run.error && run.status === 0) out.push(`GATE_DONE_DETECTED ${id}`);
     const deadline = Date.parse(field('deadline') ?? '');
     if (!Number.isNaN(deadline)) out.push(`GATE_DEADLINE ${id} ${Math.max(0, Math.ceil((deadline - at.getTime()) / 60000))}`);
     return out;

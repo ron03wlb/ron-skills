@@ -384,6 +384,8 @@ test('probe：開著的 gate 的 done-check 在 checkout 根目錄 exit 0 時印
     section('G1', ['- done-check：test -f done-marker']), '',
     section('G2', ['- done-check：test -f missing-marker']), '',
     section('G3', ['- done-check：sleep 5']), '',
+    // 忽略 SIGTERM 的指令：逾時要強制結束，結束碼仍是 0 也不算成立。
+    section('G6', ['- done-check：trap "" TERM; sleep 5']), '',
     `${section('G4', ['- done-check：true'])}\n- resolved 2026-11-24T01:00:00+08:00 已解`, '',
     section('G5', []), '',
   ].join('\n');
