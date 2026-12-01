@@ -392,7 +392,7 @@ test('目標是 ron-skills 本身時只處理清單已列的副本，其餘印 S
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split('\n').filter(line => !/^[-+@ ]|^diff |^index /.test(line)), [
     'SKIP_UNLISTED a.mjs（新範本：明列它並加 --register 登記）',
-    'SKIP_UNLISTED lib/pre.mjs（新範本：明列它並加 --register 登記）',
+    'SKIP_UNLISTED_DEPS 1（帶入的未登記相依；要登記就明列它們並加 --register）',
     'COPY scripts/b.mjs',
     'COPY tests/helpers/fixtures/orca/send.json',
     'COPIED 2',
@@ -402,7 +402,7 @@ test('目標是 ron-skills 本身時只處理清單已列的副本，其餘印 S
 });
 
 // #420：在 ron-skills 新增範本時只能手寫清單佔位項目（commit／sha256 填 0）再重跑。
-test('--register：ron-skills 本身把明列但未登記的範本登記進清單再複製；帶入的未登記相依照樣 SKIP_UNLISTED；其他目標 exit 2', t => {
+test('--register：ron-skills 本身把明列但未登記的範本登記進清單再複製；帶入的未登記相依合計印一行 SKIP_UNLISTED_DEPS；其他目標 exit 2', t => {
   const { source, target, copier, commit } = fixture(t);
   write(source, { [MANIFEST]: `${JSON.stringify({ source: 'ron03wlb/ron-skills', copies: {} }, null, 2)}\n` });
   const dry = run(copier, source, '--no-tests', '--register', '--dry-run', 'a');
@@ -411,7 +411,7 @@ test('--register：ron-skills 本身把明列但未登記的範本登記進清�
   const result = run(copier, source, '--no-tests', '--register', 'a', 'b');
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split('\n'), [
-    'SKIP_UNLISTED lib/pre.mjs（新範本：明列它並加 --register 登記）',
+    'SKIP_UNLISTED_DEPS 1（帶入的未登記相依；要登記就明列它們並加 --register）',
     'REGISTER scripts/a.mjs',
     'REGISTER scripts/b.mjs',
     'COPY scripts/a.mjs',
