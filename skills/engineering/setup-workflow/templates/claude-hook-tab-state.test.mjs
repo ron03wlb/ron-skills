@@ -51,7 +51,7 @@ else if (b === 'rename') {
   const hook = (input, extra = {}) => spawnHook('node', [script], {
     input: typeof input === 'string' ? input : JSON.stringify({ cwd: project, transcript_path: transcript, ...input }), encoding: 'utf8', env: env(extra),
   });
-  // agent 自己跑的 `node scripts/tab-state.mjs <狀態>`（/retro 最後一步切待關閉、回頭再做時切處理中）；讀回輪詢縮短，MISMATCH 不必等 5 秒。
+  // agent 自己跑的 `node scripts/tab-state.mjs <狀態>`（/retro 最後一步切待關閉、回頭再做時切處理中）；讀回輪詢縮短，不符時不必等 5 秒。
   const tabState = (...args) => spawnHook('node', [tabStateScript, ...args], {
     encoding: 'utf8', env: env({ TAB_STATE_VERIFY_MS: '300', TAB_STATE_VERIFY_RETRY_MS: '50' }),
   });
@@ -355,7 +355,7 @@ test('Stop：分頁已是待關閉（retro 已跑完）時，DONE 結果行與 L
 });
 
 // #421（investing#515）：retro 結束那一輪，Stop hook 讀到的最後一段文字仍是先前的 DONE 結果行（retro 總結還沒寫進 transcript）。
-// 待 Retro → /retro 切待關閉 → Stop 讀到過時的 DONE：標題維持待關閉；讀回落後（MISMATCH，實際分頁仍是待 Retro）時也一樣。
+// 待 Retro → /retro 切待關閉 → Stop 讀到過時的 DONE：標題維持待關閉；讀回落後（UNCONFIRMED，list 仍回舊標題）時也一樣。
 test('Stop：待 Retro → 待關閉之後，過時的 DONE 結果行不改回待 Retro（含讀回落後）', t => {
   for (const stuckTab of [false, true]) {
     const f = fixture(t, { tabTitle: '處理中｜#421 分頁狀態｜收尾｜候選', stuckTab });
