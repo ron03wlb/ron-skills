@@ -396,7 +396,7 @@ const HOOK_SCRIPT = new RegExp(String.raw`(?<![\w.-])` + SCRIPT_PATH, 'g');
 const scriptRefs = (text, pattern) => [...new Set([...text.matchAll(pattern)].map(([path]) => path))];
 
 /** stage worktree（分支是整合分支或 `pilot/stage-*` 的 linked worktree，同 lib/pilot-store.mjs 的 runInStageWorktree）的路徑；沒有時 undefined。 */
-function stageWorktree(checkout, integration) {
+export function stageWorktree(checkout, integration) {
   const list = git(checkout, 'worktree', 'list', '--porcelain');
   if (list.status !== 0) throw new Error(`git worktree list exit ${list.status}：${list.stderr.trim()}`);
   return list.stdout.split(/\n\n+/).slice(1)
