@@ -12,6 +12,8 @@
 // → remote（刪遠端分支）→ parent（子單全部結束就留言關母單）。每一步先看做過沒有，做過就 SKIP，所以中斷後可以重跑。
 // 本機分支一律 `branch -d`，沒合進主分支就讓 git 拒絕（ron-skills batch-40-51 手寫的 `-D` 會刪掉沒合入的分支）；設了 upstream 的分支 `-d` 只比 upstream，先自己比主分支。
 // Orca 一律用 `path:` 選擇器：Orca 開的 worktree 用 `branch:` 找不到（selector_not_found，#49）。
+// worktree 有未提交變更（`git status --porcelain`，含未追蹤檔）時不呼叫 rm（重試前也檢查），印 `STOP <n> dirty <檔案>...`：內容已等同 origin/<主分支> 同一路徑的檔名後標
+// ` (same-as-origin/<主分支>)`（可安全還原；工作樹的原始 bytes 與檔案模式都相同，暫存的也相同或沒有暫存），含空白、引號、括號、控制字元或非 UTF-8 的檔名寫成 JSON 字串（非 UTF-8 的不標）。只列出，不還原、不刪任何檔（#763）。
 // Orca rm 會順便刪掉它能證明已合入的本機分支，這時 branch 步驟就 SKIP。
 // Orca rm 失敗而 worktree 還在時，隔 PILOT_CLOSE_ORCA_RETRY_MS（預設 5000）毫秒重試一次，再失敗才 STOP：WSL 上 Orca bridge 偶爾 vsock 逾時
 // （`accept4 failed 110`，緊接著重跑回 runtime_error），隔幾秒手動 rm 就成功（#432）。
@@ -28,12 +30,13 @@
 // 用法：node scripts/pilot-close.mjs <batch key> <pr> <merge sha> --repo [<host>/]<owner>/<repo> [--main <分支>] [--protect-path <路徑>]...（在主 checkout 跑，需要 ORCA_CLI_COMMAND）
 // stdout：每一步一行 `DONE <n> <step>` 或 `SKIP <n> <step>`；counterpart 有對應單交給人時，先每張印 `HANDOFF <n> <ref> ! <指令>`，
 //   該步印 `MANUAL <n> counterpart` 並往下做；其他任何一步失敗都印 `STOP <n> <step> <原因>` 並停下
-//   （開頭 main 那步的 <n> 是 batch key；checkpoint 讀不到或沒有 done 成員只印 STOP <key> checkpoint；
+//   （<step> 是上面各步的名稱，worktree 步驟另有 dirty；
+//   開頭 main 那步的 <n> 是 batch key；checkpoint 讀不到或沒有 done 成員只印 STOP <key> checkpoint；
 //   done 成員的 branch 不是 `issue/<n>-<slug>`（請求分支成員是 `retro/<x>`）時，在任何寫入之前只印 STOP branch-malformed <n> <JSON 字串的 branch>）。Bare guard 還原主 checkout 時另有一行 UNBARE <主 checkout>。
 //   全部成員做完，checkpoint 的 `current:` 寫成 `closed`，最後一行 `CLOSED <key>`。
 // exit：0 CLOSED；4 STOP；3 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，#345）；2 用法錯誤（含沒有 --repo）或沒有 ORCA_CLI_COMMAND。
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { exitIfLocked, updateCheckpoint } from './lib/pilot-store.mjs';
@@ -56,8 +59,8 @@ class Stop extends Error {
 }
 
 /** 同步跑子行程：stdin 接 /dev/null（有 `input` 時改送它），stderr 濾掉 crashpad 行後照常寫到本行程的 stderr（`echo: false` 時由呼叫端決定要不要印）。 */
-function run(command, args, input, { echo = true } = {}) {
-  const result = spawnSync(command, args, { encoding: 'utf8', input, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], timeout: 120000 });
+function run(command, args, input, { echo = true, encoding = 'utf8' } = {}) {
+  const result = spawnSync(command, args, { encoding, input, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], timeout: 120000 });
   const stderr = (result.stderr ?? '').split('\n').filter(line => !line.includes('registration_protocol_win.cc')).join('\n');
   if (echo) writeStderr(stderr);
   const reason = stderr.trim().split('\n').pop() || (result.error?.message ?? `exit ${result.status}`);
@@ -98,6 +101,45 @@ function worktreeOf(main, branch) {
   return gitIn(main, 'worktree', 'list', '--porcelain').stdout.split(/\n\n+/)
     .map(block => ({ path: block.match(/^worktree (.*)$/m)?.[1], branch: block.match(/^branch refs\/heads\/(.*)$/m)?.[1] }))
     .find(w => w.branch === branch)?.path;
+}
+
+/** `tree` 裡未提交的檔（含未追蹤），已格式化成 STOP dirty 的清單；內容已等同 `ref` 的後面標 ` (same-as-<ref>)`。唯讀，乾淨時傳回空陣列。 */
+function dirtyFiles(tree, ref) {
+  const gitInput = (input, ...args) => run('git', ['-C', tree, '--no-optional-locks', '--literal-pathspecs', ...args], input, { echo: false });
+  const git = (...args) => gitInput(undefined, ...args);
+  // latin1 一個 byte 對一個字元：路徑以原始 bytes 區分，非 UTF-8 檔名才不會解碼成同一個。
+  const status = run('git', ['-C', tree, '--no-optional-locks', '--literal-pathspecs', 'status', '--porcelain', '-z', '--no-renames', '--untracked-files=all'], undefined, { echo: false, encoding: 'latin1' });
+  if (status.status !== 0) throw new Stop('worktree', `git status ${status.reason}`);
+  // 磁碟上的 `<mode> <blob id>`：原始 bytes，不經 clean filter（filter 會把不同內容正規化成相同，也可能寫檔），也不看 assume-unchanged。
+  const onDisk = path => {
+    let stat;
+    try {
+      stat = lstatSync(join(tree, path));
+      if (realpathSync(dirname(join(tree, path))) !== dirname(join(realpathSync(tree), path))) return ''; // 上層目錄是 symlink：讀到的是別處的檔
+    } catch { return ''; } // 已刪除（ENOENT）或上層目錄換成了檔案（ENOTDIR）
+    if (stat.isSymbolicLink()) return `120000 ${gitInput(readlinkSync(join(tree, path), { encoding: 'buffer' }), 'hash-object', '--stdin').stdout.trim()}`;
+    return stat.isFile() ? `${stat.mode & 0o100 ? '100755' : '100644'} ${git('hash-object', '--no-filters', '--', path).stdout.trim()}` : '';
+  };
+  const stagedSame = (base, path) => git('diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv', base, '--', path).status === 0;
+  const sameAsRef = (codes, path) => {
+    const [mode, , oid] = git('ls-tree', '--full-tree', '-z', ref, '--', path).stdout.split(/[ \t]/);
+    if (!oid || codes.some(code => /U|AA|DD/.test(code)) || onDisk(path) !== `${mode} ${oid}`) return false;
+    // 還原會同時丟掉工作樹與暫存的內容：暫存的也要等同 ref，或沒有暫存（等同 HEAD）。
+    return codes.join() === '??' || stagedSame(ref, path) || stagedSame('HEAD', path);
+  };
+  // `git rm --cached` 的檔同時有 `D ` 與 `??` 兩筆：依路徑合併再判斷，清單裡只列一次。
+  const codesOf = new Map();
+  for (const entry of status.stdout.split('\0').filter(Boolean)) {
+    const [code, raw] = [entry.slice(0, 2), entry.slice(3)];
+    codesOf.set(raw, [...(codesOf.get(raw) ?? []), code]);
+  }
+  return [...codesOf].map(([raw, codes]) => {
+    const bytes = Buffer.from(raw, 'latin1');
+    const path = bytes.toString('utf8');
+    const utf8 = Buffer.from(path).equals(bytes);
+    const name = /^[^\s"'\\()\p{Cc}]+$/u.test(path) && utf8 ? path : JSON.stringify(path);
+    return utf8 && sameAsRef(codes, path) ? `${name} (same-as-${ref})` : name;
+  });
 }
 
 /** batch checkpoint 裡 state 是 done 的成員：`{ n, branch, handle, id }`（欄位見 PILOT-STORE.md）；`id` 是結果行裡的名稱，請求分支成員（n 是 `-`）用分支。 */
@@ -196,11 +238,16 @@ function* cleanUp({ cli, main }, { n, branch, handle }, at) {
     let failed;
     const rm = () => {
       failed = undefined;
-      try { orca(cli, 'worktree', 'worktree', 'rm', '--worktree', `path:${tree}`); } catch (error) { failed = error; }
+      try {
+        // 每次 rm 前都檢查；目錄已經不在（只剩登記）時沒有東西可檢查，照舊交給 rm。
+        const dirty = existsSync(tree) ? dirtyFiles(tree, `origin/${config.main}`) : [];
+        if (dirty.length) throw new Stop('dirty', dirty.join(' '));
+        orca(cli, 'worktree', 'worktree', 'rm', '--worktree', `path:${tree}`);
+      } catch (error) { failed = error; }
     };
     rm();
     // Orca 暫時失敗（#432）：worktree 還在就等一下再 rm 一次。
-    if (failed && worktreeOf(main, branch)) {
+    if (failed && failed.step !== 'dirty' && worktreeOf(main, branch)) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ORCA_RETRY_MS);
       rm();
     }
