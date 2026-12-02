@@ -116,6 +116,7 @@ else if (cmd === 'api' && sub.endsWith('/annotations')) {
   if (annotations === 'error') { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
   console.log(JSON.stringify(mergeSample(SAMPLES['check-run-annotations'], annotations, 'annotations')));
 }
+else if (cmd === 'run' && sub === 'rerun') { if (process.env.FAKE_GH_RERUN_FAILS) { console.error('run 2 cannot be rerun; its workflow file may be broken'); process.exit(1); } }
 else if (cmd === 'repo' && sub === 'view') console.log(JSON.stringify(mergeSample(SAMPLES['repo-view'], { visibility: ${JSON.stringify(visibility)} }, 'repo')));
 else if (sub === 'list') console.log(JSON.stringify(s.prs.filter(pr => pr.head === arg('--head')).map(out)));
 else if (sub === 'create') {
@@ -400,6 +401,61 @@ test('讀不到失敗 job 的 step：不能確認沒啟動，照 ci-failed', t =
   const result = land(['feature', '--body-file', body]);
   assert.equal(result.status, 4);
   assert.equal(last(result), `STOP ci-failed 40 ${FAIL[0].detailsUrl}`);
+});
+
+// runner 未取得（PR #738、#761；run 46896815489 job 143515337120 的真實 annotations）：job 是 cancelled、0 個 step，annotation 是 failure 級。
+const NOT_ACQUIRED = [
+  { path: '.github', blob_href: 'https://github.com/ron03wlb/ron-skills/blob/2f9db62f2a74e0c8083d752bac627b5a3e49b672/.github', start_line: 1, start_column: null, end_line: 1, end_column: null, annotation_level: 'failure', title: '', message: 'The job was not acquired by Runner of type hosted even after multiple attempts', raw_details: '' },
+  { path: '.github', blob_href: 'https://github.com/ron03wlb/ron-skills/blob/2f9db62f2a74e0c8083d752bac627b5a3e49b672/.github', start_line: 1, start_column: null, end_line: 1, end_column: null, annotation_level: 'notice', title: '', message: 'Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.', raw_details: '' },
+];
+const CANCELLED = [{ status: 'COMPLETED', conclusion: 'CANCELLED', detailsUrl: FAIL[0].detailsUrl }];
+const RERUN_PASS = [{ status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/o/r/actions/runs/2/job/9' }];
+
+test('runner 未取得的 job：自動重跑一次，重跑前後 rollup 還是舊結果時當 pending，重跑通過就合併', t => {
+  const { body, land, calls, prs, last } = fixture(t, { checks: [CANCELLED, CANCELLED, RERUN_PASS], unstartedJobs: [2], annotations: NOT_ACQUIRED });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+  assert.match(result.stdout, /^CHECKS_RERUN 40 runner-not-acquired 2$/m);
+  assert.equal(calls().match(/^gh run rerun 2 --failed$/gm).length, 1);
+});
+
+test('runner 未取得、重跑後的新 job 又沒拿到：STOP ci-not-started runner-not-acquired，不再重跑', t => {
+  const again = [{ status: 'COMPLETED', conclusion: 'CANCELLED', detailsUrl: 'https://github.com/o/r/actions/runs/2/job/9' }];
+  const { body, land, calls, last } = fixture(t, { checks: [CANCELLED, again], unstartedJobs: [2, 9], annotations: NOT_ACQUIRED });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4);
+  assert.equal(last(result), `STOP ci-not-started 40 runner-not-acquired（已自動重跑一次） ${again[0].detailsUrl}`);
+  assert.equal(calls().match(/^gh run rerun /gm).length, 1);
+});
+
+test('runner 未取得、同 PR 另有 job 在跑：先等它結束才重跑', t => {
+  const busy = [...CANCELLED, { status: 'IN_PROGRESS', conclusion: '', detailsUrl: 'https://github.com/o/r/actions/runs/2/job/3', name: 'checks' }];
+  const { body, land, calls, prs, last } = fixture(t, { checks: [busy, CANCELLED, RERUN_PASS], unstartedJobs: [2], annotations: NOT_ACQUIRED });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+  assert.equal(calls().match(/^gh run rerun /gm).length, 1);
+});
+
+test('runner 未取得但自動重跑失敗：STOP ci-not-started 帶原因', t => {
+  const { body, land, last } = fixture(t, { checks: [CANCELLED], unstartedJobs: [2], annotations: NOT_ACQUIRED });
+
+  const result = land(['feature', '--body-file', body], undefined, { FAKE_GH_RERUN_FAILS: '1' });
+  assert.equal(result.status, 4);
+  assert.match(last(result), /^STOP ci-not-started 40 runner-not-acquired（自動重跑失敗：run 2 cannot be rerun/);
+});
+
+test('手動取消（沒有 not acquired annotation）照舊 ci-failed，不重跑', t => {
+  const { body, land, calls, last } = fixture(t, { checks: [CANCELLED], unstartedJobs: [2] });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4);
+  assert.equal(last(result), `STOP ci-failed 40 ${FAIL[0].detailsUrl}`);
+  assert.doesNotMatch(calls(), /^gh run rerun /m);
 });
 
 test('firstSentence：取到第一個句點（後面接空白或結尾）；沒有內容回 null', () => {

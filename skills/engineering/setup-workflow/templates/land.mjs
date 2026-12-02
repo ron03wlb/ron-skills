@@ -15,6 +15,9 @@
 // 直接重跑而不驗證 pilot 的 regression 記錄：land 也給非 pilot 的分支用，不綁 checkpoint 格式。
 // CI 失敗而失敗的 job 全都 0 個 step（帳務或 spending limit 擋下、沒有啟動，#132）時印 ci-not-started，帶 check-run annotation
 // 的第一句與 repo 可見性：log 讀不到，重跑也沒用；原因是帳務時 Push gate 才改用 `--local-checks`，有 step 的失敗照舊是 ci-failed。
+// 失敗的 job 全都是 runner 未取得（0 個 step，failure annotation 含 `not acquired by Runner`；conclusion 可能是 cancelled）時，
+// 等同 PR 其他 checks 跑完後以 `gh run rerun <run> --failed` 自動重跑一次、印 `CHECKS_RERUN <pr> runner-not-acquired <run>` 後接著等；再發生或重跑失敗印
+// `STOP ci-not-started <pr> runner-not-acquired（…）`。手動取消照舊是 ci-failed（spay2 retro 33b7296d#1，PR #738、#761）。
 // Orca 從 WSL 移除 worktree 會把主 checkout 設成 bare，所以移除後一律還原：有 scripts/pilot-unbare.sh 就交給它，沒有就自己還原並印 UNBARE。
 // PR 和 main 衝突時（#173；等 CI 之前以 git merge-tree 判斷，等 CI 期間 main 又前進而合併被拒時也一樣）：fetch、把 origin/main 合入分支（在分支的 worktree，沒有就開暫時 worktree）。repo 有
 // scripts/restamp.mjs、衝突檔全在它 export 的 STAMP_FILES 裡時，呼叫它的 restamp(tree, files)（在合併中途：取目標分支版本、重算並 git add，
@@ -28,7 +31,7 @@
 // 主分支（下文的 main）：`--main <branch>`；沒帶時讀 origin/HEAD（clone 時設定，`git remote set-head origin --auto` 可重設），都沒有才用 main（#281）。
 // push 遇到伺服器端暫時失敗（commit_refs、`[remote rejected] … (failure)`）時間隔 2 分鐘（LAND_PUSH_RETRY_MS）重試 2 次，每次印 PUSH_RETRY <n>/2 <原因>；STOP push 帶出 `remote:` 行的內容。
 // PR 已開著又帶 `--title`、`--body-file` 時以 `gh pr edit` 更新，印 PR_UPDATED <pr>；更新失敗 STOP pr-edit <pr> <原因>，不合併（#300）。
-// stdout：每步一行進度（PUSHED、PR、CHECKS_PASSED、RESTAMPED <pr> <新 tip>（合入 main 沒有衝突時是 MAIN_MERGED；名額 0 時之前一行 RESTAMP_CHECKS_DELEGATED <pr> <新 tip>），`--local-checks` 時是 LOCAL_CHECKS <pr> <sha> <結果行>，收尾的 UNBARE、
+// stdout：每步一行進度（PUSHED、PR、CHECKS_RERUN <pr> runner-not-acquired <run>、CHECKS_PASSED、RESTAMPED <pr> <新 tip>（合入 main 沒有衝突時是 MAIN_MERGED；名額 0 時之前一行 RESTAMP_CHECKS_DELEGATED <pr> <新 tip>），`--local-checks` 時是 LOCAL_CHECKS <pr> <sha> <結果行>，收尾的 UNBARE、
 //   WORKTREE_RM_FALLBACK selector_not_found <路徑>（Orca 不認得的乾淨 worktree 改用 git worktree remove）、WORKTREE_REMOVED、BRANCH_DELETED，最後 MAIN、SKILL_CHANGED <名稱>（sync-skills 換掉內容的全域 skill，每個一行）、SYNC_SKILLS）；最後一行 LANDED <pr> <merge sha>，或 STOP <原因>
 //   （checked-out-in-main、dirty-worktree、no-branch、no-commits、behind-main、push、no-body、pr-create、pr-edit、ci-failed、ci-not-started、checks-timeout、local-checks-sha、local-checks-failed、local-checks-timeout、restamp-checks-failed、restamp-checks-timeout、slot-timeout、merge、not-merged、worktree-rm）。
 //   LANDED 行由 claude-hook-tab-state.mjs（旁邊的正本）的 DEFAULT_TRIGGERS.landed 以 regex 逐行比對，把分頁切成待 Retro；改這行的格式時一起改那裡的 regex 與 claude-hook-tab-state.test.mjs（#440）。
@@ -219,6 +222,19 @@ function ghJson(cwd, ...args) {
 /** job 確定沒有啟動（讀得到、0 個 step）才回 true；讀不到不能確認，照一般失敗。 */
 const jobNotStarted = (cwd, id) => ghJson(cwd, 'api', `repos/{owner}/{repo}/actions/jobs/${id}`)?.steps?.length === 0;
 
+/** 所有失敗的 check（fail 或 cancel）都是 0 個 step、failure annotation 寫 `not acquired by Runner` 的 Actions job 時，回傳它們的 run id（去重），否則 null。 */
+function unacquiredRuns(cwd, failed) {
+  const runs = new Set();
+  for (const check of failed) {
+    const id = jobId(check.link);
+    if (!id || !jobNotStarted(cwd, id)) return null;
+    const annotations = ghJson(cwd, 'api', `repos/{owner}/{repo}/check-runs/${id}/annotations`) ?? [];
+    if (!annotations.some(item => item.annotation_level === 'failure' && /not acquired by Runner/.test(item.message ?? ''))) return null;
+    runs.add(check.link.match(/\/actions\/runs\/(\d+)\//)[1]);
+  }
+  return [...runs];
+}
+
 /**
  * 失敗的 check 全都是沒啟動的 Actions job 時，回傳 ci-not-started 的原因（annotation 第一句與 repo 可見性），否則 null。
  * 取消（cancel）的不算：沒啟動就取消的 job 也是 0 個 step，但它不是帳務問題，不能放寬成 `--local-checks`。
@@ -241,14 +257,30 @@ function notStartedReason(cwd, failed) {
 
 async function waitChecks(cwd, number, head) {
   const deadline = Date.now() + CHECKS_TIMEOUT_MS;
+  // runner 未取得而重跑過的 job id：新 job 登記前 rollup 還是舊結果，當成 pending；重跑一次為限（spay2 retro 33b7296d#1）。
+  const rerunJobs = new Set();
   for (;;) {
-    const checks = rollupChecks(JSON.parse(gh(cwd, 'pr', 'view', String(number), '--json', 'headRefOid,statusCheckRollup')), head);
+    const checks = rollupChecks(JSON.parse(gh(cwd, 'pr', 'view', String(number), '--json', 'headRefOid,statusCheckRollup')), head)
+      .map(check => rerunJobs.has(jobId(check.link)) ? { ...check, bucket: 'pending' } : check);
     const verdict = checksVerdict(checks);
     if (verdict === 'fail') {
       const failed = checks.filter(check => check.bucket === 'fail' || check.bucket === 'cancel');
       const links = failed.map(check => check.link || check.name).join(' ');
-      const reason = notStartedReason(cwd, failed);
-      throw new Stop(reason ? `ci-not-started ${number} ${reason} ${links}` : `ci-failed ${number} ${links}`);
+      const unacquired = unacquiredRuns(cwd, failed);
+      if (!unacquired) {
+        const reason = notStartedReason(cwd, failed);
+        throw new Stop(reason ? `ci-not-started ${number} ${reason} ${links}` : `ci-failed ${number} ${links}`);
+      }
+      if (rerunJobs.size > 0) throw new Stop(`ci-not-started ${number} runner-not-acquired（已自動重跑一次） ${links}`);
+      // run 還有 job 在跑時 `gh run rerun` 會被拒，等它們結束。
+      if (checks.every(check => check.bucket !== 'pending')) {
+        for (const runId of unacquired) {
+          const rerun = run('gh', ['run', 'rerun', runId, '--failed'], cwd);
+          if (rerun.status !== 0) throw new Stop(`ci-not-started ${number} runner-not-acquired（自動重跑失敗：${(rerun.stderr ?? '').trim().split('\n')[0]}） ${links}`);
+          console.log(`CHECKS_RERUN ${number} runner-not-acquired ${runId}`);
+        }
+        for (const check of failed) rerunJobs.add(jobId(check.link));
+      }
     }
     if (verdict === 'pass') return checks.length;
     if (Date.now() >= deadline) throw new Stop(checksTimeoutReason(number, checks, rerunCommand()));
