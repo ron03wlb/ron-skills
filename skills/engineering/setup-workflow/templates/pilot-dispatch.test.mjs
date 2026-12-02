@@ -1357,6 +1357,22 @@ test('--fresh：重派過的 Issue 再衝突時 STOP refresh-twice、什麼都�
   assert.equal(fx.posted().length, 2);
 });
 
+// #765：重派後 pilot-batch hold 記的停住原因不再成立，搬出（原 batch）與就地（key 就是 <n>）重派都移除；別的成員的 held 行不動。
+test('--fresh 重派移除成員的 held 行（搬出與就地）；別的成員的不動', t => {
+  const fx = conflicted(t);
+  const held = n => `held: #${n} 2026-12-02T10:00:00+08:00 暫緩\n`;
+  writeFileSync(fx.file, `${readFileSync(fx.file, 'utf8')}${held(46)}${held(23)}`);
+  assert.equal(fresh(fx).status, 0);
+  assert.doesNotMatch(fx.checkpoint('23-46'), /^held: #46 /m);
+  assert.match(fx.checkpoint('23-46'), /^held: #23 .* 暫緩$/m);
+  const own = join(fx.repo, '.scratch/pilot/batch-46.md');
+  writeFileSync(own, `${readFileSync(own, 'utf8').replace(' running |', ' stop |')}${held(46)}`);
+  const again = fx.dispatch(['46', '--fresh', '46:pilot-dispatch', '--note', fx.note, '--again']);
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  assert.doesNotMatch(fx.checkpoint('46'), /^held: /m);
+  assert.match(fx.checkpoint('46'), /^\| 46 \| .* \| running \| \|$/m);
+});
+
 // 每一步都能從中斷處重跑：已改名、已開新分支、已留言、已拆 batch 的都略過，不再另存一份 prior，也不重複留言。
 test('--fresh：中斷在改名之後時重跑接著做；派出之前中斷的重跑不重複留言、不另存 prior', t => {
   const fx = conflicted(t);
