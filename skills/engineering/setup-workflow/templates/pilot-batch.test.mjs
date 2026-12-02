@@ -573,3 +573,76 @@ test('close-nochange：running、parked、已移走、不存在、重複列與�
   assert.equal(run('close-nochange', '515-662').status, 2);
   assert.equal(run('close-nochange', '515-662', '515', 'extra').status, 2);
 });
+
+// #765（investing retro 1202a）：停在暫緩、資料的 stop 成員，blocker 全關後 Probe 每輪印 UNBLOCKED；hold 記下原因，unhold 清除。
+const HELD = (n, reason) => `held: #${n} 2026-12-02T10:00:00+08:00 ${reason}\n`;
+
+test('hold：stop 成員在表格下方記一行 held，印 HELD_MEMBER；再 hold 覆寫同一行；unhold 刪掉，沒有時不寫檔', t => {
+  const text = `${batchText('412-413', 'dispatched 2026-12-02T09:00:00+08:00', [row(412, 'stop', A), row(413, 'stop')])}${HELD(413, '別的成員')}`;
+  const { run, read, pilot } = fixture(t, { '412-413': text });
+  const held = run('hold', '412-413', '412', '--reason', '缺月營收資料');
+  assert.equal(held.status, 0, held.stderr);
+  assert.equal(held.stdout, 'HELD_MEMBER 412 缺月營收資料\n');
+  assert.equal(read('412-413').replace(/(held: #412) \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d /, '$1 T '), `${text}held: #412 T 缺月營收資料\n`);
+
+  assert.equal(run('hold', '412-413', '412', '--reason', 'G96 暫緩').stdout, 'HELD_MEMBER 412 G96 暫緩\n');
+  assert.equal(read('412-413').match(/^held: /gm).length, 2);
+  assert.match(read('412-413'), /\nheld: #412 \S+ G96 暫緩\n$/);
+
+  const unheld = run('unhold', '412-413', '412');
+  assert.equal(unheld.status, 0, unheld.stderr);
+  assert.equal(unheld.stdout, 'UNHELD 412\n');
+  assert.equal(read('412-413'), text);
+  utimesSync(join(pilot, 'batch-412-413.md'), 1, 1);
+  assert.equal(run('unhold', '412-413', '412').stdout, 'UNHELD 412\n');
+  assert.equal(statSync(join(pilot, 'batch-412-413.md')).mtimeMs, 1000);
+});
+
+test('hold：不是 stop 的成員、不存在的成員、沒有 batch 檔時 STOP、exit 4，不改檔；--reason 不合法與多餘參數 exit 2', t => {
+  const text = batchText('5-6', 'dispatched 2026-12-02T09:00:00+08:00', [row(5, 'running'), row(6, 'done', A)]);
+  const { run, read } = fixture(t, { '5-6': text });
+  for (const [args, stop] of [
+    [['hold', '5-6', '5', '--reason', 'x'], 'STOP 5 state running\n'],
+    [['hold', '5-6', '6', '--reason', 'x'], 'STOP 6 state done\n'],
+    [['hold', '5-6', '7', '--reason', 'x'], 'STOP 7 state missing\n'],
+    [['hold', '9', '9', '--reason', 'x'], 'STOP 9 missing\n'],
+    [['unhold', '5-6', '7'], 'STOP 7 state missing\n'],
+    [['unhold', '9', '9'], 'STOP 9 missing\n'],
+  ]) {
+    const result = run(...args);
+    assert.equal(result.stdout, stop, args.join(' '));
+    assert.equal(result.status, 4);
+  }
+  for (const args of [
+    ['hold', '5-6', '5'], ['hold', '5-6', '5', '--reason', ' '], ['hold', '5-6', '5', '--reason', 'a\nb'], ['hold', '5-6', '5', '--reason', 'a   b'],
+    ['hold', '5-6', '5', '--reason', 'a|b'], ['hold', '5-6', '5', '--reason', 'a\rheld: #6 t b'], ['hold', '5-6', '5', '--reason', 'a\u2028b'], ['hold', '5-6', 'x', '--reason', 'a'], ['unhold', '5-6'], ['unhold', '5-6', '5', 'extra'],
+  ]) assert.equal(run(...args).status, 2, JSON.stringify(args));
+  assert.equal(read('5-6'), text);
+});
+
+test('hold：理由以空格開頭時照樣生效，move 帶得走、unhold 刪得掉', t => {
+  const { run, read } = fixture(t, { '5-6': batchText('5-6', 'dispatched 2026-12-02T09:00:00+08:00', [row(5, 'stop'), row(6, 'stop')]) });
+  assert.equal(run('hold', '5-6', '5', '--reason', ' 缺資料').status, 0);
+  assert.equal(run('move', '5-6', '5').status, 0);
+  assert.match(read('5'), /^held: #5 \S+ +缺資料$/m);
+  assert.equal(run('unhold', '5', '5').stdout, 'UNHELD 5\n');
+  assert.doesNotMatch(read('5'), /^held: /m);
+});
+
+test('move 把 stop 成員的 held 行帶到新檔、從舊檔移除；別的成員的不動', t => {
+  const { run, read } = fixture(t, { '5-6': `${batchText('5-6', 'dispatched 2026-12-02T09:00:00+08:00', [row(5, 'stop'), row(6, 'stop')])}${HELD(5, '缺資料')}${HELD(6, '暫緩')}` });
+  assert.equal(run('move', '5-6', '5').stdout, 'MOVED 5-6 5 batch-5\n');
+  assert.equal(read('5'), `${batchText('5', 'dispatched 2026-12-02T09:00:00+08:00', [row(5, 'stop')])}${HELD(5, '缺資料')}`);
+  assert.equal(read('5-6'), `${batchText('5-6', 'dispatched 2026-12-02T09:00:00+08:00', [row(5, 'moved batch-5'), row(6, 'stop')])}${HELD(6, '暫緩')}`);
+});
+
+test('accept 與 resume 讓成員離開 stop 時移除它的 held 行', t => {
+  const held = `${batchText('372', 'dispatched 2026-12-02T09:00:00+08:00', [row(372, 'stop')])}${HELD(372, '暫緩')}`;
+  const git = gitFixture(t, { 372: held });
+  assert.equal(git.run('accept', '372', '372', git.head).status, 0);
+  assert.equal(git.read('372'), batchText('372', 'dispatched 2026-12-02T09:00:00+08:00', [row(372, 'done', git.head)]));
+
+  const orca = orcaFixture(t, { 234: `${batchText('234', 'dispatched 2026-12-02T09:00:00+08:00', [row(234, 'stop')])}${HELD(234, '暫緩')}` }, { screens: { term_234: [OLD_STOP, '❯'] } });
+  assert.equal(orca.run('resume', '234', '234', '--note', '繼續').stdout, 'RESUMED 234 234\n');
+  assert.doesNotMatch(orca.read('234'), /^held: /m);
+});

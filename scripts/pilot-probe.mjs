@@ -120,7 +120,7 @@
 //          這時不印 STAGEABLE（pilot-land 會 STOP held）；MOVE 照印、排在 HELD 之後（PARKED 沒有 done 成員，不會有 HELD）；gate resolved 後恢復（#367）；
 //          不是 done 的成員裡有 batch key 那張時（pilot-batch move 會 STOP same-batch，#357）改印 MOVE <key> <done 的成員…>；
 //          開著的 batch 裡 stop 的成員（這一輪剛讀到 STOP 的也算）的 Issue 有 blocked_by、而且每張都已關閉時印 UNBLOCKED <key> <n>
-//          （#357；gh 失敗或成員的 Issue 已關閉時不印）；
+//          （#357；gh 失敗、成員的 Issue 已關閉、成員有 pilot-batch hold 記下的 `held:` 行、或 Issue 欄是 #n 的 gate 還開著時不印，#765）；
 //          開著、還沒合入（current 不是 merged／pushed，#563：已合入等 main 的舊批次每輪各印一行）的 batch 裡 done 的成員（這一輪剛讀到 DONE 的也算）的
 //          Issue 本文最後編輯（lastEditedAt）晚於列的 started 時印 SCOPE_CHANGED <key> <n> <edited at>
 //          （#359：worker 交付的可能是開工前的範圍，Stage 前讀改了什麼；時間照 tracker 原樣，依成員列順序，在 UNBLOCKED 之後；gh 失敗、started 解析不了時不印）；
@@ -175,7 +175,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { changedUnits } from './lib/changed-units.mjs';
 import { mergeConflicts } from './lib/merge-tree.mjs';
-import { batchMembers, CheckpointLocked, checkpointCandidate, gateLines, gateSections, heldIssues, isResolvedSection, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, readWorkerCheckpoint, regressingMark, requestBatchKey, tableCells, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
+import { batchMembers, CheckpointLocked, checkpointCandidate, gateLines, gateSections, heldIssues, heldLine, isResolvedSection, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, readWorkerCheckpoint, regressingMark, requestBatchKey, tableCells, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
 import { SPINNER, orca } from './orca-session-send.mjs';
 import { PENDING, check as capacityCheck, closeSession, envMissingLines, ledgerPath, machineCap, readLedger, report, sessionRows, touchSessions, validRepo } from './pilot-capacity.mjs';
 import { POOL_FIELDS, blockerOpenScope, landedOn, mainPause, pool, prerequisiteOf } from './issue-pool.mjs';
@@ -807,6 +807,8 @@ export function parseBatch(text) {
       member.resumedAt = time;
     }
   }
+  // pilot-batch hold 記下的停住原因（#765）：有這一行的 stop 成員不印 UNBLOCKED。
+  for (const member of members) if (heldLine(member.n).test(text)) member.held = true;
   return { current, members, regression, regressionExit, sha, regressing: regressingMark(text) };
 }
 
@@ -1127,11 +1129,13 @@ export function stageLines(key, active, results, held = new Map()) {
 
 /**
  * stop 成員的 blocker 全關了（#357）：開著的 batch 裡 stop 的成員（這一輪剛讀到 STOP 的也算），它的 Issue 有 blocked_by、而且每張（不分 repo）都已關閉時
- * 印 `UNBLOCKED <key> <n>`，依成員列的順序。`issues` 是 tracker 上開著的 Issue（GraphQL 節點）；gh 失敗時是空的，不印。
+ * 印 `UNBLOCKED <key> <n>`，依成員列的順序；停的原因另有其他的不印（#765）：成員有 `held:` 行（parseBatch 的 held），或 `gates`（openGates 的結果）
+ * 有開著的 gate 的 Issue 欄是 `#<n>`（與 humanNoGateLines 同一個 refs 解析）。`issues` 是 tracker 上開著的 Issue（GraphQL 節點）；gh 失敗時是空的，不印。
  */
-export function unblockedLines(key, active, results, issues) {
+export function unblockedLines(key, active, results, issues, gates = []) {
+  const gated = new Set(gates.flatMap(({ issue }) => refs(String(issue))));
   const byNumber = new Map(issues.map(issue => [String(issue.number), issue]));
-  return active.filter(m => stateNow(m, results) === 'stop')
+  return active.filter(m => stateNow(m, results) === 'stop' && !m.held && !gated.has(Number(m.n)))
     .filter(m => {
       const blockers = byNumber.get(m.n)?.blockedBy?.nodes ?? [];
       return blockers.length && blockers.every(({ state }) => state === 'CLOSED');
@@ -1601,7 +1605,7 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
       out.push(...stage);
       if (stage.includes(`STAGEABLE ${key}`)) out.push(...conflictLines(checkout, key, active, { integration, main }));
     }
-    if (!/^closed\b/.test(current)) out.push(...unblockedLines(key, active, results, tracker.issues));
+    if (!/^closed\b/.test(current)) out.push(...unblockedLines(key, active, results, tracker.issues, gates));
     // 已合入（merged／pushed）的 batch 不再 Stage，範圍改了也不印（#563）。
     if (!/^(closed|merged|pushed)\b/.test(current)) out.push(...scopeChangedLines(key, active, results, tracker.issues));
     // 只有 staged 而且留了標記的 batch 才查行程（ps），其他 batch 不多花一次 spawn；判斷不出來時看 reg-<key>.log 是否還在寫（#563）。
