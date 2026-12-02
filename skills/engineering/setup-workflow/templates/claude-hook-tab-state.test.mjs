@@ -364,7 +364,9 @@ test('Stop：待 Retro → 待關閉之後，過時的 DONE 結果行不改回�
     assert.equal(f.hook({ hook_event_name: 'Stop', stop_hook_active: false }).status, 0);
     assert.equal(f.recorded(), '待 Retro｜#421 分頁狀態｜收尾｜候選', `stuckTab=${stuckTab}`);
     const closed = f.tabState('待關閉');
-    assert.equal(closed.status, stuckTab ? 1 : 0, closed.stderr);
+    assert.equal(closed.status, 0, closed.stderr);
+    // 讀回落後：改名已送達但 list 停在舊標題（#762）。
+    assert.match(closed.stderr, stuckTab ? /^TAB_STATE_UNCONFIRMED 待關閉｜#421 分頁狀態$/m : /^$/);
     assert.equal(f.recorded(), '待關閉｜#421 分頁狀態', `stuckTab=${stuckTab}`);
     const renames = f.calls().match(/rename/g).length;
     const result = f.hook({ hook_event_name: 'Stop', stop_hook_active: false });
