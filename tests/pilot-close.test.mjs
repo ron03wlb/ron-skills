@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { mergeSample, orcaReplySource } from './helpers/fake-orca.mjs';
@@ -29,9 +29,9 @@ const REPO = 'ron03wlb/ron-skills';
 //   body       Issue #76 的本文；
 //   siblings   母單 #35 其他子單 { 號碼: 'OPEN' | 'CLOSED' }；
 //   orcaDeletesBranch  Orca rm 一起刪掉已合入的本機分支（真實行為；false 時 branch 步驟由腳本 branch -d）；
-//   rmFailures 前幾次 Orca worktree rm 照 #432 的實況失敗：stderr 印 WSL vsock 逾時行、回 runtime_error、exit 1，什麼都不動。
+//   rmFailures 前幾次 Orca worktree rm 照 #432 的實況失敗：stderr 印 WSL vsock 逾時行、回 runtime_error、exit 1，什麼都不動；lateFile 時那次另在 worktree 留下 late.txt，並把主 checkout 設成 bare。
 // 假 gh 的輸出從 helpers/fixtures/gh 的真實樣本長出來（同 land.test.mjs）；Orca rm 沒有樣本，比照 land.test.mjs 回空的 result，腳本只看 ok。
-function fixture(t, { pushed = false, unmerged = false, body = '', siblings = { 70: 'CLOSED' }, orcaDeletesBranch = true, request = false, rmFailures = 0 } = {}) {
+function fixture(t, { pushed = false, unmerged = false, body = '', siblings = { 70: 'CLOSED' }, orcaDeletesBranch = true, request = false, rmFailures = 0, lateFile = false } = {}) {
   // request：成員是沒有 Issue 的請求分支（Issue 欄 `-`，#143），batch 是 req-10。
   const branch = request ? 'retro/hook-c-var' : BRANCH;
   const key = request ? 'req-10' : '76';
@@ -158,6 +158,7 @@ else if (a === 'terminal' && b === 'list') reply('list', { terminals: open.map(h
 else if (a === 'terminal' && b === 'close') { fs.writeFileSync(${JSON.stringify(terminals)}, JSON.stringify(open.filter(h => h !== arg('--terminal')))); reply('close', { close: { handle: arg('--terminal') } }); }
 else if (a === 'worktree' && b === 'rm' && (() => { const f = ${JSON.stringify(join(temp, 'rm-count'))}; const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0; fs.writeFileSync(f, String(n + 1)); return n < ${rmFailures}; })()) {
   console.error('<3>WSL (784354 - ) ERROR: UtilAcceptVsock:281: accept4 failed 110');
+  if (${lateFile}) { fs.writeFileSync(require('path').join(selector.slice(5), 'late.txt'), 'late\\n'); execFileSync('git', ['-C', ${JSON.stringify(repo)}, 'config', 'core.bare', 'true']); }
   fail('runtime_error');
   process.exitCode = 1;
 }
@@ -394,6 +395,151 @@ test('Orca worktree rm 第一次暫時失敗：隔一段時間重試一次就做
   assert.equal(twice.calls().match(/worktree rm/g).length, 2);
   assert.equal(existsSync(twice.worktree), true);
   assert.doesNotMatch(twice.checkpoint(), /^current: closed$/m);
+});
+
+// #763：未提交變更只印 `orca runtime_error` 時看不出原因（investing batch 619：暫存的 .claude/settings.json 與主分支相同）。
+test('worktree 有未提交變更：rm 之前 STOP dirty 列出檔案，內容已等同 origin/main 的標 same-as，檔案不動', t => {
+  const f = fixture(t, { pushed: true, rmFailures: 2 });
+  // 主分支在成員合入之後另外改了 README.md；worktree 的 README.md 已暫存成同一內容。
+  writeFileSync(join(f.repo, 'README.md'), 'landed\n');
+  git(f.repo, 'commit', '-qam', 'later on main');
+  git(f.repo, 'push', '-q', 'origin', 'main');
+  writeFileSync(join(f.worktree, 'README.md'), 'landed\n');
+  git(f.worktree, 'add', 'README.md');
+  const only = f.close();
+  assert.equal(only.status, 4, only.stdout + only.stderr);
+  assert.equal(lines(only).pop(), 'STOP 76 dirty README.md (same-as-origin/main)');
+
+  // 另有內容不同的檔、主分支沒有的檔：列出但不標。
+  writeFileSync(join(f.worktree, 'close.txt'), 'unsaved\n');
+  writeFileSync(join(f.worktree, 'new file.txt'), 'draft\n');
+  const before = git(f.worktree, 'status', '--porcelain');
+  const result = f.close();
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(lines(result).pop(), 'STOP 76 dirty README.md (same-as-origin/main) close.txt "new file.txt"');
+  assert.equal(git(f.worktree, 'status', '--porcelain'), before);
+  assert.equal(readFileSync(join(f.worktree, 'README.md'), 'utf8'), 'landed\n');
+  assert.equal(readFileSync(join(f.worktree, 'close.txt'), 'utf8'), 'unsaved\n');
+  assert.equal(readFileSync(join(f.worktree, 'new file.txt'), 'utf8'), 'draft\n');
+  assert.doesNotMatch(f.calls(), /worktree rm/);
+  assert.equal(f.branchExists(), true);
+  assert.doesNotMatch(f.checkpoint(), /^current: closed$/m);
+});
+
+test('dirty 標記：暫存內容另有不同、刪除、未追蹤但相同', t => {
+  const f = fixture(t, { pushed: true });
+  for (const name of ['staged.txt', 'untracked.txt']) writeFileSync(join(f.repo, name), 'landed\n');
+  git(f.repo, 'add', 'staged.txt', 'untracked.txt');
+  git(f.repo, 'commit', '-qm', 'later on main');
+  git(f.repo, 'push', '-q', 'origin', 'main');
+  // 工作樹等同主分支，但暫存的是別的內容：還原會丟掉它，不標。
+  writeFileSync(join(f.worktree, 'staged.txt'), 'only in the index\n');
+  git(f.worktree, 'add', 'staged.txt');
+  writeFileSync(join(f.worktree, 'staged.txt'), 'landed\n');
+  writeFileSync(join(f.worktree, 'untracked.txt'), 'landed\n');
+  rmSync(join(f.worktree, 'README.md'));
+  const result = f.close();
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(lines(result).pop(), 'STOP 76 dirty README.md staged.txt untracked.txt (same-as-origin/main)');
+});
+
+test('dirty 標記看磁碟上的內容：assume-unchanged 的檔實際不同就不標；未追蹤的 symlink 目標相同就標', t => {
+  const f = fixture(t, { pushed: true });
+  writeFileSync(join(f.repo, 'README.md'), 'landed\n');
+  symlinkSync('README.md', join(f.repo, 'link'));
+  git(f.repo, 'add', '.', ':!.scratch');
+  git(f.repo, 'commit', '-qm', 'later on main');
+  git(f.repo, 'push', '-q', 'origin', 'main');
+  writeFileSync(join(f.worktree, 'README.md'), 'landed\n');
+  git(f.worktree, 'add', 'README.md');
+  git(f.worktree, 'update-index', '--assume-unchanged', 'README.md');
+  writeFileSync(join(f.worktree, 'README.md'), 'only on disk\n');
+  symlinkSync('README.md', join(f.worktree, 'link'));
+  const result = f.close();
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(lines(result).pop(), 'STOP 76 dirty README.md link (same-as-origin/main)');
+});
+
+test('dirty 比對用磁碟上的原始 bytes 與檔案模式：filter 正規化後相同、執行位不同都不標；目錄換成檔案仍列出整份清單', t => {
+  const f = fixture(t, { pushed: true });
+  mkdirSync(join(f.repo, 'parent'));
+  writeFileSync(join(f.repo, 'parent/child'), 'child\n');
+  writeFileSync(join(f.repo, '.gitattributes'), 'draft.txt ident\n');
+  writeFileSync(join(f.repo, 'draft.txt'), '$Id$\n');
+  writeFileSync(join(f.repo, 'mode.sh'), 'true\n');
+  git(f.repo, 'add', '.gitattributes', 'draft.txt', 'parent', 'mode.sh');
+  git(f.repo, 'commit', '-qm', 'later on main');
+  git(f.repo, 'push', '-q', 'origin', 'main');
+  git(f.worktree, 'merge', '-q', '--ff-only', 'main');
+  git(f.worktree, 'rm', '-q', '--cached', 'draft.txt');
+  writeFileSync(join(f.worktree, 'draft.txt'), '$Id: uncommitted local draft $\n');
+  chmodSync(join(f.worktree, 'mode.sh'), 0o755);
+  rmSync(join(f.worktree, 'parent'), { recursive: true });
+  writeFileSync(join(f.worktree, 'parent'), 'now a file\n');
+  const result = f.close();
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  const stop = lines(result).pop();
+  assert.match(stop, /^STOP 76 dirty /);
+  assert.deepEqual([...new Set(stop.split(' ').slice(3))].sort(), ['draft.txt', 'mode.sh', 'parent', 'parent/child']);
+});
+
+test('dirty 標記：symlink 目標只差非 UTF-8 bytes 也算不同；含單引號的檔名印 JSON 字串', { skip: process.platform === 'darwin' }, t => {
+  const f = fixture(t, { pushed: true });
+  symlinkSync(Buffer.from([0x74, 0xef, 0xbf, 0xbd]), join(f.repo, 'link'));
+  git(f.repo, 'add', 'link');
+  git(f.repo, 'commit', '-qm', 'later on main');
+  git(f.repo, 'push', '-q', 'origin', 'main');
+  symlinkSync(Buffer.from([0x74, 0xff]), join(f.worktree, 'link'));
+  writeFileSync(join(f.worktree, "pilot's.txt"), 'draft\n');
+  const result = f.close();
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(lines(result).pop(), `STOP 76 dirty link "pilot's.txt"`);
+});
+
+test('dirty 標記：git rm --cached 後同一路徑的 D 與 ?? 合併成一筆，暫存的刪除不等同 origin/main 就不標', t => {
+  const f = fixture(t, { pushed: true });
+  git(f.worktree, 'rm', '-q', '--cached', 'README.md');
+  const result = f.close();
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(lines(result).pop(), 'STOP 76 dirty README.md');
+});
+
+test('dirty 標記：非 UTF-8 檔名各自照列成 JSON 字串但不標，不和解碼後同名的合法檔混淆', { skip: process.platform === 'darwin' }, t => {
+  const f = fixture(t, { pushed: true });
+  writeFileSync(join(f.repo, 'a\ufffd'), 'landed\n');
+  git(f.repo, 'add', 'a\ufffd');
+  git(f.repo, 'commit', '-qm', 'later on main');
+  git(f.repo, 'push', '-q', 'origin', 'main');
+  // 合法檔名 a\ufffd 未追蹤、內容相同；另兩個檔名的 bytes 解碼後都是 a\ufffd。
+  writeFileSync(join(f.worktree, 'a\ufffd'), 'landed\n');
+  for (const byte of [0xfe, 0xff]) writeFileSync(Buffer.concat([Buffer.from(`${f.worktree}/a`), Buffer.from([byte])]), 'draft\n');
+  const result = f.close();
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(lines(result).pop(), 'STOP 76 dirty a\ufffd (same-as-origin/main) "a\ufffd" "a\ufffd"');
+});
+
+test('dirty 標記：上層目錄換成 symlink 時，連結目標裡內容相同的檔不算同一路徑，不標', t => {
+  const f = fixture(t, { pushed: true });
+  mkdirSync(join(f.repo, 'inside'));
+  writeFileSync(join(f.repo, 'inside/child'), 'landed\n');
+  git(f.repo, 'add', 'inside');
+  git(f.repo, 'commit', '-qm', 'later on main');
+  git(f.repo, 'push', '-q', 'origin', 'main');
+  git(f.worktree, 'merge', '-q', '--ff-only', 'main');
+  rmSync(join(f.worktree, 'inside'), { recursive: true });
+  symlinkSync(join(f.repo, 'inside'), join(f.worktree, 'inside'));
+  const result = f.close();
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(lines(result).pop(), 'STOP 76 dirty inside/child inside');
+});
+
+test('第一次 rm 失敗後才出現未提交變更：不再 rm，Bare guard 照跑，STOP dirty', t => {
+  const f = fixture(t, { pushed: true, rmFailures: 1, lateFile: true });
+  const result = f.close();
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.deepEqual(lines(result).slice(-2), [`UNBARE ${f.repo}`, 'STOP 76 dirty late.txt']);
+  assert.equal(f.calls().match(/worktree rm/g).length, 1);
+  assert.equal(readFileSync(join(f.worktree, 'late.txt'), 'utf8'), 'late\n');
 });
 
 test('checkpoint 沒有 done 成員：STOP，不把 current 寫成 closed', t => {
