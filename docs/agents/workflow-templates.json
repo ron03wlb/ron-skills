@@ -127,8 +127,8 @@
     },
     "scripts/land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/land.mjs",
-      "commit": "3fa2d96a0045a444b3b9d9808a72a2605909ecb0",
-      "sha256": "69d9ff92e89a997cf9b79843b2547ce3593eff1389fb447c7bc3824cd839894c"
+      "commit": "9b68437b8115370e65e49f9ece4d1ff3e0c9af46",
+      "sha256": "d092ce3066344add9b05292007a55bfa0292ad962367ce4fed7d6313f90ed415"
     },
     "scripts/lib/changed-units.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/changed-units.mjs",
