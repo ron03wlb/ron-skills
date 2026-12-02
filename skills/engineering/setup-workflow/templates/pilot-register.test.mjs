@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
@@ -379,4 +379,18 @@ test('主 checkout 的路徑是 stage 路徑的前綴：仍指向 stage，只印
   mkdirSync(`${dir} scripts`);
   git('worktree', 'move', stagePath, stage);
   assert.deepEqual(useLines(run(dir, ARGS).stdout), [`PROBE_USE node '${stage}/scripts/pilot-probe.mjs'`]);
+});
+
+// consumer 以 localExceptions 保留舊版 probe 時，缺 export 不能讓登記失敗。
+test('同目錄的 pilot-probe 沒有 stageWorktree：照常登記、exit 0，印 ADAPTER_CHECK_FAILED', t => {
+  const { dir } = staleRepo(t);
+  const copies = mkdtempSync(join(realTmpdir(), 'pilot-register-copies-'));
+  t.after(() => rmSync(copies, { recursive: true, force: true }));
+  cpSync(dirname(SCRIPT), copies, { recursive: true });
+  const probe = join(copies, 'pilot-probe.mjs');
+  writeFileSync(probe, readFileSync(probe, 'utf8').replace('export function stageWorktree', 'function stageWorktree'));
+  const result = spawnSync('node', [join(copies, 'pilot-register.mjs'), dir, ...ARGS], { encoding: 'utf8',
+    env: { ...process.env, HOME: join(dir, '.home'), CLAUDE_PID: '553382', CLAUDE_CODE_SESSION_ID: SESSION } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^REGISTERED [^]*\nADAPTER_FILE [^]*\nADAPTER_CHECK_FAILED [^\n]*stageWorktree[^\n]*\n$/);
 });
