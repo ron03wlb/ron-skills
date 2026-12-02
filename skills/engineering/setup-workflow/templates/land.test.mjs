@@ -36,7 +36,7 @@ const CHECK_POLL = /^gh pr view \S+ --json headRefOid,statusCheckRollup/gm;
  * 其他 job 照有 step 的樣本；annotations 是那個 check run 的 annotations
  * （預設是 run 41164091250 的真實樣本，`'error'` 是讀不到）；visibility 是 `gh repo view --json visibility` 的值。
  */
-function fixture(t, { seed = {}, mainMovesAtMerge = null, checks = [PASS], orcaFails = false, selfHosted = false, branchSelectorMissing = false, notOrcaWorktree = false, localCheckExit = 0, unstartedJobs = [], missingJobs = [], annotations = GH_SAMPLES['check-run-annotations'], visibility = 'PUBLIC', base = 'main' } = {}) {
+function fixture(t, { seed = {}, mainMovesAtMerge = null, checks = [PASS], orcaFails = false, selfHosted = false, branchSelectorMissing = false, notOrcaWorktree = false, localCheckExit = 0, unstartedJobs = [], jobAttempts = {}, runStatuses = ['completed'], missingJobs = [], annotations = GH_SAMPLES['check-run-annotations'], visibility = 'PUBLIC', base = 'main' } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'land-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const sh = (cwd, ...args) => {
@@ -86,7 +86,7 @@ exit ${localCheckExit}
   const bin = join(temp, 'bin');
   mkdirSync(bin);
   const state = join(temp, 'gh-state.json');
-  writeFileSync(state, JSON.stringify({ prs: [], checks, comments: [] }));
+  writeFileSync(state, JSON.stringify({ prs: [], checks, comments: [], runStatuses, reran: false }));
   writeFileSync(log, '');
   writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
 const fs = require('fs'); const { execFileSync } = require('child_process');
@@ -109,13 +109,18 @@ const [cmd, sub] = args;
 if (cmd === 'api' && sub.includes('/actions/jobs/')) {
   const id = Number(sub.split('/').pop());
   if (${JSON.stringify(missingJobs)}.includes(id)) { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
-  console.log(JSON.stringify(SAMPLES[${JSON.stringify(unstartedJobs)}.includes(id) ? 'actions-job-not-started' : 'actions-job']));
+  console.log(JSON.stringify(mergeSample(SAMPLES[${JSON.stringify(unstartedJobs)}.includes(id) ? 'actions-job-not-started' : 'actions-job'], { run_attempt: ${JSON.stringify(jobAttempts)}[id] ?? 1 }, 'job')));
+}
+else if (cmd === 'api' && sub.includes('/actions/runs/')) {
+  const status = s.reran ? 'in_progress' : s.runStatuses.length > 1 ? s.runStatuses.shift() : s.runStatuses[0]; save();
+  console.log(JSON.stringify(mergeSample(SAMPLES['actions-run'], { status, run_attempt: s.reran ? 2 : 1 }, 'run')));
 }
 else if (cmd === 'api' && sub.endsWith('/annotations')) {
   const annotations = ${JSON.stringify(annotations)};
   if (annotations === 'error') { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
   console.log(JSON.stringify(mergeSample(SAMPLES['check-run-annotations'], annotations, 'annotations')));
 }
+else if (cmd === 'run' && sub === 'rerun') { if (process.env.FAKE_GH_RERUN_FAILS) { console.error('run 2 cannot be rerun; its workflow file may be broken'); process.exit(1); } s.reran = true; save(); }
 else if (cmd === 'repo' && sub === 'view') console.log(JSON.stringify(mergeSample(SAMPLES['repo-view'], { visibility: ${JSON.stringify(visibility)} }, 'repo')));
 else if (sub === 'list') console.log(JSON.stringify(s.prs.filter(pr => pr.head === arg('--head')).map(out)));
 else if (sub === 'create') {
@@ -400,6 +405,81 @@ test('讀不到失敗 job 的 step：不能確認沒啟動，照 ci-failed', t =
   const result = land(['feature', '--body-file', body]);
   assert.equal(result.status, 4);
   assert.equal(last(result), `STOP ci-failed 40 ${FAIL[0].detailsUrl}`);
+});
+
+// runner 未取得（PR #738、#761；run 46896815489 job 143515337120 的真實 annotations）：job 是 cancelled、0 個 step，annotation 是 failure 級。
+const NOT_ACQUIRED = [
+  { path: '.github', blob_href: 'https://github.com/ron03wlb/ron-skills/blob/2f9db62f2a74e0c8083d752bac627b5a3e49b672/.github', start_line: 1, start_column: null, end_line: 1, end_column: null, annotation_level: 'failure', title: '', message: 'The job was not acquired by Runner of type hosted even after multiple attempts', raw_details: '' },
+  { path: '.github', blob_href: 'https://github.com/ron03wlb/ron-skills/blob/2f9db62f2a74e0c8083d752bac627b5a3e49b672/.github', start_line: 1, start_column: null, end_line: 1, end_column: null, annotation_level: 'notice', title: '', message: 'Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.', raw_details: '' },
+];
+const CANCELLED = [{ status: 'COMPLETED', conclusion: 'CANCELLED', detailsUrl: FAIL[0].detailsUrl }];
+const RERUN_PASS = [{ status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/o/r/actions/runs/2/job/9' }];
+
+test('runner 未取得的 job：自動重跑一次，重跑前後 rollup 還是舊結果時當 pending，重跑通過就合併', t => {
+  const { body, land, calls, prs, last } = fixture(t, { checks: [CANCELLED, CANCELLED, RERUN_PASS], unstartedJobs: [2], annotations: NOT_ACQUIRED });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+  assert.match(result.stdout, /^CHECKS_RERUN 40 runner-not-acquired 2$/m);
+  assert.equal(calls().match(/^gh run rerun 2 --failed$/gm).length, 1);
+});
+
+test('runner 未取得、重跑後的新 job 又沒拿到：STOP ci-not-started runner-not-acquired，不再重跑', t => {
+  const again = [{ status: 'COMPLETED', conclusion: 'CANCELLED', detailsUrl: 'https://github.com/o/r/actions/runs/2/job/9' }];
+  const { body, land, calls, last } = fixture(t, { checks: [CANCELLED, again], unstartedJobs: [2, 9], jobAttempts: { 9: 2 }, annotations: NOT_ACQUIRED });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4);
+  assert.equal(last(result), `STOP ci-not-started 40 runner-not-acquired（已自動重跑一次） ${again[0].detailsUrl}`);
+  assert.equal(calls().match(/^gh run rerun /gm).length, 1);
+});
+
+test('runner 未取得、那個 run 還在跑：等它結束才重跑', t => {
+  const { body, land, calls, prs, last } = fixture(t, { checks: [CANCELLED, CANCELLED, CANCELLED, RERUN_PASS], unstartedJobs: [2], runStatuses: ['in_progress', 'in_progress', 'completed'], annotations: NOT_ACQUIRED });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+  const before = calls().split(/^gh run rerun 2 --failed$/m);
+  assert.equal(before.length, 2);
+  assert.equal(before[0].match(/^gh api \S+\/actions\/runs\/2$/gm).length, 3);
+});
+
+test('runner 未取得、別的 run 還在跑：照樣重跑已結束的 run', t => {
+  const other = { status: 'IN_PROGRESS', conclusion: '', detailsUrl: 'https://github.com/o/r/actions/runs/5/job/5', name: 'unrelated' };
+  const { body, land, calls, prs, last } = fixture(t, { checks: [[...CANCELLED, other], RERUN_PASS], unstartedJobs: [2], annotations: NOT_ACQUIRED });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+  assert.equal(calls().match(/^gh run rerun 2 --failed$/gm).length, 1);
+});
+
+test('逾時後接續、重跑的 job 又沒拿到 runner：不再重跑', t => {
+  const { body, land, calls, last } = fixture(t, { checks: [CANCELLED], unstartedJobs: [2], jobAttempts: { 2: 2 }, annotations: NOT_ACQUIRED });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4);
+  assert.equal(last(result), `STOP ci-not-started 40 runner-not-acquired（已自動重跑一次） ${FAIL[0].detailsUrl}`);
+  assert.doesNotMatch(calls(), /^gh run rerun /m);
+});
+
+test('runner 未取得但自動重跑失敗：STOP ci-not-started 帶原因', t => {
+  const { body, land, last } = fixture(t, { checks: [CANCELLED], unstartedJobs: [2], annotations: NOT_ACQUIRED });
+
+  const result = land(['feature', '--body-file', body], undefined, { FAKE_GH_RERUN_FAILS: '1' });
+  assert.equal(result.status, 4);
+  assert.match(last(result), /^STOP ci-not-started 40 runner-not-acquired（自動重跑失敗：run 2 cannot be rerun/);
+});
+
+test('手動取消（沒有 not acquired annotation）照舊 ci-failed，不重跑', t => {
+  const { body, land, calls, last } = fixture(t, { checks: [CANCELLED], unstartedJobs: [2] });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4);
+  assert.equal(last(result), `STOP ci-failed 40 ${FAIL[0].detailsUrl}`);
+  assert.doesNotMatch(calls(), /^gh run rerun /m);
 });
 
 test('firstSentence：取到第一個句點（後面接空白或結尾）；沒有內容回 null', () => {
