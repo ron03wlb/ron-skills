@@ -267,7 +267,7 @@
     },
     "scripts/pilot-retro-due.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-retro-due.mjs",
-      "commit": "d852173c8c62913a7e86d36e714ab97b0ddc3365",
+      "commit": "110b62fb99afd4b6d7680e3d230d0028ad58cd68",
       "sha256": "bcd89cadc27e1d4f95f2fc9fb82cce993c4c9e0227ca4771c29dc7701c119ba9"
     },
     "scripts/pilot-sources.mjs": {
@@ -297,8 +297,8 @@
     },
     "scripts/tab-state.mjs": {
       "template": "skills/engineering/setup-workflow/templates/tab-state.mjs",
-      "commit": "650be6b7f2e0a0d4af10918dc165c1d873337ecc",
-      "sha256": "aeb447174c24aea7728b148f6c7ce35dc774ec6383dd5681dd18ef5338ad0822"
+      "commit": "b09c8d68fbd6a4db5cecc4b3a1d106acf780b5da",
+      "sha256": "2edd30328ae06a5d46970ab38ffddc4bbd7608c11ac035e44e24736f7fec38c8"
     },
     "scripts/tab-sweep.mjs": {
       "template": "skills/engineering/setup-workflow/templates/tab-sweep.mjs",
