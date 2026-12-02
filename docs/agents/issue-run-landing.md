@@ -4,7 +4,7 @@
 
 ## CI 執行端
 
-只有遠端（GitHub Actions）。`main` 開了 branch protection（#402：required checks `checks`、`checks-macos`，含 administrators），這兩個 check 沒綠的 PR `gh pr merge` 一律拒絕，所以 `land.mjs --local-checks` 在本 repo 合不進去（本機檢查過了也停在 `STOP merge`）。`land.mjs` 印 `STOP ci-not-started`（帳務、沒有 runner）時停下回報人，由人恢復 CI 並重跑那個 run（`gh run rerun <run>`），再重跑同一條 land 指令；不改用本機、不關保護、不直推 `main` 繞過。
+只有遠端（GitHub Actions）。`main` 開了 branch protection（#402：required checks `checks`、`checks-macos`，含 administrators），這兩個 check 沒綠的 PR `gh pr merge` 一律拒絕，所以 `land.mjs --local-checks` 在本 repo 合不進去（本機檢查過了也停在 `STOP merge`）。失敗的 job 全是 runner 未取得（0 個 step，annotation 含 `not acquired by Runner`）時 `land.mjs` 自動 `gh run rerun --failed` 一次（印 `CHECKS_RERUN <pr> runner-not-acquired <run>`，不必動手，接著等）；`land.mjs` 印 `STOP ci-not-started`（帳務、沒有 runner、重跑過仍 `runner-not-acquired`）時停下回報人，由人恢復 CI 並重跑那個 run（`gh run rerun <run>`），再重跑同一條 land 指令；不改用本機、不關保護、不直推 `main` 繞過。
 
 ## land.mjs 結果行
 
