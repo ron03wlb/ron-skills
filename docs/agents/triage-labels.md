@@ -33,6 +33,8 @@ Edit the "Label in our tracker" column to match whatever vocabulary you actually
 
 驗收裡的輸出範例寫成腳本實際會印的完整字串，和 Desired behavior 的格式行逐字對得上：格式行的參數是 repo 相對路徑，範例也寫 repo 相對路徑，不寫 basename（#620：#599 的格式行是 `PORTED <條目> <目標檔>`、`<目標檔>` 相對 repo 根，驗收卻寫 `PORTED Probe pilot-round.md`，worker 只能自己挑一個讀法記成 ruling）。
 
+做法是啟發式的（解析某種格式、判斷某物「安全」或「相同」）時，本文列出支援的輸入子集，子集以外一律往安全側處理（不標、照原樣列出），驗收寫「子集以外的情況回報成 P3，不在本單修」；要用另一支腳本的結果時，寫明取它 export 的結構化值，不解析它印給人看的行。只寫「不再加其他邊角情況」不夠，reviewer 仍會把新邊角評成 P2（#767：#763 前後八輪 review 抓 symlink、非 UTF-8 檔名等邊角，第一個 worker STOP；#764 解析 `SCRIPT_AHEAD` 行的空白路徑多跑兩輪；#666 同類）。
+
 驗收裡「改 `skills/engineering/setup-workflow/templates/` 的正本與測試，`scripts/` 副本用 `skills/engineering/setup-workflow/scripts/copy-templates.mjs` 同步」這一項，只在 `node scripts/worktree-overlap.mjs <要改的檔>…` 印 `TEMPLATE_COPY` 時才寫；沒印就不是範本副本，寫了 worker 得先查清單、記一條 ruling 才知道不適用（#438：#380 的 `scripts/sync-skills.mjs` 不在 `docs/agents/workflow-templates.json`）。
 
 ## `parent` label
