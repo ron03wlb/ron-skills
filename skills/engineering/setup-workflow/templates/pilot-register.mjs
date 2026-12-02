@@ -14,7 +14,7 @@
 //   `ADAPTER_FILE <存檔路徑> <repo 內路徑>`：Entry 讀這幾份，不讀 checkout 上的舊版（#467：investing Entry 先讀主 checkout 過期的 pilot.md，
 //   再從 origin/develop 讀 50.6KB 整份）；已存且內容相同的照印。判斷失敗印 `ADAPTER_CHECK_FAILED <錯誤>`（照常登記、exit 0），fetch 失敗照上次 fetch 的 ref 比。
 //   接著（#764：Entry 的第一次 Probe 用主 checkout 的舊版，SCRIPT_AHEAD 由 probe 自己印、晚了一步）照 pilot-probe 的 SCRIPT_AHEAD 判斷，只看 pilot-probe.mjs 與 pilot-register.mjs：
-//   落後整合分支、stage worktree 有那個檔時每檔印 `PROBE_USE node <stage worktree>/scripts/<檔名>`（probe 在前；指令只換腳本路徑、參數不變），
+//   落後整合分支、stage worktree 有那個檔時每檔印 `PROBE_USE node <stage worktree>/scripts/<檔名>`（probe 在前；指令只換腳本路徑、參數不變；路徑含空白等字元時加單引號），
 //   stage worktree 沒有的印 `SCRIPT_AHEAD sync-main <scripts/路徑>...`（與 probe 同形）；判斷失敗同樣印 `ADAPTER_CHECK_FAILED`。
 //   已退役時只印 `STOP retired`（先於清單檔的檢查）；清單檔不存在時只印 `STOP sources-file <path>`（照傳入的寫法），不寫任何檔。
 //   --entry（#592，skill Entry 的 entry 指令）：第一行是 Entry 判定。已退役改印 `ENTRY retired → <terminal>`（handoff 行交給的 terminal，讀不到印 `?`）；
@@ -132,13 +132,19 @@ function adapterFiles(checkout, source, ahead) {
   });
 }
 
+/** 含空白等 shell 特殊字元的路徑加單引號，讓印出的指令能直接跑。 */
+const quoted = path => (/^[\w./@%+:,-]+$/.test(path) ? path : `'${path.replaceAll("'", `'\\''`)}'`);
+
 /** scriptsAhead 的行只留 probe 與 register：`run-in` 的改成每檔一行 PROBE_USE，`sync-main` 的同形（#764）。 */
 function probeUse(lines) {
   return lines.flatMap(line => {
-    const [, kind, stage, list] = line.match(/^SCRIPT_AHEAD (run-in (.+?)|sync-main) (scripts\/.*)$/) ?? [];
-    const paths = (list ?? '').split(' ').filter(path => ENTRY_SCRIPTS.includes(path));
+    const [, kind, ...words] = line.split(' ');
+    // stage 路徑可能含空白：取最短的前綴，使其後每個路徑都在裡面（scriptsAhead 只列 stage 有的檔）。
+    let at = 0;
+    if (kind === 'run-in') do at++; while (at < words.length && !words.slice(at).every(path => existsSync(join(words.slice(0, at).join(' '), path))));
+    const paths = words.slice(at).filter(path => ENTRY_SCRIPTS.includes(path));
     if (!paths.length) return [];
-    return kind === 'sync-main' ? [`SCRIPT_AHEAD sync-main ${paths.join(' ')}`] : paths.map(path => `PROBE_USE node ${join(stage, path)}`);
+    return kind === 'sync-main' ? [`SCRIPT_AHEAD sync-main ${paths.join(' ')}`] : paths.map(path => `PROBE_USE node ${quoted(join(words.slice(0, at).join(' '), path))}`);
   });
 }
 
