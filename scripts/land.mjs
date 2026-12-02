@@ -16,7 +16,7 @@
 // CI 失敗而失敗的 job 全都 0 個 step（帳務或 spending limit 擋下、沒有啟動，#132）時印 ci-not-started，帶 check-run annotation
 // 的第一句與 repo 可見性：log 讀不到，重跑也沒用；原因是帳務時 Push gate 才改用 `--local-checks`，有 step 的失敗照舊是 ci-failed。
 // 失敗的 job 全都是 runner 未取得（0 個 step，failure annotation 含 `not acquired by Runner`；conclusion 可能是 cancelled）時，
-// 等同 PR 其他 checks 跑完後以 `gh run rerun <run> --failed` 自動重跑一次、印 `CHECKS_RERUN <pr> runner-not-acquired <run>` 後接著等；再發生或重跑失敗印
+// 等那個 run 結束後以 `gh run rerun <run> --failed` 自動重跑一次（以 API 的 run_attempt 判斷，接續執行也不重複）、印 `CHECKS_RERUN <pr> runner-not-acquired <run>` 後接著等；再發生或重跑失敗印
 // `STOP ci-not-started <pr> runner-not-acquired（…）`。手動取消照舊是 ci-failed（spay2 retro 33b7296d#1，PR #738、#761）。
 // Orca 從 WSL 移除 worktree 會把主 checkout 設成 bare，所以移除後一律還原：有 scripts/pilot-unbare.sh 就交給它，沒有就自己還原並印 UNBARE。
 // PR 和 main 衝突時（#173；等 CI 之前以 git merge-tree 判斷，等 CI 期間 main 又前進而合併被拒時也一樣）：fetch、把 origin/main 合入分支（在分支的 worktree，沒有就開暫時 worktree）。repo 有
@@ -220,19 +220,38 @@ function ghJson(cwd, ...args) {
 }
 
 /** job 確定沒有啟動（讀得到、0 個 step）才回 true；讀不到不能確認，照一般失敗。 */
-const jobNotStarted = (cwd, id) => ghJson(cwd, 'api', `repos/{owner}/{repo}/actions/jobs/${id}`)?.steps?.length === 0;
+const notStarted = job => job?.steps?.length === 0;
+const jobInfo = (cwd, id) => ghJson(cwd, 'api', `repos/{owner}/{repo}/actions/jobs/${id}`);
+const annotationsOf = (cwd, id) => ghJson(cwd, 'api', `repos/{owner}/{repo}/check-runs/${id}/annotations`) ?? [];
 
-/** 所有失敗的 check（fail 或 cancel）都是 0 個 step、failure annotation 寫 `not acquired by Runner` 的 Actions job 時，回傳它們的 run id（去重），否則 null。 */
+/**
+ * 所有失敗的 check（fail 或 cancel）都是 0 個 step、failure annotation 寫 `not acquired by Runner` 的 Actions job 時，
+ * 回傳 run id → 這些 job 的最大 attempt，否則 null。attempt 取自 API，所以 land 逾時後接續也知道已經重跑過。
+ */
 function unacquiredRuns(cwd, failed) {
-  const runs = new Set();
+  const runs = new Map();
   for (const check of failed) {
     const id = jobId(check.link);
-    if (!id || !jobNotStarted(cwd, id)) return null;
-    const annotations = ghJson(cwd, 'api', `repos/{owner}/{repo}/check-runs/${id}/annotations`) ?? [];
-    if (!annotations.some(item => item.annotation_level === 'failure' && /not acquired by Runner/.test(item.message ?? ''))) return null;
-    runs.add(check.link.match(/\/actions\/runs\/(\d+)\//)[1]);
+    const job = id && jobInfo(cwd, id);
+    if (!notStarted(job)) return null;
+    if (!annotationsOf(cwd, id).some(item => item.annotation_level === 'failure' && /not acquired by Runner/.test(item.message ?? ''))) return null;
+    const runId = check.link.match(/\/actions\/runs\/(\d+)\//)[1];
+    runs.set(runId, Math.max(runs.get(runId) ?? 1, job.run_attempt));
   }
-  return [...runs];
+  return runs;
+}
+
+/** 還沒重跑過、已結束的 run 各以 `gh run rerun --failed` 重跑一次；重跑過又沒拿到 runner 就 Stop。還在跑的 run（含剛重跑、job 還沒登記）留到下一輪。 */
+function rerunUnacquired(cwd, number, unacquired, links, rerunDone) {
+  for (const [runId, attempt] of unacquired) {
+    if (attempt > 1) throw new Stop(`ci-not-started ${number} runner-not-acquired（已自動重跑一次） ${links}`);
+    const info = ghJson(cwd, 'api', `repos/{owner}/{repo}/actions/runs/${runId}`);
+    if (rerunDone.has(runId) || info?.status !== 'completed' || info.run_attempt > attempt) continue;
+    const rerun = run('gh', ['run', 'rerun', runId, '--failed'], cwd);
+    if (rerun.status !== 0) throw new Stop(`ci-not-started ${number} runner-not-acquired（自動重跑失敗：${(rerun.stderr ?? '').trim().split('\n')[0]}） ${links}`);
+    rerunDone.add(runId);
+    console.log(`CHECKS_RERUN ${number} runner-not-acquired ${runId}`);
+  }
 }
 
 /**
@@ -242,10 +261,10 @@ function unacquiredRuns(cwd, failed) {
  */
 function notStartedReason(cwd, failed) {
   const ids = failed.map(check => check.bucket === 'fail' && jobId(check.link));
-  if (!ids.every(id => id && jobNotStarted(cwd, id))) return null;
+  if (!ids.every(id => id && notStarted(jobInfo(cwd, id)))) return null;
   let reason = null;
   for (const id of ids) {
-    const annotations = ghJson(cwd, 'api', `repos/{owner}/{repo}/check-runs/${id}/annotations`) ?? [];
+    const annotations = annotationsOf(cwd, id);
     reason = firstSentence((annotations.find(item => item.annotation_level === 'failure') ?? annotations[0])?.message);
     if (reason) break;
   }
@@ -257,11 +276,9 @@ function notStartedReason(cwd, failed) {
 
 async function waitChecks(cwd, number, head) {
   const deadline = Date.now() + CHECKS_TIMEOUT_MS;
-  // runner 未取得而重跑過的 job id：新 job 登記前 rollup 還是舊結果，當成 pending；重跑一次為限（spay2 retro 33b7296d#1）。
-  const rerunJobs = new Set();
+  const rerunDone = new Set();
   for (;;) {
-    const checks = rollupChecks(JSON.parse(gh(cwd, 'pr', 'view', String(number), '--json', 'headRefOid,statusCheckRollup')), head)
-      .map(check => rerunJobs.has(jobId(check.link)) ? { ...check, bucket: 'pending' } : check);
+    const checks = rollupChecks(JSON.parse(gh(cwd, 'pr', 'view', String(number), '--json', 'headRefOid,statusCheckRollup')), head);
     const verdict = checksVerdict(checks);
     if (verdict === 'fail') {
       const failed = checks.filter(check => check.bucket === 'fail' || check.bucket === 'cancel');
@@ -271,16 +288,7 @@ async function waitChecks(cwd, number, head) {
         const reason = notStartedReason(cwd, failed);
         throw new Stop(reason ? `ci-not-started ${number} ${reason} ${links}` : `ci-failed ${number} ${links}`);
       }
-      if (rerunJobs.size > 0) throw new Stop(`ci-not-started ${number} runner-not-acquired（已自動重跑一次） ${links}`);
-      // run 還有 job 在跑時 `gh run rerun` 會被拒，等它們結束。
-      if (checks.every(check => check.bucket !== 'pending')) {
-        for (const runId of unacquired) {
-          const rerun = run('gh', ['run', 'rerun', runId, '--failed'], cwd);
-          if (rerun.status !== 0) throw new Stop(`ci-not-started ${number} runner-not-acquired（自動重跑失敗：${(rerun.stderr ?? '').trim().split('\n')[0]}） ${links}`);
-          console.log(`CHECKS_RERUN ${number} runner-not-acquired ${runId}`);
-        }
-        for (const check of failed) rerunJobs.add(jobId(check.link));
-      }
+      rerunUnacquired(cwd, number, unacquired, links, rerunDone);
     }
     if (verdict === 'pass') return checks.length;
     if (Date.now() >= deadline) throw new Stop(checksTimeoutReason(number, checks, rerunCommand()));
