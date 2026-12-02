@@ -128,7 +128,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { claimedBy, defaultSession } from './issue-pool.mjs';
 import { orca, reportScreenTail, sendPrompt, sendToSession, waitTuiReady } from './orca-session-send.mjs';
-import { closeIfAllMoved, exitIfLocked, updateCheckpoint, withCheckpointLock } from './lib/pilot-store.mjs';
+import { closeIfAllMoved, dropHeld, exitIfLocked, updateCheckpoint, withCheckpointLock } from './lib/pilot-store.mjs';
 import { ADAPTER, changedUnits, memberOverlaps, parseBatch, pilotFiles, pilotSection, screenLines } from './pilot-probe.mjs';
 import { envMissingLines, check as capacityCheck, ledgerPath, machineCap, report as capacityReport, stopLine as capacityStopLine } from './pilot-capacity.mjs';
 import { recordTitle, withState } from './tab-state.mjs';
@@ -339,7 +339,7 @@ function setRowState(checkpoint, n, state) {
     cells[7] = ` ${state} `;
     lines[i] = cells.join('|');
     closeIfAllMoved(lines);
-    return lines.join('\n');
+    return dropHeld(lines.join('\n'), n);
   });
 }
 
@@ -353,7 +353,8 @@ function writeRow(checkpoint, n, cells) {
     const lines = text.replace(/\n$/, '').split('\n');
     const i = lines.findIndex(line => line.startsWith(`| ${n} |`));
     if (i >= 0) lines[i] = row; else lines.push(row);
-    return `${lines.join('\n')}\n`;
+    // 重派後 pilot-batch hold 記的停住原因不再成立（#765）：留著會蓋掉下一次 stop 的 UNBLOCKED。
+    return dropHeld(`${lines.join('\n')}\n`, n);
   }, { timeout: Number(process.env.PILOT_STORE_LOCK_TIMEOUT_MS) || ROW_LOCK_TIMEOUT_MS });
 }
 
