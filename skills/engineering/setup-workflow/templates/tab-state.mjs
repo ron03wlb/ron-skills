@@ -26,13 +26,14 @@
 //   讀回的標題不符時再送一次、再讀回：別的寫入者可能剛蓋掉（retro 2de453a3#6：orca-tab-title hook 的背景工作在讀到記錄之前就決定要清標題，幾秒後才送出，清掉本腳本剛設的標題）。
 //   讀回在 TAB_STATE_VERIFY_MS（預設 5000）內每隔 TAB_STATE_VERIFY_RETRY_MS（預設 400）讀一次，相符就停；重送後同樣輪詢一輪。
 //   兩輪都不符時再等 TAB_STATE_MISMATCH_RECHECK_MS（預設 1000）讀最後一次（#520：list 慢到一輪只讀得到一次，兩輪都停在舊標題、之後才讀到新標題）。
-//   仍不符才印 `TAB_STATE_MISMATCH <應有標題> actual=<實際標題>`，不印 TAB_STATE，下一行 `TAB_STATE_RENAME <最後一次 rename 的回傳 JSON>`、
+//   仍不符、但最後一次 rename 的回傳是應有標題、tabId 和讀回那一列相同（改名已送達，`terminal list` 讀到過期資料，#762）：印 `TAB_STATE_UNCONFIRMED <應有標題>`，
+//   不是未改名，不必重跑。其他不符（tabId 不同、回傳不是應有標題、重送沒有回傳）印 `TAB_STATE_MISMATCH <應有標題> actual=<實際標題>`。兩種都不印 TAB_STATE，下一行 `TAB_STATE_RENAME <最後一次 rename 的回傳 JSON>`、
 //   再下一行 `TAB_STATE_TAB <最後一次讀回時 visualLayouts 裡該分頁那一列的 JSON>`，分得出 rename 沒生效、讀回延遲或別的寫入者蓋回：
-//   兩行都帶 tabId，不同表示改名落在別的分頁。
+//   兩行都帶 tabId，不同表示改名落在別的分頁。Orca 聊天的讀回沒有 tabId，一律 MISMATCH。
 //   原因：2026-11-05 低負載實測 rename 後第一次 list 就是新標題，但 2026-11 investing 高負載（load 約 18）多次 MISMATCH、actual 是上一次要求的標題，
 //   約 10 分鐘後 --title 才讀到新標題（#332 第 4 項）；舊版只讀 3 次、間隔 400 ms。另有 actual 一直停在同一個舊標題、重跑也不變的情形（#336 第 1 項，未重現），診斷行就是為它留的。
 //   --title 讀不到 Orca（`terminal list` 實測 3–8.5 秒、高負載 7.9 秒（#520）、最多 12.8 秒（#295），上限 ORCA_LIST_MS，不受 TAB_STATE_BUDGET_MS 限制）而退回記錄時，stderr 印 `TAB_TITLE_FROM_RECORD <handle>`：這是最後設定的標題，不代表分頁實際如此（同一 retro 就把它讀成改名已生效）。
-// exit：0 已改名，或沒有 ORCA_TERMINAL_HANDLE 也不是 Orca 聊天（不輸出）、Orca 呼叫失敗（不擋 hook 與 script）；1 讀回的標題不符；2 狀態不合法、--topic 沒有值。
+// exit：0 已改名，或沒有 ORCA_TERMINAL_HANDLE 也不是 Orca 聊天（不輸出）、Orca 呼叫失敗（不擋 hook 與 script）、改名已送達但讀回過期（TAB_STATE_UNCONFIRMED）；1 讀回的標題不符；2 狀態不合法、--topic 沒有值。
 // ORCA_CLI_COMMAND 沒設時用 PATH 上的 `orca`。
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -338,9 +339,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     // 讀回不掛共用的時間上限：輪詢由 VERIFY_MS 收尾、每次讀由 ORCA_LIST_MS 收尾，掛上 10 秒上限的話高負載時後段的讀取全被中止。
     const verify = { cli: orcaContext().cli };
     let actual = await titleMismatch(verify, handle, title, seen);
+    let resent = false;
     if (actual !== null) {
       // 重送失敗就照實回報不符，不改成 TAB_STATE_FAILED：剛才讀到的標題確實不對。
-      const resent = await setState(ctx(), handle, state, stripState(title)).then(() => true, () => false);
+      resent = await setState(ctx(), handle, state, stripState(title)).then(() => true, () => false);
       if (resent) actual = await titleMismatch(verify, handle, title, seen);
     }
     if (actual !== null) {
@@ -352,10 +354,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       }
     }
     if (actual !== null) {
-      console.error(`TAB_STATE_MISMATCH ${title} actual=${actual}`);
+      // 最後一次 rename 有回傳、落在讀回的同一個分頁、標題正確：改名已送達，是 list 過期（#762）。聊天的讀回沒有 tabId，不適用。
+      const reply = resent ? seen.rename?.rename : null;
+      const delivered = reply?.tabId != null && reply.tabId === seen.tab?.tabId && reply.title?.trim() === title.trim();
+      console.error(delivered ? `TAB_STATE_UNCONFIRMED ${title}` : `TAB_STATE_MISMATCH ${title} actual=${actual}`);
       console.error(`TAB_STATE_RENAME ${JSON.stringify(seen.rename ?? null)}`);
       console.error(`TAB_STATE_TAB ${JSON.stringify(seen.tab ?? null)}`);
-      process.exit(1);
+      process.exit(delivered ? 0 : 1);
     }
     console.log(`TAB_STATE ${title}`);
   } catch (error) {
