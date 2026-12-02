@@ -11,12 +11,15 @@
 // 用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--interval <秒>] [--max-wait <秒>]
 //   --integration、--main 原樣交給 probe，--integration 也是要讀 HEAD 的分支（預設 pilot/integration）；
 //   --interval 輪詢間隔秒數（預設 300，可帶小數）；--max-wait 上限秒數（預設 3600，即原本閒置時的 ScheduleWakeup 間隔）。
+//   退避（#766）：連續 IDLE_TIMEOUT 讓實際上限加倍（max-wait × 2^min(n,2)，即 3600→7200→14400，封頂 4 倍），輪詢間隔不變，真有變化仍在一個 interval 內喚醒；
+//   連續次數記在 `<主 checkout>/.scratch/pilot/idle-wait.json`（`{"timeouts":n,"at":<ms>}`），任何 WAKE 或 ERROR 就刪掉歸零，檔案缺或壞掉當 0；
+//   上次逾時已超過 15 分鐘才再起（中間 coordinator 有別的事做）也當 0，不從加倍後的上限開始。
 // stdout：WAKE probe <新行>（依 probe 輸出順序）｜WAKE gates .scratch/pilot/gates.md｜WAKE integration <舊 SHA 前 7 碼|none> <新 SHA 前 7 碼|none>
-//         ｜IDLE_TIMEOUT <max-wait 秒數>（到上限仍沒有變化；逾時前至少比對過基準一次，probe 慢過 max-wait 時多跑到比對完才印）｜ERROR probe exit <code> rounds <n> <stderr 第一行>（probe 連續 3 輪失敗）
+//         ｜IDLE_TIMEOUT <實際等的上限秒數，含退避>（到上限仍沒有變化；逾時前至少比對過基準一次，probe 慢過 max-wait 時多跑到比對完才印）｜ERROR probe exit <code> rounds <n> <stderr 第一行>（probe 連續 3 輪失敗）
 //   probe 失敗未滿 3 輪：stderr 印 WARN probe exit <code> <stderr 第一行>，該輪不比對。
 // exit：0 印出 WAKE 或 IDLE_TIMEOUT（兩者都喚醒 coordinator）；1 ERROR；2 用法錯誤。
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -24,7 +27,29 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const USAGE = '用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--interval <秒>] [--max-wait <秒>]';
 const PROBE = join(dirname(fileURLToPath(import.meta.url)), 'pilot-probe.mjs');
 const GATES = '.scratch/pilot/gates.md';
+const STATE = '.scratch/pilot/idle-wait.json';
 const FAIL_LIMIT = 3;
+const MAX_DOUBLINGS = 2;
+const STREAK_FRESH_MS = 15 * 60_000;
+
+/** 連續 IDLE_TIMEOUT 次數（#766）；檔案缺、壞掉或上次逾時超過 STREAK_FRESH_MS 就是 0。 */
+function readStreak(checkout) {
+  try {
+    const { timeouts: n, at } = JSON.parse(readFileSync(join(checkout, STATE), 'utf8'));
+    const fresh = Number.isFinite(at) && Date.now() - at <= STREAK_FRESH_MS;
+    return fresh && Number.isInteger(n) && n > 0 ? n : 0;
+  } catch { return 0; }
+}
+
+function writeStreak(checkout, n) {
+  try {
+    if (n <= 0) rmSync(join(checkout, STATE), { force: true });
+    else {
+      mkdirSync(join(checkout, '.scratch/pilot'), { recursive: true });
+      writeFileSync(join(checkout, STATE), `${JSON.stringify({ timeouts: n, at: Date.now() })}\n`);
+    }
+  } catch { /* 寫不進去只是退回不加倍 */ }
+}
 
 const firstLine = text => String(text ?? '').trim().split('\n')[0] ?? '';
 
@@ -86,7 +111,9 @@ async function main(argv) {
     process.stderr.write(`${options.error}\n${USAGE}\n`);
     return 2;
   }
-  const deadline = Date.now() + options.maxWaitMs;
+  const streak = readStreak(options.checkout);
+  const maxWaitMs = options.maxWaitMs * 2 ** Math.min(streak, MAX_DOUBLINGS);
+  const deadline = Date.now() + maxWaitMs;
   let base;
   let failures = 0;
   let compared = 0;
@@ -101,6 +128,7 @@ async function main(argv) {
     if (now.error) {
       const { code, detail } = now.error;
       if (++failures >= FAIL_LIMIT) {
+        writeStreak(options.checkout, 0);
         process.stdout.write(`${`ERROR probe exit ${code} rounds ${failures} ${detail}`.trimEnd()}\n`);
         return 1;
       }
@@ -112,11 +140,13 @@ async function main(argv) {
     compared++;
     const wake = wakeLines(base, now);
     if (wake.length) {
+      writeStreak(options.checkout, 0);
       process.stdout.write(wake.map(line => `${line}\n`).join(''));
       return 0;
     }
   }
-  process.stdout.write(`IDLE_TIMEOUT ${options.maxWaitMs / 1000}\n`);
+  writeStreak(options.checkout, streak + 1);
+  process.stdout.write(`IDLE_TIMEOUT ${maxWaitMs / 1000}\n`);
   return 0;
 }
 

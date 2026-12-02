@@ -29,7 +29,8 @@ for (const [path, entry] of Object.entries(copies)) {
 }
 
 // #674：--staged 記的是當下 HEAD；在 wip commit 上複製、之後把 wip 壓成單一 commit，stamp 就不是 HEAD 的祖先（#592 的 5264f3b），
-// 內容與 sha256 都對，只有最終 verifier 發現。淺 clone（CI 的 actions/checkout 預設 fetch-depth 1）沒有歷史可比，整項跳過；
+// 內容與 sha256 都對，只有最終 verifier 發現。淺 clone 沒有歷史可比：本機整項跳過，GitHub Actions 上算失敗
+// （#769：checks.yml 沒設 fetch-depth 時 CI 一直跳過，main 落了非祖先的 d852173c，PR #761 的 CI 仍全綠）；
 // 完整 clone 裡 commit 不存在（壓掉後被 gc）也算失敗。
 function staleStamps(entries, cwd) {
   const git = (...args) => spawnSync('git', args, { cwd, encoding: 'utf8' });
@@ -41,11 +42,15 @@ function staleStamps(entries, cwd) {
   }).map(([path, { commit }]) => `${path} ${commit}`);
 }
 const STALE_FIX = '清單的 commit 不是 HEAD 的祖先（多半是 --staged 在 wip commit 上記下 HEAD，之後 wip 被 squash 或 rebase）：'
-  + '對每個列出的副本，在 squash 後的分支 git add 正本後重跑 ' + RECOPY + '（stamp 改記現在的 HEAD），或把清單那筆 commit 改成 squash 後的 base 再一起 commit（#674）';
+  + '副本內容與正本不同時，在 squash 後的分支 git add 正本後重跑 ' + RECOPY + '（stamp 改記現在的 HEAD）；'
+  + '內容相同時它印 SAME、不改 stamp（#769），把清單那筆 commit 改成 git log -1 --format=%H -- <正本> 印的祖先 commit 再一起 commit（#674）';
 
 test('清單每個副本的 commit 都是 HEAD 的祖先', t => {
   const stale = staleStamps(Object.entries(copies), new URL('..', import.meta.url));
-  if (stale === null) return t.skip('淺 clone，沒有歷史可比（CI 的 actions/checkout 預設 fetch-depth 1）');
+  if (stale === null) {
+    assert.ok(!process.env.GITHUB_ACTIONS, '淺 clone 沒有歷史可比：.github/workflows/ 裡每個跑 bin/check 的 actions/checkout 要設 fetch-depth: 0（#769）');
+    return t.skip('淺 clone，沒有歷史可比（本機才跳過；CI 由 workflow 的 fetch-depth: 0 給完整歷史）');
+  }
   assert.deepEqual(stale, [], STALE_FIX);
 });
 
