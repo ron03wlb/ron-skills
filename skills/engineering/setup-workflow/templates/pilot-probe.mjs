@@ -61,8 +61,7 @@
 //            HOOK_BEHIND <scripts/路徑>（主分支落後整合分支時，主分支 `.claude/settings.json` 的 hook 指令引用、整合分支內容不同而且不比主分支舊的檔；
 //            依指令順序，每個檔一次：hook 跑的是主 checkout 的舊版）
 //   開著的列：REQUEST <requests.md 原文>｜GATE <id> <Issue> <question 或段落標題>｜GATE_MALFORMED <id> <把 resolved 寫進別的欄位的那一行>｜
-//            GATE_DONE_DETECTED <id>（#741：開著的 `## G<n>` 段落的 `- done-check：<指令>` 在 checkout 根目錄以 `sh -c` 跑、10 秒內 exit 0；只通知、不 resolve）｜
-//            GATE_DEADLINE <id> <剩餘整分鐘>（#741：開著的段落有 `- deadline：<時間>`，無條件進位、過期為 0；兩者依檔案順序、在 GATE 行之後）｜
+//            GATE_DEADLINE <id> <剩餘整分鐘>（#741：開著的段落有 `- deadline：<時間>`，無條件進位、過期為 0；依檔案順序、在 GATE 行之後；舊的 `- done-check：` 欄位只是文字，不執行）｜
 //            GATE_RESOLVED <id> by <resolver|?> <how>（#466：`## G<n>` 段落的 `- by：` 是 sessions.md 的 coordinator session，已 resolved、沒有 `- applied`，
 //            `- resolver：` 不在（`?`）或不是 coordinator session：別的 session 或 bot 代為解了，coordinator 套用答案後跑 pilot-gate.mjs applied；依檔案順序，在 GATE 行之後）
 //   Issue 依賴：DEPS_PROSE <n> #<m>（開著的 `ready-for-agent` Issue 內文以「依賴」或先後寫法（「排在 #m 之後」「以 #m 為 blocker」「等 #m 合入」）帶出 #m，#m 還開著，blocked_by 卻沒有它；Pool 只讀 blocked_by）｜
@@ -458,36 +457,25 @@ const readStore = (pilot, name) => (existsSync(join(pilot, name)) ? readFileSync
 /** requests.md 還開著的行（原文去掉首尾空白）：最後一個 `source` 欄之後沒標 `applied`／`declined`（請求內文提到這兩個字或 source 都不算）。 */
 const openRequests = pilot => readStore(pilot, 'requests.md').split('\n').filter(isOpenRequest).map(line => line.trim());
 
-/** gate 的 done-check 預設逾時（毫秒）：probe 每 tick 都跑，卡住的指令不能拖住整輪。 */
-const DONE_CHECK_TIMEOUT = 10000;
-
 /**
- * 開著的 `## G<n>` 段落 gate 的完成偵測與截止時間（#741），依檔案順序、每個 gate 先 done-check 再 deadline：
- * `- done-check：<command>` 在 checkout 根目錄以 `sh -c` 跑，exit 0 印 `GATE_DONE_DETECTED G<n>`（逾時（強制結束）、失敗或跑不起來都不印；只是通知，不 resolve）；
- * `- deadline：<time>` 能解析時印 `GATE_DEADLINE G<n> <剩餘整分鐘>`（無條件進位，到期或過期是 0）。表格列沒有這兩欄。
+ * 開著的 `## G<n>` 段落 gate 的截止時間（#741），依檔案順序：`- deadline：<time>` 能解析時印 `GATE_DEADLINE G<n> <剩餘整分鐘>`
+ * （無條件進位，到期或過期是 0）。表格列沒有這欄。gates.md 是 .scratch 的文字，probe 不執行裡面的任何指令：舊版的 `- done-check：` 欄位照樣略過。
  */
-export function gateWatchLines(text, checkout, { at = new Date(), timeout = DONE_CHECK_TIMEOUT } = {}) {
+export function gateWatchLines(text, { at = new Date() } = {}) {
   return gateSections(text).filter(({ body }) => !isResolvedSection(body)).flatMap(({ id, body }) => {
-    const field = name => body.match(new RegExp(`^- ${name}[：:][ \\t]*(.*\\S)[ \\t]*$`, 'm'))?.[1];
-    const out = [];
-    const check = field('done-check');
-    // 逾時用 9（SIGKILL）：忽略 SIGTERM 的指令會讓預設的 SIGTERM 等到它自己結束，結束碼還可能是 0；有 error（逾時、起不來）就不算成立。
-    const run = check && spawnSync('sh', ['-c', check], { cwd: checkout, stdio: 'ignore', timeout, killSignal: 9 });
-    if (run && !run.error && run.status === 0) out.push(`GATE_DONE_DETECTED ${id}`);
-    const deadline = Date.parse(field('deadline') ?? '');
-    if (!Number.isNaN(deadline)) out.push(`GATE_DEADLINE ${id} ${Math.max(0, Math.ceil((deadline - at.getTime()) / 60000))}`);
-    return out;
+    const deadline = Date.parse(body.match(/^- deadline[：:][ \t]*(.*\S)[ \t]*$/m)?.[1] ?? '');
+    return Number.isNaN(deadline) ? [] : [`GATE_DEADLINE ${id} ${Math.max(0, Math.ceil((deadline - at.getTime()) / 60000))}`];
   });
 }
 
 /**
- * requests.md 與 gates.md 還開著的列、開著的 gate 的 GATE_DONE_DETECTED／GATE_DEADLINE（#741，`gateWatchLines`；checkout 是 pilot 的上兩層），
+ * requests.md 與 gates.md 還開著的列、開著的 gate 的 GATE_DEADLINE（#741，`gateWatchLines`），
  * 與別人代為 resolve、還沒套用的 gate（GATE_RESOLVED，#466）。
  */
 export function openRows(pilot, watch = {}) {
   const out = openRequests(pilot).map(line => `REQUEST ${line}`);
   const gates = readStore(pilot, 'gates.md');
-  out.push(...gateLines(gates), ...gateWatchLines(gates, resolve(pilot, '..', '..'), watch), ...resolvedGateLines(gates, readStore(pilot, 'sessions.md')));
+  out.push(...gateLines(gates), ...gateWatchLines(gates, watch), ...resolvedGateLines(gates, readStore(pilot, 'sessions.md')));
   return out;
 }
 

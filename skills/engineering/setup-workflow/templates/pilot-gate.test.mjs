@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openRows } from './pilot-probe.mjs';
@@ -355,21 +355,22 @@ test('probe 的 GATE_RESOLVED：coordinator 開、不是 coordinator 的 session
   assert.deepEqual(openRows(join(dir, '.scratch/pilot')).filter(line => line.startsWith('GATE_RESOLVED')), [`GATE_RESOLVED G81 by ${BOT} 選 B`]);
 });
 
-// #741（investing G88、G86）：Operator 沒跑 gate 腳本而自己完成時沒有 `.done` 檔，限時 gate 的截止時間也沒進 GATE_OPENED。
-test('open --done-check <command> --deadline <time>：段落多 done-check、deadline 欄，GATE_OPENED 行尾帶 deadline', t => {
+// #741：限時 gate 的截止時間進 GATE_OPENED。
+test('open --deadline <time>：段落多 deadline 欄，GATE_OPENED 行尾帶 deadline', t => {
   const dir = checkout(t, null);
-  const result = run(dir, 'open', ...OPEN, '--done-check', 'test -f done-marker', '--deadline', '2026-11-24T00:00:00+08:00');
+  const result = run(dir, 'open', ...OPEN, '--deadline', '2026-11-24T00:00:00+08:00');
   assert.equal(result.status, 0, result.stderr);
   const deadline = new Date(Date.parse('2026-11-24T00:00:00+08:00'));
   const iso = gates(dir).match(/^- deadline：(\S+)$/m)?.[1];
   assert.equal(Date.parse(iso), deadline.getTime(), gates(dir));
   assert.match(iso, new RegExp(`^${TIME}$`));
   assert.equal(result.stdout, `GATE_OPENED G1 deadline ${iso}\n`);
-  assert.match(gates(dir), new RegExp(`\\n- parked：batch 13 的 Stage\\n- done-check：test -f done-marker\\n- deadline：${TIME}\\n- opened：${TIME}\\n$`));
+  assert.match(gates(dir), new RegExp(`\\n- parked：batch 13 的 Stage\\n- deadline：${TIME}\\n- opened：${TIME}\\n$`));
 });
 
-test('open：無效的 --deadline 或 --done-check exit 2、gates.md 不變', t => {
-  for (const bad of [['--deadline', '明天'], ['--deadline', '2026-13-40'], ['--done-check', ' '], ['--done-check', 'a\nb'], ['--done-check', 'true', '--done-check', 'true'], ['--deadline', '2026-11-24T00:00:00Z', '--deadline', '2026-11-25T00:00:00Z']]) {
+// gates.md 的文字不能變成要執行的指令：--done-check 已移除，傳入時與其他未知旗標一樣 exit 2。
+test('open：無效的 --deadline、重複旗標或已移除的 --done-check exit 2、gates.md 不變', t => {
+  for (const bad of [['--deadline', '明天'], ['--deadline', '2026-13-40'], ['--done-check', 'true'], ['--deadline', '2026-11-24T00:00:00Z', '--deadline', '2026-11-25T00:00:00Z']]) {
     const dir = checkout(t);
     const result = run(dir, 'open', ...OPEN, ...bad);
     assert.equal(result.status, 2, bad.join(' '));
@@ -378,24 +379,20 @@ test('open：無效的 --deadline 或 --done-check exit 2、gates.md 不變', t 
   }
 });
 
-test('probe：開著的 gate 的 done-check 在 checkout 根目錄 exit 0 時印 GATE_DONE_DETECTED，非 0、逾時或已 resolved 不印', t => {
-  const section = (id, fields) => [`## ${id} 等 Operator`, '- Issue：#20', '- question：q', '- options：A', '- default：A', '- parked：#20', ...fields, '- opened：2026-11-24T00:00:00+08:00'].join('\n');
+// 回歸：舊版 probe 把開著的 gate 的 `- done-check：<指令>` 以 `sh -c` 執行，任意指令不經審查（#741 引入）。
+test('probe：舊的 done-check 欄位不執行、不印 GATE_DONE_DETECTED，deadline 與其他欄位照常', t => {
+  const dir = checkout(t, null);
+  const marker = join(dir, 'done-check-ran');
   const text = ['# Gates', '',
-    section('G1', ['- done-check：test -f done-marker']), '',
-    section('G2', ['- done-check：test -f missing-marker']), '',
-    section('G3', ['- done-check：sleep 5']), '',
-    // 忽略 SIGTERM 的指令：逾時要強制結束，結束碼仍是 0 也不算成立。
-    section('G6', ['- done-check：trap "" TERM; sleep 5']), '',
-    `${section('G4', ['- done-check：true'])}\n- resolved 2026-11-24T01:00:00+08:00 已解`, '',
-    section('G5', []), '',
+    ['## G1 等 Operator', '- Issue：#20', '- question：q', '- options：A', '- default：A', '- parked：#20', `- done-check：touch ${marker}`, '- deadline：2026-11-24T00:00:00+08:00', '- opened：2026-11-23T20:00:00+08:00'].join('\n'), '',
   ].join('\n');
-  const dir = checkout(t, text);
-  writeFileSync(join(dir, 'done-marker'), '');
-  const started = Date.now();
-  const rows = openRows(join(dir, '.scratch/pilot'), { timeout: 500 });
-  assert.ok(Date.now() - started < 4000, '逾時沒有中止 done-check');
-  assert.deepEqual(rows.filter(line => line.startsWith('GATE_DONE')), ['GATE_DONE_DETECTED G1']);
-  assert.ok(rows.includes('GATE G1 等 Operator'), '偵測到完成只是通知，不自動 resolve');
+  mkdirSync(join(dir, '.scratch/pilot'), { recursive: true });
+  writeFileSync(join(dir, '.scratch/pilot/gates.md'), text);
+  const rows = openRows(join(dir, '.scratch/pilot'), { at: new Date('2026-11-23T22:30:00+08:00') });
+  assert.equal(existsSync(marker), false, 'probe 執行了 gates.md 裡的 done-check 指令');
+  assert.deepEqual(rows.filter(line => line.startsWith('GATE')), ['GATE G1 等 Operator', 'GATE_DEADLINE G1 90']);
+  assert.equal(run(dir, 'list').stdout, 'GATE G1 等 Operator\n');
+  assert.equal(existsSync(marker), false, 'pilot-gate list 執行了 done-check 指令');
 });
 
 test('probe：有 deadline 的開著的 gate 印 GATE_DEADLINE G<n> <剩餘整分鐘>，已過期印 0、已 resolved 不印', t => {
@@ -410,7 +407,7 @@ test('probe：有 deadline 的開著的 gate 印 GATE_DEADLINE G<n> <剩餘整�
   assert.deepEqual(rows.filter(line => line.startsWith('GATE_DEADLINE')), ['GATE_DEADLINE G1 90', 'GATE_DEADLINE G2 0']);
 });
 
-test('沒帶 --done-check、--deadline 的 gate：open 與 probe 輸出照舊，不多 GATE_DONE_DETECTED／GATE_DEADLINE', t => {
+test('沒帶 --deadline 的 gate：open 與 probe 輸出照舊，不多 GATE_DEADLINE', t => {
   const dir = checkout(t);
   assert.equal(run(dir, 'open', ...OPEN).stdout, 'GATE_OPENED G4\n');
   assert.deepEqual(openRows(join(dir, '.scratch/pilot')).filter(line => line.startsWith('GATE')), ['GATE G1 #10 要不要改 API', 'GATE G3 #12 手寫錯的 resolved', 'GATE_MALFORMED G3 - status：resolved 2026-10-30T22:10:00+08:00 人選 1', 'GATE G4 #13 衝突']);
