@@ -13,7 +13,7 @@
 // 本機分支一律 `branch -d`，沒合進主分支就讓 git 拒絕（ron-skills batch-40-51 手寫的 `-D` 會刪掉沒合入的分支）；設了 upstream 的分支 `-d` 只比 upstream，先自己比主分支。
 // Orca 一律用 `path:` 選擇器：Orca 開的 worktree 用 `branch:` 找不到（selector_not_found，#49）。
 // worktree 有未提交變更（`git status --porcelain`，含未追蹤檔）時不呼叫 rm（重試前也檢查），印 `STOP <n> dirty <檔案>...`：內容已等同 origin/<主分支> 同一路徑的檔名後標
-// ` (same-as-origin/<主分支>)`（可安全還原；工作樹的原始 bytes 與檔案模式都相同，暫存的也相同或沒有暫存），含空白、引號、括號、控制字元或非 UTF-8 的檔名寫成 JSON 字串（非 UTF-8 的不標）。只列出，不還原、不刪任何檔（#763）。
+// ` (same-as-origin/<主分支>)`（可安全還原；工作樹的原始 bytes 與檔案模式都相同，暫存的也相同或沒有暫存），含空白、引號、反斜線、括號、控制字元或非 UTF-8 的檔名寫成 JSON 字串（非 UTF-8 的不標）。只列出，不還原、不刪任何檔（#763）。
 // Orca rm 會順便刪掉它能證明已合入的本機分支，這時 branch 步驟就 SKIP。
 // Orca rm 失敗而 worktree 還在時，隔 PILOT_CLOSE_ORCA_RETRY_MS（預設 5000）毫秒重試一次，再失敗才 STOP：WSL 上 Orca bridge 偶爾 vsock 逾時
 // （`accept4 failed 110`，緊接著重跑回 runtime_error），隔幾秒手動 rm 就成功（#432）。
