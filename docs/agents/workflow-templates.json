@@ -237,8 +237,8 @@
     },
     "scripts/pilot-idle-wait.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-idle-wait.mjs",
-      "commit": "30dacdb2b1126aa54c58546eda41375978ea7f1e",
-      "sha256": "0028cc1529fdf38226c39c7bda1313a09d3bcd74c66d178a624cfc468494dde0"
+      "commit": "3fa2d96a0045a444b3b9d9808a72a2605909ecb0",
+      "sha256": "e794b7867c861dc6a499913cf5e7a1faeb1b5b52a5c5b666d696ce45a78a67da"
     },
     "scripts/pilot-land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-land.mjs",

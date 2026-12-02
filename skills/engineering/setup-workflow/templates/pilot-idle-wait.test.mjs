@@ -139,3 +139,27 @@ test('用法錯誤 exit 2', t => {
   assert.equal(run(['--bogus']).status, 2);
   assert.equal(spawnSync('node', [script], { encoding: 'utf8' }).status, 2);
 });
+
+test('連續 IDLE_TIMEOUT 逐次加倍上限（#766）：base、2×、4×、仍 4×；WAKE 後歸零', t => {
+  const { checkout, run } = fixture(t, [idle]);
+  const caps = [1, 2, 3, 4].map(() => run(['--max-wait', '0.1']).stdout);
+  assert.deepEqual(caps, ['IDLE_TIMEOUT 0.1\n', 'IDLE_TIMEOUT 0.2\n', 'IDLE_TIMEOUT 0.4\n', 'IDLE_TIMEOUT 0.4\n']);
+  assert.equal(JSON.parse(readFileSync(join(checkout, '.scratch/pilot/idle-wait.json'), 'utf8')).timeouts, 4);
+  // 有變化（gate 檔被改）：WAKE 並歸零，下一次回到 base
+  const woke = fixture(t, [idle, { ...idle, act: 'gates' }]);
+  writeFileSync(join(woke.checkout, '.scratch/pilot/idle-wait.json'), `${JSON.stringify({ timeouts: 2, at: Date.now() })}\n`);
+  assert.equal(woke.run(['--max-wait', '30']).stdout, 'WAKE gates .scratch/pilot/gates.md\n');
+  assert.equal(woke.run(['--max-wait', '0.1']).stdout, 'IDLE_TIMEOUT 0.1\n');
+});
+
+test('idle-wait.json 壞掉或缺：當成 0', t => {
+  const { checkout, run } = fixture(t, [idle]);
+  writeFileSync(join(checkout, '.scratch/pilot/idle-wait.json'), 'not json');
+  assert.equal(run(['--max-wait', '0.1']).stdout, 'IDLE_TIMEOUT 0.1\n');
+});
+
+test('上次逾時超過 15 分鐘才再起：當成新一輪，用 base 上限（coordinator 中間有事做，#766）', t => {
+  const { checkout, run } = fixture(t, [idle]);
+  writeFileSync(join(checkout, '.scratch/pilot/idle-wait.json'), `${JSON.stringify({ timeouts: 2, at: Date.now() - 16 * 60_000 })}\n`);
+  assert.equal(run(['--max-wait', '0.1']).stdout, 'IDLE_TIMEOUT 0.1\n');
+});
