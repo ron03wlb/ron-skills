@@ -233,6 +233,12 @@ export function addPostland(text, n, commands) {
   return add.length ? `${text.replace(/\n*$/, '\n')}${add.map(command => `postland: #${n} ${command}\n`).join('')}` : text;
 }
 
+/** 成員 #n 的 `held: #<n> <time> <原因>` 行（#765，pilot-batch hold 寫在表格下方：stop 成員停住的原因，Probe 有它就不印 UNBLOCKED）。 */
+export const heldLine = n => new RegExp(`^held: #${n} `, 'm');
+
+/** 拿掉成員 #n 的 held 行（unhold；成員離開 stop、搬走或重派時）；沒有時原樣傳回。 */
+export const dropHeld = (text, n) => text.replace(new RegExp(`^held: #${n} .*\\n?`, 'gm'), '');
+
 /** 欄位值不能含三個連續空白或換行（行格式以三個空白分欄）。 */
 export const isField = value => typeof value === 'string' && value.trim() !== '' && !/ {3}|\n/.test(value);
 
