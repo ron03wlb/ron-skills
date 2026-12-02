@@ -371,3 +371,12 @@ test('stage worktree 路徑含空格或 ` scripts/`：整段當路徑並加引�
     assert.equal(ran.status, 0, ran.stderr);
   }
 });
+
+test('主 checkout 的路徑是 stage 路徑的前綴：仍指向 stage，只印落後的那一支', t => {
+  const { dir, git, stagePath } = staleRepo(t);
+  const stage = `${dir} scripts/pilot-register.mjs`;
+  t.after(() => rmSync(`${dir} scripts`, { recursive: true, force: true }));
+  mkdirSync(`${dir} scripts`);
+  git('worktree', 'move', stagePath, stage);
+  assert.deepEqual(useLines(run(dir, ARGS).stdout), [`PROBE_USE node '${stage}/scripts/pilot-probe.mjs'`]);
+});

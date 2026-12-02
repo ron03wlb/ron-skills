@@ -26,7 +26,7 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
-import { adapterAhead, adapterRef, scriptsAhead } from './pilot-probe.mjs';
+import { adapterAhead, adapterRef, scriptsAhead, stageWorktree } from './pilot-probe.mjs';
 import { checkSources } from './pilot-sources.mjs';
 import { exitIfLocked, isField, now, storeDir, usage, withCheckpointLock, writeCheckpoint } from './lib/pilot-store.mjs';
 
@@ -135,16 +135,14 @@ function adapterFiles(checkout, source, ahead) {
 /** 含空白等 shell 特殊字元的路徑加單引號，讓印出的指令能直接跑。 */
 const quoted = path => (/^[\w./@%+:,-]+$/.test(path) ? path : `'${path.replaceAll("'", `'\\''`)}'`);
 
-/** scriptsAhead 的行只留 probe 與 register：`run-in` 的改成每檔一行 PROBE_USE，`sync-main` 的同形（#764）。 */
-function probeUse(lines) {
+/** scriptsAhead 的行只留 probe 與 register：`run-in` 的改成每檔一行 PROBE_USE，`sync-main` 的同形（#764）。stage 由 stageWorktree 取得，不從行裡拆（路徑可能含空白）。 */
+function probeUse(checkout, lines, integration) {
   return lines.flatMap(line => {
-    const [, kind, ...words] = line.split(' ');
-    // stage 路徑可能含空白：取最短的前綴，使其後每個路徑都在裡面（scriptsAhead 只列 stage 有的檔）。
-    let at = 0;
-    if (kind === 'run-in') do at++; while (at < words.length && !words.slice(at).every(path => existsSync(join(words.slice(0, at).join(' '), path))));
-    const paths = words.slice(at).filter(path => ENTRY_SCRIPTS.includes(path));
+    const sync = line.startsWith('SCRIPT_AHEAD sync-main ');
+    const stage = sync ? undefined : stageWorktree(checkout, integration);
+    const paths = line.slice(`SCRIPT_AHEAD ${sync ? 'sync-main' : `run-in ${stage}`} `.length).split(' ').filter(path => ENTRY_SCRIPTS.includes(path));
     if (!paths.length) return [];
-    return kind === 'sync-main' ? [`SCRIPT_AHEAD sync-main ${paths.join(' ')}`] : paths.map(path => `PROBE_USE node ${quoted(join(words.slice(0, at).join(' '), path))}`);
+    return sync ? [`SCRIPT_AHEAD sync-main ${paths.join(' ')}`] : paths.map(path => `PROBE_USE node ${quoted(join(stage, path))}`);
   });
 }
 
@@ -156,7 +154,7 @@ function adapterLines(checkout, { main, integration }) {
     const source = adapterRef(checkout, `refs/heads/${main}`, integration);
     const ahead = adapterAhead(checkout, { main, integration, source });
     out.push(...adapterFiles(checkout, source, ahead));
-    out.push(...probeUse(scriptsAhead(checkout, ahead, { main, integration })));
+    out.push(...probeUse(checkout, scriptsAhead(checkout, ahead, { main, integration }), integration));
   } catch (error) {
     out.push(`ADAPTER_CHECK_FAILED ${String(error.message).split('\n')[0]}`);
   }
