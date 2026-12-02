@@ -13,6 +13,9 @@
 //   遠端 ref 先 fetch）比 --main（預設 main）新的 adapter 檔，把 adapter ref 那份寫到 `<checkout>/.scratch/pilot/adapter/<檔名>`，每檔印
 //   `ADAPTER_FILE <存檔路徑> <repo 內路徑>`：Entry 讀這幾份，不讀 checkout 上的舊版（#467：investing Entry 先讀主 checkout 過期的 pilot.md，
 //   再從 origin/develop 讀 50.6KB 整份）；已存且內容相同的照印。判斷失敗印 `ADAPTER_CHECK_FAILED <錯誤>`（照常登記、exit 0），fetch 失敗照上次 fetch 的 ref 比。
+//   接著（#764：Entry 的第一次 Probe 用主 checkout 的舊版，SCRIPT_AHEAD 由 probe 自己印、晚了一步）照 pilot-probe 的 SCRIPT_AHEAD 判斷，只看 pilot-probe.mjs 與 pilot-register.mjs：
+//   落後整合分支、stage worktree 有那個檔時每檔印 `PROBE_USE node <stage worktree>/scripts/<檔名>`（probe 在前；指令只換腳本路徑、參數不變），
+//   stage worktree 沒有的印 `SCRIPT_AHEAD sync-main <scripts/路徑>...`（與 probe 同形）；判斷失敗同樣印 `ADAPTER_CHECK_FAILED`。
 //   已退役時只印 `STOP retired`（先於清單檔的檢查）；清單檔不存在時只印 `STOP sources-file <path>`（照傳入的寫法），不寫任何檔。
 //   --entry（#592，skill Entry 的 entry 指令）：第一行是 Entry 判定。已退役改印 `ENTRY retired → <terminal>`（handoff 行交給的 terminal，讀不到印 `?`）；
 //   `coordinator` 是別人的 pid 行且 `kill -0` 成功時只印 `ENTRY yield <name> pid=<pid>`（exit 4，不寫任何檔，先於清單檔的檢查）；其他情況（沒有檔、handoff 行、pid 是自己、
@@ -23,7 +26,7 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
-import { adapterAhead, adapterRef } from './pilot-probe.mjs';
+import { adapterAhead, adapterRef, scriptsAhead } from './pilot-probe.mjs';
 import { checkSources } from './pilot-sources.mjs';
 import { exitIfLocked, isField, now, storeDir, usage, withCheckpointLock, writeCheckpoint } from './lib/pilot-store.mjs';
 
@@ -45,6 +48,8 @@ if (!isField(options.name)) usage(USAGE, '缺少 --name，或含三個連續空�
 if (!['yes', 'no'].includes(options.loop)) usage(USAGE, '--loop 只能是 yes 或 no');
 
 const dir = storeDir(checkout);
+// Entry 會跑的兩支：其他腳本落後由 probe 的 SCRIPT_AHEAD 報。
+const ENTRY_SCRIPTS = ['scripts/pilot-probe.mjs', 'scripts/pilot-register.mjs'];
 // Claude Code 在 ~/.claude/sessions/<pid>.json 記這個 pid 的 session 名稱（ListAgents 印的那個）；讀不到就回 undefined。
 function sessionName(pid) {
   try {
@@ -111,26 +116,45 @@ function register() {
 }
 
 /**
- * adapter ref 比主分支新的 adapter 檔寫到 `.scratch/pilot/adapter/<檔名>`，每檔一行 `ADAPTER_FILE <存檔路徑> <repo 內路徑>`（#467）。
- * 判斷與 pilot-probe 的 ADAPTER_AHEAD 共用（adapterRef、adapterAhead）；不是 git repo 時不印。
+ * adapter ref 比主分支新的 adapter 檔（`ahead` 是 adapterAhead 印的行）寫到 `.scratch/pilot/adapter/<檔名>`，
+ * 每檔一行 `ADAPTER_FILE <存檔路徑> <repo 內路徑>`（#467）。
  */
-function adapterFiles(checkout, { main = 'main', integration = 'pilot/integration' } = {}) {
+function adapterFiles(checkout, source, ahead) {
+  const paths = ahead.map(line => line.split(' ')[1]);
+  if (!paths.length) return [];
+  const saved = join(checkout, '.scratch/pilot/adapter');
+  mkdirSync(saved, { recursive: true });
+  return paths.map(path => {
+    const shown = spawnSync('git', ['-C', checkout, 'show', `${source.ahead}:${path}`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    if (shown.status !== 0) throw new Error(`git show ${source.ref}:${path}：${shown.stderr.trim()}`);
+    writeFileSync(join(saved, basename(path)), shown.stdout);
+    return `ADAPTER_FILE ${join(saved, basename(path))} ${path}`;
+  });
+}
+
+/** scriptsAhead 的行只留 probe 與 register：`run-in` 的改成每檔一行 PROBE_USE，`sync-main` 的同形（#764）。 */
+function probeUse(lines) {
+  return lines.flatMap(line => {
+    const [, kind, stage, list] = line.match(/^SCRIPT_AHEAD (run-in (.+?)|sync-main) (scripts\/.*)$/) ?? [];
+    const paths = (list ?? '').split(' ').filter(path => ENTRY_SCRIPTS.includes(path));
+    if (!paths.length) return [];
+    return kind === 'sync-main' ? [`SCRIPT_AHEAD sync-main ${paths.join(' ')}`] : paths.map(path => `PROBE_USE node ${join(stage, path)}`);
+  });
+}
+
+/** 登記後的 adapter 檢查；判斷與 pilot-probe 的 ADAPTER_AHEAD、SCRIPT_AHEAD 共用，不是 git repo 時不印，失敗印 ADAPTER_CHECK_FAILED。 */
+function adapterLines(checkout, { main, integration }) {
   if (spawnSync('git', ['-C', checkout, 'rev-parse', '--git-dir'], { stdio: 'ignore' }).status !== 0) return [];
+  const out = [];
   try {
     const source = adapterRef(checkout, `refs/heads/${main}`, integration);
-    const paths = adapterAhead(checkout, { main, integration, source }).map(line => line.split(' ')[1]);
-    if (!paths.length) return [];
-    const saved = join(checkout, '.scratch/pilot/adapter');
-    mkdirSync(saved, { recursive: true });
-    return paths.map(path => {
-      const shown = spawnSync('git', ['-C', checkout, 'show', `${source.ahead}:${path}`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-      if (shown.status !== 0) throw new Error(`git show ${source.ref}:${path}：${shown.stderr.trim()}`);
-      writeFileSync(join(saved, basename(path)), shown.stdout);
-      return `ADAPTER_FILE ${join(saved, basename(path))} ${path}`;
-    });
+    const ahead = adapterAhead(checkout, { main, integration, source });
+    out.push(...adapterFiles(checkout, source, ahead));
+    out.push(...probeUse(scriptsAhead(checkout, ahead, { main, integration })));
   } catch (error) {
-    return [`ADAPTER_CHECK_FAILED ${String(error.message).split('\n')[0]}`];
+    out.push(`ADAPTER_CHECK_FAILED ${String(error.message).split('\n')[0]}`);
   }
+  return out;
 }
 
 try {
@@ -140,4 +164,4 @@ try {
   throw error;
 }
 // 鎖外做：fetch 可能要幾秒，不佔住 checkpoint 鎖。
-for (const line of adapterFiles(checkout, options)) console.log(line);
+for (const line of adapterLines(checkout, options)) console.log(line);
