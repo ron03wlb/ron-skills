@@ -26,7 +26,9 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
-import { adapterAhead, adapterRef, scriptsAhead, stageWorktree } from './pilot-probe.mjs';
+import { adapterAhead, adapterRef } from './pilot-probe.mjs';
+// namespace：consumer 可能保留沒有這些 export 的舊版 probe，named import 會讓登記前就失敗（#764）。
+import * as probe from './pilot-probe.mjs';
 import { checkSources } from './pilot-sources.mjs';
 import { exitIfLocked, isField, now, storeDir, usage, withCheckpointLock, writeCheckpoint } from './lib/pilot-store.mjs';
 
@@ -139,7 +141,7 @@ const quoted = path => (/^[\w./@%+:,-]+$/.test(path) ? path : `'${path.replaceAl
 function probeUse(checkout, lines, integration) {
   return lines.flatMap(line => {
     const sync = line.startsWith('SCRIPT_AHEAD sync-main ');
-    const stage = sync ? undefined : stageWorktree(checkout, integration);
+    const stage = sync ? undefined : probe.stageWorktree(checkout, integration);
     const paths = line.slice(`SCRIPT_AHEAD ${sync ? 'sync-main' : `run-in ${stage}`} `.length).split(' ').filter(path => ENTRY_SCRIPTS.includes(path));
     if (!paths.length) return [];
     return sync ? [`SCRIPT_AHEAD sync-main ${paths.join(' ')}`] : paths.map(path => `PROBE_USE node ${quoted(join(stage, path))}`);
@@ -154,7 +156,7 @@ function adapterLines(checkout, { main, integration }) {
     const source = adapterRef(checkout, `refs/heads/${main}`, integration);
     const ahead = adapterAhead(checkout, { main, integration, source });
     out.push(...adapterFiles(checkout, source, ahead));
-    out.push(...probeUse(checkout, scriptsAhead(checkout, ahead, { main, integration }), integration));
+    out.push(...probeUse(checkout, probe.scriptsAhead(checkout, ahead, { main, integration }), integration));
   } catch (error) {
     out.push(`ADAPTER_CHECK_FAILED ${String(error.message).split('\n')[0]}`);
   }
