@@ -267,8 +267,8 @@
     },
     "scripts/pilot-retro-due.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-retro-due.mjs",
-      "commit": "bf4af8fcf7ae56657db10e61ca1f3b7906da3c82",
-      "sha256": "91759f982f5b5456a38ba3b967c321aaa690b03bd36acf4bfd12f8ea47b0d2b4"
+      "commit": "d852173c8c62913a7e86d36e714ab97b0ddc3365",
+      "sha256": "bcd89cadc27e1d4f95f2fc9fb82cce993c4c9e0227ca4771c29dc7701c119ba9"
     },
     "scripts/pilot-sources.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-sources.mjs",

@@ -188,6 +188,23 @@ test('CLI --start：到期時新開分頁送 /retro-collect、記下收集者；
   assert.match(run().stdout, /^RETRO_DUE 1 /);
 });
 
+// spay2 followups 1157：分頁停在自動完成選單、/retro-collect 從沒送出，RETRO_RUNNING 印了約 14 小時沒有任何提示
+test('CLI：收集者啟動滿 2 小時、啟動後沒有計畫檔時 RETRO_RUNNING 帶 stuck；有計畫檔或未滿 2 小時不帶', t => {
+  const { root, run, tab } = fixture(t, { orca: true, issues: [issue(1, 9)] });
+  run('--start');
+  writeFileSync(tab, '處理中｜retro-collect');
+  const record = join(root, '.scratch/retro/collector');
+  writeFileSync(record, `${new Date(NOW - 3 * 3_600_000).toISOString()} term_new\n`);
+  assert.match(run().stdout, /^RETRO_RUNNING term_new 1 oldest=9\.0h stuck=3\.0h → 讀該分頁畫面；.*按 Enter.*\n$/);
+  writeFileSync(record, `${new Date(NOW - 1 * 3_600_000).toISOString()} term_new\n`);
+  assert.equal(run().stdout, 'RETRO_RUNNING term_new 1 oldest=9.0h\n', '未滿 2 小時');
+  writeFileSync(record, `${new Date(NOW - 3 * 3_600_000).toISOString()} term_new\n`);
+  const plan = join(root, '.scratch/retro/plan-1202a.md');
+  writeFileSync(plan, 'x');
+  utimesSync(plan, new Date(NOW - 60_000), new Date(NOW - 60_000));
+  assert.equal(run().stdout, 'RETRO_RUNNING term_new 1 oldest=9.0h\n', '計畫檔在動');
+});
+
 // #649：收集者跑完（report 已落地）但分頁標題留在處理中｜、狀態列殘留「1 shell still running」或「← 1 agent」，
 // 這裡連續 12 小時印 RETRO_RUNNING，retro-candidates 沒人收。收集者啟動之後有 report 或 collect 紀錄就不算在跑。
 test('CLI：收集者分頁仍是處理中｜但啟動後已寫 report 或 collect 紀錄時照常到期；真的在收（計畫 4 小時內有動、沒有 report）仍 RETRO_RUNNING', t => {
@@ -360,6 +377,10 @@ test('CLI：該 key 已有接手 worker（收集者分頁處理中｜，或標�
   writeFileSync(tab, '處理中｜retro-collect');
   assert.equal(run().stdout, 'RETRO_RUNNING term_new 1 oldest=2.0h\n');
   assert.equal(run('--start').stdout, 'RETRO_RUNNING term_new 1 oldest=2.0h\n');
+  writeFileSync(join(root, '.scratch/retro/collector'), `${new Date(NOW - 3 * HOUR).toISOString()} term_new\n`);
+  utimesSync(plan, (NOW - 5 * HOUR) / 1000, (NOW - 5 * HOUR) / 1000);
+  assert.match(run().stdout, /^RETRO_RUNNING term_new 1 oldest=2\.0h stuck=3\.0h → /, '接手路徑同樣提示卡住');
+  writeFileSync(join(root, '.scratch/retro/collector'), `${new Date(NOW - HOUR / 2).toISOString()} term_new\n`);
   assert.doesNotMatch(readFileSync(log, 'utf8'), /terminal create/);
   assert.equal(existsSync(marker), true);
   rmSync(join(root, '.scratch/retro/collector'));
