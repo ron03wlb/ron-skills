@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { FAST, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { copyScripts } from './test/script-deps.mjs';
@@ -1782,6 +1783,28 @@ test('stop 成員的 blocker 全關時印 UNBLOCKED <key> <n>；還有開著的 
   const result = probe();
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(lines(result).filter(line => line.startsWith('UNBLOCKED ')), ['UNBLOCKED 138 138', 'UNBLOCKED 144-150 144', 'UNBLOCKED 144-150 150']);
+});
+
+// #765（investing retro 1202a）：UNBLOCKED 412／435／523 每輪重印，三張停的原因是資料、暫緩、gate，不是 blocker。
+test('stop 成員有 held 行，或 Issue 在開著的 gate 的 Issue 欄時不印 UNBLOCKED；unhold、gate resolved 後恢復', t => {
+  const member = n => issue(n, '', { labels: ['ready-for-agent'], blockedBy: [{ number: 136, state: 'CLOSED', createdAt: created(136), repository: { nameWithOwner: 'acme/app' } }] });
+  const { probe, batch, pilot } = fixture(t, { issues: [member(412), member(435), member(523)] });
+  batch('412', 'dispatched 2026-12-02T09:00:00+08:00', [{ n: 412, state: 'stop' }]);
+  batch('435', 'dispatched 2026-12-02T09:00:00+08:00', [{ n: 435, state: 'stop' }, { n: 523, state: 'stop' }]);
+  const unblocked = () => lines(probe()).filter(line => line.startsWith('UNBLOCKED '));
+  const all = ['UNBLOCKED 412 412', 'UNBLOCKED 435 435', 'UNBLOCKED 435 523'];
+  assert.deepEqual(unblocked(), all);
+
+  const store = (...args) => spawnSync('node', [fileURLToPath(new URL('./pilot-batch.mjs', import.meta.url)), join(pilot, '../..'), ...args], { encoding: 'utf8' });
+  assert.equal(store('hold', '412', '412', '--reason', '缺月營收資料').stdout, 'HELD_MEMBER 412 缺月營收資料\n');
+  assert.deepEqual(unblocked(), all.slice(1));
+  assert.equal(store('unhold', '412', '412').stdout, 'UNHELD 412\n');
+
+  const gate = resolved => `# Gates\n\n## G94 等 schema\n- Issue：#523\n- question：選哪個？\n- opened：2026-12-02T11:00:00+08:00\n${resolved}`;
+  writeFileSync(join(pilot, 'gates.md'), gate(''));
+  assert.deepEqual(unblocked(), all.slice(0, 2));
+  writeFileSync(join(pilot, 'gates.md'), gate('- resolved 2026-12-02T12:00:00+08:00 選 A\n'));
+  assert.deepEqual(unblocked(), all);
 });
 
 test('gh 失敗時不印 UNBLOCKED，其他行照印', t => {
