@@ -294,7 +294,7 @@ test('adapter ref 比主分支新：寫出 adapter ref 那份並印 ADAPTER_FILE
 
 // #764（investing retro 1202a）：Entry 的第一次 Probe 用主 checkout 的舊版 pilot-probe，SCRIPT_AHEAD 由 probe 自己印，晚了一步。
 // 登記時就印 probe、register 該改用的路徑；判斷同 pilot-probe 的 SCRIPT_AHEAD，其他腳本落後不管。
-function staleRepo(t, { changed = ['scripts/pilot-probe.mjs'], stage = true } = {}) {
+function staleRepo(t, { changed = ['scripts/pilot-probe.mjs'], stage = true, stageName = 'stage' } = {}) {
   const dir = checkout(t);
   const outside = mkdtempSync(join(realTmpdir(), 'pilot-register-stage-'));
   t.after(() => rmSync(outside, { recursive: true, force: true }));
@@ -316,7 +316,7 @@ function staleRepo(t, { changed = ['scripts/pilot-probe.mjs'], stage = true } = 
   for (const path of changed) write(path, '// new\n');
   git('commit', '-qam', 'ahead');
   git('switch', '-q', 'main');
-  const stagePath = join(outside, 'stage');
+  const stagePath = join(outside, stageName);
   if (stage) git('worktree', 'add', '-q', stagePath, 'pilot/integration');
   return { dir, git, stagePath };
 }
@@ -360,4 +360,14 @@ test('stage worktree 沒有該檔（或沒有 stage worktree）：印 SCRIPT_AHE
   rmSync(join(both.stagePath, 'scripts/pilot-probe.mjs'));
   assert.deepEqual(useLines(run(both.dir, ARGS).stdout), [
     `PROBE_USE node ${both.stagePath}/scripts/pilot-register.mjs`, 'SCRIPT_AHEAD sync-main scripts/pilot-probe.mjs']);
+});
+
+test('stage worktree 路徑含空格或 ` scripts/`：整段當路徑並加引號，印出的指令能直接跑', t => {
+  for (const stageName of ['my stage', "it's scripts/pilot-register.mjs"]) {
+    const { dir, stagePath } = staleRepo(t, { stageName });
+    const lines = useLines(run(dir, ARGS).stdout);
+    assert.deepEqual(lines, [`PROBE_USE node '${join(stagePath, 'scripts/pilot-probe.mjs').replaceAll("'", `'\\''`)}'`]);
+    const ran = spawnSync('sh', ['-c', lines[0].replace('PROBE_USE ', '')], { encoding: 'utf8' });
+    assert.equal(ran.status, 0, ran.stderr);
+  }
 });
