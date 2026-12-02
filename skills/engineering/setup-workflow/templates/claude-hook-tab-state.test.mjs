@@ -16,9 +16,10 @@ const SELF = 'term_self';
 const SHA = '4b14f45a922942987473d3a1b9358740c2409777';
 
 // 專案目錄（放 docs/agents/tab-state.json）、記錄呼叫的假 Orca CLI 與 TAB_STATE_DIR。
-// `terminal list` 回本分頁，title 是 Claude 的自動標題；`tabTitle` 是 Orca 分頁資料（--include-visual-layouts）裡的實際標題；`failing` 為真時每個 Orca 呼叫都回錯；`renameFails` 只讓改名回錯；`stuckTab` 時改名回 ok、分頁實際不變。
+// `terminal list` 回本分頁，title 是 Claude 的自動標題；`tabTitle` 是 Orca 分頁資料（--include-visual-layouts）裡的實際標題；`failing` 為真時每個 Orca 呼叫都回錯；`renameFails` 只讓改名回錯；`stuckTab` 時改名回 ok、分頁實際不變；
+// `renameReply` 覆寫 rename 回傳的欄位（預設和 list 那列同一個樣本 tabId，`stuckTab` 時就是改名已送達、清單過期；`{ tabId: 'other-tab' }` 是落在別的分頁）。
 // 本分頁放在 panes.first：與樣本合併後放 second 的話 first 是樣本的 term_sample，tab-state.mjs 的 isSplitChild 會當成 split pane 而不改名（#421）。
-function fixture(t, { autoTitle = 'Claude 自動標題', failing = false, config, tabTitle, renameFails = false, stuckTab = false } = {}) {
+function fixture(t, { autoTitle = 'Claude 自動標題', failing = false, config, tabTitle, renameFails = false, stuckTab = false, renameReply = {} } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'claude-hook-tab-state-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const project = join(temp, 'project');
@@ -40,7 +41,7 @@ else if (b === 'list') reply('list', { terminals: [{ handle: ${JSON.stringify(SE
 else if (b === 'rename' && ${renameFails}) fail('rename_failed');
 else if (b === 'rename') {
   if (!${stuckTab} && fs.existsSync(${JSON.stringify(tab)})) fs.writeFileSync(${JSON.stringify(tab)}, arg('--title'));
-  reply('rename', { rename: { handle: arg('--terminal'), title: arg('--title') } });
+  reply('rename', { rename: { handle: arg('--terminal'), title: arg('--title'), ...${JSON.stringify(renameReply)} } });
 }
 `);
   chmodSync(cli, 0o755);
@@ -60,7 +61,8 @@ else if (b === 'rename') {
     { type: 'user', message: { role: 'user', content: prompt } },
     { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } },
   ].map(entry => JSON.stringify(entry)).join('\n'));
-  return { project, transcript, record, recorded, hook, tabState, say, calls: () => readFileSync(log, 'utf8'), tabNow: () => readFileSync(tab, 'utf8') };
+  const unconfirmed = () => existsSync(join(dir, `${SELF}.unconfirmed`)) ? JSON.parse(readFileSync(join(dir, `${SELF}.unconfirmed`), 'utf8')) : null;
+  return { project, transcript, record, recorded, unconfirmed, hook, tabState, say, tabFile: tab, calls: () => readFileSync(log, 'utf8'), tabNow: () => readFileSync(tab, 'utf8') };
 }
 
 const bash = (command, stdout) => ({ hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command }, tool_response: { stdout, stderr: '' } });
@@ -195,8 +197,8 @@ test('Stop：補前綴蓋不掉既有狀態：前綴格式錯、記錄是待 Ret
   assert.equal(stuckWorker.recorded(), '待 Retro｜Claude 自動標題', '分頁沒跟上時也不把待 Retro 蓋成處理中');
 });
 
-test('Stop：改名失敗，或回 ok 但讀回仍沒有前綴：exit 2 交回 agent', t => {
-  for (const options of [{ renameFails: true }, { stuckTab: true }]) {
+test('Stop：改名失敗，或回 ok 但落在別的分頁、讀回仍沒有前綴：exit 2 交回 agent', t => {
+  for (const options of [{ renameFails: true }, { stuckTab: true, renameReply: { tabId: 'other-tab' } }]) {
     const { hook, say } = fixture(t, { tabTitle: 'Claude 自動標題', ...options });
     say('還在跑測試。');
     const denied = hook({ hook_event_name: 'Stop', stop_hook_active: false });
@@ -204,6 +206,34 @@ test('Stop：改名失敗，或回 ok 但讀回仍沒有前綴：exit 2 交回 a
     assert.match(denied.stderr, /Claude 自動標題/);
     assert.match(denied.stderr, /tab-state\.mjs/);
   }
+});
+
+// 下游專案同步時發現：清單過期時 Stop 仍要求重跑改名，和 TAB_STATE_UNCONFIRMED「不必重跑」矛盾。
+test('Stop 自己補前綴：改名已送達（同 tabId、回傳應有標題）但讀回仍是原標題，算補上、exit 0，記下清單過期記錄', t => {
+  const { hook, say, recorded, unconfirmed } = fixture(t, { tabTitle: 'Claude 自動標題', stuckTab: true });
+  say('還在跑測試。');
+  const result = hook({ hook_event_name: 'Stop', stop_hook_active: false });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(recorded(), '處理中｜Claude 自動標題');
+  assert.deepEqual(unconfirmed(), { title: '處理中｜Claude 自動標題', before: 'Claude 自動標題' });
+});
+
+test('Stop：tab-state 印 TAB_STATE_UNCONFIRMED 後清單仍是改名前的無前綴標題：不補前綴、不要求重跑；分頁之後換成別的標題就照常處理', t => {
+  const f = fixture(t, { tabTitle: 'Claude 自動標題', stuckTab: true });
+  const started = f.tabState('處理中', '--topic', '#9 清單過期');
+  assert.equal(started.status, 0, started.stderr);
+  assert.equal(started.stdout, 'TAB_STATE_UNCONFIRMED 處理中｜#9 清單過期\n');
+  f.say('還在跑測試。');
+  const renames = f.calls().match(/rename/g).length;
+  const result = f.hook({ hook_event_name: 'Stop', stop_hook_active: false });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.equal(f.recorded(), '處理中｜#9 清單過期', '不把過期的標題寫回去');
+  assert.equal(f.calls().match(/rename/g).length, renames, 'Stop 不再改名');
+  // 使用者在 Orca 介面手改成別的無前綴標題：不是清單過期，照常補前綴。
+  writeFileSync(f.tabFile, '使用者手改');
+  assert.equal(f.hook({ hook_event_name: 'Stop', stop_hook_active: false }).status, 0);
+  assert.equal(f.recorded(), '處理中｜使用者手改');
 });
 
 test('沒有 ORCA_TERMINAL_HANDLE、Orca 呼叫失敗、輸入不合法：exit 0 不輸出', t => {
@@ -366,7 +396,7 @@ test('Stop：待 Retro → 待關閉之後，過時的 DONE 結果行不改回�
     const closed = f.tabState('待關閉');
     assert.equal(closed.status, 0, closed.stderr);
     // 讀回落後：改名已送達但 list 停在舊標題（#762）。
-    assert.match(closed.stderr, stuckTab ? /^TAB_STATE_UNCONFIRMED 待關閉｜#421 分頁狀態$/m : /^$/);
+    assert.equal(closed.stdout, stuckTab ? 'TAB_STATE_UNCONFIRMED 待關閉｜#421 分頁狀態\n' : 'TAB_STATE 待關閉｜#421 分頁狀態\n');
     assert.equal(f.recorded(), '待關閉｜#421 分頁狀態', `stuckTab=${stuckTab}`);
     const renames = f.calls().match(/rename/g).length;
     const result = f.hook({ hook_event_name: 'Stop', stop_hook_active: false });

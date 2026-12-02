@@ -18,7 +18,12 @@
 // 不帶 --topic：換成處理中時只換前綴，其他文字不動；換成其他狀態時只留 `<狀態>｜<主題>`，拿掉主題後的 `｜` 段（階段、動作）與 ` ⏸`（#334：`待 Retro` 留下
 //   `｜規劃｜grilling`）。hook 與 tab-state-finish 直接呼叫 setState，仍只換前綴。
 // 改名後讀回實際分頁標題再回報（2026-11-02：Orca 回 ok、分頁實際沒變，只看回傳就回報了沒發生的事）；只有這個 CLI 入口讀回，hook 與 tab-state-finish 直接呼叫 setState，不多花 Orca 呼叫。
-// stdout：改名成功時印 `TAB_STATE <新標題>`；讀不到分頁（舊版 Orca、連不上、太慢）無從比對，照樣算成功。
+// stdout：改名的結果一行，呼叫端（agent、讀 Bash 輸出的通知 hook）只看這一行與 exit code 就分得出結果：
+//   `TAB_STATE <新標題>`                        exit 0：讀回確認已改名；讀不到分頁（舊版 Orca、連不上、太慢）無從比對，照樣算成功。只有這行算「已改名」。
+//   `TAB_STATE_UNCONFIRMED <新標題>`            exit 0：改名已送達，`terminal list` 讀到的還是改名前的標題（清單過期），不必重跑。
+//   `TAB_STATE_OVERWRITTEN <新標題> actual=<實際標題>` exit 1：改名已送達，分頁卻是第三個標題，另一個寫入者蓋掉了。
+//   `TAB_STATE_MISMATCH <新標題> actual=<實際標題>`    exit 1：確認不了改名送達（見下文的判斷），標題不對。
+//   讀 `TAB_STATE <標題>` 的呼叫端照舊只認那一行；要把清單過期也當成已改名（例如分頁轉待關閉就送通知），另認 `TAB_STATE_UNCONFIRMED <標題>`。
 //   本 pane 不是分頁的第一個 pane（orca-session-split 的 split 模式或手動 split 開出來的）時不改名、不寫記錄，只印 `TAB_STATE_SKIP split`、exit 0：
 //   分頁標題一個分頁一份，歸分頁擁有者（#378：worker 的 tab-state --topic 蓋掉 coordinator 分頁的標題）。讀不到分頁時無從判斷，照常改名。
 // stderr：Orca 呼叫失敗時印 `TAB_STATE_FAILED <狀態> <原因>`。逾時時腳本自己讀回實際標題：已生效就算成功（#295：沒印 TAB_STATE 卻改成功、和完全沒改，看起來一樣），
@@ -26,14 +31,18 @@
 //   讀回的標題不符時再送一次、再讀回：別的寫入者可能剛蓋掉（retro 2de453a3#6：orca-tab-title hook 的背景工作在讀到記錄之前就決定要清標題，幾秒後才送出，清掉本腳本剛設的標題）。
 //   讀回在 TAB_STATE_VERIFY_MS（預設 5000）內每隔 TAB_STATE_VERIFY_RETRY_MS（預設 400）讀一次，相符就停；重送後同樣輪詢一輪。
 //   兩輪都不符時再等 TAB_STATE_MISMATCH_RECHECK_MS（預設 1000）讀最後一次（#520：list 慢到一輪只讀得到一次，兩輪都停在舊標題、之後才讀到新標題）。
-//   仍不符、但最後一次 rename 的回傳是應有標題、tabId 和讀回那一列相同（改名已送達，`terminal list` 讀到過期資料，#762）：印 `TAB_STATE_UNCONFIRMED <應有標題>`，
-//   不是未改名，不必重跑。其他不符（tabId 不同、回傳不是應有標題、重送沒有回傳）印 `TAB_STATE_MISMATCH <應有標題> actual=<實際標題>`。兩種都不印 TAB_STATE，下一行 `TAB_STATE_RENAME <最後一次 rename 的回傳 JSON>`、
-//   再下一行 `TAB_STATE_TAB <最後一次讀回時 visualLayouts 裡該分頁那一列的 JSON>`，分得出 rename 沒生效、讀回延遲或別的寫入者蓋回：
+//   仍不符、但最後一次 rename 的回傳是應有標題、tabId 和讀回那一列相同（改名已送達，#762）時看讀回的標題：還是改名前的標題（開頭讀到的分頁標題，讀不到時是改名前的記錄）
+//   是 `terminal list` 過期，印 `TAB_STATE_UNCONFIRMED`；是第三個標題就是別的寫入者蓋掉，印 `TAB_STATE_OVERWRITTEN`；改名前的標題無從得知時當成過期。
+//   別的寫入者剛好寫回改名前的標題時分不出來，會印 UNCONFIRMED。其他不符（tabId 不同、回傳不是應有標題、重送沒有回傳）印 `TAB_STATE_MISMATCH`。
+//   三種都不印 TAB_STATE；stderr 印 `TAB_STATE_RENAME <最後一次 rename 的回傳 JSON>`、再下一行 `TAB_STATE_TAB <最後一次讀回時 visualLayouts 裡該分頁那一列的 JSON>`：
 //   兩行都帶 tabId，不同表示改名落在別的分頁。Orca 聊天的讀回沒有 tabId，一律 MISMATCH。
+//   UNCONFIRMED 另把應有標題與改名前的標題記在標題記錄旁的 `<handle>.unconfirmed`（下一次 setState 清掉）：claude-hook-tab-state.mjs 的 Stop 讀到的仍是那個改名前的標題時，
+//   據此當成清單過期，不再補前綴、不要求重跑。
 //   原因：2026-11-05 低負載實測 rename 後第一次 list 就是新標題，但 2026-11 investing 高負載（load 約 18）多次 MISMATCH、actual 是上一次要求的標題，
 //   約 10 分鐘後 --title 才讀到新標題（#332 第 4 項）；舊版只讀 3 次、間隔 400 ms。另有 actual 一直停在同一個舊標題、重跑也不變的情形（#336 第 1 項，未重現），診斷行就是為它留的。
 //   --title 讀不到 Orca（`terminal list` 實測 3–8.5 秒、高負載 7.9 秒（#520）、最多 12.8 秒（#295），上限 ORCA_LIST_MS，不受 TAB_STATE_BUDGET_MS 限制）而退回記錄時，stderr 印 `TAB_TITLE_FROM_RECORD <handle>`：這是最後設定的標題，不代表分頁實際如此（同一 retro 就把它讀成改名已生效）。
-// exit：0 已改名，或沒有 ORCA_TERMINAL_HANDLE 也不是 Orca 聊天（不輸出）、Orca 呼叫失敗（不擋 hook 與 script）、改名已送達但讀回過期（TAB_STATE_UNCONFIRMED）；1 讀回的標題不符；2 狀態不合法、--topic 沒有值。
+// exit：0 已改名，或沒有 ORCA_TERMINAL_HANDLE 也不是 Orca 聊天（不輸出）、Orca 呼叫失敗（不擋 hook 與 script）、改名已送達但讀回過期（TAB_STATE_UNCONFIRMED）；
+//   1 讀回的標題不符（TAB_STATE_OVERWRITTEN、TAB_STATE_MISMATCH）；2 狀態不合法、--topic 沒有值。
 // ORCA_CLI_COMMAND 沒設時用 PATH 上的 `orca`。
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -128,6 +137,53 @@ export function recordTitle(handle, title) {
 /** 刪掉這個 handle 的標題記錄（分頁關了之後用）；沒有記錄或沒給 handle 時什麼都不做，刪不掉時丟錯。 */
 export function forgetTitleRecord(handle) {
   if (handle) rmSync(file(handle), { force: true });
+}
+
+/**
+ * 清單過期的記錄：改名已送達、讀回仍是改名前的標題（TAB_STATE_UNCONFIRMED）時記下 `{ title: 應有標題, before: 改名前的標題或 null }`，
+ * 和標題記錄同一個目錄，檔名 `<handle>.unconfirmed`；setState 改名前清掉。
+ */
+const unconfirmedFile = handle => `${file(handle)}.unconfirmed`;
+
+/** 這個 handle 記下的清單過期記錄 `{ title, before }`；沒有或讀不懂時為 null。 */
+export function unconfirmedRename(handle) {
+  try {
+    const entry = handle && existsSync(unconfirmedFile(handle)) ? JSON.parse(readFileSync(unconfirmedFile(handle), 'utf8')) : null;
+    return typeof entry?.title === 'string' && (entry.before === null || typeof entry.before === 'string') ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 記下清單過期記錄（`entry` 為 null 時清掉）；記錄只是輔助，寫不進去時傳回 false，不丟錯。 */
+export function recordUnconfirmed(handle, entry) {
+  try {
+    if (entry === null) rmSync(unconfirmedFile(handle), { force: true });
+    else { mkdirSync(dir(), { recursive: true }); writeFileSync(unconfirmedFile(handle), `${JSON.stringify({ title: entry.title, before: entry.before ?? null })}\n`); }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `live` 這個讀回的標題是不是清單過期：這個 handle 有清單過期記錄、記錄的標題仍是最後設定的標題，`live` 又是改名前的標題（改名前不知道時不比）。
+ * 之後有人把分頁改成別的標題（例如在 Orca 介面手改）就不算。
+ */
+export function staleListing(handle, live) {
+  const entry = unconfirmedRename(handle);
+  return entry !== null && entry.title === recordedTitle(handle) && (entry.before === null || entry.before.trim() === String(live ?? '').trim());
+}
+
+/**
+ * 讀回不符時的判斷（見檔頭）：`reply` 是最後一次 rename 的回傳（`{ rename: { tabId, title } }`），`tab` 是最後讀到的分頁那一列，
+ * `before` 是改名前的標題（不知道時 null）。傳回 `unconfirmed`（已送達、清單過期）、`overwritten`（已送達、被別的寫入者蓋掉）或 `mismatch`（確認不了送達）。
+ */
+export function renameOutcome({ reply, tab, title, before = null }) {
+  const rename = reply?.rename;
+  const delivered = rename?.tabId != null && rename.tabId === tab?.tabId && rename.title?.trim() === title.trim();
+  if (!delivered) return 'mismatch';
+  return before === null || tab.title.trim() === before.trim() ? 'unconfirmed' : 'overwritten';
 }
 
 /**
@@ -236,6 +292,8 @@ export async function setState(ctx, handle, state, topic) {
   // 先記再改名：CLI 一次呼叫要 3 秒，改名送出到生效之間，orca-tab-title hook 靠記錄才知道標題歸本腳本管（retro 2de453a3#6）。改名失敗時還原。
   const previous = recordedTitle(handle);
   recordTitle(handle, title);
+  // 新的改名蓋過上一次清單過期的判斷：Stop hook 不再據舊標記略過。
+  recordUnconfirmed(handle, null);
   try {
     const reply = isChat(handle)
       ? await orca(ctx, 'chat', 'rename', '--session', handle.slice(CHAT.length), '--name', title)
@@ -315,6 +373,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log('TAB_STATE_SKIP split');
     process.exit(0);
   }
+  // 改名前的標題：讀回不符時用來分辨清單過期（仍是它）與別的寫入者蓋掉（第三個標題）。setState 會先改記錄，所以這裡先讀。
+  const before = tab?.title ?? recordedTitle(handle);
   try {
     const seen = {};
     const onRename = reply => { seen.rename = reply; };
@@ -354,13 +414,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       }
     }
     if (actual !== null) {
-      // 最後一次 rename 有回傳、落在讀回的同一個分頁、標題正確：改名已送達，是 list 過期（#762）。聊天的讀回沒有 tabId，不適用。
-      const reply = resent ? seen.rename?.rename : null;
-      const delivered = reply?.tabId != null && reply.tabId === seen.tab?.tabId && reply.title?.trim() === title.trim();
-      console.error(delivered ? `TAB_STATE_UNCONFIRMED ${title}` : `TAB_STATE_MISMATCH ${title} actual=${actual}`);
+      // 最後一次 rename 有回傳、落在讀回的同一個分頁、標題正確：改名已送達（#762），再以讀回的標題分清單過期與被蓋掉。聊天的讀回沒有 tabId，不適用。
+      const outcome = renameOutcome({ reply: resent ? seen.rename : null, tab: seen.tab, title, before });
+      if (outcome === 'unconfirmed') {
+        recordUnconfirmed(handle, { title, before });
+        console.log(`TAB_STATE_UNCONFIRMED ${title}`);
+      } else console.log(`TAB_STATE_${outcome.toUpperCase()} ${title} actual=${actual}`);
       console.error(`TAB_STATE_RENAME ${JSON.stringify(seen.rename ?? null)}`);
       console.error(`TAB_STATE_TAB ${JSON.stringify(seen.tab ?? null)}`);
-      process.exit(delivered ? 0 : 1);
+      process.exit(outcome === 'unconfirmed' ? 0 : 1);
     }
     console.log(`TAB_STATE ${title}`);
   } catch (error) {
