@@ -48,8 +48,8 @@ const STALE_FIX = '清單的 commit 不是 HEAD 的祖先（多半是 --staged �
 test('清單每個副本的 commit 都是 HEAD 的祖先', t => {
   const stale = staleStamps(Object.entries(copies), new URL('..', import.meta.url));
   if (stale === null) {
-    assert.ok(!process.env.GITHUB_ACTIONS, '淺 clone 沒有歷史可比：.github/workflows/checks.yml 每個 actions/checkout 要設 fetch-depth: 0（#769）');
-    return t.skip('淺 clone，沒有歷史可比（本機才跳過；CI 由 checks.yml 的 fetch-depth: 0 給完整歷史）');
+    assert.ok(!process.env.GITHUB_ACTIONS, '淺 clone 沒有歷史可比：.github/workflows/ 裡每個跑 bin/check 的 actions/checkout 要設 fetch-depth: 0（#769）');
+    return t.skip('淺 clone，沒有歷史可比（本機才跳過；CI 由 workflow 的 fetch-depth: 0 給完整歷史）');
   }
   assert.deepEqual(stale, [], STALE_FIX);
 });
