@@ -8,7 +8,9 @@
 // - Stop：最後一段 assistant 文字命中 Stop 觸發條件就換狀態；接著檢查標題，沒有 `<狀態>｜` 前綴就自行設為處理中、exit 0（retro e87d365c#5：exit 2 只為要 agent 跑一次 tab-state，多花一輪）。
 //   只檢查格式，不判斷狀態對不對；stop_hook_active 為 true（已因 Stop hook 續跑一次）時不檢查。
 //   補前綴蓋不掉既有狀態：標題以狀態名開頭但分隔符不對（`待 Retro|…`），或記錄的標題是處理中以外的狀態（別的 hook 蓋掉實際標題，或 Stop 觸發條件剛換狀態但分頁沒跟上）時不改名。
-//   這兩種情況、改名失敗、讀回仍沒有前綴時 exit 2，stderr 交回 agent 改名；session 只回答問題（input.cwd 的工作區乾淨、transcript 沒有 commit）時
+//   清單過期（tab-state.mjs 印過 TAB_STATE_UNCONFIRMED，讀到的仍是改名前的標題，見它的 staleListing）時不補前綴、exit 0：改名已送達，補前綴會把過期的標題寫回分頁。
+//   自己補前綴時同樣分辨：改名已送達、讀回仍是原標題算補上（tab-state.mjs 的 renameOutcome 判為 unconfirmed，並記下清單過期記錄），被別的寫入者蓋掉不算。
+//   分隔符不對、記錄是其他狀態、改名失敗、讀回仍沒有前綴（含被蓋掉）時 exit 2，stderr 交回 agent 改名；session 只回答問題（input.cwd 的工作區乾淨、transcript 沒有 commit）時
 //   訊息多一句指向待關閉（#399：問答 session 選了待 Retro，等於要使用者為一則問答跑 /retro）。
 // 預設觸發條件見 DEFAULT_TRIGGERS；`/retro` 的待關閉由 retro 最後一步自己呼叫 tab-state，記錄的標題已是待關閉時觸發條件不再降回待 Retro（#327）。專案可以在 `docs/agents/tab-state.json`
 // 新增、覆寫或停用觸發條件：`{ "triggers": { "<名稱>": { "event": "PostToolUse"|"Stop", "match": "<regex，逐行比對>", "skipCommand": "<regex>", "state": "<狀態>" } | null } }`，
@@ -19,7 +21,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { STATES, currentTitle, hasState, orcaContext, recordTitle, recordedTitle, sessionTarget, setState, titleMismatch } from './tab-state.mjs';
+import { STATES, currentTitle, hasState, orcaContext, recordTitle, recordUnconfirmed, recordedTitle, renameOutcome, sessionTarget, setState, staleListing, titleMismatch } from './tab-state.mjs';
 
 export const DEFAULT_TRIGGERS = {
   // land.mjs 合入後的最後一行；pilot 的 coordinator 以 `--keep-branch` 或 Push gate 入口 `pilot-land.mjs push`（#395，只認指令開頭或 ; & | ( 之後的 node 呼叫）落地整合分支，它還在運作，不算；
@@ -159,15 +161,23 @@ export function answerOnly(cwd, transcriptPath) {
   return true;
 }
 
-/** 標題 `title` 沒有前綴時補上處理中；補上且讀回有前綴才傳回 true。傳回 false 時未改名或改名沒生效，由 agent 決定（見檔頭）。 */
+/**
+ * 標題 `title` 沒有前綴時補上處理中；補上且讀回有前綴才傳回 true，改名已送達、讀回仍是 `title`（清單過期，同 tab-state 的 TAB_STATE_UNCONFIRMED）也算。
+ * 傳回 false 時未改名、改名沒生效或被別的寫入者蓋掉，由 agent 決定（見檔頭）。
+ */
 async function addWorkingPrefix(ctx, handle, title) {
   const recorded = recordedTitle(handle);
   if (STATES.some(state => title.startsWith(state)) || (hasState(recorded) && !recorded.startsWith('處理中'))) return false;
   try {
     // 帶入已讀到的標題，不再讀一次：讀回之前不留下另一個狀態被蓋掉的空檔。
-    const set = await setState(ctx, handle, '處理中', title);
-    const actual = await titleMismatch(ctx, handle, set);
-    return actual === null || hasState(actual);
+    let reply = null;
+    const seen = {};
+    const set = await setState({ ...ctx, onRename: value => { reply = value; } }, handle, '處理中', title);
+    const actual = await titleMismatch(ctx, handle, set, seen);
+    if (actual === null || hasState(actual)) return true;
+    if (renameOutcome({ reply, tab: seen.tab, title: set, before: title }) !== 'unconfirmed') return false;
+    recordUnconfirmed(handle, { title: set, before: title });
+    return true;
   } catch {
     return false;
   }
@@ -200,7 +210,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       if (state && applies(state, recordedTitle(handle))) await setState(ctx, handle, state);
       if (!input.stop_hook_active) {
         const title = await currentTitle(ctx, handle);
-        if (!hasState(title) && !await addWorkingPrefix(ctx, handle, title)) {
+        // 清單過期（tab-state 印過 TAB_STATE_UNCONFIRMED、讀回仍是改名前的標題）：改名已送達，不補前綴（會把過期標題寫回去）、不要求重跑。
+        if (!hasState(title) && !staleListing(handle, title) && !await addWorkingPrefix(ctx, handle, title)) {
           process.stderr.write(`分頁狀態：目前分頁標題「${title}」開頭沒有狀態前綴（${STATES.map(s => `${s}｜`).join('、')}）。`
             + '請用 `node scripts/tab-state.mjs <狀態>` 補上前綴，或以 `node scripts/tab-state.mjs <狀態> --topic "<主題>"` 照 adapter Tab state 段的標題格式重設；'
             + '還在處理（含等使用者回答或核准）用處理中，工作已交付、等使用者跑 /retro 用待 Retro，/retro 已結束用待關閉。'

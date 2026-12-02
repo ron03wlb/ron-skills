@@ -574,6 +574,19 @@ test('close-nochange：running、parked、已移走、不存在、重複列與�
   assert.equal(run('close-nochange', '515-662', '515', 'extra').status, 2);
 });
 
+// 下游專案同步時發現：`hold 7 7` 後 `close-nochange 7 7` 留下 `held: #7`，指向已收尾的成員。
+test('close-nochange：一併刪掉該成員的 held 行，別的成員的 held 不動；重跑時刪掉殘留的 held', t => {
+  const held = n => `held: #${n} 2026-12-02T10:00:00+08:00 暫緩\n`;
+  const { run, read } = fixture(t, { '7-8': `${batchText('7-8', 'dispatched 2026-12-02T09:00:00+08:00', [row(7, 'stop'), row(8, 'stop')])}${held(7)}${held(8)}` });
+  const result = run('close-nochange', '7-8', '7');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'CLOSED_NOCHANGE 7-8 7\n');
+  assert.equal(read('7-8'), `${batchText('7-8', 'dispatched 2026-12-02T09:00:00+08:00', [row(7, 'moved nochange'), row(8, 'stop')])}${held(8)}`);
+  const stale = fixture(t, { 9: `${batchText('9', 'closed moved', [row(9, 'moved nochange')])}${held(9)}` });
+  assert.equal(stale.run('close-nochange', '9', '9').stdout, 'CLOSED_NOCHANGE 9 9\n');
+  assert.equal(stale.read('9'), batchText('9', 'closed moved', [row(9, 'moved nochange')]));
+});
+
 // #765（investing retro 1202a）：停在暫緩、資料的 stop 成員，blocker 全關後 Probe 每輪印 UNBLOCKED；hold 記下原因，unhold 清除。
 const HELD = (n, reason) => `held: #${n} 2026-12-02T10:00:00+08:00 ${reason}\n`;
 
