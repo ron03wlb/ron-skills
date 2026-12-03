@@ -1,5 +1,5 @@
 diff --git a/SKILL.md b/SKILL.md
-index 83183e0..1cdf127 100644
+index 6a5906e..af3a209 100644
 --- a/SKILL.md
 +++ b/SKILL.md
 @@ -59,6 +59,24 @@ Each smell reads *what it is* → *how to fix*; match it against the diff:
@@ -26,4 +26,4 @@ index 83183e0..1cdf127 100644
 +
  **Standards sub-agent prompt** should include:
  
- - The full diff command and commit list.
+ - Both diff commands and the commit list.
