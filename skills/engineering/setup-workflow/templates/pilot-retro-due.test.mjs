@@ -86,15 +86,16 @@ const at = process.argv.indexOf('--limit'); const limit = at < 0 ? 30 : Number(p
 console.log(JSON.stringify(${JSON.stringify(issues)}.slice(0, limit)));
 `);
   chmodSync(join(bin, 'gh'), 0o755);
-  // 假 Orca：create 開 term_new；list 只在 tab 檔存在時列出它，標題取 tab 檔（收集者分頁的實際標題）。
+  // 假 Orca：create 開 term_new；list 只在 tab 檔存在時列出它，標題取 tab 檔（收集者分頁的實際標題）；tuiStuck 檔在時 wait 不滿足（分頁開了、TUI 沒就緒）。
   const log = join(temp, 'orca.log');
   const tab = join(temp, 'tab');
+  const tuiStuck = join(temp, 'tui-stuck');
   writeFileSync(join(bin, 'orca'), `#!/usr/bin/env node
 const fs = require('fs'); const [, b] = process.argv.slice(2); const arg = k => process.argv[process.argv.indexOf(k) + 1];
 fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
 ${orcaReplySource()}
 if (b === 'create') reply('create', { terminal: { handle: 'term_new' } });
-else if (b === 'wait') reply('wait', { wait: { satisfied: true } });
+else if (b === 'wait') reply('wait', { wait: { satisfied: !fs.existsSync(${JSON.stringify(tuiStuck)}) } });
 else if (b === 'send') { fs.writeFileSync(${JSON.stringify(log)} + '.sent', arg('--text')); reply('send', { send: { accepted: true } }); }
 else if (b === 'read') reply('read', { terminal: { tail: [fs.existsSync(${JSON.stringify(log)} + '.sent') ? fs.readFileSync(${JSON.stringify(log)} + '.sent', 'utf8') : '❯'] } });
 else if (b === 'list' && fs.existsSync(${JSON.stringify(tab)})) reply('list-visual', { terminals: [{ handle: 'term_new' }], visualLayouts: [{ root: { second: { tabs: [{ title: fs.readFileSync(${JSON.stringify(tab)}, 'utf8'), panes: { first: { handle: 'term_new' } } }] } } }] });
@@ -108,7 +109,7 @@ else if (b === 'list') reply('list-visual', { terminals: [], visualLayouts: [] }
       ORCA_CLI_COMMAND: orca ? join(bin, 'orca') : '', ORCA_TERMINAL_HANDLE: '', TAB_STATE_DIR: join(temp, 'titles'),
       PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '2' },
   });
-  return { root, run, log, tab, ledger };
+  return { root, run, log, tab, ledger, tuiStuck };
 }
 const issue = (number, hours, body = '1. x') => ({ number, createdAt: new Date(NOW - hours * HOUR).toISOString(), body });
 
@@ -203,6 +204,51 @@ test('CLI：收集者啟動滿 2 小時、啟動後沒有計畫檔時 RETRO_RUNN
   writeFileSync(plan, 'x');
   utimesSync(plan, new Date(NOW - 60_000), new Date(NOW - 60_000));
   assert.equal(run().stdout, 'RETRO_RUNNING term_new 1 oldest=9.0h\n', '計畫檔在動');
+});
+
+// #784（investing retro 1204a）：計畫檔寫了之後收集者死掉、標題停在處理中｜，RETRO_RUNNING 永遠不帶 stuck=。
+test('CLI：收集者啟動後的計畫檔超過 4 小時沒動時 RETRO_RUNNING 帶 stuck；4 小時內有動不帶', t => {
+  const { root, run, tab } = fixture(t, { orca: true, issues: [issue(1, 9)] });
+  run('--start');
+  writeFileSync(tab, '處理中｜retro-collect');
+  writeFileSync(join(root, '.scratch/retro/collector'), `${new Date(NOW - 6 * HOUR).toISOString()} term_new\n`);
+  const plan = join(root, '.scratch/retro/plan-1204a.md');
+  writeFileSync(plan, 'x');
+  utimesSync(plan, (NOW - 5 * HOUR) / 1000, (NOW - 5 * HOUR) / 1000);
+  assert.match(run().stdout, /^RETRO_RUNNING term_new 1 oldest=9\.0h stuck=6\.0h → /, '計畫檔 5 小時沒動');
+  utimesSync(plan, (NOW - 3 * HOUR) / 1000, (NOW - 3 * HOUR) / 1000);
+  assert.equal(run().stdout, 'RETRO_RUNNING term_new 1 oldest=9.0h\n', '計畫檔 3 小時前有動');
+});
+
+// #784：--start 在分頁開出後失敗（tui-timeout、send、orca）時沒寫 collector，下一輪照印 RETRO_DUE、重試再開一個分頁。
+test('CLI --start：分頁開出後失敗時照樣寫 collector、exit 4；下一輪 RETRO_RUNNING，滿 2 小時帶 stuck，分頁關了才再到期', t => {
+  const { root, run, tab, tuiStuck } = fixture(t, { orca: true, issues: [issue(1, 9)] });
+  writeFileSync(tuiStuck, '');
+  const started = run('--start');
+  assert.equal(started.status, 4, started.stderr);
+  assert.equal(started.stdout, 'RETRO_START_FAILED tui-timeout term_new\n');
+  const record = join(root, '.scratch/retro/collector');
+  assert.equal(readFileSync(record, 'utf8'), `${new Date(NOW).toISOString()} term_new\n`);
+  writeFileSync(tab, '處理中｜retro-collect');
+  assert.equal(run().stdout, 'RETRO_RUNNING term_new 1 oldest=9.0h\n', '下一輪不再 RETRO_DUE');
+  assert.match(run('--start').stdout, /^RETRO_RUNNING term_new /, '--start 也不開第二個');
+  writeFileSync(record, `${new Date(NOW - 3 * HOUR).toISOString()} term_new\n`);
+  assert.match(run().stdout, /^RETRO_RUNNING term_new 1 oldest=9\.0h stuck=3\.0h → /);
+  rmSync(tab);
+  assert.match(run().stdout, /^RETRO_DUE 1 /, '分頁已關');
+});
+
+test('CLI --start：分頁開出後失敗、collector 又寫不進去時仍印 RETRO_START_FAILED、exit 4，寫入錯誤印在 stderr', t => {
+  const { root, run, tuiStuck } = fixture(t, { orca: true, issues: [issue(1, 9)] });
+  writeFileSync(tuiStuck, '');
+  if (process.getuid?.() === 0) return t.skip('root 不受目錄權限限制');
+  mkdirSync(join(root, '.scratch/retro'), { recursive: true });
+  chmodSync(join(root, '.scratch/retro'), 0o555);
+  t.after(() => { if (existsSync(join(root, '.scratch/retro'))) chmodSync(join(root, '.scratch/retro'), 0o755); });
+  const started = run('--start');
+  assert.equal(started.status, 4, started.stderr);
+  assert.equal(started.stdout, 'RETRO_START_FAILED tui-timeout term_new\n');
+  assert.match(started.stderr, /collector 沒記到/);
 });
 
 // #649：收集者跑完（report 已落地）但分頁標題留在處理中｜、狀態列殘留「1 shell still running」或「← 1 agent」，
