@@ -190,11 +190,10 @@ test('--entry 且 coordinator 是別人、pid 已不在：印 ENTRY coordinator 
   assert.match(read(dir, 'coordinator'), /^pid 553382   loop yes /);
 });
 
-test('缺 pid、session、name 或 loop 不是 yes/no：exit 2', t => {
+test('缺 pid、session 或 loop 不是 yes/no：exit 2', t => {
   const dir = checkout(t);
   assert.equal(run(dir, ARGS, { CLAUDE_PID: '' }).status, 2);
   assert.equal(run(dir, ARGS, { CLAUDE_CODE_SESSION_ID: '' }).status, 2);
-  assert.equal(run(dir, ['--loop', 'yes']).status, 2);
   assert.equal(run(dir, ['--name', 'x', '--loop', 'maybe']).status, 2);
   assert.ok(!existsSync(store(dir, 'coordinator')));
 });
@@ -255,6 +254,31 @@ test('name 相同、session 檔不存在、沒有 name 或不是 JSON：不印 N
     const result = run(dir, ARGS);
     assert.equal(result.status, 0, result.stderr);
     assert.doesNotMatch(result.stdout, /NAME_CHECK/, String(content));
+  }
+});
+
+// #782：省略 --name 時用 sessions 檔的 name 登記，coordinator 不必每輪 ListAgents；讀不到才 STOP name。
+test('省略 --name、sessions 檔有 name：用檔內的 name 登記，不印 NAME_CHECK', t => {
+  const dir = checkout(t);
+  sessionFile(dir, JSON.stringify({ pid: 553382, sessionId: SESSION, name: 'demo-1f' }));
+  const result = run(dir, ['--loop', 'yes']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^REGISTERED pid 553382   since \S+\nSESSION_APPENDED\n$/);
+  assert.match(read(dir, 'coordinator'), /   name demo-1f\n$/);
+  assert.match(read(dir, 'sessions.md'), /   pid 553382   demo-1f\n$/);
+});
+
+test('省略 --name、sessions 檔不存在、沒有 name 或不是 JSON：印 STOP name、exit 4，不寫 coordinator 與 sessions.md', t => {
+  for (const content of [undefined, JSON.stringify({ pid: 553382 }), 'not json']) {
+    const dir = checkout(t);
+    if (content !== undefined) sessionFile(dir, content);
+    for (const args of [['--loop', 'yes'], ['--entry', '--loop', 'yes']]) {
+      const result = run(dir, args);
+      assert.equal(result.status, 4, `${content} ${args}: ${result.stderr}`);
+      assert.match(result.stdout, /^STOP name .*553382\.json.*--name <ListAgents 名稱>[^\n]*\n$/, String(content));
+      assert.equal(existsSync(store(dir, 'coordinator')), false);
+      assert.equal(existsSync(store(dir, 'sessions.md')), false);
+    }
   }
 });
 
