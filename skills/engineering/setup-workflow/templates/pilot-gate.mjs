@@ -14,7 +14,7 @@
 //   之後再跑只印 `GATE_SCRIPT_DONE G<n> <完成時間> 已執行完成…`、exit 0，不重做步驟；中途失敗沒有標記，重跑從頭執行。
 //   帶 --hold <n> 時段落在 opened（與 script）前多一個 `- hold：#<n>` 欄位：gate 擋住的 batch 成員 #n。gate 未解前 pilot-probe 對 done 的 #n 印 `HELD <n> G<k>`、
 //   不印 STAGEABLE，pilot-land 印 `STOP held <n> G<k>`、不 stage；resolve 之後恢復（#367：investing#320 等 G28 時 probe 仍印 STAGEABLE 320）。
-//   帶 --deadline <time>（Date.parse 能解的時間，建議 ISO 8601 含時區）時段落在 opened 前多一個 `- deadline：<ISO 時間>` 欄位（本地時差，與 opened 同形），
+//   帶 --deadline <time>（含日期、時間與時區的 ISO 8601，例如 `2026-11-24T18:00+08:00`；其他寫法，包括 Date.parse 也收的 `tomorrow 5`，都是用法錯誤）時段落在 opened 前多一個 `- deadline：<ISO 時間>` 欄位（本地時差，與 opened 同形），
 //   GATE_OPENED 行尾加 ` deadline <ISO 時間>`（轉送端放進主旨）；pilot-probe 對開著的 gate 每 tick 印 `GATE_DEADLINE G<n> <剩餘整分鐘>`，過期印 0（#741：G86 的窗口過了沒人跑）。
 //   resolve 在該段落最後一個 `- ` 欄位之後插入 `- resolved <time> <how>`（表格列則把 status 欄換成 `resolved <time> <how>`），印 `GATE_RESOLVED G<n>`；
 //   gate 已 resolved 印 `STOP G<n> resolved`、找不到印 `STOP G<n> missing`，都不改檔。
@@ -25,7 +25,7 @@
 //   applied 在段落最後一個 `- ` 欄位之後插入 `- applied <time>`（coordinator 套用了別人代解的答案），印 `GATE_APPLIED G<n>`；還沒 resolved 印 `STOP G<n> open`、
 //   已 applied 印 `STOP G<n> applied`、表格列印 `STOP G<n> table`、找不到印 `STOP G<n> missing`，都不改檔。
 //   list 印開著的 gate，與 pilot-probe 的 `GATE …`、`GATE_MALFORMED <id> <行>` 相同（沒有就不輸出）。
-// exit：0 成功；4 STOP；2 用法錯誤（每個旗標給一次；欄位不能空白、含換行或三個連續空白，--how 也不能含 `|`；--hold 是正整數、不帶 #；--script 的檔案要存在；--deadline 要能解析），不寫任何檔。
+// exit：0 成功；4 STOP；2 用法錯誤（每個旗標給一次；欄位不能空白、含換行或三個連續空白，--how 也不能含 `|`；--hold 是正整數、不帶 #；--script 的檔案要存在；--deadline 要是含時區的 ISO 8601），不寫任何檔。
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gateLines, gateRow, gateSections, isField, isResolvedRow, isResolvedSection, now, storeDir, usage } from './lib/pilot-store.mjs';
@@ -66,6 +66,19 @@ function parseFlags(args, names, optional = []) {
   return values;
 }
 
+/**
+ * --deadline 的時間：只收含日期、時間與時區的 ISO 8601（`YYYY-MM-DDTHH:MM[:SS[.sss]]` 加 `Z` 或 `±HH:MM`／`±HHMM`），其他傳回 NaN。
+ * Date.parse 會把 `tomorrow 5` 這類文字解成 2001-05-01，probe 隨即印剩餘 0 分鐘；不帶時區的則依執行機器的時區解讀。
+ * 日期要真的存在：Date.parse 把 2026-02-30 進位成 3 月 2 日。
+ */
+function deadlineTime(text) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)$/.exec(text);
+  if (!match) return NaN;
+  const [, year, month, day] = match.map(Number);
+  if (month < 1 || month > 12 || day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return NaN;
+  return Date.parse(text.replace(/([+-]\d{2})(\d{2})$/, '$1:$2'));
+}
+
 /** gate 腳本：表頭（回到 checkout 根目錄、完成標記、step、trap ERR、set -e、pipefail）＋原樣的步驟本體＋完成標記。只用 bash 與 zsh 共通的語法。 */
 function gateScript(id, title, steps) {
   const done = `"$gate_root"/${SCRIPT_DIR}/${id}.done`;
@@ -100,8 +113,8 @@ if (command === 'list' && !rest.length) {
   const values = parseFlags(rest, ['title', ...FIELDS.map(([name]) => name)], ['hold', 'script', 'deadline']);
   if (values.hold !== undefined && !/^[1-9]\d*$/.test(values.hold)) usage(USAGE, `--hold 要是 Issue 號碼（正整數，不帶 #）：${values.hold}`);
   if (values.script !== undefined && !existsSync(values.script)) usage(USAGE, `--script 的檔案不存在：${values.script}`);
-  const deadlineAt = values.deadline === undefined ? undefined : Date.parse(values.deadline);
-  if (Number.isNaN(deadlineAt)) usage(USAGE, `--deadline 不是能解析的時間：${values.deadline}`);
+  const deadlineAt = values.deadline === undefined ? undefined : deadlineTime(values.deadline);
+  if (Number.isNaN(deadlineAt)) usage(USAGE, `--deadline 要是含日期、時間與時區的 ISO 8601（例如 2026-11-24T18:00+08:00 或 2026-11-24T10:00:00Z）：${values.deadline}`);
   const deadline = deadlineAt === undefined ? undefined : now(new Date(deadlineAt));
   const steps = values.script === undefined ? undefined : readFileSync(values.script, 'utf8');
   mkdirSync(storeDir(checkout), { recursive: true });

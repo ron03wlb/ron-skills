@@ -368,9 +368,21 @@ test('open --deadline <time>：段落多 deadline 欄，GATE_OPENED 行尾帶 de
   assert.match(gates(dir), new RegExp(`\\n- parked：batch 13 的 Stage\\n- deadline：${TIME}\\n- opened：${TIME}\\n$`));
 });
 
+// 下游專案同步時發現：Date.parse 收 `tomorrow 5`、解成 2001-05-01，probe 隨即印剩餘 0 分鐘；只收含時區的 ISO 8601。
+test('open --deadline：含時區的 ISO 8601 各種寫法都收，寫進的 deadline 指向同一時刻', t => {
+  for (const [text, iso] of [['2026-11-24T18:00+08:00', '2026-11-24T10:00:00.000Z'], ['2026-11-24T10:00:00Z', '2026-11-24T10:00:00.000Z'], ['2026-11-24T18:00:30.5+0800', '2026-11-24T10:00:30.000Z'], ['2028-02-29T00:00-05:00', '2028-02-29T05:00:00.000Z']]) {
+    const dir = checkout(t);
+    const result = run(dir, 'open', ...OPEN, '--deadline', text);
+    assert.equal(result.status, 0, `${text}: ${result.stderr}`);
+    const written = gates(dir).match(/^- deadline：(\S+)$/m)?.[1];
+    assert.equal(new Date(Date.parse(written)).toISOString(), iso, text);
+  }
+});
+
 // gates.md 的文字不能變成要執行的指令：--done-check 已移除，傳入時與其他未知旗標一樣 exit 2。
 test('open：無效的 --deadline、重複旗標或已移除的 --done-check exit 2、gates.md 不變', t => {
-  for (const bad of [['--deadline', '明天'], ['--deadline', '2026-13-40'], ['--done-check', 'true'], ['--deadline', '2026-11-24T00:00:00Z', '--deadline', '2026-11-25T00:00:00Z']]) {
+  for (const bad of [['--deadline', '明天'], ['--deadline', '2026-13-40'], ['--deadline', 'tomorrow 5'], ['--deadline', '2026-11-24'], ['--deadline', '2026-11-24T18:00'],
+    ['--deadline', '2026-02-30T10:00Z'], ['--deadline', '2026-11-24T24:00+08:00'], ['--deadline', 'Tue, 24 Nov 2026 18:00:00 GMT'], ['--done-check', 'true'], ['--deadline', '2026-11-24T00:00:00Z', '--deadline', '2026-11-25T00:00:00Z']]) {
     const dir = checkout(t);
     const result = run(dir, 'open', ...OPEN, ...bad);
     assert.equal(result.status, 2, bad.join(' '));
