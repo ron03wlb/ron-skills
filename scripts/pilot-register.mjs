@@ -3,8 +3,10 @@
 // /issue-pilot 的 Entry：這個 session 成為 coordinator 時登記自己（PILOT-STORE.md 的 `coordinator` 與 `sessions.md`），coordinator 不手寫這兩個檔。
 // 步驟：sessions.md 有這個 session 的 handoff 行就是已退役，STOP → 改寫 `coordinator` 為 pid 行（原本就是同一個 pid 時保留 since）
 //   → sessions.md 還沒有這個 session 的 start 行才附加（舊格式的 start 行也算）→ 以 pilot-sources --record 記錄傳入的來源。
-// 用法：node scripts/pilot-register.mjs <checkout> [--entry] --name <session name> --loop yes|no [--pid <pid>] [--session <id>] [--sources-file <path>] [--main <branch>] [--integration <branch>] [<source>...]
-//   pid、session 預設取 $CLAUDE_PID、$CLAUDE_CODE_SESSION_ID；name 是 ListAgents 印的 "This session is <name>"；source 照 pilot-sources。
+// 用法：node scripts/pilot-register.mjs <checkout> [--entry] [--name <session name>] --loop yes|no [--pid <pid>] [--session <id>] [--sources-file <path>] [--main <branch>] [--integration <branch>] [<source>...]
+//   pid、session 預設取 $CLAUDE_PID、$CLAUDE_CODE_SESSION_ID；name 是 ListAgents 印的 "This session is <name>"，省略時取 `<HOME>/.claude/sessions/<pid>.json` 的 `name`
+//   （#782：coordinator 不必每輪 ListAgents），讀不到（檔不存在、不是 JSON、沒有 name 或含三個連續空白）時只印 `STOP name <檔> …--name <ListAgents 名稱>`、exit 4、不寫任何檔
+//   （在退役與 yield 判定之後、清單檔檢查之前）；source 照 pilot-sources。
 //   --sources-file（#240）：adapter 指定的來源清單檔，一行一個來源（相對 checkout 或絕對路徑，`~` 開頭展開成 $HOME；空行與 `#` 開頭的行略過），
 //   清單檔本身的路徑同樣相對 checkout 或絕對、`~` 展開；讀出的來源接在位置參數後面一起記錄（帶這個旗標時重複的只記一次）。
 // stdout：`REGISTERED pid <pid>   since <since>`；`<HOME>/.claude/sessions/<pid>.json` 的 `name` 與 --name 不同時接 `NAME_CHECK <現名> registered <--name>`
@@ -21,7 +23,7 @@
 //   `coordinator` 是別人的 pid 行且 `kill -0` 成功時只印 `ENTRY yield <name> pid=<pid>`（exit 4，不寫任何檔，先於清單檔的檢查）；其他情況（沒有檔、handoff 行、pid 是自己、
 //   程序已不在）在清單檔檢查之後印 `ENTRY coordinator`（缺清單檔時改印 `STOP sources-file`），接著照常登記。不帶 --entry 時照舊（每輪 Reconcile 的重跑），不判 yield。
 //   讀 sessions.md 到寫完都在 `coordinator` 與 `sessions.md` 的 checkpoint 鎖內（lib/pilot-store.mjs 的 withCheckpointLock，#345）：逾時印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，什麼都沒寫。
-//   exit：0 成功；4 STOP、ENTRY retired 或 ENTRY yield；3 CHECKPOINT_LOCKED；2 用法錯誤。
+//   exit：0 成功；4 STOP（含 STOP name）、ENTRY retired 或 ENTRY yield；3 CHECKPOINT_LOCKED；2 用法錯誤。
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -32,7 +34,7 @@ import * as probe from './pilot-probe.mjs';
 import { checkSources } from './pilot-sources.mjs';
 import { exitIfLocked, isField, now, storeDir, usage, withCheckpointLock, writeCheckpoint } from './lib/pilot-store.mjs';
 
-const USAGE = '用法：node scripts/pilot-register.mjs <checkout> [--entry] --name <name> --loop yes|no [--pid <pid>] [--session <id>] [--sources-file <path>] [--main <branch>] [--integration <branch>] [<source>...]';
+const USAGE = '用法：node scripts/pilot-register.mjs <checkout> [--entry] [--name <name>] --loop yes|no [--pid <pid>] [--session <id>] [--sources-file <path>] [--main <branch>] [--integration <branch>] [<source>...]';
 const [checkout, ...args] = process.argv.slice(2);
 if (!checkout || checkout.startsWith('--')) usage(USAGE);
 const options = { pid: process.env.CLAUDE_PID, session: process.env.CLAUDE_CODE_SESSION_ID, main: 'main', integration: 'pilot/integration' };
@@ -46,16 +48,17 @@ for (let i = 0; i < args.length; i++) {
 }
 if (!/^\d+$/.test(options.pid ?? '')) usage(USAGE, '缺少 pid（--pid 或 $CLAUDE_PID）');
 if (!/^\S+$/.test(options.session ?? '')) usage(USAGE, '缺少 session（--session 或 $CLAUDE_CODE_SESSION_ID）');
-if (!isField(options.name)) usage(USAGE, '缺少 --name，或含三個連續空白');
+if (options.name !== undefined && !isField(options.name)) usage(USAGE, '--name 含三個連續空白');
 if (!['yes', 'no'].includes(options.loop)) usage(USAGE, '--loop 只能是 yes 或 no');
 
 const dir = storeDir(checkout);
 // Entry 會跑的兩支：其他腳本落後由 probe 的 SCRIPT_AHEAD 報。
 const ENTRY_SCRIPTS = ['scripts/pilot-probe.mjs', 'scripts/pilot-register.mjs'];
 // Claude Code 在 ~/.claude/sessions/<pid>.json 記這個 pid 的 session 名稱（ListAgents 印的那個）；讀不到就回 undefined。
+const sessionFile = pid => join(homedir(), '.claude/sessions', `${pid}.json`);
 function sessionName(pid) {
   try {
-    const { name } = JSON.parse(readFileSync(join(homedir(), '.claude/sessions', `${pid}.json`), 'utf8'));
+    const { name } = JSON.parse(readFileSync(sessionFile(pid), 'utf8'));
     return typeof name === 'string' && name ? name : undefined;
   } catch {
     return undefined;
@@ -84,6 +87,15 @@ function register() {
   if (options.entry && oldPid && oldPid !== options.pid && alive(oldPid)) {
     console.log(`ENTRY yield ${read('coordinator').match(/\bname (.+?)\s*$/m)?.[1] ?? '?'} pid=${oldPid}`);
     process.exit(4);
+  }
+
+  // 省略 --name（#782）：用 sessions 檔的 name；讀不到就停，什麼都不寫。
+  if (options.name === undefined) {
+    options.name = sessionName(options.pid);
+    if (!isField(options.name)) {
+      console.log(`STOP name 讀不到 ${sessionFile(options.pid)} 的 name：改帶 --name <ListAgents 名稱> 重跑`);
+      process.exit(4);
+    }
   }
 
   const expandHome = path => (path === '~' || path.startsWith('~/') ? join(homedir(), path.slice(1)) : path);
