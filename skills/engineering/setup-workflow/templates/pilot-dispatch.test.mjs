@@ -2,7 +2,7 @@
 import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -45,7 +45,10 @@ const git = (cwd, ...args) => {
 // `adapter` 是 `{ <檔名>: <內容> }`，寫進主 checkout 的 docs/agents/（不 commit，#363 的 Env sync 宣告從這裡讀）。
 // `blockers[<n>]` 是那張 Issue 的 blockedBy 節點 `[{ number, state, repo? }]`（repo 預設 acme/app，Issue 本身的 url 也在 acme/app）。
 // `oldGh` 為真時 `issue view --json` 帶 blockedBy 就失敗（舊版 gh 沒有這個欄位）。
-function fixture(t, { modes = {}, waitHangs = false, guard, claims = {}, tracker = false, editFails = [], orcaDown = false, adapter = {}, blockers = {}, oldGh = false } = {}) {
+// `claimer` 有給時（#783 的 --claim）也複製到暫存的 scripts/，issue-pool.mjs 換成假的：import 照轉給真的（issue-pool-real.mjs），
+// CLI 的 `claim <n> …` 把引數記進 orca.log（`issue-pool claim <n> …`，看得出和 Orca 呼叫的先後），印 `claimer[<n>]` 的行（沒給時 `CLAIMED <n>`），
+// 最後一行是 CLAIMED 時 exit 0、否則 4；寫成 `{ lines, status }` 時照給的 exit，另帶 `hang` 時永遠不回，帶 `fill` 時先在帳本加一列 `other 2`（認領期間別的 repo 填滿），帶 `append: [<相對主 checkout 的檔>, <文字>]` 時先接到那個檔尾。
+function fixture(t, { modes = {}, waitHangs = false, guard, claims = {}, tracker = false, editFails = [], orcaDown = false, adapter = {}, blockers = {}, oldGh = false, claimer } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'pilot-dispatch-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const repo = join(temp, 'repo');
@@ -165,7 +168,7 @@ else { console.error('gh：沒有替身 ' + args.join(' ')); process.exit(1); }
 `);
   chmodSync(join(bin, 'gh'), 0o755);
   let dispatchScript = script;
-  if (guard !== undefined || tracker) {
+  if (guard !== undefined || tracker || claimer) {
     const scripts = join(temp, 'scripts');
     // 依 import 相依閉包複製（#473）；orca-worktree-create、gh-tracker 是旁邊有才用的選用檔，明列。
     copyScripts(new URL('.', import.meta.url).pathname, scripts, ['pilot-dispatch.mjs', 'orca-worktree-create.mjs', 'gh-tracker.mjs']);
@@ -176,6 +179,26 @@ else { console.error('gh：沒有替身 ' + args.join(' ')); process.exit(1); }
     mkdirSync(join(temp, 'docs/agents'), { recursive: true });
     writeFileSync(join(temp, 'docs/agents/issue-run.md'), '# adapter\n\n## Tracker\n\nhttps://github.com/acme/app\n');
     dispatchScript = join(scripts, 'pilot-dispatch.mjs');
+    if (claimer) {
+      renameSync(join(scripts, 'issue-pool.mjs'), join(scripts, 'issue-pool-real.mjs'));
+      writeFileSync(join(scripts, 'issue-pool.mjs'), `export * from './issue-pool-real.mjs';
+import { appendFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const args = process.argv.slice(2);
+  appendFileSync(${JSON.stringify(log)}, 'issue-pool ' + args.join(' ') + '\\n');
+  const given = ${JSON.stringify(claimer)}[args[1]] ?? ['CLAIMED ' + args[1]];
+  const { lines, status, hang, fill, append } = Array.isArray(given) ? { lines: given, status: /^CLAIMED /.test(given.at(-1) ?? '') ? 0 : 4 } : given;
+  if (hang) setInterval(() => {}, 1000);
+  else {
+    if (append) appendFileSync(append[0], append[1]);
+    if (fill) appendFileSync(process.env.PILOT_WORKERS_LEDGER, 'other\\t2\\t' + new Date().toISOString() + '\\n');
+    for (const line of lines) console.log(line);
+    process.exit(status);
+  }
+}
+`);
+    }
   }
   // 帳本一律指向暫存檔（#534：派工預設做容量檢查，不能碰到真的 ~/.local/state/pilot-workers.tsv）。
   // `[argv, options]`：非同步跑 dispatch 的測試（spawn）與 dispatchRaw 共用。
@@ -680,6 +703,148 @@ test('Orca worktree list 失敗：STOP orca-unavailable 帶第一行、exit 4，
   const fresh = dispatch(['46', '--fresh', '46:pilot-dispatch', '--note', join(repo, 'README.md')]);
   assert.equal(fresh.status, 4, fresh.stdout + fresh.stderr);
   assert.deepEqual(lines(fresh), ['STOP orca-unavailable Push-Location : 找不到路徑 C:\\Orca\\resources\\bin']);
+});
+
+// #783（investing retro 1204a）：認領與派工分兩個 Bash，一張單要兩輪完整 tick。--claim 在同一個呼叫裡先對每個成員跑 issue-pool.mjs claim，
+// 全部認領完才派工：CLAIMED 的照常派；STOP、LANDED 的不派、不寫成員列，轉印 claim 的那一行（STOP 加 ` row=kept`）。
+test('--claim：每個成員都先跑 claim（帶 --integration）才建 worktree，CLAIMED 的照常派出，claim 的行轉印在前', t => {
+  const { dispatch, calls } = fixture(t, { claimer: { 46: ['DONE_NOT_LANDED 46 abc123', 'CLAIMED 46'] } });
+  const result = dispatch(['23-46', '23:pilot-probe', '46:pilot-dispatch', '--claim']);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(lines(result), ['CLAIMED 23', 'DONE_NOT_LANDED 46 abc123', 'CLAIMED 46', 'DISPATCHED 23 term_23', 'DISPATCHED 46 term_46']);
+  const logged = calls().trim().split('\n');
+  assert.deepEqual(logged.filter(line => line.startsWith('issue-pool ')), ['issue-pool claim 23 --integration pilot/integration', 'issue-pool claim 46 --integration pilot/integration']);
+  assert.ok(logged.indexOf('issue-pool claim 46 --integration pilot/integration') < logged.findIndex(line => line.startsWith('worktree create ')), logged.join('\n'));
+});
+
+test('--claim：claim 印 STOP 或 LANDED 的成員不派、不寫成員列，轉印那一行（STOP 加 row=kept）；其他成員照常派出，exit 4', t => {
+  const { repo, root, dispatch, calls, checkpoint } = fixture(t, {
+    claims: { 133: ['認領：other-box／their-session'] },
+    claimer: { 133: ['STOP 133 claimed other-box／their-session'], 134: ['LANDED 134 abc123'] },
+  });
+  const result = dispatch(['23-133-134', '23:a', '133:b', '134:c', '--claim']);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.deepEqual(lines(result), ['CLAIMED 23', 'STOP 133 claimed other-box／their-session row=kept', 'LANDED 134 abc123', 'DISPATCHED 23 term_23']);
+  assert.doesNotMatch(calls(), /^worktree create .*--issue 13[34] /m);
+  assert.equal(existsSync(join(root, 'issue-133')), false);
+  assert.doesNotMatch(checkpoint('23-133-134'), /^\| 13[34] \|/m);
+  assert.equal(git(repo, 'branch', '--list', 'issue/13*'), '');
+});
+
+test('--claim：claim 沒印結果行就失敗時放掉這個 session 的認領、STOP <n> claim exit <code> row=kept，不派那個成員', t => {
+  const { dispatch, calls, assigned, ghCalls } = fixture(t, { claims: { 47: [] }, claimer: { 46: { lines: [], status: 1 }, 47: { lines: [], status: 1 } } });
+  const result = dispatch(['23-46-47', '23:a', '46:b', '47:c', '--claim']);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.deepEqual(lines(result), ['CLAIMED 23', 'RELEASED 46', 'STOP 46 claim exit 1 row=kept', 'STOP 47 claim exit 1 row=kept', 'DISPATCHED 23 term_23']);
+  assert.deepEqual(assigned('46'), []);
+  assert.doesNotMatch(ghCalls(), /^issue edit 47 /m);
+  assert.doesNotMatch(calls(), /^worktree create .*--issue 4[67] /m);
+});
+
+// #783 review 4：同一個 session 對還在跑的 worker 重新認領（開著的 batch 有它的 running 列，或它的 worktree 還有開著的分頁）時，放掉認領會拿掉那個 worker 的指派。
+const runningBatch = (repo, ...ns) => {
+  mkdirSync(join(repo, '.scratch/pilot'), { recursive: true });
+  writeFileSync(join(repo, '.scratch/pilot/batch-9.md'), '# batch 9\ncurrent: dispatched 2026-12-01T00:00:00+08:00\nintegration: pilot/integration @ abc\n\n'
+    + '| Issue | branch | worktree | handle | started | stuck-after | state | candidate |\n|---|---|---|---|---|---|---|---|\n'
+    + ns.map(n => `| ${n} | issue/${n}-b | /w/issue-${n} | term_${n} | 2026-12-01T00:00:00+08:00 | 90m | running | |\n`).join(''));
+};
+
+test('--claim：claim 沒印結果行（如 issue-pool 遇 HTTP 502）時，有 running 列或 worktree 還開著分頁的成員不放掉認領，其他照放', t => {
+  const failed = { lines: [], status: 1 };
+  const { temp, repo, dispatch, assigned } = fixture(t, { claimer: { 46: failed, 48: failed, 49: failed } });
+  runningBatch(repo, 46);
+  const tree = join(temp, 'w49');
+  git(repo, 'worktree', 'add', '-q', '-b', 'issue/49-d', tree);
+  writeFileSync(join(temp, 'terminals.json'), JSON.stringify([{ handle: 'term_old49', worktreePath: tree }]));
+  const result = dispatch(['23-46-48-49', '23:a', '46:b', '48:c', '49:d', '--claim']);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.deepEqual(lines(result), ['CLAIMED 23', 'STOP 46 claim exit 1 row=kept', 'RELEASED 48', 'STOP 48 claim exit 1 row=kept', 'STOP 49 claim exit 1 row=kept', 'DISPATCHED 23 term_23']);
+  assert.deepEqual(assigned('46'), ['me']);
+  assert.deepEqual(assigned('48'), []);
+  assert.deepEqual(assigned('49'), ['me']);
+});
+
+test('--claim：認領完重查容量已滿時，有 running 列的成員不放掉認領，沒在跑的照放', t => {
+  const { temp, repo, dispatch, calls, assigned } = fixture(t, { tracker: true, claimer: { 23: { lines: ['CLAIMED 23'], status: 0, fill: true } } });
+  runningBatch(repo, 46);
+  const ledger = join(temp, 'pilot-workers.tsv');
+  writeFileSync(ledger, `acme\t2\t${new Date().toISOString()}\n`);
+  const result = dispatch(['23-46', '23:a', '46:b', '--claim', '--capacity'], { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '4' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.deepEqual(lines(result), ['CAPACITY ok repo 2/4', 'CAPACITY ok 4/4', 'CLAIMED 23', 'CLAIMED 46', 'STOP capacity 6/4 acme=2 other=2 +2', 'RELEASED 23']);
+  assert.doesNotMatch(calls(), /^worktree create /m);
+  assert.deepEqual(assigned('23'), []);
+  assert.deepEqual(assigned('46'), ['me']);
+});
+
+test('--claim：claim 卡住時只等到留給派工的預算之前（那個成員 STOP claim exit），已認領的成員照樣派出；預算已不夠時不跑 claim，STOP timeout row=kept', t => {
+  const { dispatch } = fixture(t, { claimer: { 46: { lines: [], status: 0, hang: true } } });
+  const result = dispatch(['23-46', '23:a', '46:b', '--claim'], { PILOT_DISPATCH_BUDGET_MS: '20000', PILOT_DISPATCH_CLAIM_RESERVE_MS: '17000' });
+  assert.match(result.stdout, /^DISPATCHED 23 term_23$/m, result.stdout + result.stderr);
+  assert.match(result.stdout, /^STOP 46 claim exit SIGTERM row=kept$/m);
+  const short = fixture(t, { claimer: {} });
+  const none = short.dispatch(['23-46', '23:a', '46:b', '--claim'], { PILOT_DISPATCH_BUDGET_MS: '20000', PILOT_DISPATCH_CLAIM_RESERVE_MS: '30000' });
+  assert.equal(none.status, 4, none.stdout + none.stderr);
+  assert.deepEqual(lines(none), ['STOP 23 timeout row=kept', 'STOP 46 timeout row=kept']);
+  assert.doesNotMatch(short.calls(), /^(issue-pool|worktree create) /m);
+});
+
+test('--claim：認領期間帳本被填滿時重查容量，STOP capacity 只放掉這次認領到的成員（LANDED 的指派不動），不派工', t => {
+  const { temp, dispatch, calls, assigned } = fixture(t, { tracker: true, claimer: { 23: { lines: ['CLAIMED 23'], status: 0, fill: true }, 134: ['LANDED 134 abc123'] } });
+  const ledger = join(temp, 'pilot-workers.tsv');
+  writeFileSync(ledger, `acme\t2\t${new Date().toISOString()}\n`);
+  const result = dispatch(['23-134', '23:a', '134:c', '--claim', '--capacity'], { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '4' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.deepEqual(lines(result), ['CAPACITY ok repo 2/4', 'CAPACITY ok 4/4', 'CLAIMED 23', 'LANDED 134 abc123', 'STOP capacity 5/4 acme=2 other=2 +1', 'RELEASED 23']);
+  assert.doesNotMatch(calls(), /^worktree create /m);
+  assert.deepEqual(assigned('23'), []);
+  assert.deepEqual(assigned('134'), ['me']);
+});
+
+test('--claim：重查 repo 容量時，claim 印 STOP 的成員還在跑的 running 列照算', t => {
+  const row = (n, state = 'running') => `| ${n} | issue/${n}-b | /w/issue-${n} | term_${n} | 2026-12-01T00:00:00+08:00 | 90m | ${state} | |\n`;
+  const { repo, dispatch, calls } = fixture(t, { claimer: { 46: { lines: ['STOP 46 claimed other-box／their-session'], status: 4, append: ['.scratch/pilot/batch-9.md', row(77)] } } });
+  mkdirSync(join(repo, '.scratch/pilot'), { recursive: true });
+  writeFileSync(join(repo, '.scratch/pilot/batch-9.md'), '# batch 9\ncurrent: dispatched 2026-12-01T00:00:00+08:00\nintegration: pilot/integration @ abc\n\n'
+    + '| Issue | branch | worktree | handle | started | stuck-after | state | candidate |\n|---|---|---|---|---|---|---|---|\n' + row(46));
+  // 初查：46 是這次的成員，它的列不算，0+2 不超過 2；認領期間另一個 worker（77）開跑。重查只派 23：46 與 77 的列都算，2+1 超過 2。
+  const result = dispatch(['23-46', '23:a', '46:b', '--claim', '--repo-cap', '2']);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.deepEqual(lines(result).filter(line => /^(STOP|DISPATCHED)/.test(line)), ['STOP 46 claimed other-box／their-session row=kept', 'STOP capacity repo 3/2']);
+  assert.doesNotMatch(calls(), /^worktree create /m);
+});
+
+test('--claim：Orca 不能用或容量已滿時不跑 claim（不留認領留言、不放掉既有認領）；不帶 --claim 時不跑 claim、輸出照舊', t => {
+  const down = fixture(t, { orcaDown: true, claimer: {} });
+  const unavailable = down.dispatch(['23', '23:a', '--claim']);
+  assert.equal(unavailable.status, 4, unavailable.stdout + unavailable.stderr);
+  assert.match(unavailable.stdout, /^STOP orca-unavailable /m);
+  assert.doesNotMatch(down.calls(), /^issue-pool /m);
+  const full = fixture(t, { claimer: {} });
+  const ledger = join(full.temp, 'pilot-workers.tsv');
+  writeFileSync(ledger, `acme\t4\t${new Date().toISOString()}\n`);
+  const capped = full.dispatch(['23', '23:a', '--claim', '--capacity'], { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '4' });
+  assert.equal(capped.status, 4, capped.stdout + capped.stderr);
+  assert.match(capped.stdout, /^STOP capacity 5\/4 /m);
+  assert.doesNotMatch(capped.stdout, /^RELEASED /m);
+  assert.doesNotMatch(full.calls(), /^issue-pool /m);
+  const plain = fixture(t, { claimer: {} });
+  const result = plain.dispatch(['23', '23:a']);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(lines(result), ['DISPATCHED 23 term_23']);
+  assert.doesNotMatch(plain.calls(), /^issue-pool /m);
+});
+
+test('--claim 只用在一般派工：併用 --fresh 或 --unit 是用法錯誤（exit 2），什麼都不動', t => {
+  const { repo, dispatch, calls } = fixture(t, { claimer: {} });
+  const brief = join(repo, 'brief.md');
+  writeFileSync(brief, 'fix\n');
+  for (const args of [['46', '--fresh', '46:x', '--claim'], ['46', '--fresh', '46:x', '--note', brief, '--claim'], ['req-3', '--unit', brief, '--branch', 'retro/x', '--claim'], ['46', '46:x', '--claim', '--claim']]) {
+    const result = dispatch(args);
+    assert.equal(result.status, 2, `${args.join(' ')}：${result.stdout}${result.stderr}`);
+    assert.match(result.stderr, /^用法：/);
+  }
+  assert.equal(calls(), '');
 });
 
 // 記錄只是輔助：寫不進去（TAB_STATE_DIR 是檔案）時照樣派出，不能變成沒有 handle 的 STOP、留下關不掉的分頁。

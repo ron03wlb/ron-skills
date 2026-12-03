@@ -7,6 +7,14 @@
 // 派每個成員之前先讀 Issue 最近一則認領留言（同目錄 issue-pool.mjs 的格式與判斷，含 claim 的前任 coordinator 接手）：不是這個 session
 // （$CLAUDE_CODE_SESSION_ID，其次 $ORCA_TERMINAL_HANDLE）的就印 `STOP <n> not-claimed`，不開 worktree、不開分頁（#165：claim 印 STOP 後照樣派出）。
 // 讀留言用 gh，所以只支援 GitHub tracker。
+// --claim（#783，investing retro 1204a：認領與派工各一個 Bash，一張單要兩輪完整 tick）：一般派工在容量檢查與 Orca 可用檢查都通過之後、寫 checkpoint 之前，
+// 依成員順序對每個成員跑同目錄的 `issue-pool.mjs claim <n> --integration <整合分支>`（session 同 claim 的預設），全部跑完才派工；claim 的 stdout 照原樣轉印、stderr 轉到 stderr。
+// 結果行是 `CLAIMED <n>`（exit 0，前面可有 DONE_NOT_LANDED、LANDED_STALE 等行）的成員照常派；`STOP <n> …` 的轉印時行尾加 ` row=kept`、`LANDED <n> <sha>` 的照原樣，
+// 兩者都不派、不寫成員列（從這一批拿掉）；沒有結果行（claim 自己失敗，可能已留言、指派）時放掉這個 session 的認領（`RELEASED <n>`），
+// 印 `STOP <n> claim exit <code> row=kept`，不派。CLAIMED 的成員都接著派，不留沒人處理的認領。每次 claim 最多 PILOT_DISPATCH_CLAIM_MS（預設 120000）。
+// 剩餘預算扣掉留給派工的 PILOT_DISPATCH_CLAIM_RESERVE_MS（預設 240000）不夠時不再跑 claim，那些成員印 `STOP <n> timeout row=kept`。
+// 容量或 Orca 不能用而停下時不跑 claim（不留認領留言），容量檢查也不放掉任何認領；認領完以要派的成員再查一次容量（它們自己的 running 列不算），認領期間滿了就 STOP capacity，只放掉這些成員的認領。
+// 這兩處放認領都跳過開著的 batch 裡有 running 列、或分支的 worktree 還有開著分頁（列不出分頁也算）的成員：那可能是這個 session 對還在跑的 worker 的續認，放掉會拿掉它的指派（#783 review 4）。--fresh、--unit、草稿不接受 --claim（用法錯誤）。
 // blocker（investing#486）：同一次 `gh issue view` 也讀 blockedBy；認領檢查與 running 檢查之後、動手之前（--fresh 不做），每個開著、同 repo（url 與成員相同前綴）的 blocker <m>
 // 有本機分支 `issue/<m>-*`（`-prior`、`-prior2`… 不算）的 commit 不在整合分支時，印 `HOLD <n> blocker <m>[,<m>…] unstaged`，不建 worktree、不開分頁、不改成員列、
 // 不放掉認領：blocker 的最新候選還沒 stage，worker 開工就得自己 merge 它（#436 的 blocker #434 照 G69 修完多 5 個 commit）；下一輪 stage 之後用同一個 key 只帶它重跑。
@@ -107,12 +115,12 @@
 //   `edit <n> --remove-assignee @me` 放掉指派、印 `RELEASED <n>`；別人的認領不動。讀不到留言時 stderr 印 `WARN release <n> claim-check …`（或 `timeout`，認領者不明，不放），
 //   放掉失敗時印 `WARN release <n> edit <原因>`；exit 都仍是 4。
 //
-// 用法：node scripts/pilot-dispatch.mjs <batch key> <n>:<slug>... [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]（在主 checkout 跑，需要 ORCA_CLI_COMMAND）
+// 用法：node scripts/pilot-dispatch.mjs <batch key> <n>:<slug>... [--claim] [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]（在主 checkout 跑，需要 ORCA_CLI_COMMAND）
 //       node scripts/pilot-dispatch.mjs <batch key> --fresh <n>:<slug> --note <檔> [--again] [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]
 //       node scripts/pilot-dispatch.mjs <batch key> --fresh <n>:<slug> [--allow-overlap] [--integration <分支>]（草稿，不需要 ORCA_CLI_COMMAND）
 //       node scripts/pilot-dispatch.mjs req-<n> --unit <brief 檔> --branch retro/<x> [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]
 //   --integration worktree 的 base 與表頭的整合分支，預設 pilot/integration；--stuck-after 成員行的 stuck-after，預設 90m；--repo-cap 預設 4（見上）。
-// stdout：容量行（CAPACITY_ENV_MISSING PILOT_MACHINE_WORKER_CAP default 4 → …、CAPACITY ok repo …、CAPACITY ok …，或 STOP capacity repo …、STOP capacity … 接 RELEASED <n>）、Orca 不能用時唯一的成員外 STOP orca-unavailable <第一行>（見上）、最後的 REPORTED <repo> …（見上）；
+// stdout：--claim 時 claim 轉印的行（見上）、容量行（CAPACITY_ENV_MISSING PILOT_MACHINE_WORKER_CAP default 4 → …、CAPACITY ok repo …、CAPACITY ok …，或 STOP capacity repo …、STOP capacity … 接 RELEASED <n>）、Orca 不能用時唯一的成員外 STOP orca-unavailable <第一行>（見上）、最後的 REPORTED <repo> …（見上）；
 //   stderr 另有 WARN release …、WARN capacity-report …、WARN orca-register …、WARN stamp-files …。每個成員一行 DISPATCHED <n> <terminal handle> 或 STOP <n> <原因>（not-claimed、claim-check（讀不到留言）、running、overlap、overlap-check、worktree-branch、create、unbare、terminal、claude-not-started、checkpoint、branch-taken（這三個只有 --unit）、tui-timeout、send、orca、timeout、signal；--unit 的 <n> 是 `req-<n>`），Env sync 失敗是 `STOP sync <n> exit <code>`（見上）；
 //   Bare guard 還原主 checkout 時另有一行 UNBARE <主 checkout>。成員行同時寫進 <主 checkout>/.scratch/pilot/batch-<key>.md，
 //   state 只寫 running 或 stop（pilot-probe.mjs 只認 PILOT-STORE.md 的 running／done／stop；running、overlap 的 STOP 不改寫那一列；
@@ -120,7 +128,7 @@
 //   每個成員的 STOP 行（含 --fresh 與草稿的）最後一欄是 ` row=<kept|stop|running>`：這一行之後成員列沒動（kept），或寫成 stop、running（investing#481：
 //   哪些 STOP 改寫成員列以前只能讀程式碼）。HOLD 行不改成員列。不屬於成員的 STOP capacity、STOP orca-unavailable 不寫任何列，也沒有這一欄。
 //   --fresh 帶 --note 時 prior 有未提交改動、已備份就先印 `DIRTY_BACKUP <n> <patch>`；成功時 DISPATCHED 之後再印 `PRIOR <n> <prior 分支> <sha>`，有草稿時再印 `DRAFT_ARCHIVED <n> <path>`；草稿只印 `NOTE_DRAFT <path>`（exit 0）或 `STOP <n> git …`、`STOP <n> overlap …`、`STOP <n> overlap-check …`、`STOP <n> title …`、`STOP <n> draft-filled <path>`（exit 4）；另有 `STOP <n> backup <原因>`、`STOP refresh-twice <n>`、`STOP <n> running <handle>`、`STOP <n> worktree …`、`STOP <n> git …`、`STOP <n> terminal-close …`、`STOP <n> comment …`。
-// exit：0 全部派出（草稿：寫好）；4 有成員 STOP 或 HOLD（或 STOP capacity、STOP orca-unavailable）；3 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，#345）；2 用法錯誤（含草稿帶了派工旗標、Env sync 宣告寫錯；--unit 的 key 不是 req-<n>、分支不是 retro/<x>、brief 檔不在、併用 <n>:<slug> 或 --fresh，或沒有 --unit 卻帶 --branch）或派工時沒有 ORCA_CLI_COMMAND；1 其他失敗。
+// exit：0 全部派出（草稿：寫好；--claim 印 LANDED 的成員不算）；4 有成員 STOP 或 HOLD（或 STOP capacity、STOP orca-unavailable）；3 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，#345）；2 用法錯誤（含草稿帶了派工旗標、Env sync 宣告寫錯；--unit 的 key 不是 req-<n>、分支不是 retro/<x>、brief 檔不在、併用 <n>:<slug> 或 --fresh，或沒有 --unit 卻帶 --branch）或派工時沒有 ORCA_CLI_COMMAND；1 其他失敗。
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -133,13 +141,18 @@ import { ADAPTER, changedUnits, memberOverlaps, parseBatch, pilotFiles, pilotSec
 import { envMissingLines, check as capacityCheck, ledgerPath, machineCap, report as capacityReport, stopLine as capacityStopLine } from './pilot-capacity.mjs';
 import { recordTitle, withState } from './tab-state.mjs';
 
-const USAGE = '用法：node scripts/pilot-dispatch.mjs <batch key> <n>:<slug>... [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]（需要 ORCA_CLI_COMMAND；容量檢查預設做，--repo-cap 預設 4）\n'
+const USAGE = '用法：node scripts/pilot-dispatch.mjs <batch key> <n>:<slug>... [--claim] [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]（需要 ORCA_CLI_COMMAND；容量檢查預設做，--repo-cap 預設 4）\n'
   + '      node scripts/pilot-dispatch.mjs <batch key> --fresh <n>:<slug> --note <檔> [--again] [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]\n'
   + '      node scripts/pilot-dispatch.mjs <batch key> --fresh <n>:<slug> [--allow-overlap] [--integration <分支>]（只寫 fresh-<n>.md 草稿、不派工）\n'
   + '      node scripts/pilot-dispatch.mjs req-<n> --unit <brief 檔> --branch retro/<x> [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]（非 Issue 的 fix unit）';
 const GUARD = join(dirname(fileURLToPath(import.meta.url)), 'pilot-unbare.sh');
 const WORKTREE_CREATE = fileURLToPath(new URL('./orca-worktree-create.mjs', import.meta.url));
 const TRACKER = fileURLToPath(new URL('./gh-tracker.mjs', import.meta.url));
+const POOL = fileURLToPath(new URL('./issue-pool.mjs', import.meta.url));
+/** --claim 每個成員的 claim 上限（#783）。 */
+const CLAIM_MS = Number(process.env.PILOT_DISPATCH_CLAIM_MS || 120000);
+/** --claim 留給派工的預算（#783 review 2）：剩餘預算扣掉它才是 claim 能用的時間，不夠時不再認領。 */
+const CLAIM_RESERVE_MS = Number(process.env.PILOT_DISPATCH_CLAIM_RESERVE_MS || 240000);
 const BUDGET_MS = Number(process.env.PILOT_DISPATCH_BUDGET_MS || 510000);
 const DEADLINE = Date.now() + BUDGET_MS;
 // 上限用 ??：0 是合法值（只查一次，測試用），間隔與預算的 || 則把 0 當成沒設。
@@ -269,15 +282,42 @@ async function awaitRegistered(ctx, worktree) {
   }
 }
 
-/** 本 repo 開著（current 不是 closed）的 batch checkpoint 裡 running 的列數；`skip` 裡的 Issue（這次要派的成員）不算。只讀。 */
-function repoRunning(main, skip) {
+/** 本 repo 開著（current 不是 closed）的 batch checkpoint 裡 running 列的 Issue（一列一筆，可重複）。只讀。 */
+function openRunning(main) {
   const pilot = join(main, '.scratch/pilot');
-  if (!existsSync(pilot)) return 0;
+  if (!existsSync(pilot)) return [];
   return readdirSync(pilot).filter(file => /^batch-.+\.md$/.test(file))
     .map(file => parseBatch(readFileSync(join(pilot, file), 'utf8')))
     .filter(({ current }) => !/^closed\b/.test(current))
     .flatMap(({ members }) => members)
-    .filter(({ n, state }) => state === 'running' && !skip.has(n)).length;
+    .filter(({ state }) => state === 'running').map(({ n }) => n);
+}
+
+/** 本 repo 開著的 batch checkpoint 裡 running 的列數；`skip` 裡的 Issue（這次要派的成員）不算。只讀。 */
+function repoRunning(main, skip) {
+  return openRunning(main).filter(n => !skip.has(n)).length;
+}
+
+/**
+ * --claim 放掉認領之前（#783 review 4）：開著的 batch 裡有 running 列、或分支的 worktree 還有開著分頁的成員，可能是這個 session 對還在跑的 worker 的續認，
+ * 放掉會拿掉那個 worker 的指派，所以不放；列不出分頁時也不放。傳回其餘可以放的成員。
+ */
+async function releasable(cli, main, members, signal) {
+  const running = new Set(openRunning(main));
+  const free = [];
+  for (const member of members) {
+    if (running.has(member.n)) continue;
+    const worktree = worktreeOf(main, member.branch);
+    if (worktree) {
+      try {
+        if ((await openTerminals({ cli, signal }, worktree)).length) continue;
+      } catch {
+        continue;
+      }
+    }
+    free.push(member);
+  }
+  return free;
 }
 
 /** STOP capacity 之後放掉這個 session 認領的成員（#353）：放掉的印 `RELEASED <n>`，讀不到留言或放掉失敗時 stderr 印 WARN；別人的認領不動。 */
@@ -291,6 +331,33 @@ function releaseClaims(members) {
     if (edited.status === 0) console.log(`RELEASED ${n}`);
     else console.error(`WARN release ${n} edit ${(edited.stderr ?? '').trim().replace(/\s*\n\s*/g, ' ') || `exit ${edited.status ?? edited.error?.code}`}`);
   }
+}
+
+/**
+ * --claim（#783）：對成員 `n` 跑 `issue-pool.mjs claim <n> --integration <整合分支>`，stdout 轉印（STOP 結果行加 ` row=kept`）、stderr 轉到 stderr。
+ * 傳回 `'claimed'`（結果行 CLAIMED 且 exit 0）、`'landed'` 或 `'stop'`；沒有結果行時放掉這個 session 的認領（RELEASED／WARN release；`releasable` 擋下的還在跑的成員不放），印 `STOP <n> claim exit <code> row=kept`，傳回 `'stop'`。
+ */
+async function claimMember(cli, main, { n, branch }, integration, signal) {
+  // 每次 claim 最多 CLAIM_MS，且不用到留給派工的 CLAIM_RESERVE_MS（#783 review）：已認領的成員才有時間派出。不夠時不跑 claim（沒留認領）。
+  const left = DEADLINE - Date.now() - CLAIM_RESERVE_MS;
+  if (left <= 0) {
+    console.log(`STOP ${n} timeout row=kept`);
+    return 'stop';
+  }
+  const claimed = run('node', [POOL, 'claim', n, '--integration', integration], { timeout: Math.min(CLAIM_MS, left) });
+  if (claimed.stderr) process.stderr.write(claimed.stderr);
+  const output = (claimed.stdout ?? '').split('\n').filter(line => line.trim());
+  const result = new RegExp(`^(CLAIMED|STOP|LANDED) ${n}(?: |$)`);
+  const last = output.findLastIndex(line => result.test(line));
+  output.forEach((line, i) => console.log(i === last && line.startsWith('STOP ') ? `${line} row=kept` : line));
+  const kind = output[last]?.match(result)?.[1];
+  if (kind === 'CLAIMED' && claimed.status === 0) return 'claimed';
+  if (kind === 'LANDED') return 'landed';
+  if (kind === 'STOP') return 'stop';
+  // 沒有結果行：claim 可能已留言或指派之後才失敗（#783 review），不派，放掉這個 session 的認領，不留沒人處理的認領；還在跑的 worker 的續認不放（review 4）。
+  releaseClaims(await releasable(cli, main, [{ n, branch }], signal));
+  console.log(`STOP ${n} claim exit ${claimed.status ?? claimed.signal ?? claimed.error?.code} row=kept`);
+  return 'stop';
 }
 
 /** 本地時區的 ISO 時間到秒（同 `date -Iseconds`），例如 2026-10-30T17:31:36+08:00。 */
@@ -1071,6 +1138,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (!args[i].startsWith('--')) { positional.push(args[i]); continue; }
     if (args[i] === '--again') { bad ||= 'again' in given; given.again = true; continue; }
     if (args[i] === '--allow-overlap') { bad ||= 'allowOverlap' in given; given.allowOverlap = true; continue; }
+    if (args[i] === '--claim') { bad ||= 'claim' in given; given.claim = true; continue; }
     if (args[i] === '--capacity') { bad ||= 'capacity' in given; given.capacity = true; continue; }
     if (args[i] === '--no-capacity') { bad ||= 'noCapacity' in given; given.noCapacity = true; continue; }
     const name = new Map(Object.entries({ '--integration': 'integration', '--stuck-after': 'stuckAfter', '--fresh': 'fresh', '--note': 'note', '--repo-cap': 'repoCap', '--unit': 'unit', '--branch': 'branch' })).get(args[i]);
@@ -1091,6 +1159,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (fresh ? specs.length : 'note' in given || given.again) bad = true;
   // --unit（#590）：key 就是 unit 的號碼 req-<n>（requests.md 的行號），分支是 retro/<x>（pilot-land 的請求分支規則），不帶 <n>:<slug> 與 --fresh；--branch 只跟 --unit 一起用。
   const unit = 'unit' in given;
+  // --claim（#783）只用在一般派工：--fresh 與 --unit 照舊由 coordinator 先認領（或沒有 Issue）。
+  if (given.claim && (fresh || unit)) bad = true;
   if (unit ? fresh || specs.length || !/^req-\d+$/.test(key ?? '') || !/^retro\/[a-z0-9][a-z0-9-]*$/.test(given.branch ?? '') || !existsSync(given.unit) || !statSync(given.unit).isFile() : 'branch' in given) bad = true;
   const members = unit ? [{ n: key, branch: given.branch, brief: resolve(given.unit), stuckAfter: options.stuckAfter }]
     : (fresh ? [given.fresh] : specs).map(spec => spec.match(/^(\d+):([a-z0-9][a-z0-9-]*)$/)).map(m => m && { n: m[1], branch: `issue/${m[1]}-${m[2]}` });
@@ -1123,26 +1193,31 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.error(`${error.message}\n${USAGE}`);
       process.exit(2);
     }
-    const stopCapacity = line => {
+    // STOP capacity：印那一行、放掉 `release` 這些成員的認領（呼叫端明確給，#783 review 4），exit 4。unit 沒有 Issue，沒有認領可放（#590）。
+    const stopCapacity = (line, release) => {
       console.log(line);
-      // unit 沒有 Issue，沒有認領可放（#590）。
-      if (!unit) releaseClaims(members);
+      if (!unit) releaseClaims(release);
       clearTimeout(budget);
       process.exit(4);
     };
-    if (capacity) {
-      const total = repoRunning(main, new Set(members.map(({ n }) => n))) + members.length;
+    // 容量檢查：`list` 是要派的成員，它們自己的 running 列不算，人數加上 list.length。超過時傳回 STOP capacity 那一行（不印、不放認領），
+    // 通過時 `report` 為真才印 CAPACITY 行（--claim 認領完的重查不再印，#783 review：認領期間別的 repo 可能填滿帳本）。
+    const capacityStop = (list, report) => {
+      if (!capacity) return undefined;
+      const count = list.length;
+      const repoTotal = repoRunning(main, new Set(list.map(({ n }) => n))) + count;
       const repoCap = Number(given.repoCap ?? DEFAULT_REPO_CAP);
-      if (total > repoCap) stopCapacity(`STOP capacity repo ${total}/${repoCap}`);
-      console.log(`CAPACITY ok repo ${total}/${repoCap}`);
-    }
-    if (capacity) {
-      for (const line of envMissingLines()) console.log(line);
-      const result = capacityCheck(ledgerPath(), members.length);
-      const { ok, total, cap } = result;
-      if (!ok) stopCapacity(capacityStopLine(result));
-      console.log(`CAPACITY ok ${total}/${cap}`);
-    }
+      if (repoTotal > repoCap) return `STOP capacity repo ${repoTotal}/${repoCap}`;
+      if (report) console.log(`CAPACITY ok repo ${repoTotal}/${repoCap}`);
+      if (report) for (const line of envMissingLines()) console.log(line);
+      const result = capacityCheck(ledgerPath(), count);
+      if (!result.ok) return capacityStopLine(result);
+      if (report) console.log(`CAPACITY ok ${result.total}/${result.cap}`);
+      return undefined;
+    };
+    // --claim 的第一次檢查還沒認領：不放掉任何認領（LANDED 成員靠既有指派判定落地，#783 review 3）；不帶 --claim 時照 #353 放掉這個 session 認領的成員。
+    const full = capacityStop(members, true);
+    if (full) stopCapacity(full, given.claim ? [] : members);
     // Orca 整個不能用（#394）：什麼都不建，認領保留給下一輪原樣重跑。
     const unavailable = orcaUnavailable(cli);
     if (unavailable) {
@@ -1183,12 +1258,28 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       clearTimeout(budget);
       process.exit(result.stop ? 4 : 0);
     }
+    let stopped = false;
+    let dispatching = members;
+    if (given.claim) {
+      // 全部認領完才派工（#783）：STOP、LANDED 的成員從這一批拿掉，不寫成員列。
+      const outcomes = [];
+      for (const member of members) outcomes.push(await claimMember(cli, main, member, options.integration, controller.signal));
+      stopped = outcomes.includes('stop');
+      dispatching = members.filter((_, i) => outcomes[i] === 'claimed');
+      if (!dispatching.length) {
+        clearTimeout(budget);
+        process.exit(stopped ? 4 : 0);
+      }
+      // 認領期間容量可能已被別的 repo 填滿：重查，滿了就 STOP capacity，只放掉這次認領到、要派的成員（LANDED 等成員的既有指派不動，#783 review 2），
+      // 其中還在跑的 worker 的續認不放（review 4）。
+      const again = capacityStop(dispatching, false);
+      if (again) stopCapacity(again, await releasable(cli, main, dispatching, controller.signal));
+    }
     const checkpoint = join(main, `.scratch/pilot/batch-${key}.md`);
     // unit 的表頭等到要寫成員列才寫：row=kept 的 STOP（branch-taken 等）不留下空的 batch-req-<n>.md（#590）。
     if (!unit) writeHeader(main, checkpoint, key, options.integration);
-    let stopped = false;
     let dispatched = 0;
-    for (const member of members) {
+    for (const member of dispatching) {
       const started = now();
       const progress = {};
       const result = await dispatchMember(cli, main, checkpoint, options.integration, member, controller.signal, Boolean(given.allowOverlap), envSync, true, progress);
