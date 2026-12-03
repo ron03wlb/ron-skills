@@ -42,10 +42,13 @@
 //   RETRO_WAIT paused <key> <則數> oldest=<小時|->（有暫停的收集，但 pilot 還在暫停；恢復後印 RETRO_RESUME）
 //   RETRO_RUNNING <handle> <則數> oldest=<小時|->（到期，但已有收集者在跑）
 //   RETRO_RESUME <key> <則數> oldest=<小時|-> → node scripts/pilot-retro-due.mjs <coordinator checkout> [--collect-in <checkout>] --start（暫停中的收集，接續它）
-//     收集者啟動滿 2 小時、啟動後沒有 plan-*.md 寫入時行尾加 ` stuck=<小時>h → 讀該分頁畫面…`（spay2 followups 1157：分頁停在自動完成選單，印了約 14 小時）。
+//     收集者啟動滿 2 小時、啟動後沒有 plan-*.md 寫入時行尾加 ` stuck=<小時>h → 讀該分頁畫面…`（spay2 followups 1157：分頁停在自動完成選單，印了約 14 小時）；
+//     啟動後寫過計畫檔、但最新的一份超過 4 小時沒動時也加（#784：寫了計畫就死掉的收集者）。
 //   RETRO_FAILED <原因>（tracker 或 Roster command 失敗、宣告格式錯；exit 1）
 //   --start：重新判斷，到期時開分頁（orca-session-split.mjs 的 openSession，新分頁、標題 `處理中｜retro-collect`，第一個 prompt `/retro-collect`），
 //     寫 `.scratch/retro/collector`，印 RETRO_STARTED <handle>；沒到期時印上面那一行、不開；開分頁失敗印 RETRO_START_FAILED <原因>（exit 4）。
+//     分頁已開才失敗（tui-timeout、send、orca，帶 handle）時照樣寫 collector（#784：沒紀錄時下一輪照印 RETRO_DUE、重試再開一個分頁），
+//     下一輪印 RETRO_RUNNING <handle>，滿 2 小時帶 stuck=；分頁關掉後才再到期。
 //     RETRO_RESUME 時第一個 prompt 是 `/retro-collect 接續 <key>（…）`，開成功後刪掉該 key 的 paused 標記，triggers.log 的 event 是 resume、多帶 key。
 //     開分頁走 orca-session-split.mjs 的 openCountedSession（#622）：全機帳本（pilot-capacity.mjs）已滿時不開，印 `RETRO_START_FAILED capacity <合計>/<上限> [<repo>=<n>...] +1`；
 //     開成功時記一筆 `retro` session 列，repo 是 coordinator checkout 的目錄名（同 Probe 的 `--capacity <repo>`），由 Probe 每輪刷新或在收集者結束時清掉。
@@ -248,15 +251,16 @@ export async function runningCollector(collectIn, cli) {
 }
 
 /**
- * 收集者啟動滿 STUCK_HOURS、啟動後沒有任何 `plan-*.md` 寫入（連計畫都沒寫）時回啟動至今的 ms，否則 null（spay2 followups 1157：
- * 分頁停在自動完成選單、/retro-collect 從沒送出，標題仍是處理中｜，RETRO_RUNNING 印了約 14 小時）。
+ * 收集者卡住時回啟動至今的 ms，否則 null：啟動滿 STUCK_HOURS、啟動後沒有任何 `plan-*.md` 寫入（連計畫都沒寫；spay2 followups 1157：
+ * 分頁停在自動完成選單、/retro-collect 從沒送出，標題仍是處理中｜，RETRO_RUNNING 印了約 14 小時），
+ * 或啟動後寫過計畫檔、但最新的一份已 PLAN_FRESH_HOURS 沒動（#784：寫了計畫就死掉，標題停在處理中｜）。
  */
 export function stuckSince(collectIn, now) {
   const at = Date.parse(readFileSync(join(collectIn, COLLECTOR_FILE), 'utf8').trim().split(/\s+/)[0]);
   if (!(now - at >= STUCK_HOURS * HOUR)) return null;
   const dir = join(collectIn, '.scratch/retro');
-  const planned = readdirSync(dir).some(name => /^plan-.+\.md$/.test(name) && statSync(join(dir, name)).mtimeMs >= at);
-  return planned ? null : now - at;
+  const plans = readdirSync(dir).filter(name => /^plan-.+\.md$/.test(name)).map(name => statSync(join(dir, name)).mtimeMs).filter(mtime => mtime >= at);
+  return !plans.length || now - Math.max(...plans) >= PLAN_FRESH_HOURS * HOUR ? now - at : null;
 }
 
 /** key → 已收完（有 `reports/<日期>-<key>.md`，或 triggers.log 有這個 key 的 collect 行；retro-collect 的 Close 兩者都寫，落地失敗也寫）。 */
@@ -459,12 +463,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     : '/retro-collect';
   const opened = await openCountedSession({ cli }, { title: 'retro-collect', prompt, main: collectIn, newTab: true }, { repo: basename(checkout), kind: 'retro' });
   if (opened.recordError) console.error(`WARN capacity-record ${opened.recordError} → ${recordFix({ repo: basename(checkout), kind: 'retro', ...opened })}`);
+  // 分頁已開才失敗（帶 handle）時也記下收集者：下一輪 runningCollector 看得到它，不再開第二個分頁（#784）。
+  // 寫不進去時失敗路徑照樣印 RETRO_START_FAILED、exit 4，原因印在 stderr；成功路徑照舊拋出。
+  if (opened.handle) {
+    try {
+      mkdirSync(join(collectIn, '.scratch/retro'), { recursive: true });
+      writeFileSync(join(collectIn, COLLECTOR_FILE), `${new Date(now).toISOString()} ${opened.handle}\n`);
+    } catch (error) {
+      if (!opened.stop) throw error;
+      console.error(`collector 沒記到（${error.message}）；下一輪可能再開一個分頁，先關掉 ${opened.handle}`);
+    }
+  }
   if (opened.stop) {
     console.log(`RETRO_START_FAILED ${opened.stop}`);
     process.exit(4);
   }
-  mkdirSync(join(collectIn, '.scratch/retro'), { recursive: true });
-  writeFileSync(join(collectIn, COLLECTOR_FILE), `${new Date(now).toISOString()} ${opened.handle}\n`);
   if (result.state === 'RESUME') rmSync(join(collectIn, '.scratch/retro', result.resume, PAUSED_FILE), { force: true });
   const recordError = recordStart({ checkout, collectIn, now, result, threshold, handle: opened.handle });
   if (recordError) console.error(`decisions.md 沒記到（${recordError}）；triggers.log 已記`);
