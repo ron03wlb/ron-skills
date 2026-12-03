@@ -87,8 +87,8 @@
     },
     "scripts/claude-hook-tab-state.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-tab-state.mjs",
-      "commit": "187e377c93196e97071a8fc43253298feb0030af",
-      "sha256": "5494bd0150b175d8f1ff0062aca3e21abc4bd1697afb9bbc14a3893511d91c56"
+      "commit": "3fa2d96a0045a444b3b9d9808a72a2605909ecb0",
+      "sha256": "cf26513a011d8635a86595be7e38dfcac71f14fd868f64183b7b32e6a9c9c102"
     },
     "scripts/claude-hook-unbare.sh": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-unbare.sh",
@@ -192,8 +192,8 @@
     },
     "scripts/pilot-batch.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-batch.mjs",
-      "commit": "194d3c5b312a0aab8399307cec21ded2fa83c16b",
-      "sha256": "fccf2a43dd8b168c2d93a6c1782c096e62cee882a0a231ea83b8354f6ff7819d"
+      "commit": "3fa2d96a0045a444b3b9d9808a72a2605909ecb0",
+      "sha256": "8e09ba0c8754879c0d95cbb2b4104a092fca09abb44de71f8663a0e60908b5e3"
     },
     "scripts/pilot-capacity.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-capacity.mjs",
@@ -222,8 +222,8 @@
     },
     "scripts/pilot-gate.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-gate.mjs",
-      "commit": "be76756410fb2cb3e0471cd672df1dea387c8ca5",
-      "sha256": "c525dca40d7b264034bf94403c38436d3851cda85101a9d1536a1d57c0286e5b"
+      "commit": "3fa2d96a0045a444b3b9d9808a72a2605909ecb0",
+      "sha256": "b486b91da664799d134e2660fb3944481f423427fa14401df3d63fea2b137398"
     },
     "scripts/pilot-handoff.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-handoff.mjs",
@@ -297,8 +297,8 @@
     },
     "scripts/tab-state.mjs": {
       "template": "skills/engineering/setup-workflow/templates/tab-state.mjs",
-      "commit": "b09c8d68fbd6a4db5cecc4b3a1d106acf780b5da",
-      "sha256": "2edd30328ae06a5d46970ab38ffddc4bbd7608c11ac035e44e24736f7fec38c8"
+      "commit": "3fa2d96a0045a444b3b9d9808a72a2605909ecb0",
+      "sha256": "c6efe9324e5dfe9eae11923862c2fef27893fea18f9fe6f794ed668378c7da70"
     },
     "scripts/tab-sweep.mjs": {
       "template": "skills/engineering/setup-workflow/templates/tab-sweep.mjs",

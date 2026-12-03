@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
-import { forgetTitleRecord, launchPrompts, recordLaunchPrompt, recordTitle, recordedTitle, sameTopic, sessionTarget, setState, stripState, withState } from './tab-state.mjs';
+import { forgetTitleRecord, launchPrompts, recordLaunchPrompt, recordTitle, recordUnconfirmed, recordedTitle, renameOutcome, sameTopic, sessionTarget, setState, staleListing, stripState, unconfirmedRename, withState } from './tab-state.mjs';
 
 const script = fileURLToPath(new URL('./tab-state.mjs', import.meta.url));
 const SELF = 'term_self';
@@ -18,8 +18,9 @@ const SELF = 'term_self';
 // `tabTitle` 有值時 rename 會改掉回報的分頁標題；`stuck` 為真時 rename 回 ok、回報的標題不變（2026-11-02 coordinator 回報改名成功，分頁實際沒變）。
 // 本分頁預設是分頁的第一個 pane（擁有者）；`splitChild` 為真時本 pane 排在別的 pane 之後（orca-session-split 的 split 模式開出來的，#378）。
 // `renameReply` 覆寫 rename 回傳的欄位（例如 `{ tabId: 'other-tab' }` 是改名落在別的分頁；預設和 list 那列同一個樣本 tabId）；`resendFails` 為真時第二次 rename 失敗。
+// `overwriteWith` 有值時每次 rename 回 ok 之後，分頁標題被別的寫入者換成它（和 `stuck` 一起用：改名送達，讀回是第三個標題）。
 // `lagReads` 是改名後還回舊標題的讀取次數。`listDelayMs` 是每次 `terminal list --include-visual-layouts` 回應前睡的毫秒數（高負載的 Orca，#520）。`overwrittenOnce` 為真時第一次 rename 回 ok、標題隨即被別的寫入者蓋回（retro 2de453a3#6：orca-tab-title hook 較晚送出的清標題）。
-function fixture(t, { autoTitle = 'Claude 自動標題', failing = false, tabTitle, slow = '', stuck = false, lagReads = 0, firstRenameFails = false, slowRenames = 0, renameLands = false, overwrittenOnce = false, splitChild = false, listDelayMs = 0, renameReply = {}, resendFails = false } = {}) {
+function fixture(t, { autoTitle = 'Claude 自動標題', failing = false, tabTitle, slow = '', stuck = false, lagReads = 0, firstRenameFails = false, slowRenames = 0, renameLands = false, overwrittenOnce = false, splitChild = false, listDelayMs = 0, renameReply = {}, resendFails = false, overwriteWith } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'tab-state-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const log = join(temp, 'orca.log');
@@ -56,16 +57,18 @@ else if (b === 'list') reply('list', { terminals: [{ handle: 'term_other', title
 else if (b === 'rename') {
   const overwritten = ${overwrittenOnce} && fs.readFileSync(${JSON.stringify(log)}, 'utf8').split('terminal rename').length === 2;
   if (!${stuck} && !overwritten && fs.existsSync(${JSON.stringify(live)})) fs.writeFileSync(${JSON.stringify(pending)}, arg('--title'));
+  if (${JSON.stringify(overwriteWith ?? null)} !== null) fs.writeFileSync(${JSON.stringify(live)}, ${JSON.stringify(overwriteWith ?? null)});
   reply('rename', { rename: { handle: arg('--terminal'), title: arg('--title'), ...${JSON.stringify(renameReply)} } });
 }
 `);
   chmodSync(cli, 0o755);
   const record = title => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, SELF), title); };
   const recorded = () => existsSync(join(dir, SELF)) ? readFileSync(join(dir, SELF), 'utf8') : null;
+  const unconfirmed = () => existsSync(join(dir, `${SELF}.unconfirmed`)) ? JSON.parse(readFileSync(join(dir, `${SELF}.unconfirmed`), 'utf8')) : null;
   const run = (args, extra = {}) => spawnSync('node', [script, ...args], {
     encoding: 'utf8', env: { ...process.env, ORCA_CLI_COMMAND: cli, ORCA_TERMINAL_HANDLE: SELF, TAB_STATE_DIR: dir, ...extra },
   });
-  return { log, record, recorded, run, calls: () => readFileSync(log, 'utf8') };
+  return { log, record, recorded, unconfirmed, run, calls: () => readFileSync(log, 'utf8') };
 }
 
 // split 出來的子 pane 和 coordinator 同一個分頁：子 session 的 tab-state 不蓋掉擁有者的標題（#378）。
@@ -235,18 +238,66 @@ test('兩輪讀回都只讀到一次舊標題：等一下再讀一次，相符�
 const STALE = { TAB_STATE_VERIFY_RETRY_MS: '1', TAB_STATE_VERIFY_MS: '50', TAB_STATE_MISMATCH_RECHECK_MS: '1' };
 
 // #762（investing retro 1202a）：rename 回傳新標題、tabId 和 list 那列相同，list 卻一直是舊標題：改名已送達、list 過期，不是沒改名。
-test('改名已送達（回傳新標題、同一 tabId）但讀回一直是舊標題：印 TAB_STATE_UNCONFIRMED 與 rename 回傳、分頁列，exit 0', t => {
-  const { run } = fixture(t, { tabTitle: 'Loop issue-pilot command', stuck: true });
+// 下游專案同步時發現：UNCONFIRMED 原本只印到 stderr、exit 0，只讀 stdout 的通知 hook 漏送；現在結果行一律在 stdout。
+test('改名已送達（回傳新標題、同一 tabId）但讀回一直是改名前的標題：stdout 印 TAB_STATE_UNCONFIRMED，stderr 印 rename 回傳、分頁列，exit 0，記下清單過期記錄', t => {
+  const { run, unconfirmed } = fixture(t, { tabTitle: 'Loop issue-pilot command', stuck: true });
   const result = run(['處理中', '--topic', '[維運] 主題'], STALE);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, '');
-  const [unconfirmed, rename, tab, ...rest] = result.stderr.trim().split('\n');
-  assert.equal(unconfirmed, 'TAB_STATE_UNCONFIRMED 處理中｜[維運] 主題');
+  assert.equal(result.stdout, 'TAB_STATE_UNCONFIRMED 處理中｜[維運] 主題\n');
+  assert.doesNotMatch(result.stdout, /^TAB_STATE /m);
+  const [rename, tab, ...rest] = result.stderr.trim().split('\n');
   assert.match(rename, /^TAB_STATE_RENAME \{/);
   assert.equal(JSON.parse(rename.slice('TAB_STATE_RENAME '.length)).rename.title, '處理中｜[維運] 主題');
   assert.match(tab, /^TAB_STATE_TAB \{/);
   assert.equal(JSON.parse(tab.slice('TAB_STATE_TAB '.length)).title, 'Loop issue-pilot command');
   assert.deepEqual(rest, []);
+  assert.deepEqual(unconfirmed(), { title: '處理中｜[維運] 主題', before: 'Loop issue-pilot command' });
+});
+
+// 改名已送達、讀回卻是第三個標題（既不是應有標題也不是改名前的）：另一個寫入者蓋掉，和清單過期分開。
+test('改名已送達但讀回是第三個標題：stdout 印 TAB_STATE_OVERWRITTEN 與實際標題，exit 1，不記清單過期記錄', t => {
+  const { run, unconfirmed } = fixture(t, { tabTitle: 'Loop issue-pilot command', stuck: true, overwriteWith: '別的寫入者的標題' });
+  const result = run(['處理中', '--topic', '[維運] 主題'], STALE);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stdout, 'TAB_STATE_OVERWRITTEN 處理中｜[維運] 主題 actual=別的寫入者的標題\n');
+  const [rename, tab, ...rest] = result.stderr.trim().split('\n');
+  assert.match(rename, /^TAB_STATE_RENAME \{/);
+  assert.equal(JSON.parse(tab.slice('TAB_STATE_TAB '.length)).title, '別的寫入者的標題');
+  assert.deepEqual(rest, []);
+  assert.equal(unconfirmed(), null);
+});
+
+test('renameOutcome：送達（同 tabId、回傳應有標題）時讀回是改名前的標題為 unconfirmed、第三個標題為 overwritten；送達不了為 mismatch', () => {
+  const reply = { rename: { tabId: 't1', title: '處理中｜新' } };
+  assert.equal(renameOutcome({ reply, tab: { tabId: 't1', title: '舊' }, title: '處理中｜新', before: '舊' }), 'unconfirmed');
+  assert.equal(renameOutcome({ reply, tab: { tabId: 't1', title: '別人' }, title: '處理中｜新', before: '舊' }), 'overwritten');
+  assert.equal(renameOutcome({ reply, tab: { tabId: 't1', title: '別人' }, title: '處理中｜新', before: null }), 'unconfirmed');
+  assert.equal(renameOutcome({ reply, tab: { tabId: 't2', title: '舊' }, title: '處理中｜新', before: '舊' }), 'mismatch');
+  assert.equal(renameOutcome({ reply: null, tab: { tabId: 't1', title: '舊' }, title: '處理中｜新', before: '舊' }), 'mismatch');
+  assert.equal(renameOutcome({ reply: { rename: { title: '處理中｜新' } }, tab: { title: '舊' }, title: '處理中｜新', before: '舊' }), 'mismatch');
+});
+
+test('清單過期記錄：staleListing 只在記錄的標題仍是最後設定的、讀回仍是改名前的標題時成立；setState 清掉記錄', async t => {
+  const temp = mkdtempSync(join(realTmpdir(), 'tab-state-stale-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const previousDir = process.env.TAB_STATE_DIR;
+  process.env.TAB_STATE_DIR = join(temp, 'titles');
+  t.after(() => { if (previousDir === undefined) delete process.env.TAB_STATE_DIR; else process.env.TAB_STATE_DIR = previousDir; });
+  assert.equal(staleListing(SELF, '舊'), false);
+  recordTitle(SELF, '處理中｜新');
+  recordUnconfirmed(SELF, { title: '處理中｜新', before: '舊' });
+  assert.deepEqual(unconfirmedRename(SELF), { title: '處理中｜新', before: '舊' });
+  assert.equal(staleListing(SELF, '舊'), true);
+  assert.equal(staleListing(SELF, '使用者手改的標題'), false);
+  recordTitle(SELF, '處理中｜更新的');
+  assert.equal(staleListing(SELF, '舊'), false);
+  recordTitle(SELF, '處理中｜新');
+  const cli = join(temp, 'orca');
+  writeFileSync(cli, `#!/bin/sh\necho '{"ok":true,"result":{}}'\n`);
+  chmodSync(cli, 0o755);
+  await setState({ cli }, SELF, '待關閉', '新');
+  assert.equal(unconfirmedRename(SELF), null);
+  assert.equal(staleListing(SELF, '舊'), false);
 });
 
 // #336 第 1 項：MISMATCH 分不出 rename 沒生效、讀回延遲或別的寫入者蓋回，附上 rename 回傳與 Orca 該分頁那一列。
@@ -255,13 +306,12 @@ for (const [name, options] of [
   ['rename 回傳的標題不是應有標題', { renameReply: { title: '別的標題' } }],
   ['重送的 rename 失敗、沒有回傳', { resendFails: true }],
 ]) {
-  test(`讀回一直是舊標題、${name}：印 TAB_STATE_MISMATCH 與 rename 回傳、分頁列，exit 1`, t => {
+  test(`讀回一直是舊標題、${name}：stdout 印 TAB_STATE_MISMATCH，stderr 印 rename 回傳、分頁列，exit 1`, t => {
     const { run } = fixture(t, { tabTitle: 'Loop issue-pilot command', stuck: true, ...options });
     const result = run(['處理中', '--topic', '[維運] 主題'], STALE);
     assert.equal(result.status, 1, result.stderr);
-    assert.equal(result.stdout, '');
-    const [mismatch, rename, tab, ...rest] = result.stderr.trim().split('\n');
-    assert.equal(mismatch, 'TAB_STATE_MISMATCH 處理中｜[維運] 主題 actual=Loop issue-pilot command');
+    assert.equal(result.stdout, 'TAB_STATE_MISMATCH 處理中｜[維運] 主題 actual=Loop issue-pilot command\n');
+    const [rename, tab, ...rest] = result.stderr.trim().split('\n');
     assert.match(rename, /^TAB_STATE_RENAME \{/);
     assert.match(tab, /^TAB_STATE_TAB \{/);
     const row = JSON.parse(tab.slice('TAB_STATE_TAB '.length));
@@ -276,7 +326,7 @@ test('讀回窗口比共用時間上限長：上限到了仍照實印 TAB_STATE_
   const { run } = fixture(t, { tabTitle: '舊標題', stuck: true, renameReply: { tabId: 'other-tab' } });
   const result = run(['處理中', '--topic', '主題'], { TAB_STATE_BUDGET_MS: '1500', TAB_STATE_VERIFY_MS: '3000', TAB_STATE_VERIFY_RETRY_MS: '50', TAB_STATE_MISMATCH_RECHECK_MS: '1' });
   assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /^TAB_STATE_MISMATCH 處理中｜主題 actual=舊標題$/m);
+  assert.equal(result.stdout, 'TAB_STATE_MISMATCH 處理中｜主題 actual=舊標題\n');
 });
 
 // #332 第 4 項：investing 高負載時 rename 生效得比 3 次 × 400 ms 晚，舊版印 MISMATCH、實際已改名。

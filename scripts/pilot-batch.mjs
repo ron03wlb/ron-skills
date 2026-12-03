@@ -36,7 +36,7 @@
 //          成員要是 stop 或 done，state 改成 `moved nochange`，其他格與其他成員不動；probe 與 pilot-land 照既有規則略過 moved 成員，其餘成員照常 STAGEABLE。
 //          已是 `moved nochange` 時重跑不寫檔、照印同一行（batch 全員 moved 卻沒關時補寫 closed moved）。
 //   hold   記下 stop 成員停住的原因（#765：暫緩、資料等，blocker 全關也不能重派）：表格下方寫（已有時覆寫）一行 `held: #<n> <time> <原因>`，Probe 對它不印 UNBLOCKED。
-//   unhold 刪掉那一行；沒有時不寫檔、照印同一行。成員被 move、accept、resume（與 pilot-dispatch 重派）離開 stop 時那一行也隨之移除。
+//   unhold 刪掉那一行；沒有時不寫檔、照印同一行。成員被 move、accept、resume（與 pilot-dispatch 重派）、close-nochange 離開 stop 時那一行也隨之移除。
 //   搬完舊 batch 的成員全是 moved 時，把 `current:` 寫成 `closed moved`（重跑已做完的 move 也補寫，pilot-dispatch --fresh 共用同一個函式，#205；close-nochange 同）。
 // stdout：`MOVED <key> <n> batch-<n>`，舊 batch 因此關閉時行尾加 ` closed`，照畫面結果行寫了新列時前面多一行 `APPLIED <n> done <完整 sha>` 或 `APPLIED <n> stop`；park 就地改時印 `PARKED_MEMBER <n> after #<m>`（改寫已 parked 的成員時加 ` (was #<k>)`）；`UNPARKED <n>`；
 //   `RESUMED <key> <n>`；`ACCEPTED <key> <n> <完整 sha>`（done 成員換 candidate 時加 ` (was <舊 sha>)`）；`CLOSED_NOCHANGE <key> <n>`（batch 因此關閉時行尾加 ` closed`）；`HELD_MEMBER <n> <原因>`；`UNHELD <n>`。
@@ -277,14 +277,17 @@ function accept(checkout, file, key, n, sha) {
   return `ACCEPTED ${key} ${n} ${head}${done ? ` (was ${old})` : ''}`;
 }
 
-/** close-nochange（#744）：stop／done 成員寫 `moved nochange`，其他格不動；已是 `moved nochange` 時不寫檔（全員 moved 卻沒關時只補 closed moved）。 */
+/** close-nochange（#744）：stop／done 成員寫 `moved nochange`、刪掉它的 held 行，其他格不動；已是 `moved nochange` 時不寫檔（全員 moved 卻沒關時只補 closed moved，殘留的 held 行也刪）。 */
 function closeNochange(file, key, n) {
   const NOCHANGE = 'moved nochange';
   const { batch, i } = memberRow(file, key, n, ['stop', 'done', NOCHANGE]);
   const changed = stateOf(batch.lines[i]) !== NOCHANGE;
   if (changed) batch.lines[i] = setCells(batch.lines[i], NOCHANGE);
   const closed = closeIfAllMoved(batch.lines);
-  if (changed || closed) writeCheckpoint(file, batch.lines.join('\n'));
+  // 成員離開 stop，hold 記的停住原因也不再適用：留著的話 batch 檔多一行指向已收尾成員的 held。
+  const before = batch.lines.join('\n');
+  const after = dropHeld(before, n);
+  if (changed || closed || after !== before) writeCheckpoint(file, after);
   return `CLOSED_NOCHANGE ${key} ${n}${closed ? ' closed' : ''}`;
 }
 
