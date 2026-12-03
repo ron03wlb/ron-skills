@@ -1,5 +1,5 @@
 # pstack（~/code/pstack，backnotprop/pstack mirror）要連結的 skill；相對 skills/。-<name> 表示刻意不連結。
-# pin: 4a4f41c46c67a006658ac17cef2d092593f6b26a
+# pin: 0bd986baf1396abce4fdfbf9b9fad072c9ef1c5c
 -architect
 arena
 -automate-me
@@ -47,6 +47,7 @@ principle-test-behavior-not-implementation
 principle-type-system-discipline
 -recall
 -reflect
+-reframe
 -setup-pstack
 -sharpen
 show-me-your-work
