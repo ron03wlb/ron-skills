@@ -1,4 +1,4 @@
-# pin: abeeaf95660ba9e8b7c753eb38f441ca707a8823
+# pin: 58af1d77d729302e277e034758973e42561a63f8
 engineering/ask-matt
 in-progress/chief-of-staff
 in-progress/claude-handoff
@@ -33,6 +33,7 @@ in-progress/writing-beats
 productivity/writing-for-agents
 in-progress/writing-fragments
 in-progress/writing-shape
+-in-progress/perfect-docs
 -in-progress/software-factory
 -misc/git-guardrails-claude-code
 -misc/migrate-to-shoehorn
