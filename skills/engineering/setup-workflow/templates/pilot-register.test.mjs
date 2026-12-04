@@ -19,9 +19,9 @@ const checkout = t => {
   writeFileSync(join(dir, 'AGENTS.md'), 'rules\n');
   return dir;
 };
-// HOME 預設指向 checkout 裡不存在的目錄：真實 ~/.claude/sessions/ 不影響測試（#364）。
+// HOME 預設指向 checkout 裡不存在的目錄、CLAUDE_CONFIG_DIR 清成空字串：真實 ~/.claude/sessions/ 與 Orca 的設定目錄不影響測試（#364、#787）。
 const run = (dir, args = [], env = {}) => spawnSync('node', [SCRIPT, dir, ...args], { encoding: 'utf8',
-  env: { ...process.env, HOME: join(dir, '.home'), CLAUDE_PID: '553382', CLAUDE_CODE_SESSION_ID: SESSION, ...env } });
+  env: { ...process.env, HOME: join(dir, '.home'), CLAUDE_CONFIG_DIR: '', CLAUDE_PID: '553382', CLAUDE_CODE_SESSION_ID: SESSION, ...env } });
 const store = (dir, name) => join(dir, '.scratch/pilot', name);
 const read = (dir, name) => readFileSync(store(dir, name), 'utf8');
 const ARGS = ['--name', 'demo-0c', '--loop', 'yes'];
@@ -279,6 +279,51 @@ test('省略 --name、sessions 檔不存在、沒有 name 或不是 JSON：印 S
       assert.equal(existsSync(store(dir, 'coordinator')), false);
       assert.equal(existsSync(store(dir, 'sessions.md')), false);
     }
+  }
+});
+
+// #787：Orca 開的 session 設了 CLAUDE_CONFIG_DIR，session 檔在 $CLAUDE_CONFIG_DIR/sessions/<pid>.json，~/.claude/sessions/ 下沒有。
+const configSessionFile = (dir, content) => {
+  mkdirSync(join(dir, '.config-dir/sessions'), { recursive: true });
+  writeFileSync(join(dir, '.config-dir/sessions/553382.json'), content);
+};
+const withConfigDir = dir => ({ CLAUDE_CONFIG_DIR: join(dir, '.config-dir') });
+
+test('CLAUDE_CONFIG_DIR 有設、省略 --name：用 $CLAUDE_CONFIG_DIR/sessions/<pid>.json 的 name 登記，不看 ~/.claude', t => {
+  const dir = checkout(t);
+  configSessionFile(dir, JSON.stringify({ pid: 553382, sessionId: SESSION, name: 'orca-2a' }));
+  sessionFile(dir, JSON.stringify({ pid: 553382, sessionId: SESSION, name: 'home-9z' }));
+  const result = run(dir, ['--loop', 'yes'], withConfigDir(dir));
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^REGISTERED pid 553382   since \S+\nSESSION_APPENDED\n$/);
+  assert.match(read(dir, 'coordinator'), /   name orca-2a\n$/);
+});
+
+test('CLAUDE_CONFIG_DIR 有設、檔內 name 與 --name 不同：印 NAME_CHECK <現名> registered <--name>、exit 0', t => {
+  const dir = checkout(t);
+  configSessionFile(dir, JSON.stringify({ pid: 553382, sessionId: SESSION, name: 'orca-2a' }));
+  const result = run(dir, ARGS, withConfigDir(dir));
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^REGISTERED pid 553382   since \S+\nNAME_CHECK orca-2a registered demo-0c\nSESSION_APPENDED\n$/);
+});
+
+test('CLAUDE_CONFIG_DIR 有設但該處沒檔：不退回 ~/.claude，印 STOP name <實際路徑>、exit 4、什麼都沒寫', t => {
+  const dir = checkout(t);
+  sessionFile(dir, JSON.stringify({ pid: 553382, sessionId: SESSION, name: 'home-9z' }));
+  const result = run(dir, ['--loop', 'yes'], withConfigDir(dir));
+  assert.equal(result.status, 4, result.stderr);
+  assert.equal(result.stdout, `STOP name 讀不到 ${join(dir, '.config-dir/sessions/553382.json')} 的 name：改帶 --name <ListAgents 名稱> 重跑\n`);
+  assert.equal(existsSync(store(dir, 'coordinator')), false);
+  assert.equal(existsSync(store(dir, 'sessions.md')), false);
+});
+
+test('CLAUDE_CONFIG_DIR 沒設或空字串：讀 ~/.claude/sessions/<pid>.json', t => {
+  for (const env of [{ CLAUDE_CONFIG_DIR: '' }, { CLAUDE_CONFIG_DIR: undefined }]) {
+    const dir = checkout(t);
+    sessionFile(dir, JSON.stringify({ pid: 553382, sessionId: SESSION, name: 'home-9z' }));
+    const result = run(dir, ['--loop', 'yes'], env);
+    assert.equal(result.status, 0, `${JSON.stringify(env)}: ${result.stderr}`);
+    assert.match(read(dir, 'coordinator'), /   name home-9z\n$/);
   }
 });
 
