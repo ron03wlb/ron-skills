@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
-// copy-templates: requires pilot-probe.mjs
+// copy-templates: requires pilot-probe.mjs pilot-capacity.mjs
 // setup-workflow 正本（#377，改寫自 spay2 的 scripts/pilot-idle-wait.mjs，spay2 #868）：/issue-pilot coordinator 連續閒置時的背景等待。
 // spay2 實測 27 次閒置喚醒每次重載 `/loop` 全文，輸入 token 從 55603 漲到 152429；閒置時改以 run_in_background 跑本程序，
 // 有變化才結束、喚醒 coordinator，不再排 ScheduleWakeup（issue-pilot SKILL 的 Report and sleep）。
 // 每 interval 秒讀一次：同目錄 pilot-probe.mjs 的輸出（不帶 --apply、--status，只讀）、`<主 checkout>/.scratch/pilot/gates.md` 的內容、
 // 整合分支的 HEAD。第一輪是基準，之後任一項變了就印這一輪的全部變化並結束：
-//   probe 只算基準沒有的行（比對前去掉隨時間變動的數字：oldest=、RUNNING／stuck-after 分鐘、SLOT_HELD／SLOT_WAIT 秒、HANDOFF_CONTEXT tokens，#673；少了行不算：gate 被回答、請求處理完會反映在 gates.md 或下一個新行）；gate 檔比整份內容（人回答 gate 不一定改 probe 輸出）。
+//   probe 只算基準沒有的行（比對前去掉隨時間變動的數字：oldest=、RUNNING／stuck-after 分鐘、SLOT_HELD／SLOT_WAIT 秒、HANDOFF_CONTEXT tokens，#673；少了行不算（#802 例外：候選行被全機上限擋住時，帳本名額空出算，見 WAKE capacity）：gate 被回答、請求處理完會反映在 gates.md 或下一個新行）；gate 檔比整份內容（人回答 gate 不一定改 probe 輸出）。
 //
 // 用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--interval <秒>] [--max-wait <秒>]
 //   --integration、--main 原樣交給 probe，--integration 也是要讀 HEAD 的分支（預設 pilot/integration）；
@@ -14,7 +14,7 @@
 //   退避（#766）：連續 IDLE_TIMEOUT 讓實際上限加倍（max-wait × 2^min(n,2)，即 3600→7200→14400，封頂 4 倍），輪詢間隔不變，真有變化仍在一個 interval 內喚醒；
 //   連續次數記在 `<主 checkout>/.scratch/pilot/idle-wait.json`（`{"timeouts":n,"at":<ms>}`），任何 WAKE 或 ERROR 就刪掉歸零，檔案缺或壞掉當 0；
 //   上次逾時已超過 15 分鐘才再起（中間 coordinator 有別的事做）也當 0，不從加倍後的上限開始。
-// stdout：WAKE probe <新行>（依 probe 輸出順序）｜WAKE gates .scratch/pilot/gates.md｜WAKE integration <舊 SHA 前 7 碼|none> <新 SHA 前 7 碼|none>
+// stdout：WAKE probe <新行>（依 probe 輸出順序）｜WAKE capacity <合計>/<上限>（#802：基準的 probe 有 RETRO_DUE、POOL_READY 或 POOL_TRIAGE 行，且機器帳本（pilot-capacity 的 check，唯讀、不帶 --capacity）基準合計 >= 上限、本輪合計 < 上限＝名額空出；沒有候選行、本來沒滿、仍滿只是組成變了、$PILOT_MACHINE_WORKER_CAP 設壞都不喚醒）｜WAKE gates .scratch/pilot/gates.md｜WAKE integration <舊 SHA 前 7 碼|none> <新 SHA 前 7 碼|none>
 //         ｜IDLE_TIMEOUT <實際等的上限秒數，含退避>（到上限仍沒有變化；逾時前至少比對過基準一次，probe 慢過 max-wait 時多跑到比對完才印）｜ERROR probe exit <code> rounds <n> <stderr 第一行>（probe 連續 3 輪失敗）
 //   probe 失敗未滿 3 輪：stderr 印 WARN probe exit <code> <stderr 第一行>，該輪不比對。
 // exit：0 印出 WAKE 或 IDLE_TIMEOUT（兩者都喚醒 coordinator）；1 ERROR；2 用法錯誤。
@@ -23,6 +23,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { check as capacityCheck, ledgerPath, machineCap } from './pilot-capacity.mjs';
 
 const USAGE = '用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--interval <秒>] [--max-wait <秒>]';
 const PROBE = join(dirname(fileURLToPath(import.meta.url)), 'pilot-probe.mjs');
@@ -84,7 +85,13 @@ function snapshot({ checkout, integration, mainBranch }) {
   let gates = '';
   try { gates = readFileSync(join(checkout, GATES), 'utf8'); } catch { /* 沒有 gate 檔：當成空的 */ }
   const head = spawnSync('git', ['-C', checkout, 'rev-parse', '--verify', '--quiet', `refs/heads/${integration}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  return { probe: probe.stdout.split('\n').filter(line => line.trim()), gates, integration: head.status === 0 ? head.stdout.trim() : '' };
+  // 全機名額（#802）：probe 不帶 --capacity（會寫帳本）就不印 CAPACITY_FULL／OVER_CAP，所以唯讀讀帳本；上限設壞（machineCap undefined）就沒有 capacity。
+  let capacity;
+  try {
+    const cap = machineCap();
+    if (cap !== undefined) capacity = { total: capacityCheck(ledgerPath(), 0, { cap }).total, cap };
+  } catch { /* 讀不到帳本：沒有 capacity 比較 */ }
+  return { capacity, probe: probe.stdout.split('\n').filter(line => line.trim()), gates, integration: head.status === 0 ? head.stdout.trim() : '' };
 }
 
 /** 比對用的 key：去掉隨時間自己變動的數字（#673：`oldest=1.5h` → `oldest=1.6h` 不是新事件，卻約 5 分鐘就 WAKE 一次）。 */
@@ -96,10 +103,16 @@ export const stable = line => line
   .replace(/^(SLOT_(?:HELD|WAIT)) \d+/, '$1 *')
   .replace(/^(HANDOFF_CONTEXT) \d+\//, '$1 */');
 
+const CANDIDATE = /^(?:RETRO_DUE|POOL_READY|POOL_TRIAGE)\b/;
+
 /** 基準與本輪快照比較，傳回要印的 WAKE 行（空陣列＝仍閒置）。 */
 export function wakeLines(base, now) {
   const seen = new Set(base.probe.map(stable));
   const out = now.probe.filter(line => !seen.has(stable(line))).map(line => `WAKE probe ${line}`);
+  // #802：基準有待辦候選又被全機上限擋著，之後名額空出（帳本合計 total >= cap → total < cap）要喚醒；仍滿、只是組成變了不算。
+  if (base.capacity && now.capacity && base.probe.some(line => CANDIDATE.test(line)) && base.capacity.total >= base.capacity.cap && now.capacity.total < now.capacity.cap) {
+    out.push(`WAKE capacity ${now.capacity.total}/${now.capacity.cap}`);
+  }
   if (base.gates !== now.gates) out.push(`WAKE gates ${GATES}`);
   if (base.integration !== now.integration) out.push(`WAKE integration ${base.integration.slice(0, 7) || 'none'} ${now.integration.slice(0, 7) || 'none'}`);
   return out;
