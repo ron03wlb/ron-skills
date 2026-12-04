@@ -115,7 +115,7 @@ function rebase(upstream, patch, patchRel, dir) {
         } else if (!hasN) conflicts.push(file); // 補丁改的檔，目前上游已刪
         else {
           const merged = spawnSync('git', ['merge-file', '-p', '-L', 'upstream', '-L', `pin ${pin.slice(0, 7)}`, '-L', 'overlay', n, b, o], { env, encoding: 'utf8' });
-          if (merged.status === null || merged.status < 0 || merged.status > 127) continue;
+          if (merged.status === null || merged.status < 0 || merged.status > 127) { conflicts.push(file); continue; } // merge-file 異常結束：不默默丟掉補丁，當衝突交給 agent
           writeFileSync(n, merged.stdout);
           if (merged.status > 0) conflicts.push(file);
         }
