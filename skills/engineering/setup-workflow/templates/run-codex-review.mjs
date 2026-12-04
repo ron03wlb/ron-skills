@@ -18,7 +18,13 @@
 // 等待規則：呼叫前讀 review-log.jsonl 最近一筆 quota 紀錄（之後若有 Codex 成功則不算），它的 resetAt 還沒到、且距現在不超過上限
 // （weekly 7 天，其餘 5 小時）時，直接印 `REVIEWER=claude reason=quota-wait quotaKind=<…> resetAt=<ISO>` 不呼叫 Codex；時間一到就照常先試 Codex，
 // 上限讓一筆錯誤的 resetAt 不會無限期鎖死。`--force-codex` 或 CODEX_REVIEW_FORCE=1 略過等待規則（owner 確認額度已恢復時用）。
-// hint 的選擇（retro 7c8a46cb#1）：worktree 或 runner cwd 有 scripts/run-claude-review.mjs 時，quota／quota-wait 的 hint 改為 `node scripts/run-claude-review.mjs <本次相同的位置參數>`，沒有時維持「改用 code-review skill」；REVIEWER= 首行、JSON 其他欄位與 exit code 不變。
+// 自動串接 claude runner（retro 54bf11fb#2，取代 retro 7c8a46cb#1 的只印 hint）：reason 為 quota 或 quota-wait，且 runner cwd 或 worktree（依此順序）有
+// scripts/run-claude-review.mjs 時，照常印 REVIEWER= 首行、寫紀錄、在 stderr 印 JSON（多帶 chained：實際執行的命令），接著以 stdio inherit、cwd 為找到它的目錄
+// 執行 `node scripts/run-claude-review.mjs <本次位置參數>`，exit code 跟隨它（被 signal 終止時 exit 1）。所以 stdout 第二行起是 claude runner 的輸出，
+// 本輪結論以它的 `REVIEWER=claude-api …`／`REVIEWER=claude reason=…` 行為準。cwd 與 runner cwd 相同時位置參數原樣傳；只在 worktree 找到時，
+// spec／worktree／out-dir／rulings 與 `state:<path>` 改成以 runner cwd 解析的絕對路徑，不讓相對路徑換了 cwd 後指錯。
+// 只串接 quota／quota-wait：claude runner 是額度用完時的替代 reviewer；not-installed、not-logged-in、timeout、error:* 是環境或 review 本身的問題
+// （例如 REVIEW_WROTE_REPO、MODEL_MISMATCH 要人看），不自動換 reviewer，維持印 REVIEWER= 後 exit 1。沒有 run-claude-review.mjs 時維持「改用 code-review skill」hint 與 exit 1。
 // 每次結束在 stdout 印一行 reviewer 結論（actionable）：`REVIEWER=codex model=<model>`（成功，JSON 在下一行），
 // 或 `REVIEWER=claude reason=<quota|not-installed|not-logged-in|timeout|error:<CODE>>`（Codex 不可用，本輪改用 code-review skill，JSON 在 stderr）；
 // reason 為 quota 或 quota-wait 時同一行另帶 ` quotaKind=<5h|weekly|credits|unknown> resetAt=<ISO>`，reviewer.json 與 review-log 另記 resetAtSource；
@@ -31,7 +37,7 @@
 // （retro fc336d0c#1：主 checkout 傳 `.scratch/retro/plan-1106a.md`，Spec 段整段沒審卻回 OK）。spec 不存在或為空時判 SPEC_MISSING；rulings 不存在判 RULINGS_MISSING，存在但為空判 RULINGS_EMPTY（actionable，JSON 帶 next：寫入裁定或刪檔後不帶 rulings 重跑），皆不呼叫 Codex
 // （retro spay2 followups #797：空的 rulings.md 回 RULINGS_MISSING 讀起來像檔案不存在，多跑一輪）。
 // review.md 寫出未完成需求（Spec）審查（如「未完成需求符合性審查」「Spec：缺少來源」）時判 SPEC_NOT_REVIEWED；反引號、「」、半形 "…" 與全形 “…” 內的引用不算。
-// 產出 <out-dir>/review.md 與 <out-dir>/codex.log；成功 exit 0，任何失敗 exit 1 並於 stderr 輸出一行 JSON。
+// 產出 <out-dir>/review.md 與 <out-dir>/codex.log；成功 exit 0，任何失敗 exit 1 並於 stderr 輸出一行 JSON（串接 claude runner 時 JSON 照印，exit code 改跟隨它，見上）。
 // out-dir 已有 review.md 時，開跑前先改名為 review-r<n>.md（n 為 out-dir 內下一個未用的號，從 1 起），不刪：失敗輪後上一輪結論仍在（spay2 retro dfaa806f#2）。
 // baseline 先在 worktree 解析為完整 commit SHA 再交給 Codex：解析不到時 Codex 只會寫「無法開始 review」的報告，不能算 OK。
 // out-dir（或其上層）有 checkpoint `state.md`（含 `integration:` 行）時，baseline 還必須等於 HEAD 與其 `integration:` 的 merge-base：
@@ -59,16 +65,25 @@ const AT_CAPACITY = /^ERROR: Selected model is at capacity/m;
 const NO_CREDITS = /^ERROR: (?:Your workspace is out of credits|You['’]ve hit your usage limit)/m;
 const NO_CREDITS_HINT = 'Codex 額度不足：本輪改用 code-review skill 審查；下一輪照樣先跑本 runner，由它依 resetAt 決定等待或改回 Codex，不要沿用這次的結論';
 const WAIT_HINT = 'Codex 額度重置前：本輪改用 code-review skill 審查；resetAt 之後本 runner 會自動改回 Codex，確認額度已恢復可加 --force-codex';
-// retro 7c8a46cb#1：目標 repo（worktree 或 runner cwd）有 scripts/run-claude-review.mjs 時，hint 指向它（帶本次位置參數，可直接複製），不再叫人跑多代理 code-review skill。
+// retro 54bf11fb#2：目標 repo（runner cwd 或 worktree）有 scripts/run-claude-review.mjs 時，quota／quota-wait 直接串接它（見檔頭），不再只印 hint。
+const CLAUDE_RUNNER = join('scripts', 'run-claude-review.mjs');
+const CHAIN_REASONS = new Set(['quota', 'quota-wait']);
 const shellArg = arg => /^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`;
-function claudeReviewCommand(positional) {
-  const has = [worktree, process.cwd()].some(dir => dir && existsSync(join(resolve(dir), 'scripts', 'run-claude-review.mjs')));
-  return has ? `node scripts/run-claude-review.mjs ${positional.map(shellArg).join(' ')}` : null;
+/** claude runner 的 cwd 與位置參數；runner cwd 與 worktree 都沒有 scripts/run-claude-review.mjs 時回 null。 */
+function claudeRunner() {
+  const dir = [process.cwd(), worktree].map(d => d && resolve(d)).find(d => d && existsSync(join(d, CLAUDE_RUNNER)));
+  if (!dir) return null;
+  const positional = [baseline, specArg, worktree, outDir, ...(rulingsArg ? [rulingsArg] : [])];
+  if (dir === process.cwd()) return { dir, positional };
+  const absolute = arg => arg.startsWith('state:') ? `state:${resolve(arg.slice('state:'.length))}` : arg;
+  return { dir, positional: [absolute(baseline), ...positional.slice(1).map(arg => resolve(arg))] };
 }
-function hintFor(base) {
-  const command = claudeReviewCommand([baseline, specArg, worktree, outDir, ...(rulingsArg ? [rulingsArg] : [])]);
-  return command ? base.replace('改用 code-review skill 審查', `改跑 \`${command}\`（單次 API 呼叫，不要改跑多代理 code-review skill）`) : base;
+/** 以 inherit stdio 執行 claude runner，exit code 跟隨它；被 signal 終止或起不來時 exit 1。 */
+function chainClaude({ dir, positional }) {
+  const child = spawnSync(process.execPath, [CLAUDE_RUNNER, ...positional], { cwd: dir, stdio: 'inherit' });
+  process.exit(child.status ?? 1);
 }
+const claudeCommand = ({ positional }) => `node scripts/run-claude-review.mjs ${positional.map(shellArg).join(' ')}`;
 const HOUR = 3600 * 1000;
 const WAIT_CAP = { weekly: 7 * 24 * HOUR }; const DEFAULT_CAP = 5 * HOUR; const ESTIMATE = 5 * HOUR;
 const LOGIN_TIMEOUT_MS = 20000;
@@ -205,10 +220,14 @@ function announce(record) {
     const logFile = reviewLogPath(worktree); mkdirSync(dirname(logFile), { recursive: true }); appendFileSync(logFile, JSON.stringify(entry) + '\n');
   } catch (error) { process.stderr.write(`REVIEWER_LOG_FAILED ${error.message}\n`); }
 }
-/** Codex 不可用：印 `REVIEWER=claude reason=<reason>`、寫紀錄，再以 error 結束。 */
+/** Codex 不可用：印 `REVIEWER=claude reason=<reason>`、寫紀錄；quota／quota-wait 且有 claude runner 時串接它（exit 跟隨），否則以 error 結束。 */
 function fallback(reason, error, detail = {}, quota = {}) {
   announce({ reviewer: 'claude', reason, error, ...quota });
-  fail(error, { reviewer: 'claude', reason, ...quota, ...detail });
+  const runner = CHAIN_REASONS.has(reason) ? claudeRunner() : null;
+  if (!runner) fail(error, { reviewer: 'claude', reason, ...quota, ...detail });
+  const command = claudeCommand(runner);
+  process.stderr.write(JSON.stringify({ error, reviewer: 'claude', reason, ...quota, ...detail, hint: `已自動串接 \`${command}\`，本輪結論以其 REVIEWER= 行為準`, chained: command }) + '\n');
+  chainClaude(runner);
 }
 // Codex log 開頭兩條 `--------` 之間是 session 設定；只讀這段，避免後續 diff 內容冒充。
 function header(log) {
@@ -305,7 +324,7 @@ if (expected && expected !== fixedPoint) fail('BASELINE_STALE', { baseline: fixe
 const ruled = rulings ? ` Rulings: ${rulings}. These findings were already arbitrated; re-raise a ruled finding only when this diff changes the premise of its ruling, and say which change.` : '';
 const prompt = `Use the code-review skill. Fixed point: ${fixedPoint}. Spec: ${spec}.${ruled} Diff against the fixed point including uncommitted worktree changes (git diff <fixed-point>). You may run fixture tests that create temporary files, but write nothing to the repository. The controller has already run the verification suites; run only the focused tests that confirm or refute a suspected finding. Report in Traditional Chinese.\n`;
 const waiting = !force && pendingQuota(reviewLogPath(worktree), Date.now());
-if (waiting) fallback('quota-wait', 'CODEX_QUOTA_WAIT', { hint: hintFor(WAIT_HINT), since: waiting.ts },
+if (waiting) fallback('quota-wait', 'CODEX_QUOTA_WAIT', { hint: WAIT_HINT, since: waiting.ts },
   { quotaKind: waiting.quotaKind, resetAt: waiting.resetAt, resetAtSource: waiting.resetAtSource });
 const bin = process.env.CODEX_BIN || 'codex';
 const login = spawnSync(bin, ['login', 'status'], { encoding: 'utf8', timeout: LOGIN_TIMEOUT_MS });
@@ -331,7 +350,7 @@ if (result.error?.code === 'ETIMEDOUT') fallback('timeout', 'CODEX_TIMEOUT', { t
 if (result.error?.code === 'ENOENT') fallback('not-installed', 'CODEX_NOT_INSTALLED', { bin });
 if (result.error) fallback('error:CODEX_START_FAILED', 'CODEX_START_FAILED', { message: result.error.message, log: logPath });
 if (result.status !== 0 && NO_CREDITS.test(readFileSync(logPath, 'utf8')))
-  fallback('quota', 'CODEX_NO_CREDITS', { status: result.status, log: logPath, hint: hintFor(NO_CREDITS_HINT) }, quotaOf(readFileSync(logPath, 'utf8'), Date.now()));
+  fallback('quota', 'CODEX_NO_CREDITS', { status: result.status, log: logPath, hint: NO_CREDITS_HINT }, quotaOf(readFileSync(logPath, 'utf8'), Date.now()));
 if (result.status !== 0) fallback('error:CODEX_EXIT', 'CODEX_EXIT', { status: result.status, signal: result.signal, log: logPath });
 const log = readFileSync(logPath, 'utf8');
 const { model, 'reasoning effort': effort } = header(log);
