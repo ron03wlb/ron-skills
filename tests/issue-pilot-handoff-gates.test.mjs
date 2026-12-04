@@ -57,3 +57,28 @@ test('Handoff：沒有前景工作就交接，背景工作不延後，最多延�
   assert.match(adapter, /背景工作 NEVER 算不安全點/);
   assert.match(adapter, /下一輪仍是 `HANDOFF_DUE` 就 MUST 交接/);
 });
+
+// adapter 的 Pilot 可設 `Ask: notify-only`：第 8 步對所有 gate 只通知、從不用 AskUserQuestion；
+// 任何提問的答案回來先重讀 coordinator 檔與 gates.md（#807，investing#813 凍住約 20 小時）。
+test('第 8 步：Ask notify-only 只通知，未設時行為不變', () => {
+  assert.match(step7, /When the adapter's Pilot has an \*\*Ask\*\* entry set to `notify-only`, never use `AskUserQuestion` on any tick/);
+  assert.match(step7, /notification naming each open gate and the \*\*Decisions command\*\*/);
+  assert.match(step7, /Without that entry, or with any other value, ask as follows/);
+  // 照順序讀：notify-only 的分支要排在「何時可以問」之前
+  assert.ok(step7.indexOf('set to `notify-only`') < step7.indexOf('Ask with `AskUserQuestion` only on a tick'));
+  const adapter = readFileSync(new URL('../skills/engineering/issue-run/ADAPTER.md', import.meta.url), 'utf8');
+  assert.match(adapter, /^- \*\*Ask\.\*\* Optional: `notify-only`/m);
+  const docs = readFileSync(new URL('../docs/workflow/05-level3.md', import.meta.url), 'utf8');
+  assert.match(docs, /^\| Ask \| 選用：`notify-only`/m);
+});
+
+test('第 8 步：答案回來先重讀 coordinator 檔與 gates.md 再套用', () => {
+  assert.match(step7, /When an answer comes back, [^.]*re-read the coordinator file .* and `gates\.md` before applying it/);
+  assert.match(step7, /already resolved elsewhere gets no second comment or push/);
+  // 照順序讀：重讀要排在 Reconcile 套用之前
+  assert.ok(step7.indexOf('re-read the coordinator file') < step7.indexOf('apply the answers as in Reconcile'));
+});
+
+test('第 8 步：notify-only 的回覆套用也排在重讀之後', () => {
+  assert.match(step7, /apply the reply as in Reconcile once the re-read below finds the gate still open/);
+});
