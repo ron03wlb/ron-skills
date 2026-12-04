@@ -73,7 +73,11 @@
 //   各印一行，依輸入的檔案順序、同一檔新的在前，排在 TEMPLATE_COPY 之後、OVERLAP_WT 之前。以落地時間算：側分支較早的 commit
 //   在之後才合入時印那個合併 commit。retro 候選寫下後（傳候選或 Issue 的建立時間）目標分支是否已改過這些檔：只看其他 worktree
 //   看不到已落地的改動（#413 第 6 項，investing#505：#499 兩項被記成 adopted，其實 875275d4 已落地）。
-// exit：0 印完（不論有無命中）；2 用法錯誤；1 git 失敗；3 印了 OVERLAP_BASE_BEHIND。
+//   MAIN_MISSING main → 加 --main '<主 checkout 的分支>'
+//   不帶 --main 而本 repo 沒有 main 這個 commit 時，在比對任何 worktree 之前印到 stderr、exit 2（actionable：照印的 --main 重跑）。
+//   <主 checkout 的分支> 取 `git worktree list` 第一筆的分支（沒有分支時印 `<整合分支>`），整合分支通常就檢出在那裡。
+//   原本照轉 git 的 `Not a valid object name main`、exit 1，不說要帶什麼（spay2 retro 400508b5#1：第三次照 SKILL 不帶 --main 而重讀 adapter）。
+// exit：0 印完（不論有無命中）；2 用法錯誤或 MAIN_MISSING；1 git 失敗；3 印了 OVERLAP_BASE_BEHIND。
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -111,6 +115,14 @@ export function parseWorktrees(porcelain) {
     branch: block.match(/^branch refs\/heads\/(.+)$/m)?.[1] ?? null,
     head: block.match(/^HEAD ([0-9a-f]+)$/m)?.[1] ?? '',
   }));
+}
+
+/** 不帶 --main 而 `main` 解析不到 commit 時的 MAIN_MISSING 行；解析得到時 null（spay2 retro 400508b5#1）。 */
+export function mainMissing(cwd, main = 'main') {
+  if (spawnGit(cwd, 'rev-parse', '--verify', '-q', `${main}^{commit}`).status === 0) return null;
+  const list = spawnGit(cwd, 'worktree', 'list', '--porcelain');
+  const branch = list.status === 0 ? parseWorktrees(list.stdout)[0]?.branch : null;
+  return `MAIN_MISSING ${main} → 加 --main '${branch && branch !== main ? branch : '<整合分支>'}'`;
 }
 
 const MANIFEST = 'docs/agents/workflow-templates.json';
@@ -394,6 +406,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const badSince = since !== undefined && (mine || !files.length || Number.isNaN(Date.parse(since)));
   if (bad || badSince || (mine && files.length) || (!mine && (nearGiven || generated.length || maxFilesGiven))) {
     console.error(USAGE);
+    process.exit(2);
+  }
+  const missing = mainGiven ? null : mainMissing(process.cwd(), main);
+  if (missing) {
+    console.error(missing);
     process.exit(2);
   }
   try {
