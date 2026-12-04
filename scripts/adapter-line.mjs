@@ -2,7 +2,7 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 // setup-workflow 正本。只印 adapter 的單一條目（#344）：adapter 的條目多是單行長文，coordinator 為了一兩條就整份讀，
 // 壓縮後再付一次；doc-excerpt.mjs 只給比對處前後文，切不出整條。必讀核心只留每次都用的條目，其餘搬到拆出檔、核心留一行 pointer，用這支取整條。
-// 用法：node scripts/adapter-line.mjs [--root <dir>] <條目名> [<條目名>…] | --list
+// 用法：node scripts/adapter-line.mjs [--root <dir>] [--head] <條目名> [<條目名>…] | --list
 //   範圍：scripts/adapter-size-budget.json 列的檔（check-adapter-size.mjs 的預算表；不存在的檔略過），依預算表順序。
 //   查法依序：
 //   1. 條目：`- **<名稱>.**` 或 `- **<名稱>**` 的 <名稱>，大小寫須相同；縮排子行一起印。每個檔的相符條目都印（核心的 pointer 與拆出檔的本文各一條）。
@@ -15,6 +15,8 @@
 //      `；`<行名>…` 逐行說明；其他 `；` 多接同一行的下一步，不切），行內程式碼與括號內不切（**Probe lines.** 一行 18 KB，
 //      coordinator 要的只是 `UNBLOCKED` 那一段）。要讀整條就用印出的條目名再查。資訊輸出。
 // stdout：每條前一行 `== <檔>:<行>`，再印本文。--list 每條印 `<檔> <名稱>`。
+//   --head（#796）：查法 1～3 找到的每處只印開頭一句：條目印 `- **<名稱>.**` 接本文第一句（條目開頭的摘要句；沒有摘要句就是整條的第一句），
+//   標題節印標題行再接本文第一句；切句同查法 4。查法 4 的輸出不變。不能與 --list 同用（exit 2）。
 // exit：0 全部找到；1 有條目找不到（stderr `ADAPTER_LINE_NOT_FOUND <條目名>`，其他條目照印）；2 用法錯誤或沒有預算表。
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -94,26 +96,40 @@ export function blocks(content) {
 /** 名稱像結果行（第一個字是兩字以上的全大寫，例如 `UNBLOCKED`、`STOP conflict`）。 */
 export const RESULT_LINE = /^[A-Z][A-Z0-9_]+(?= |$)/;
 
-/** 區塊文字切句（`。`、後接空白或結尾的 `.`、換行、後接反引號的 `；`；行內程式碼與括號內不切）後，含 `` `<名稱>`` 的句子，去重。 */
-export function mentionSentences(text, name) {
-  const mention = new RegExp('`' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9_])');
-  const sentences = [];
+/** 文字切句：`。`、後接空白或結尾的 `.`、換行、後接反引號的 `；`；行內程式碼與括號內不切。回傳去掉頭尾空白後的非空句子。 */
+export function sentences(text) {
+  const found = [];
   let current = '';
   let code = false;
   let depth = 0;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
-    if (ch === '\n') { sentences.push(current); current = ''; code = false; depth = 0; continue; }
+    if (ch === '\n') { found.push(current); current = ''; code = false; depth = 0; continue; }
     if (ch === '`') code = !code;
     current += ch;
     if (code) continue;
     if (ch === '(' || ch === '（') depth += 1;
     if ((ch === ')' || ch === '）') && depth > 0) depth -= 1;
     const next = text[i + 1];
-    if (!depth && (ch === '。' || (ch === '.' && (next === undefined || /\s/.test(next))) || (ch === '；' && next === '`'))) { sentences.push(current); current = ''; }
+    if (!depth && (ch === '。' || (ch === '.' && (next === undefined || /\s/.test(next))) || (ch === '；' && next === '`'))) { found.push(current); current = ''; }
   }
-  sentences.push(current);
-  return [...new Set(sentences.map(sentence => sentence.trim()).filter(sentence => mention.test(sentence)))];
+  found.push(current);
+  return found.map(sentence => sentence.trim()).filter(Boolean);
+}
+
+/** 區塊文字切句（同 sentences）後，含 `` `<名稱>`` 的句子，去重。 */
+export function mentionSentences(text, name) {
+  const mention = new RegExp('`' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9_])');
+  return [...new Set(sentences(text).filter(sentence => mention.test(sentence)))];
+}
+
+/** --head 的輸出：條目留 `- **<名稱>.**` 接本文第一句，標題節留標題行再接本文第一句；沒有本文時只留開頭。 */
+export function headText(text) {
+  const entry = text.match(ENTRY);
+  const opening = entry ? entry[0] : text.split('\n')[0];
+  const [first] = sentences(text.slice(opening.length));
+  if (!first) return opening;
+  return entry ? `${opening} ${first}` : `${opening}\n${first}`;
 }
 
 /** 各檔提及 `` `<名稱>`` 的區塊與句子：[{ file, line, name, sentences }]。 */
@@ -140,8 +156,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   const at = args.indexOf('--root');
   const root = at >= 0 ? args[at + 1] : join(dirname(fileURLToPath(import.meta.url)), '..');
   if (at >= 0) args.splice(at, 2);
-  if (!args.length || !root) {
-    console.error('用法：node scripts/adapter-line.mjs [--root <dir>] <條目名> [<條目名>…] | --list');
+  const head = args.includes('--head');
+  if (head) args.splice(args.indexOf('--head'), 1);
+  if (!args.length || !root || (head && args.includes('--list'))) {
+    console.error('用法：node scripts/adapter-line.mjs [--root <dir>] [--head] <條目名> [<條目名>…] | --list');
     process.exit(2);
   }
   const files = adapterFiles(root);
@@ -160,7 +178,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       for (const { file, line, name } of candidates) console.error(`  candidate ${file}:${line} ${name}`);
       missing = true;
     }
-    for (const { file, line, text } of hits) console.log(`== ${file}:${line}\n${text}`);
+    for (const { file, line, text } of hits) console.log(`== ${file}:${line}\n${head ? headText(text) : text}`);
   }
   process.exit(missing ? 1 : 0);
 }
