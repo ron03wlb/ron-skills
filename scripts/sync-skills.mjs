@@ -8,6 +8,7 @@
 //            hook 在 <dir>/hooks（取代 HOOK_DIR），也不碰 Windows 目標；worktree 裡驗收 overlay 不會把全域連結指到 worktree（#462-2）。
 // 匯出 upstreamSkill(name)、applyPatch(patch, dir) 給 scripts/overlay-edit.mjs；被 import 時不執行同步。
 // 同步時也把 hooks/ 的檔案連到 HOOK_DIR：沒版控的全域 hook 只存在一台機器，換機就失效。實體檔內容相同才換成連結，不同就 SKIP。
+// 沒帶 --dest 時，本 repo 的 skill 與 hooks/ 連結一律取自主 checkout（從 worktree 跑也一樣），worktree 刪掉後全域連結不會懸空（12-04 orca-tab-title.sh）。
 // 環境變數：MATT_SKILLS（預設 ~/code/skills）、PSTACK_SKILLS（預設 ~/code/pstack）、
 //           SKILL_DIRS（預設 ~/.claude/skills 與 ~/.agents/skills）、
 //           HOOK_DIR（預設 ~/.claude/hooks）
@@ -36,16 +37,21 @@ const PSTACK = process.env.PSTACK_SKILLS || join(HOME, 'code/pstack');
 const WIN_LIST = join(ROOT, 'windows-skills.txt');
 // 三個目的地由 configure() 設定：預設跟著環境變數；--dest <dir> 一次全改到 <dir>/data、<dir>/skills、<dir>/hooks（#462-2）。
 let BUILD, HOOK_DIR, DESTS, DEST_ROOT;
+/**
+ * 本 repo 的 skill 與 hooks/ 連結的來源：帶 --dest 時是本 checkout（worktree 驗收用）；否則是主 checkout。
+ * 從 worktree 沒帶 --dest 跑時若指向 ROOT，worktree 刪掉後全域連結就懸空（12-04：~/.claude/hooks/orca-tab-title.sh 指向已刪的 issue-787）。
+ */
+let LINK_ROOT;
 /** 受管來源，依 --list 判斷來源的順序；同步時只清掉指向這些位置的舊連結。 */
 let MANAGED;
 function configure(destRoot) {
   DEST_ROOT = destRoot;
+  LINK_ROOT = destRoot ? ROOT : mainCheckout();
   BUILD = join(destRoot ? join(destRoot, 'data') : process.env.XDG_DATA_HOME || join(HOME, '.local/share'), 'ron-skills/overlay');
   HOOK_DIR = destRoot ? join(destRoot, 'hooks') : process.env.HOOK_DIR || join(HOME, '.claude/hooks');
   DESTS = destRoot ? [join(destRoot, 'skills')] : (process.env.SKILL_DIRS || `${HOME}/.claude/skills ${HOME}/.agents/skills`).split('\n')[0].split(/[ \t]+/).filter(Boolean);
-  MANAGED = [{ base: BUILD, label: 'overlay' }, { base: MATT, label: 'matt' }, { base: PSTACK, label: 'pstack' }, { base: ROOT, label: 'ron-skills' }];
+  MANAGED = [{ base: BUILD, label: 'overlay' }, { base: MATT, label: 'matt' }, { base: PSTACK, label: 'pstack' }, ...[...new Set([LINK_ROOT, ROOT])].map(base => ({ base, label: 'ron-skills' }))];
 }
-configure();
 // git hook（pre-commit 跑 bin/check）會匯出這些變數，`git -C <上游 checkout>` 繼承後讀到的是本 repo。
 const env = { ...process.env };
 for (const key of ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']) delete env[key];
@@ -106,6 +112,7 @@ const logicalCwd = () => {
 
 /** 主 checkout：從 worktree 跑時 ROOT 是 worktree，已安裝的連結指向主 checkout 不算外部來源。 */
 const mainCheckout = () => dirname(resolve(ROOT, git(ROOT, ['rev-parse', '--git-common-dir'], { fallback: '.git' })));
+configure();
 
 /** --check 的提示：連結目標已不存在（DANGLING），或來源不在受管位置、也不在另一個 SKILL_DIRS 裡（EXTERNAL）。舊 repo 搬走時不會有別的東西提醒。 */
 function reportLinks() {
@@ -209,7 +216,7 @@ function sync(check) {
 
     for (const { label, base, list, depth } of SOURCES) syncSource(label, base, join(ROOT, list), depth);
 
-    for (const dir of entries(join(ROOT, 'skills')).flatMap(entries)) {
+    for (const dir of entries(join(LINK_ROOT, 'skills')).flatMap(entries)) {
       if (hasSkill(dir)) target.set(basename(dir), dir);
     }
 
@@ -415,9 +422,9 @@ function sameTree(a, b) {
   return left.length === right.length && left.every((name, i) => name === right[i] && readFileSync(join(a, name)).equals(readFileSync(join(b, name))));
 }
 
-/** hooks/ 的每個檔案連到 HOOK_DIR；內容不同的實體檔留著，交給人判斷。 */
+/** LINK_ROOT 的 hooks/ 每個檔案連到 HOOK_DIR；內容不同的實體檔留著，交給人判斷。 */
 function syncHooks() {
-  const hooks = entries(join(ROOT, 'hooks'));
+  const hooks = entries(join(LINK_ROOT, 'hooks'));
   if (hooks.length) mkdirSync(HOOK_DIR, { recursive: true });
   for (const from of hooks) {
     const path = join(HOOK_DIR, basename(from));
