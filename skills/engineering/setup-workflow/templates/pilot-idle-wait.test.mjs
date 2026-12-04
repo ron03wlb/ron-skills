@@ -30,6 +30,7 @@ function fixture(t, rounds) {
   const scripts = join(temp, 'scripts');
   mkdirSync(scripts);
   copyFileSync(script, join(scripts, 'pilot-idle-wait.mjs'));
+  copyFileSync(new URL('./pilot-capacity.mjs', import.meta.url).pathname, join(scripts, 'pilot-capacity.mjs'));
   const log = join(temp, 'probe.log');
   writeFileSync(join(scripts, 'pilot-probe.mjs'), `
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -44,10 +45,11 @@ const checkout = process.argv[2];
 if (round.act === 'gates') writeFileSync(checkout + '/.scratch/pilot/gates.md', '# gates\\n| G1 | #9 | 問題 | resolved 選 A |\\n');
 if (round.act === 'commit') spawnSync('git', ['-C', checkout, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', '-m', 'x', '-p', 'pilot/integration', 'pilot/integration^{tree}'], { encoding: 'utf8' }).stdout.trim()
   .replace(/.+/, sha => spawnSync('git', ['-C', checkout, 'update-ref', 'refs/heads/pilot/integration', sha]));
+if (round.ledger !== undefined) writeFileSync(process.env.PILOT_WORKERS_LEDGER, round.ledger);
 if (round.act === 'fail') { process.stderr.write('gh: API rate limit\\n'); process.exit(3); }
 process.stdout.write(round.lines.map(line => line + '\\n').join(''));
 `);
-  const run = (args = []) => spawnSync('node', [join(scripts, 'pilot-idle-wait.mjs'), checkout, '--interval', '0.02', ...args], { encoding: 'utf8', timeout: 20000 });
+  const run = (args = [], env = {}) => spawnSync('node', [join(scripts, 'pilot-idle-wait.mjs'), checkout, '--interval', '0.02', ...args], { encoding: 'utf8', timeout: 20000, env: { ...process.env, ...env } });
   const calls = () => readFileSync(log, 'utf8').trim().split('\n');
   return { checkout, run, calls };
 }
@@ -164,24 +166,47 @@ test('上次逾時超過 15 分鐘才再起：當成新一輪，用 base 上限�
   assert.equal(run(['--max-wait', '0.1']).stdout, 'IDLE_TIMEOUT 0.1\n');
 });
 
-test('基準有 RETRO_DUE 與 CAPACITY_FULL，之後 CAPACITY_FULL 消失：WAKE capacity <基準那行>（#802）', t => {
-  const due = 'RETRO_DUE spay2 → node scripts/retro-trigger.mjs --start';
-  const full = 'CAPACITY_FULL 3/3 spay2=3';
-  const { run } = fixture(t, [{ lines: [due, 'POOL_EMPTY', full] }, { lines: [due, 'POOL_EMPTY'] }]);
-  const result = run(['--max-wait', '5']);
+// #802：idle-wait 不帶 --capacity（probe 不印 CAPACITY_FULL／OVER_CAP），改唯讀讀機器帳本（pilot-capacity 的 check）：
+// 基準 total >= cap 而之後 total < cap 才 WAKE capacity。假 probe 每輪先把該輪的 ledger 寫進 $PILOT_WORKERS_LEDGER。
+const stamp = new Date().toISOString();
+const rows = (...list) => list.map(([repo, n]) => `${repo}\t${n}\t${stamp}\n`).join('');
+function capacity(t, rounds, { cap = '3', args = ['--max-wait', '5'] } = {}) {
+  const f = fixture(t, rounds);
+  const ledger = join(f.checkout, '..', 'ledger.tsv');
+  const env = { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: cap };
+  if (cap === undefined) delete env.PILOT_MACHINE_WORKER_CAP;
+  return f.run(args, env);
+}
+const pending = ['POOL_READY 9'];
+
+test('基準有候選行、帳本 3/3，之後 2/3：WAKE capacity 2/3（#802）', t => {
+  const result = capacity(t, [{ lines: pending, ledger: rows(['a', 3]) }, { lines: pending, ledger: rows(['a', 2]) }]);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, `WAKE capacity ${full}\n`);
+  assert.equal(result.stdout, 'WAKE capacity 2/3\n');
 });
 
-test('基準有 POOL_READY 與 OVER_CAP，OVER_CAP 消失：WAKE capacity（#802）', t => {
-  const { run } = fixture(t, [{ lines: ['POOL_READY 9', 'OVER_CAP 5 4'] }, { lines: ['POOL_READY 9'] }]);
-  const result = run(['--max-wait', '5']);
-  assert.equal(result.stdout, 'WAKE capacity OVER_CAP 5 4\n');
+test('基準有 RETRO_DUE（POOL_EMPTY）、帳本超過上限，之後降到上限以下：WAKE capacity（#802）', t => {
+  const lines = ['RETRO_DUE x → node y', 'POOL_EMPTY'];
+  const result = capacity(t, [{ lines, ledger: rows(['a', 4], ['b', 1]) }, { lines, ledger: rows(['a', 1]) }]);
+  assert.equal(result.stdout, 'WAKE capacity 1/3\n');
 });
 
-test('近似但不喚醒：基準沒有候選行（RETRO_DUE／POOL_READY／POOL_TRIAGE），CAPACITY_FULL 消失不喚醒（#802）', t => {
-  const { run } = fixture(t, [{ lines: ['POOL_EMPTY', 'CAPACITY_FULL 3/3 spay2=3'] }, { lines: ['POOL_EMPTY'] }]);
-  const result = run(['--max-wait', '0.1']);
-  assert.equal(result.status, 0, result.stderr);
+test('近似不喚醒：基準沒有候選行，帳本滿了又空出（#802）', t => {
+  const result = capacity(t, [{ lines: ['POOL_EMPTY'], ledger: rows(['a', 3]) }, { lines: ['POOL_EMPTY'], ledger: rows(['a', 0]) }], { args: ['--max-wait', '0.1'] });
+  assert.match(result.stdout, /^IDLE_TIMEOUT /);
+});
+
+test('近似不喚醒：仍然滿，只是組成變了（#802）', t => {
+  const result = capacity(t, [{ lines: pending, ledger: rows(['a', 3]) }, { lines: pending, ledger: rows(['a', 2], ['b', 1]) }], { args: ['--max-wait', '0.1'] });
+  assert.match(result.stdout, /^IDLE_TIMEOUT /);
+});
+
+test('近似不喚醒：基準本來就沒滿（#802）', t => {
+  const result = capacity(t, [{ lines: pending, ledger: rows(['a', 1]) }, { lines: pending, ledger: rows(['a', 0]) }], { args: ['--max-wait', '0.1'] });
+  assert.match(result.stdout, /^IDLE_TIMEOUT /);
+});
+
+test('上限環境變數寫壞（machineCap 是 undefined）：不做 capacity 喚醒（#802）', t => {
+  const result = capacity(t, [{ lines: pending, ledger: rows(['a', 3]) }, { lines: pending, ledger: rows(['a', 0]) }], { cap: 'abc', args: ['--max-wait', '0.1'] });
   assert.match(result.stdout, /^IDLE_TIMEOUT /);
 });
