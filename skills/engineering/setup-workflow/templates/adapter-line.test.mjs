@@ -30,7 +30,9 @@ function fixture(t) {
     '- **Refine body rules.** 本文', '',
     '- **Defaults for `preferences.md`.** worker 最多 4 個',
     '  縮排的子行併入條目', '',
-    '- **Watch.** 背景跑',
+    '- **Watch.** 背景跑', '',
+    '- **Summary.** 摘要句（括號內。不切）用 `a. b` 收尾。其餘本文 `x`. 不該印出',
+    '  縮排的子行也不印',
   ].join('\n'));
   writeFileSync(join(root, 'docs/agents/pilot-round.md'), ['# 每輪', '', '- **Probe.** 在主 checkout 跑 `node scripts/pilot-probe.mjs`。', '', '- **Watch dog.** 同名前綴在另一檔', '', '- **Defaults for `preferences.md`.** 本文', '',
     // 仿 pilot-exceptions.md 的 **Probe lines.**：一行 9 KB，以 `；`<行名>` 逐行說明
@@ -115,4 +117,37 @@ test('全大寫的結果行名稱找不到條目時，只印各條目裡提及�
   assert.equal(none.stderr, 'ADAPTER_LINE_NOT_FOUND NOT_MENTIONED\n');
   assert.match(none.stdout, /^== docs\/agents\/pilot-round\.md:9 Probe lines\n`UNPARK <n>` 改回 done。\n$/);
   assert.equal(run(root, 'Unblocked').status, 1, '不是全大寫就不找提及');
+});
+
+test('--head 只印條目開頭一句：有摘要句的條目只印摘要，不印其餘本文與縮排子行', t => {
+  const root = fixture(t);
+  const result = run(root, '--head', 'Summary');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '== docs/agents/pilot.md:14\n- **Summary.** 摘要句（括號內。不切）用 `a. b` 收尾。\n');
+});
+
+test('--head 對沒有摘要句的條目印整條第一句；多名稱、核心 pointer 與拆出檔同名、前綴、標題查法都適用，找不到 exit 1', t => {
+  const root = fixture(t);
+  const result = run(root, '--head', 'Probe', 'Defaults for', 'Nope', 'Checks');
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr, 'ADAPTER_LINE_NOT_FOUND Nope\n');
+  assert.equal(result.stdout, [
+    '== docs/agents/pilot.md:3', '- **Probe.** 見 [pilot-round.md](pilot-round.md)：Reconcile 時讀。',
+    '== docs/agents/pilot-round.md:3', '- **Probe.** 在主 checkout 跑 `node scripts/pilot-probe.mjs`。',
+    'ADAPTER_LINE_PREFIX Defaults for → Defaults for `preferences.md`',
+    '== docs/agents/pilot.md:9', '- **Defaults for `preferences.md`.** worker 最多 4 個',
+    '== docs/agents/pilot-round.md:7', '- **Defaults for `preferences.md`.** 本文',
+    '== docs/agents/issue-run.md:3', '## Checks', '只有一條：`bin/check`。', '',
+  ].join('\n'));
+  const probeLines = run(root, '--head', 'Probe lines');
+  assert.equal(probeLines.status, 0, probeLines.stderr);
+  assert.equal(probeLines.stdout, '== docs/agents/pilot-round.md:9\n- **Probe lines.** 各行：`PARKED <key>`（沒有 done 成員）不 stage；填充說明，不提行名。\n', '9 KB 的條目只印第一句');
+});
+
+test('--head 與 --list 同用是用法錯誤 exit 2；不帶 --head 的輸出不變', t => {
+  const root = fixture(t);
+  assert.equal(run(root, '--head', '--list').status, 2);
+  assert.equal(run(root, '--list', '--head').status, 2);
+  assert.equal(run(root, '--head').status, 2);
+  assert.equal(run(root, 'Summary').stdout, '== docs/agents/pilot.md:14\n- **Summary.** 摘要句（括號內。不切）用 `a. b` 收尾。其餘本文 `x`. 不該印出\n  縮排的子行也不印\n');
 });
