@@ -18,9 +18,15 @@
 // Windows 目標：透過 interop 以 `cmd.exe /c mklink /D` 建 Windows 原生 symlink，指向主 checkout（overlay 項目指向 overlay build）的 `\\wsl.localhost\<distro>\…`。
 //   從 /mnt/c 用 ln -s 建的是 WSL 專用 symlink，Windows 打不開；junction 不能指向 UNC。建立 symlink 要開發人員模式或系統管理員權限。
 //   只新增或更新清單上的項目；不在清單上的項目一律不碰（也不刪），連到本 repo 或 overlay build 的由 --check 印 WIN_ORPHAN 提示。
-// 清單內 `# pin: <SHA>` 註明驗證過的上游版本；checkout 的 HEAD 不同時只警告。
+// 清單內 `# pin: <SHA>` 註明驗證過的上游版本。有設 MATT_SKILLS／PSTACK_SKILLS 時就用那份 checkout，HEAD 不是 pin 只警告（--upstream 與手動指定）。
+//   沒設而預設 checkout 的 HEAD 不是 pin 時（#785：本機 fork 沒跟上 pin，overlay 套不上而誤報 OVERLAY_FAILED），改用主 checkout 的
+//   `.scratch/upstream-pin/<matt|pstack>-<pin12>`（所有 worktree 共用）：沒有就 `git clone --shared --no-checkout` 本機 checkout，缺 pin 物件時
+//   從本機 checkout 的 origin（沒有 origin 才用內建的上游 URL）fetch pin，再 checkout --detach；之後讀上游（含匯出的 upstreamSkill）與傳給
+//   check-loop-invocable 的 MATT_SKILLS／PSTACK_SKILLS 都用快取。建不起來（離線等）時照舊用本機 HEAD，並印 UPSTREAM_PIN_UNAVAILABLE。
 // stdout：--list 每個 skill 一行；--check 成功時 `CHECK_OK <n> skills`；同步成功時先印內容有變的 overlay `SKILL_CHANGED <名稱>`（已安裝的全域行為變了，retro spay2 b949589b#2），再印 `SYNCED <n> skills → <dirs>`。
-// stderr：MISSING、DUPLICATE、OVERLAY_FAILED、WIN_LINK_FAILED（exit 1），NEW、SKIP、WARN、DANGLING <連結> -> <目標>、EXTERNAL <連結> -> <真實路徑>、SKILLS_BEHIND <repo> <落後 commit 數>（只提示）。exit 0 成功、1 有任何 exit 1 的行或檢查失敗、2 參數錯誤（印用法）。
+// stderr：MISSING、DUPLICATE、OVERLAY_FAILED、WIN_LINK_FAILED（exit 1），NEW、SKIP、WARN、
+//   UPSTREAM_PIN_CACHE <Matt|pstack> <pin12> <快取路徑>（改用 pin 版快取）、UPSTREAM_PIN_UNAVAILABLE <Matt|pstack> <pin12>：<原因與 git fetch 修法>（照舊用本機 HEAD）、
+//   DANGLING <連結> -> <目標>、EXTERNAL <連結> -> <真實路徑>、SKILLS_BEHIND <repo> <落後 commit 數>（只提示）。exit 0 成功、1 有任何 exit 1 的行或檢查失敗、2 參數錯誤（印用法）。
 //   Windows 目標：WIN_SKIP <原因>（不在 WSL 等，略過）；--check 回報 WIN_MISSING、WIN_WRONG <連結> -> <目前目標>（應為 …）、WIN_NOT_LINK、
 //   WIN_ORPHAN <連結> -> <目標>（目標在本 repo 或 overlay build 底下、已不在 windows-skills.txt；只提示，這台機器的狀態）；同步時建立或更新印 WIN_LINKED <連結> -> <目標>。
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
@@ -50,26 +56,42 @@ function configure(destRoot) {
   BUILD = join(destRoot ? join(destRoot, 'data') : process.env.XDG_DATA_HOME || join(HOME, '.local/share'), 'ron-skills/overlay');
   HOOK_DIR = destRoot ? join(destRoot, 'hooks') : process.env.HOOK_DIR || join(HOME, '.claude/hooks');
   DESTS = destRoot ? [join(destRoot, 'skills')] : (process.env.SKILL_DIRS || `${HOME}/.claude/skills ${HOME}/.agents/skills`).split('\n')[0].split(/[ \t]+/).filter(Boolean);
-  MANAGED = [{ base: BUILD, label: 'overlay' }, { base: MATT, label: 'matt' }, { base: PSTACK, label: 'pstack' }, ...[...new Set([LINK_ROOT, ROOT])].map(base => ({ base, label: 'ron-skills' }))];
+  const upstreams = SOURCES.flatMap(({ key, checkout, list }) => {
+    const pin = pinOf(list);
+    return [{ base: checkout, label: key }, ...(pin ? [{ base: pinCacheDir(key, pin), label: key }] : [])];
+  });
+  MANAGED = [{ base: BUILD, label: 'overlay' }, ...upstreams, ...[...new Set([LINK_ROOT, ROOT])].map(base => ({ base, label: 'ron-skills' }))];
 }
 // git hook（pre-commit 跑 bin/check）會匯出這些變數，`git -C <上游 checkout>` 繼承後讀到的是本 repo。
 const env = { ...process.env };
 for (const key of ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']) delete env[key];
 
-/** 上游來源：<標籤> <checkout> <清單檔名> <SKILL.md 相對 skills/ 的層數>。 */
+/**
+ * 上游來源：<標籤> <快取與 --list 的代號> <設定 checkout 的環境變數> <checkout> <清單檔名> <SKILL.md 相對 skills/ 的層數> <checkout 沒有 origin 時抓 pin 的 URL>。
+ * 實際讀取的位置是 upstreamBase(source)：checkout 或 pin 版快取。
+ */
 const SOURCES = [
-  { label: 'Matt', base: MATT, list: 'matt-skills.txt', depth: 2 },
-  { label: 'pstack', base: PSTACK, list: 'pstack-skills.txt', depth: 1 },
+  { label: 'Matt', key: 'matt', envVar: 'MATT_SKILLS', checkout: MATT, list: 'matt-skills.txt', depth: 2, url: 'https://github.com/mattpocock/skills' },
+  { label: 'pstack', key: 'pstack', envVar: 'PSTACK_SKILLS', checkout: PSTACK, list: 'pstack-skills.txt', depth: 1, url: 'https://github.com/backnotprop/pstack' },
 ];
+/** 清單檔第一個 `# pin: <SHA>`；沒有 pin 或讀不到清單時回傳 undefined。 */
+const pinOf = list => {
+  try {
+    return readFileSync(join(ROOT, list), 'utf8').match(/^# pin: *([0-9a-f]{40})/m)?.[1];
+  } catch {
+    return undefined;
+  }
+};
 /** 清單檔的項目：`-<path>` 是刻意略過（disabled）。空行與 `#` 註解不算。 */
 const listEntries = text => text.split('\n').map(line => line.trim()).filter(rel => rel && !rel.startsWith('#'))
   .map(rel => ({ rel: rel.replace(/^-/, ''), disabled: rel.startsWith('-') }));
 
 /** overlay <name> 套用的上游 skill：{ label, dir }；清單沒有啟用這個名稱時回傳 null。scripts/overlay-edit.mjs 也用（#462-1）。 */
 export function upstreamSkill(name, root = ROOT) {
-  for (const { label, base, list } of SOURCES) {
+  for (const source of SOURCES) {
+    const { label, list } = source;
     const found = listEntries(readFileSync(join(root, list), 'utf8')).find(({ rel, disabled }) => !disabled && basename(rel) === name);
-    if (found) return { label, dir: join(base, 'skills', found.rel) };
+    if (found) return { label, dir: join(upstreamBase(source), 'skills', found.rel) };
   }
   return null;
 }
@@ -112,7 +134,69 @@ const logicalCwd = () => {
 
 /** 主 checkout：從 worktree 跑時 ROOT 是 worktree，已安裝的連結指向主 checkout 不算外部來源。 */
 const mainCheckout = () => dirname(resolve(ROOT, git(ROOT, ['rev-parse', '--git-common-dir'], { fallback: '.git' })));
+/** pin 版快取放在主 checkout 的 .scratch/（已 gitignore），所有 worktree 共用（#785）。 */
+const pinCacheDir = (key, pin) => join(mainCheckout(), '.scratch/upstream-pin', `${key}-${pin.slice(0, 12)}`);
 configure();
+
+/** 每個上游實際讀取的位置，第一次用到才決定（--list 不 clone、不 fetch）；同一次執行只印一次 UPSTREAM_PIN_*。 */
+const upstreamBases = new Map();
+/** 印過 UPSTREAM_PIN_UNAVAILABLE 的上游：後面的 HEAD 警告與 OVERLAY_FAILED 改指向它。 */
+const pinUnavailable = new Set();
+function upstreamBase(source) {
+  if (!upstreamBases.has(source)) upstreamBases.set(source, resolveUpstream(source));
+  return upstreamBases.get(source);
+}
+
+/**
+ * 有設環境變數、清單沒有 pin、checkout 不存在或不是 git、HEAD 已是 pin：用 checkout。
+ * 否則用 pin 版快取；建不起來時印 UPSTREAM_PIN_UNAVAILABLE（原因與可複製的修法）並退回 checkout。
+ */
+function resolveUpstream(source) {
+  const { label, key, envVar, checkout, list } = source;
+  const pin = pinOf(list);
+  if (process.env[envVar] || !pin || !isDir(checkout)) return checkout;
+  const head = git(checkout, ['rev-parse', 'HEAD']);
+  if (!head || head === pin) return checkout;
+  const cache = pinCacheDir(key, pin), pin12 = pin.slice(0, 12);
+  const ready = () => isDir(join(cache, '.git')) && git(cache, ['rev-parse', 'HEAD']) === pin && isDir(join(cache, 'skills'));
+  if (!ready()) {
+    // 先建在暫存名稱再改名：兩個 worktree 同時跑時不會讀到做一半的快取。
+    const tmp = `${cache}.tmp-${process.pid}`;
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(dirname(cache), { recursive: true });
+    const reason = buildPinCache(source, tmp, pin);
+    if (!reason && !ready()) {
+      rmSync(cache, { recursive: true, force: true });
+      try {
+        renameSync(tmp, cache);
+      } catch {}
+    }
+    rmSync(tmp, { recursive: true, force: true });
+    if (reason || !ready()) {
+      warn(`UPSTREAM_PIN_UNAVAILABLE ${label} ${pin12}：本機 ${checkout} 的 HEAD ${head.slice(0, 12)} 不是 ${list} 的 pin，pin 版快取 ${cache} 建不起來（${reason || '快取不完整'}）；` +
+        `以下照舊用本機 HEAD，OVERLAY_FAILED 多半只是上游沒跟上 pin，不是補丁壞了。修法：git -C ${checkout} fetch origin ${pin}，再重跑`);
+      pinUnavailable.add(source);
+      return checkout;
+    }
+  }
+  warn(`UPSTREAM_PIN_CACHE ${label} ${pin12} ${cache}`);
+  return cache;
+}
+
+/** 在 dir 建 pin 版的 shared clone；成功回傳空字串，失敗回傳原因。fetch 不問帳密、最多等兩分鐘。 */
+function buildPinCache({ checkout, url }, dir, pin) {
+  const run = args => spawnSync('git', args, { encoding: 'utf8', env: { ...env, GIT_TERMINAL_PROMPT: '0' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000 });
+  const why = (what, result) => `${what} 失敗：${(result.stderr || result.error?.message || `exit ${result.status}`).trim().split('\n').pop()}`;
+  const clone = run(['clone', '-q', '--shared', '--no-checkout', checkout, dir]);
+  if (clone.status !== 0) return why('git clone --shared', clone);
+  if (run(['-C', dir, 'cat-file', '-e', `${pin}^{commit}`]).status !== 0) {
+    const from = git(checkout, ['remote', 'get-url', 'origin']) || url;
+    const fetch = run(['-C', dir, 'fetch', '-q', '--no-tags', from, pin]);
+    if (fetch.status !== 0) return why(`git fetch ${from} ${pin.slice(0, 12)}`, fetch);
+  }
+  const checkoutPin = run(['-C', dir, '-c', 'advice.detachedHead=false', 'checkout', '-q', '--detach', pin]);
+  return checkoutPin.status === 0 ? '' : why('git checkout --detach', checkoutPin);
+}
 
 /** --check 的提示：連結目標已不存在（DANGLING），或來源不在受管位置、也不在另一個 SKILL_DIRS 裡（EXTERNAL）。舊 repo 搬走時不會有別的東西提醒。 */
 function reportLinks() {
@@ -160,21 +244,24 @@ function sync(check) {
   let failed = false;
   try {
     // 處理一個上游：<標籤> <checkout> <清單檔> <SKILL.md 相對 skills/ 的層數>
-    const syncSource = (label, base, listFile, depth) => {
+    const syncSource = source => {
+      const { label, depth } = source, listFile = join(ROOT, source.list), base = upstreamBase(source);
       const listName = basename(listFile);
+      const cached = base !== source.checkout;
       if (!isDir(join(base, 'skills'))) {
         warn(`MISSING ${label} checkout：${base}（git clone 後再同步）`);
         failed = true;
         return;
       }
       const branch = git(base, ['rev-parse', '--abbrev-ref', 'HEAD'], { fallback: '非 git 目錄' });
-      if (branch !== 'main' || git(base, ['status', '--porcelain', '--', 'skills'], { stderr: 'inherit' })) {
+      // pin 版快取是 detached 的 pin，不必是 main。
+      if (!cached && (branch !== 'main' || git(base, ['status', '--porcelain', '--', 'skills'], { stderr: 'inherit' }))) {
         warn(`WARN ${label} checkout 不是乾淨的 main（${branch}）；overlay 會套在目前內容上`);
       }
       const text = readFileSync(listFile, 'utf8');
       const pin = text.match(/^# pin: *([0-9a-f]{40})/m)?.[1];
       const head = git(base, ['rev-parse', 'HEAD']);
-      if (pin && head !== pin) warn(`WARN ${label} HEAD ${head.slice(0, 12)} 不是 ${listName} 的 pin ${pin.slice(0, 12)}；驗證後更新 pin`);
+      if (pin && head !== pin && !pinUnavailable.has(source)) warn(`WARN ${label} HEAD ${head.slice(0, 12)} 不是 ${listName} 的 pin ${pin.slice(0, 12)}；驗證後更新 pin`);
 
       const listed = new Set();
       for (const { rel, disabled } of listEntries(text)) {
@@ -195,7 +282,9 @@ function sync(check) {
         if (isFile(patch)) {
           cpSync(src, join(tmp, name), { recursive: true, verbatimSymlinks: true });
           if (applyPatch(patch, join(tmp, name)).status !== 0) {
-            warn(`OVERLAY_FAILED ${name}：${patch} 無法套用在目前的 ${label} 版本，請重做補丁`);
+            warn(pinUnavailable.has(source)
+              ? `OVERLAY_FAILED ${name}：${patch} 無法套用在本機 ${label} HEAD；本機上游不在 pin（見上面的 UPSTREAM_PIN_UNAVAILABLE），先照那行的修法對齊 pin 再判斷要不要重做補丁`
+              : `OVERLAY_FAILED ${name}：${patch} 無法套用在目前的 ${label} 版本，請重做補丁`);
             failed = true;
             continue;
           }
@@ -214,14 +303,14 @@ function sync(check) {
       }
     };
 
-    for (const { label, base, list, depth } of SOURCES) syncSource(label, base, join(ROOT, list), depth);
+    for (const source of SOURCES) syncSource(source);
 
     for (const dir of entries(join(LINK_ROOT, 'skills')).flatMap(entries)) {
       if (hasSkill(dir)) target.set(basename(dir), dir);
     }
 
     const checks = [
-      ['node', [join(ROOT, 'scripts/check-loop-invocable.mjs')], { ...env, MATT_SKILLS: MATT, PSTACK_SKILLS: PSTACK }],
+      ['node', [join(ROOT, 'scripts/check-loop-invocable.mjs')], { ...env, MATT_SKILLS: upstreamBase(SOURCES[0]), PSTACK_SKILLS: upstreamBase(SOURCES[1]) }],
       ['node', [join(ROOT, 'scripts/check-pilot-lines.mjs')], env],
     ];
     // 原本是 `… >&2`：檢查的 stdout 一律轉到 stderr，stdout 只留結果行。

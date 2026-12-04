@@ -10,5 +10,4 @@ docs/agents/pilot-conflict.md
 docs/agents/pilot-exceptions.md
 docs/agents/pilot-retro-collect.md
 skills/engineering/issue-pilot/SKILL.md
-skills/engineering/issue-pilot/PILOT-STORE.md
 ~/.claude/skills/poteto-mode/SKILL.md
