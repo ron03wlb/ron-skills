@@ -9,6 +9,8 @@ import { hasSystemBash, systemBashPath } from '../skills/engineering/setup-workf
 const root = new URL('..', import.meta.url).pathname.replace(/\/$/, '');
 const sync = join(root, 'bin/sync-skills');
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+/** 主 checkout：沒帶 --dest 同步時，本 repo 的 skill 與 hooks/ 連到這裡；在 worktree 跑測試時不是 root。 */
+const mainRoot = join(spawnSync('git', ['-C', root, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8', env }).stdout.trim(), '..');
 const run = (args, extra = {}, cwd = root) => spawnSync(sync, args, { encoding: 'utf8', cwd, env: { ...env, ...extra } });
 
 const scratch = t => {
@@ -79,17 +81,17 @@ test('同步把 hooks/ 連到 HOOK_DIR：沒有就建，內容相同的實體檔
   const hooks = join(tmp, 'hooks');
   mkdirSync(hooks);
   const same = join(hooks, 'orca-tab-title.sh'), different = join(hooks, 'orca-tab-title.test.sh');
-  writeFileSync(same, readFileSync(join(root, 'hooks/orca-tab-title.sh')));
+  writeFileSync(same, readFileSync(join(mainRoot, 'hooks/orca-tab-title.sh')));
   writeFileSync(different, '本機改過\n');
   const result = run([], { XDG_DATA_HOME: join(tmp, 'xdg'), SKILL_DIRS: join(tmp, 'a'), HOOK_DIR: hooks });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(readlinkSync(same), join(root, 'hooks/orca-tab-title.sh'));
+  assert.equal(readlinkSync(same), join(mainRoot, 'hooks/orca-tab-title.sh'));
   assert.equal(lstatSync(different).isSymbolicLink(), false);
   assert.equal(readFileSync(different, 'utf8'), '本機改過\n');
   assert.match(result.stderr, /SKIP .*orca-tab-title\.test\.sh/);
   const fresh = join(tmp, 'fresh');
   assert.equal(run([], { XDG_DATA_HOME: join(tmp, 'xdg'), SKILL_DIRS: join(tmp, 'a'), HOOK_DIR: fresh }).status, 0);
-  assert.equal(readlinkSync(join(fresh, 'orca-tab-title.sh')), join(root, 'hooks/orca-tab-title.sh'));
+  assert.equal(readlinkSync(join(fresh, 'orca-tab-title.sh')), join(mainRoot, 'hooks/orca-tab-title.sh'));
 });
 
 test('同步只換掉受管連結：清掉清單外的舊連結，不碰別處的連結與實體目錄', t => {
@@ -109,8 +111,8 @@ test('同步只換掉受管連結：清掉清單外的舊連結，不碰別處�
   assert.equal(lstatSync(join(a, 'issue-pilot')).isSymbolicLink(), false);
   assert.equal(lstatSync(join(a, 'removed-skill'), { throwIfNoEntry: false }), undefined);
   assert.equal(readlinkSync(join(a, 'foreign')), join(tmp, 'foreign'));
-  assert.equal(readlinkSync(join(b, 'issue-pilot')), join(root, 'skills/engineering/issue-pilot'));
-  assert.equal(readlinkSync(join(b, 'issue-run')), join(root, 'skills/engineering/issue-run'));
+  assert.equal(readlinkSync(join(b, 'issue-pilot')), join(mainRoot, 'skills/engineering/issue-pilot'));
+  assert.equal(readlinkSync(join(b, 'issue-run')), join(mainRoot, 'skills/engineering/issue-run'));
   // 清單裡啟用、而且有補丁的 skill 才會連到 overlay build。
   const enabled = ['matt-skills.txt', 'pstack-skills.txt'].flatMap(file => readFileSync(join(root, file), 'utf8').split('\n')).map(line => line.trim()).filter(line => line && !/^[#-]/.test(line));
   const overlay = enabled.map(rel => rel.split('/').pop()).sort().find(name => existsSync(join(root, 'overlays', `${name}.patch`)));
@@ -171,7 +173,6 @@ test('同步時連結 git 的 pre-commit hook；已有的不覆蓋；--check 不
   assert.match(linked.stderr, new RegExp(`^GIT_HOOK_LINKED ${join(hooks, 'commit-msg')}$`, 'm'));
   assert.match(readFileSync(join(hooks, 'commit-msg'), 'utf8'), /check-commit-message\.mjs/);
   // #306-1：pre-push 擋直接 push 到 main。連結指向主 checkout 的 .githooks；在還沒合入的 worktree 跑時主 checkout 沒有這個檔，sync 照設計略過。
-  const mainRoot = join(spawnSync('git', ['-C', root, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8', env }).stdout.trim(), '..');
   if (existsSync(join(mainRoot, '.githooks/pre-push'))) {
     assert.match(linked.stderr, new RegExp(`^GIT_HOOK_LINKED ${join(hooks, 'pre-push')}$`, 'm'));
     assert.match(readFileSync(join(hooks, 'pre-push'), 'utf8'), /PUSH_MAIN_BLOCKED/);
@@ -260,4 +261,31 @@ test('--dest <dir>：overlay build、skill 連結、hook 都放在 <dir> 底下�
   const missing = run(['--dest']);
   assert.equal(missing.status, 2);
   assert.match(missing.stderr, /--dest <dir>/);
+});
+
+// 12-04：在 issue-787 的 worktree 沒帶 --dest 跑同步，~/.claude/hooks/orca-tab-title.sh 改指 worktree；worktree 清掉後 spay2 的 hook 全報 not found。
+test('worktree 裡沒帶 --dest 同步：hook 與本 repo skill 的連結指主 checkout，不指 worktree', t => {
+  const tmp = scratch(t);
+  const main = join(tmp, 'main'), wt = join(tmp, 'wt'), upstream = join(tmp, 'upstream');
+  mkdirSync(join(upstream, 'skills'), { recursive: true });
+  mkdirSync(join(main, 'hooks'), { recursive: true });
+  mkdirSync(join(main, 'scripts'));
+  writeFileSync(join(main, 'hooks/tab.sh'), '#!/bin/sh\n');
+  skill(join(main, 'skills/eng/alpha'));
+  for (const list of ['matt-skills.txt', 'pstack-skills.txt', 'windows-skills.txt']) writeFileSync(join(main, list), '');
+  for (const check of ['check-loop-invocable.mjs', 'check-pilot-lines.mjs']) writeFileSync(join(main, 'scripts', check), '');
+  symlinkSync(join(root, 'scripts/sync-skills.mjs'), join(main, 'scripts/sync-skills.mjs'));
+  gitIn(tmp, 'init', '-q', '-b', 'main', main);
+  gitIn(main, 'add', '.');
+  gitIn(main, 'commit', '-qm', 'init');
+  gitIn(main, 'worktree', 'add', '-q', '--detach', wt);
+
+  const hooks = join(tmp, 'claude-hooks'), skills = join(tmp, 'skills');
+  const result = spawnSync('node', [join(wt, 'scripts/sync-skills.mjs')], {
+    encoding: 'utf8', cwd: wt,
+    env: { ...env, MATT_SKILLS: upstream, PSTACK_SKILLS: upstream, XDG_DATA_HOME: join(tmp, 'xdg'), SKILL_DIRS: skills, HOOK_DIR: hooks, WIN_SKILL_DIR: '', GIT_HOOKS_DIR: join(tmp, 'git-hooks') },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readlinkSync(join(hooks, 'tab.sh')), join(main, 'hooks/tab.sh'));
+  assert.equal(readlinkSync(join(skills, 'alpha')), join(main, 'skills/eng/alpha'));
 });
