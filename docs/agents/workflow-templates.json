@@ -2,8 +2,8 @@
   "copies": {
     "scripts/adapter-line.mjs": {
       "template": "skills/engineering/setup-workflow/templates/adapter-line.mjs",
-      "commit": "ca7adba1675c46fbfb602100f4a17076f46e04c1",
-      "sha256": "20ceddb1d5472e9d2692bb2a96bf86872163b3790f307e1cdccffe40db2984a8"
+      "commit": "03744d391cda5fd0960d22991ab64e75f1ebb781",
+      "sha256": "72276d17831b3090b9ee1016a465a71d88e40f9403da7409980192d4a888f7c5"
     },
     "scripts/agent-model-audit.mjs": {
       "template": "skills/engineering/setup-workflow/templates/agent-model-audit.mjs",
