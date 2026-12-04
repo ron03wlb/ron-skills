@@ -110,9 +110,13 @@ test('#344：PILOT-TEMPLATE 本文在核心預算內留 2 KB，搬出的條目�
   assert.ok(size <= cap, `PILOT-TEMPLATE 本文 ${size}/${cap} bytes，超 ${size - cap}`);
   const round = read('skills/engineering/issue-run/PILOT-ROUND-TEMPLATE.md').split('-->')[1];
   for (const name of new Set([...round.matchAll(/\{\{([^}]+)\}\}/g)].map(match => match[1]))) assert.ok(comment.includes(`{{${name}}}`), `PILOT-TEMPLATE 註解沒說明 {{${name}}}`);
-  for (const entry of ['Pool', 'Dispatch', 'Probe', 'Brief check', 'Triage brief']) {
-    assert.match(round, new RegExp(`^- \\*\\*${entry}\\.\\*\\* (?!See )`, 'm'), `PILOT-ROUND-TEMPLATE 缺 ${entry} 整條`);
-    assert.match(body, new RegExp(`^- \\*\\*${entry}\\.\\*\\* See \`docs/agents/pilot-round\\.md\`.*adapter-line\\.mjs '${entry}'`, 'm'), `PILOT-TEMPLATE 的 ${entry} pointer`);
+  // #776：Sessions、Sources、Defaults、Watch、Idle wait 照本 repo 的 pilot.md 搬到 PILOT-ROUND-TEMPLATE（本文只剩 26 bytes 餘裕）。
+  // `[條目, adapter-line 用的前綴]`：Defaults 名稱含反引號，取前綴。
+  const moved = [['Pool'], ['Dispatch'], ['Probe'], ['Brief check'], ['Triage brief'], ['Sessions'], ['Sources'], ['Defaults for `preferences.md`', 'Defaults for'], ['Watch'], ['Idle wait']];
+  for (const [entry, key = entry] of moved) {
+    const name = entry.replace(/[.`]/g, '\\$&');
+    assert.match(round, new RegExp(`^- \\*\\*${name}\\.\\*\\* (?!See )`, 'm'), `PILOT-ROUND-TEMPLATE 缺 ${entry} 整條`);
+    assert.match(body, new RegExp(`^- \\*\\*${name}\\.\\*\\* See \`docs/agents/pilot-round\\.md\`.*adapter-line\\.mjs '${key}'`, 'm'), `PILOT-TEMPLATE 的 ${entry} pointer`);
   }
   assert.match(read('skills/engineering/issue-run/ADAPTER.md'), /\[PILOT-ROUND-TEMPLATE\.md\]\(PILOT-ROUND-TEMPLATE\.md\)/);
 });

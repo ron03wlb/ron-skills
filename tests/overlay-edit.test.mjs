@@ -102,3 +102,85 @@ test('清單沒有的名稱印 UNKNOWN_SKILL；缺名稱或未知旗標印用法
     assert.match(result.stderr, /^用法：node scripts\/overlay-edit\.mjs/);
   }
 });
+
+// 上游升 pin 後補丁套不上：以補丁當時的舊 pin 為 base 做三方合併（#780-1）。
+const lines = (...replace) => Array.from({ length: 12 }, (_, i) => replace.find(([n]) => n === i + 1)?.[1] ?? `line ${i + 1}`).join('\n') + '\n';
+const sh = (cwd, ...args) => {
+  const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', env });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim();
+};
+
+/** 假上游（兩個 commit，舊 pin A、新 pin B）＋ 帶歷史的 repo：A 時加入補丁，之後 pin 升到 B。 */
+function rebaseFixture(t, { oldText, patched, newText, missingOldObject = false }) {
+  const repo = mkdtempSync(join(realTmpdir(), 'overlay-rebase-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const up = join(repo, 'up');
+  const skill = join(up, 'skills/eng/foo');
+  mkdirSync(skill, { recursive: true });
+  sh(up, 'init', '-q');
+  writeFileSync(join(skill, 'SKILL.md'), oldText);
+  sh(up, 'add', '.');
+  sh(up, 'commit', '-qm', 'A');
+  const pinA = sh(up, 'rev-parse', 'HEAD');
+  writeFileSync(join(skill, 'SKILL.md'), newText);
+  sh(up, 'commit', '-qam', 'B');
+  const pinB = sh(up, 'rev-parse', 'HEAD');
+
+  const home = join(repo, 'home');
+  for (const path of ['scripts/overlay-edit.mjs', 'scripts/sync-skills.mjs', 'pstack-skills.txt']) cpSync(join(root, path), join(home, path), { recursive: true });
+  sh(repo, 'init', '-q', home);
+  mkdirSync(join(home, 'overlays'), { recursive: true });
+  const tmp = mkdtempSync(join(realTmpdir(), 'overlay-rebase-ab-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  mkdirSync(join(tmp, 'a'));
+  mkdirSync(join(tmp, 'b'));
+  writeFileSync(join(tmp, 'a/SKILL.md'), oldText);
+  writeFileSync(join(tmp, 'b/SKILL.md'), patched);
+  writeFileSync(join(home, 'overlays/foo.patch'), spawnSync('git', ['diff', '--no-index', '--no-prefix', '--no-color', 'a', 'b'], { cwd: tmp, encoding: 'utf8', env }).stdout);
+  writeFileSync(join(home, 'matt-skills.txt'), `# pin: ${missingOldObject ? '1'.repeat(40) : pinA}\neng/foo\n`);
+  sh(home, 'add', '.');
+  sh(home, 'commit', '-qm', 'overlay at A');
+  writeFileSync(join(home, 'matt-skills.txt'), `# pin: ${pinB}\neng/foo\n`);
+  sh(home, 'commit', '-qam', 'bump pin to B');
+  return { home, run: (...args) => spawnSync('node', [join(home, 'scripts/overlay-edit.mjs'), ...args], { cwd: home, encoding: 'utf8', env: { ...env, MATT_SKILLS: up } }) };
+}
+
+test('補丁套不上新上游：以舊 pin 為 base 三方合併，印 OVERLAY_REBASED，編輯目錄含補丁與上游新內容', t => {
+  const { home, run } = rebaseFixture(t, {
+    oldText: lines(),
+    patched: lines([6, 'line 6\nOVERLAY ADDED']),
+    newText: lines([4, 'line 4 upstream edit'], [8, 'line 8 upstream edit']),
+  });
+  const result = run('foo');
+  assert.equal(result.status, 0, result.stderr);
+  const dir = join(home, '.scratch/overlay-edit/foo');
+  assert.equal(result.stdout, `OVERLAY_REBASED foo\nOVERLAY_EDIT ${dir}\n`);
+  assert.equal(readFileSync(join(dir, 'SKILL.md'), 'utf8'), lines([4, 'line 4 upstream edit'], [6, 'line 6\nOVERLAY ADDED'], [8, 'line 8 upstream edit']));
+});
+
+test('三方合併有衝突：編輯目錄留衝突標記，每個衝突檔印 OVERLAY_CONFLICT，exit 1', t => {
+  const { home, run } = rebaseFixture(t, {
+    oldText: lines(),
+    patched: lines([6, 'line 6 overlay']),
+    newText: lines([6, 'line 6 upstream']),
+  });
+  const result = run('foo');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /^OVERLAY_CONFLICT foo SKILL\.md$/m);
+  const dir = join(home, '.scratch/overlay-edit/foo');
+  assert.match(readFileSync(join(dir, 'SKILL.md'), 'utf8'), /^<<<<<<< .*\nline 6 upstream\n=======\nline 6 overlay\n>>>>>>> /m);
+});
+
+test('舊 pin 的上游物件不在（checkout 沒有那個 commit）：印原本的 OVERLAY_FAILED，不留編輯目錄', t => {
+  const { home, run } = rebaseFixture(t, {
+    oldText: lines(),
+    patched: lines([6, 'line 6\nOVERLAY ADDED']),
+    newText: lines([4, 'line 4 upstream edit'], [8, 'line 8 upstream edit']),
+    missingOldObject: true,
+  });
+  const result = run('foo');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /^OVERLAY_FAILED foo/);
+  assert.equal(existsSync(join(home, '.scratch/overlay-edit/foo')), false);
+});

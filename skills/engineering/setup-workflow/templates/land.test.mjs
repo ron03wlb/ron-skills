@@ -86,7 +86,7 @@ exit ${localCheckExit}
   const bin = join(temp, 'bin');
   mkdirSync(bin);
   const state = join(temp, 'gh-state.json');
-  writeFileSync(state, JSON.stringify({ prs: [], checks, comments: [], runStatuses, reran: false }));
+  writeFileSync(state, JSON.stringify({ prs: [], checks, comments: [], runStatuses, reran: 0, justReran: false }));
   writeFileSync(log, '');
   writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
 const fs = require('fs'); const { execFileSync } = require('child_process');
@@ -112,15 +112,15 @@ if (cmd === 'api' && sub.includes('/actions/jobs/')) {
   console.log(JSON.stringify(mergeSample(SAMPLES[${JSON.stringify(unstartedJobs)}.includes(id) ? 'actions-job-not-started' : 'actions-job'], { run_attempt: ${JSON.stringify(jobAttempts)}[id] ?? 1 }, 'job')));
 }
 else if (cmd === 'api' && sub.includes('/actions/runs/')) {
-  const status = s.reran ? 'in_progress' : s.runStatuses.length > 1 ? s.runStatuses.shift() : s.runStatuses[0]; save();
-  console.log(JSON.stringify(mergeSample(SAMPLES['actions-run'], { status, run_attempt: s.reran ? 2 : 1 }, 'run')));
+  const status = s.justReran ? 'in_progress' : s.runStatuses.length > 1 ? s.runStatuses.shift() : s.runStatuses[0]; s.justReran = false; save();
+  console.log(JSON.stringify(mergeSample(SAMPLES['actions-run'], { status, run_attempt: 1 + s.reran }, 'run')));
 }
 else if (cmd === 'api' && sub.endsWith('/annotations')) {
   const annotations = ${JSON.stringify(annotations)};
   if (annotations === 'error') { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
   console.log(JSON.stringify(mergeSample(SAMPLES['check-run-annotations'], annotations, 'annotations')));
 }
-else if (cmd === 'run' && sub === 'rerun') { if (process.env.FAKE_GH_RERUN_FAILS) { console.error('run 2 cannot be rerun; its workflow file may be broken'); process.exit(1); } s.reran = true; save(); }
+else if (cmd === 'run' && sub === 'rerun') { if (process.env.FAKE_GH_RERUN_FAILS) { console.error('run 2 cannot be rerun; its workflow file may be broken'); process.exit(1); } s.reran += 1; s.justReran = true; save(); }
 else if (cmd === 'repo' && sub === 'view') console.log(JSON.stringify(mergeSample(SAMPLES['repo-view'], { visibility: ${JSON.stringify(visibility)} }, 'repo')));
 else if (sub === 'list') console.log(JSON.stringify(s.prs.filter(pr => pr.head === arg('--head')).map(out)));
 else if (sub === 'create') {
@@ -412,11 +412,13 @@ const NOT_ACQUIRED = [
   { path: '.github', blob_href: 'https://github.com/ron03wlb/ron-skills/blob/2f9db62f2a74e0c8083d752bac627b5a3e49b672/.github', start_line: 1, start_column: null, end_line: 1, end_column: null, annotation_level: 'failure', title: '', message: 'The job was not acquired by Runner of type hosted even after multiple attempts', raw_details: '' },
   { path: '.github', blob_href: 'https://github.com/ron03wlb/ron-skills/blob/2f9db62f2a74e0c8083d752bac627b5a3e49b672/.github', start_line: 1, start_column: null, end_line: 1, end_column: null, annotation_level: 'notice', title: '', message: 'Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.', raw_details: '' },
 ];
+// 沒有容量說明的 runner 未取得（帳務以外、非 GitHub 容量）：只自動重跑一次。
+const NOT_ACQUIRED_PLAIN = [NOT_ACQUIRED[0]];
 const CANCELLED = [{ status: 'COMPLETED', conclusion: 'CANCELLED', detailsUrl: FAIL[0].detailsUrl }];
 const RERUN_PASS = [{ status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/o/r/actions/runs/2/job/9' }];
 
 test('runner 未取得的 job：自動重跑一次，重跑前後 rollup 還是舊結果時當 pending，重跑通過就合併', t => {
-  const { body, land, calls, prs, last } = fixture(t, { checks: [CANCELLED, CANCELLED, RERUN_PASS], unstartedJobs: [2], annotations: NOT_ACQUIRED });
+  const { body, land, calls, prs, last } = fixture(t, { checks: [CANCELLED, CANCELLED, RERUN_PASS], unstartedJobs: [2], annotations: NOT_ACQUIRED_PLAIN });
 
   const result = land(['feature', '--body-file', body]);
   assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -427,7 +429,7 @@ test('runner 未取得的 job：自動重跑一次，重跑前後 rollup 還是�
 
 test('runner 未取得、重跑後的新 job 又沒拿到：STOP ci-not-started runner-not-acquired，不再重跑', t => {
   const again = [{ status: 'COMPLETED', conclusion: 'CANCELLED', detailsUrl: 'https://github.com/o/r/actions/runs/2/job/9' }];
-  const { body, land, calls, last } = fixture(t, { checks: [CANCELLED, again], unstartedJobs: [2, 9], jobAttempts: { 9: 2 }, annotations: NOT_ACQUIRED });
+  const { body, land, calls, last } = fixture(t, { checks: [CANCELLED, again], unstartedJobs: [2, 9], jobAttempts: { 9: 2 }, annotations: NOT_ACQUIRED_PLAIN });
 
   const result = land(['feature', '--body-file', body]);
   assert.equal(result.status, 4);
@@ -436,7 +438,7 @@ test('runner 未取得、重跑後的新 job 又沒拿到：STOP ci-not-started 
 });
 
 test('runner 未取得、那個 run 還在跑：等它結束才重跑', t => {
-  const { body, land, calls, prs, last } = fixture(t, { checks: [CANCELLED, CANCELLED, CANCELLED, RERUN_PASS], unstartedJobs: [2], runStatuses: ['in_progress', 'in_progress', 'completed'], annotations: NOT_ACQUIRED });
+  const { body, land, calls, prs, last } = fixture(t, { checks: [CANCELLED, CANCELLED, CANCELLED, RERUN_PASS], unstartedJobs: [2], runStatuses: ['in_progress', 'in_progress', 'completed'], annotations: NOT_ACQUIRED_PLAIN });
 
   const result = land(['feature', '--body-file', body]);
   assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -448,7 +450,7 @@ test('runner 未取得、那個 run 還在跑：等它結束才重跑', t => {
 
 test('runner 未取得、別的 run 還在跑：照樣重跑已結束的 run', t => {
   const other = { status: 'IN_PROGRESS', conclusion: '', detailsUrl: 'https://github.com/o/r/actions/runs/5/job/5', name: 'unrelated' };
-  const { body, land, calls, prs, last } = fixture(t, { checks: [[...CANCELLED, other], RERUN_PASS], unstartedJobs: [2], annotations: NOT_ACQUIRED });
+  const { body, land, calls, prs, last } = fixture(t, { checks: [[...CANCELLED, other], RERUN_PASS], unstartedJobs: [2], annotations: NOT_ACQUIRED_PLAIN });
 
   const result = land(['feature', '--body-file', body]);
   assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -457,7 +459,7 @@ test('runner 未取得、別的 run 還在跑：照樣重跑已結束的 run', t
 });
 
 test('逾時後接續、重跑的 job 又沒拿到 runner：不再重跑', t => {
-  const { body, land, calls, last } = fixture(t, { checks: [CANCELLED], unstartedJobs: [2], jobAttempts: { 2: 2 }, annotations: NOT_ACQUIRED });
+  const { body, land, calls, last } = fixture(t, { checks: [CANCELLED], unstartedJobs: [2], jobAttempts: { 2: 2 }, annotations: NOT_ACQUIRED_PLAIN });
 
   const result = land(['feature', '--body-file', body]);
   assert.equal(result.status, 4);
@@ -466,11 +468,32 @@ test('逾時後接續、重跑的 job 又沒拿到 runner：不再重跑', t => 
 });
 
 test('runner 未取得但自動重跑失敗：STOP ci-not-started 帶原因', t => {
-  const { body, land, last } = fixture(t, { checks: [CANCELLED], unstartedJobs: [2], annotations: NOT_ACQUIRED });
+  const { body, land, last } = fixture(t, { checks: [CANCELLED], unstartedJobs: [2], annotations: NOT_ACQUIRED_PLAIN });
 
   const result = land(['feature', '--body-file', body], undefined, { FAKE_GH_RERUN_FAILS: '1' });
   assert.equal(result.status, 4);
   assert.match(last(result), /^STOP ci-not-started 40 runner-not-acquired（自動重跑失敗：run 2 cannot be rerun/);
+});
+
+test('GitHub 容量不足（annotation 含 capacity constraints）：第二次也沒拿到 runner 時再重跑，共 3 次 attempt，第三次通過就合併', t => {
+  const again = [{ status: 'COMPLETED', conclusion: 'CANCELLED', detailsUrl: 'https://github.com/o/r/actions/runs/2/job/9' }];
+  const { body, land, calls, prs, last } = fixture(t, { checks: [CANCELLED, again, again, RERUN_PASS], unstartedJobs: [2, 9], jobAttempts: { 9: 2 }, annotations: NOT_ACQUIRED });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+  assert.equal(result.stdout.match(/^CHECKS_RERUN 40 runner-not-acquired 2$/gm).length, 2);
+  assert.equal(calls().match(/^gh run rerun 2 --failed$/gm).length, 2);
+});
+
+test('GitHub 容量不足：第三次 attempt 還是沒拿到 runner 才 STOP，原因寫明重跑 2 次與容量', t => {
+  const third = [{ status: 'COMPLETED', conclusion: 'CANCELLED', detailsUrl: 'https://github.com/o/r/actions/runs/2/job/9' }];
+  const { body, land, calls, last } = fixture(t, { checks: [CANCELLED, third], unstartedJobs: [2, 9], jobAttempts: { 9: 3 }, annotations: NOT_ACQUIRED });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4);
+  assert.equal(last(result), `STOP ci-not-started 40 runner-not-acquired（GitHub 容量不足 capacity constraints，已自動重跑 2 次） ${third[0].detailsUrl}`);
+  assert.equal(calls().match(/^gh run rerun /gm).length, 1);
 });
 
 test('手動取消（沒有 not acquired annotation）照舊 ci-failed，不重跑', t => {
