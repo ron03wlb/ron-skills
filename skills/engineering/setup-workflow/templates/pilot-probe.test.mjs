@@ -2138,6 +2138,65 @@ test('ADAPTER_AHEAD 時 adapter 指名、主 checkout 缺檔或內容不同的 s
   ]);
 });
 
+// #806（investing#814）：入口腳本沒變、它 import 的同目錄模組在整合分支比較新時，主 checkout 跑入口就靜默用到舊模組
+// （investing#811 的 `scheduler_follow.py`）。列的是入口腳本，不是模組。
+test('ADAPTER_AHEAD 時 adapter 指名的入口腳本沒變、但它（直接或傳遞）import 的同目錄模組過舊時，SCRIPT_AHEAD 列入口腳本', t => {
+  const { repo, git, probe, temp } = fixture(t);
+  const commit = (files, message) => {
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(join(repo, path, '..'), { recursive: true });
+      writeFileSync(join(repo, path), text);
+      git('add', path);
+    }
+    git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', message);
+  };
+  const rules = version => `# pilot\n\n- **Hooks.** ${version} \`python3 scripts/follow.py\`、\`node scripts/watch.mjs\`、\`python3 scripts/both.py\`、\`node scripts/same.mjs\`。\n`;
+  commit({
+    'docs/agents/issue-run.md': PILOT_SECTION,
+    'docs/agents/pilot-rules.md': rules('v1'),
+    'scripts/follow.py': 'import os, json\nfrom follow_lib import follow\nimport missing_mod\nfollow()\n',
+    'scripts/follow_lib.py': '# v1\n',
+    'scripts/watch.mjs': "import { a } from './lib/a.mjs';\nimport './gone.mjs';\n",
+    'scripts/lib/a.mjs': "export { b as a } from './b.mjs';\n",
+    'scripts/lib/b.mjs': "import './a.mjs';\nexport const b = 1; // v1\n",
+    'scripts/lib/dyn.mjs': '// v1\n',
+    'scripts/both.py': 'import both_lib\n# v1\n',
+    'scripts/both_lib.py': '# v1\n',
+    'scripts/same.mjs': "import { c } from './lib/c.mjs';\nconst later = () => import('./lib/dyn.mjs');\n",
+    'scripts/lib/c.mjs': 'export const c = 1;\n',
+  }, 'base');
+  git('switch', '-q', '-c', 'pilot/integration');
+  commit({
+    'docs/agents/pilot-rules.md': rules('v2'),
+    'scripts/follow_lib.py': '# v2\n',
+    'scripts/lib/b.mjs': "import './a.mjs';\nexport const b = 2; // v2\n",
+    'scripts/lib/dyn.mjs': '// v2 動態 import 不追蹤\n',
+    'scripts/both.py': 'import both_lib\n# v2\n',
+    'scripts/both_lib.py': '# v2\n',
+  }, 'modules');
+  git('switch', '-q', 'main');
+  let result = probe();
+  assert.equal(result.status, 0, result.stderr);
+  // follow.py 只有模組變；watch.mjs 經 a.mjs 傳遞到 b.mjs（a、b 互相 import 不會繞圈）；both.py 自己與模組都變，只列一次；same.mjs 只有動態 import 的模組變，不列。
+  assert.deepEqual(lines(result).filter(line => line.startsWith('SCRIPT_AHEAD')), [
+    'SCRIPT_AHEAD sync-main scripts/both.py scripts/follow.py scripts/watch.mjs',
+  ]);
+
+  const stage = join(temp, 'stage');
+  git('worktree', 'add', '-q', stage, 'pilot/integration');
+  result = probe();
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(lines(result).filter(line => line.startsWith('SCRIPT_AHEAD')), [
+    `SCRIPT_AHEAD run-in ${stage} scripts/both.py scripts/follow.py scripts/watch.mjs`,
+  ]);
+
+  // 主 checkout 跟上整合分支的模組後，入口與模組都沒有過舊的，不印。
+  git('merge', '-q', '--ff-only', 'pilot/integration');
+  result = probe();
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(lines(result).filter(line => line.startsWith('SCRIPT_AHEAD')), []);
+});
+
 // #358（#340 第 1 項）：main 暫停時 `.claude/settings.json` 的 hook 跑主 checkout 的舊版 script，已在整合分支修好的問題被 retro 重複回報（investing#407、#424）。
 test('main 落後整合分支、hook 指令引用的 scripts/ 檔內容不同時印 HOOK_BEHIND <檔案>；相同或 main 不落後時不印', t => {
   const { repo, git, probe } = fixture(t);
