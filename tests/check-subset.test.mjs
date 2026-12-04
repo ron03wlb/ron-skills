@@ -118,6 +118,15 @@ test('掃 Pilot 段拆出檔條目的測試：改任一份 docs/agents/pilot-*.m
   }
 });
 
+// #800：adapter-entry-summaries 把 adapter-line.mjs 的路徑存進變數再 spawn，量的條目分散在 pilot.md 與拆出檔，改任一份都要挑到它。
+test('spawn adapter-line --head 量條目摘要的測試：改 docs/agents/pilot.md 或任一份 pilot-*.md 都在子集裡（#800）', () => {
+  const files = spawnSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' }).stdout.split('\n').filter(Boolean);
+  const read = file => { try { return readFileSync(join(root, file), 'utf8'); } catch { return ''; } };
+  const changes = ['docs/agents/pilot.md', ...files.filter(file => /^docs\/agents\/pilot-[^/]+\.md$/.test(file))];
+  assert.ok(changes.includes('docs/agents/pilot-round.md') && changes.includes('docs/agents/pilot-after-merge.md'));
+  for (const changed of changes) assert.ok(plan({ changed: [changed], files, read, table: TABLE }).tests.includes('tests/adapter-entry-summaries.test.mjs'), changed);
+});
+
 /** 去掉 `//` 與 `/* *\/` 註解，字串（含模板字串）原樣保留；只在註解裡提到的讀法不算。 */
 export function stripComments(text) {
   let out = '';
@@ -140,12 +149,23 @@ export function stripComments(text) {
 }
 
 // 動態讀本 repo adapter、不寫出個別檔名的寫法：照 Pilot 段連結讀（pilot-probe.mjs 的 pilotFiles，或包它的 tests/helpers/pilot-docs.mjs）、
-// 以 repo 根為 cwd spawn adapter-line.mjs、readdirSync 掃 docs/agents 目錄。都要求是程式碼裡的呼叫或 import，註解不算。
+// 以 repo 根為 cwd spawn adapter-line.mjs（或把它的路徑先存進變數再 spawn）、readdirSync 掃 docs/agents 目錄。都要求是程式碼裡的呼叫或 import，註解不算。
 const DYNAMIC_READS = [
   ['pilotFiles', text => /\bpilotFiles\s*\(/.test(text) || /\bfrom\s*['"`][./]*helpers\/pilot-docs\.mjs['"`]/.test(text)],
-  ['adapter-line', text => /\b(?:spawn|spawnSync|execFile|execFileSync)\s*\([^;]*?['"`]scripts\/adapter-line\.mjs['"`]/.test(text)],
+  ['adapter-line', spawnsAdapterLine],
   ['readdir docs/agents', text => /\breaddirSync\s*\(/.test(text) && /['"`](?:\.\.\/)*docs\/agents\/?['"`]|['"`]docs['"`]\s*,\s*['"`]agents['"`]\s*\)/.test(text)],
 ];
+
+/**
+ * spawn 本 repo 的 adapter-line.mjs：引數直接寫 `'scripts/adapter-line.mjs'`，或引數用到一個以該路徑字面值宣告的變數
+ * （#800：`const script = new URL('../scripts/adapter-line.mjs', import.meta.url).pathname` 再 `spawnSync(node, [script, ...])`）。
+ */
+function spawnsAdapterLine(text) {
+  const vars = [...text.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=([^;\n]*)/g)]
+    .filter(([, , init]) => /['"`](?:\.\.\/)*scripts\/adapter-line\.mjs['"`]/.test(init)).map(([, name]) => name);
+  return [...text.matchAll(/\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(([^;]*)/g)].some(([, args]) =>
+    /['"`]scripts\/adapter-line\.mjs['"`]/.test(args) || vars.some(name => new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}(?![\\w$])`).test(args)));
+}
 
 /** 用到動態讀法的測試檔：`[{ file, reads }]`。 */
 export function dynamicAdapterReaders({ files, read }) {
@@ -182,14 +202,17 @@ test('守門：拿掉一支已釘的測試就列出它；只在註解提到讀�
   const FAKE = {
     'tests/comment-only.test.mjs': "// 用 execFileSync('node', ['scripts/adapter-line.mjs', 'Resume']) 讀條目\n/* pilotFiles(adapter) 與 readdirSync('docs/agents') */\nconst s = 'see // scripts/adapter-line.mjs';\n",
     'tests/spawn.test.mjs': "const entry = execFileSync('node', ['scripts/adapter-line.mjs', 'Resume'], { cwd: root });\n",
+    'tests/spawn-var.test.mjs': "const script = new URL('../scripts/adapter-line.mjs', import.meta.url).pathname;\nconst r = spawnSync(process.execPath, [script, '--root', root, '--head', name]);\n",
+    'tests/var-comment-only.test.mjs': "// const script = new URL('../scripts/adapter-line.mjs', import.meta.url).pathname;\nconst script = 'x.mjs';\nspawnSync(process.execPath, [script]);\nimport { entries } from '../scripts/adapter-line.mjs';\n",
     'tests/helper.test.mjs': "import { pilotEntry } from './helpers/pilot-docs.mjs';\n",
     'tests/readdir.test.mjs': "const dir = new URL('../docs/agents/', import.meta.url);\nreaddirSync(dir);\n",
   };
   const fake = { files: Object.keys(FAKE), read: file => FAKE[file], table: { rules: [] } };
-  assert.deepEqual(dynamicAdapterReaders(fake).map(({ file }) => file), ['tests/spawn.test.mjs', 'tests/helper.test.mjs', 'tests/readdir.test.mjs']);
-  assert.deepEqual(unpinnedAdapterReaders({ ...fake, table: { rules: [{ match: ['docs/agents/**'], tests: ['tests/spawn.test.mjs', 'tests/helper.test.mjs', 'tests/readdir.test.mjs'] }, { match: ['scripts/**'], tests: ['tests/comment-only.test.mjs'] }] } }), []);
+  // #800：路徑先存進變數再 spawn 也算；變數宣告只在註解裡、或只 import adapter-line.mjs 的函式不算。
+  assert.deepEqual(dynamicAdapterReaders(fake).map(({ file }) => file), ['tests/spawn.test.mjs', 'tests/spawn-var.test.mjs', 'tests/helper.test.mjs', 'tests/readdir.test.mjs']);
+  assert.deepEqual(unpinnedAdapterReaders({ ...fake, table: { rules: [{ match: ['docs/agents/**'], tests: ['tests/spawn.test.mjs', 'tests/spawn-var.test.mjs', 'tests/helper.test.mjs', 'tests/readdir.test.mjs'] }, { match: ['scripts/**'], tests: ['tests/comment-only.test.mjs', 'tests/var-comment-only.test.mjs'] }] } }), []);
   // 釘在 docs/agents/ 以外的規則不算。
-  assert.deepEqual(unpinnedAdapterReaders({ ...fake, table: { rules: [{ match: ['scripts/**'], tests: ['tests/*.test.mjs'] }] } }).length, 3);
+  assert.deepEqual(unpinnedAdapterReaders({ ...fake, table: { rules: [{ match: ['scripts/**'], tests: ['tests/*.test.mjs'] }] } }).length, 4);
 });
 
 const source = readFileSync(join(root, 'bin/check'), 'utf8');

@@ -36,6 +36,10 @@
       "tests": ["tests/pilot-project-flags.test.mjs", "tests/pilot-push-gate-scripts.test.mjs", "tests/pilot-resume-tui-timeout.test.mjs", "tests/pilot-split.test.mjs"]
     },
     {
+      "match": ["docs/agents/pilot.md", "docs/agents/pilot-*.md"],
+      "tests": ["tests/adapter-entry-summaries.test.mjs"]
+    },
+    {
       "match": ["docs/agents/issue-run.md"],
       "tests": ["tests/template-copies.test.mjs"]
     },

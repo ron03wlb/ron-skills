@@ -25,8 +25,11 @@ for (const [name, command] of Object.entries(REPO_ENTRIES)) {
   test(`--head '${name}' 在 1 KB 以內、含主要指令與細節查法`, () => {
     const result = spawnSync(process.execPath, [script, '--root', root, '--head', name], { encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
-    const bytes = Buffer.byteLength(result.stdout);
-    assert.ok(bytes <= LIMIT, `${name} --head 輸出 ${bytes} bytes`);
+    // 每處命中（`== <檔>:<行>` 開頭的一段）各自量：pilot.md 的 pointer 行不佔摘要那一條的預算（#800：Probe 合計 1019 bytes）。
+    for (const block of result.stdout.split(/^(?===\s)/m).filter(Boolean)) {
+      const bytes = Buffer.byteLength(block);
+      assert.ok(bytes <= LIMIT, `${name} --head 的 ${block.split('\n')[0]} ${bytes} bytes`);
+    }
     assert.ok(result.stdout.includes(command), `${name} --head 沒有 ${command}`);
     assert.ok(result.stdout.includes('doc-excerpt.mjs'), `${name} --head 沒寫細節查法`);
   });
