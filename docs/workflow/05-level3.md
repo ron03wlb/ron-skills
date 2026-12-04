@@ -31,7 +31,7 @@ L3 讓一個常駐的 **coordinator** 接手 L2 裡由你下指令的部分：�
 5. **Pick 挑單**：worker 數低於上限時，依 adapter 的 Pool 規則挑下一批；`needs-triage` 的單先照 Readiness 補齊，交給子代理補齊時 prompt 從 adapter 的 Triage brief 條目起頭。
 6. **Dispatch 派工**：每張開一個 worktree 與 terminal，執行 `/issue-run <n> --worker <batch checkpoint>`。
 7. **Land 落地**：整批成員都 `DONE` 或 `STOP` 後，在批次分支依號碼合入、在 staged SHA 跑回歸、通過才合進整合分支，然後照 Push gate 交出 push 指令；adapter 允許時自己 push、開 PR／MR、合併，接著結案。
-8. **Report and sleep**：重產 `status.md`，有需要人做的事才通知；這一輪還有可做的事（可 stage 的批次、可挑的單、待收的 worker 結果）時不用會阻塞的 `AskUserQuestion` 問 gate，交接也一樣：未回覆的 gate 寫在交接訊息第一行（`OPEN_GATES <G…> → <新 coordinator 分頁>`），由下一任通知、在它的 session 回答；排下一次喚醒（有 worker 在跑時 2400 秒，閒置時 1800 秒；連續閒置兩次以上時，adapter 有 **Idle wait** 就改在背景跑它、不排 `ScheduleWakeup`，probe、gate 檔或整合分支有變化或到上限時間才結束並喚醒，被它喚醒的那一輪照 `/loop` 一輪處理、需要定時喚醒時以同一個 `/loop` 指令排 `ScheduleWakeup`，它出錯時排 1800 秒；adapter 沒有這一條時排 3600 秒；交接時一起停掉）。
+8. **Report and sleep**：重產 `status.md`，有需要人做的事才通知；這一輪還有可做的事（可 stage 的批次、可挑的單、待收的 worker 結果）時不用會阻塞的 `AskUserQuestion` 問 gate，交接也一樣：未回覆的 gate 寫在交接訊息第一行（`OPEN_GATES <G…> → <新 coordinator 分頁>`），由下一任通知、在它的 session 回答；adapter 的 Pilot 設了 **Ask** `notify-only` 時不論哪一輪都只通知、不提問；任何提問的答案回來後，先重讀 coordinator 檔（是否已被接手）與 `gates.md`（gate 是否已在別處結案）再套用，已結案的不重複留言或推送；排下一次喚醒（有 worker 在跑時 2400 秒，閒置時 1800 秒；連續閒置兩次以上時，adapter 有 **Idle wait** 就改在背景跑它、不排 `ScheduleWakeup`，probe、gate 檔或整合分支有變化或到上限時間才結束並喚醒，被它喚醒的那一輪照 `/loop` 一輪處理、需要定時喚醒時以同一個 `/loop` 指令排 `ScheduleWakeup`，它出錯時排 1800 秒；adapter 沒有這一條時排 3600 秒；交接時一起停掉）。
 
 它的狀態全在磁碟上（`.scratch/pilot/` 與各批次 checkpoint），不靠對話記憶：
 
@@ -61,6 +61,7 @@ L3 的專案事實全寫在 adapter 的 `## Pilot` 段，每一條一個項目�
 | Sources | coordinator 改了就要重讀的規則檔清單 |
 | Decisions, requests, hold | 寫 `decisions.md`、標記 `requests.md`、設清 `hold` 的指令；有 setup-workflow 正本時用 `pilot-decision`、`pilot-request`、`pilot-hold` |
 | Decisions command | 選用：列出等人決定事項（開著的 gate、未決定的項目）的唯讀指令；`/issue-pilot` 的 Report、Notify 與人問「有什麼等我決定」時都用它 |
+| Ask | 選用：`notify-only`，給 gate 多半在 coordinator 之外結案的專案（別的 bot 或 session 在 `gates.md` 或 tracker 回答）：`/issue-pilot` 的 Report 不論哪一輪都不用 `AskUserQuestion`，改在 Notify 規定的時機發通知（列出開著的 gate 與 Decisions command），人經 Decisions command 或在分頁回覆時照 Reconcile 套用；未設或其他值時照現行規則，在無事可做的 tick 提問 |
 | Gates | 開、解、列出 `gates.md` gate 的指令；有 setup-workflow 正本時用 `pilot-gate` |
 | Defaults | worker 上限、每批張數、誰合入、誰 push 與合併 PR／MR、何時交棒 |
 | Integration branch | 本機整合分支的名稱、怎麼開、合進主線後怎麼跟上 |
