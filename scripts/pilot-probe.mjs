@@ -56,7 +56,7 @@
 //            已存副本與 adapter ref 那份不同時照印 ADAPTER_AHEAD，名稱欄改成相對已存副本變動的條目，規則同上）
 //   腳本（#358）：SCRIPT_AHEAD run-in <stage worktree> <scripts/路徑>...｜SCRIPT_AHEAD sync-main <scripts/路徑>...（有 ADAPTER_AHEAD 的那一輪，整合分支那份 adapter 的
 //            Pilot 段與它連到的檔指名的 `scripts/*`（含 `.py`、`.sh`），主 checkout 工作樹缺檔或內容與整合分支不同，而且整合分支那份不比主分支舊；依去處各一行、路徑依名稱排序
-//            （#563：investing main 暫停期間每輪 44 行 SCRIPT_AHEAD）。
+//            （#563：investing main 暫停期間每輪 44 行 SCRIPT_AHEAD）。入口腳本沒變、它 import 的同目錄模組過舊時，列的是入口腳本（#806）。
 //            run-in 是分支為整合分支或 pilot/stage-* 的 worktree，在主 checkout 以 `<stage worktree>/scripts/…` 跑；那個 worktree 不存在或也沒有這個檔時是 sync-main）｜
 //            HOOK_BEHIND <scripts/路徑>（主分支落後整合分支時，主分支 `.claude/settings.json` 的 hook 指令引用、整合分支內容不同而且不比主分支舊的檔；
 //            依指令順序，每個檔一次：hook 跑的是主 checkout 的舊版）
@@ -170,7 +170,7 @@
 import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { changedUnits } from './lib/changed-units.mjs';
 import { mergeConflicts } from './lib/merge-tree.mjs';
@@ -270,6 +270,23 @@ export const ADAPTER = 'docs/agents/issue-run.md';
 
 /** adapter 的 `## Pilot` 段（標題之後到下一個 `## ` 標題或檔尾）；沒有這一段時是空字串。coordinator 只讀這一段與它連到的檔（#357）。 */
 export const pilotSection = text => text.match(/^## Pilot[ \t]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m)?.[1] ?? '';
+
+/**
+ * 腳本在整合分支那份內容裡的同目錄靜態 import（#806）：`.py` 的 `from <module> import`、`import <module>[, …]`（`a.b` 對應 `<目錄>/a/b.py`，相對 import 不算），
+ * `.mjs`／`.js`／`.cjs` 的 `import … from './x.mjs'`、`import './x.mjs'`、`export … from './x.mjs'`。只回 `scripts/` 下的路徑；
+ * 檔案在不在由呼叫端判斷。動態 `import()`、`require` 與第三方套件不算。
+ */
+export function scriptImports(path, text) {
+  const dir = posix.dirname(path);
+  const specs = path.endsWith('.py')
+    ? [...text.matchAll(/^[ \t]*(?:from[ \t]+([\w.]+)[ \t]+import\b|import[ \t]+([\w. \t,]+))/gm)]
+      .flatMap(([, from, list]) => from ? [from] : list.split(',').map(item => item.trim().split(/\s+/)[0]))
+      .filter(name => name && !name.startsWith('.')).map(name => `${name.replace(/\./g, '/')}.py`)
+    : /\.(?:mjs|cjs|js)$/.test(path)
+      ? [...text.matchAll(/(?:^|[;\s])(?:import|export)\s*(?:[^'"`;()]*?\sfrom\s*)?['"](\.{1,2}\/[^'"]+)['"]/gm)].map(([, spec]) => spec)
+      : [];
+  return [...new Set(specs.map(spec => posix.join(dir, spec)).filter(target => target.startsWith('scripts/')))];
+}
 
 /**
  * adapter 的 `## Pilot` 段連到的同目錄 `.md`（Pilot 段指向自己的檔案時，那份也是 adapter，見 issue-pilot SKILL 的 Sources）。
@@ -408,6 +425,7 @@ export function stageWorktree(checkout, integration) {
  * 整合分支那份 adapter 的 Pilot 段與它連到的檔指名的 `scripts/*`（含 `.py`、`.sh`），整合分支有這個檔、主 checkout 工作樹缺檔或內容不同、
  * 而且整合分支那份不比主分支舊（integrationNewer）時，合成 `SCRIPT_AHEAD run-in <stage worktree> <path>...`；stage worktree 不存在或也沒有這個檔的合成
  * `SCRIPT_AHEAD sync-main <path>...`（先跑 pilot-land.mjs sync-main 建好、跟上 stage worktree；#563：依路徑各一行時每輪 44 行）。缺檔會 MODULE_NOT_FOUND，舊版會靜默做錯（`pilot-watch.mjs`）。
+ * 入口腳本沒變、但它（直接或傳遞）import 的同目錄模組（scriptImports，讀整合分支那份）同樣過舊時，列的也是入口腳本，不是模組（#806，investing#811）。
  */
 export function scriptsAhead(checkout, adapterLines, { integration = 'pilot/integration', main = 'main' } = {}) {
   if (!adapterLines.length) return [];
@@ -415,11 +433,26 @@ export function scriptsAhead(checkout, adapterLines, { integration = 'pilot/inte
   const [tip, base] = [`refs/heads/${integration}`, `refs/heads/${main}`];
   const adapter = show(checkout, tip, ADAPTER);
   const text = [pilotSection(adapter), ...pilotFiles(adapter).map(path => show(checkout, tip, path))].join('\n');
+  // 共用模組（lib/*）會被多個入口 import，每個路徑只比一次。
+  const checked = new Map();
+  const outdated = path => {
+    if (checked.has(path)) return checked.get(path);
+    const disk = join(checkout, path);
+    const result = !(existsSync(disk) && readFileSync(disk, 'utf8') === show(checkout, tip, path)) && integrationNewer(checkout, tip, base, path);
+    checked.set(path, result);
+    return result;
+  };
+  // 入口與它的 import 閉包（以已走訪集合防循環），任一份過舊就列入口；整合分支沒有的模組略過。
   const stale = scriptRefs(text, ADAPTER_SCRIPT).sort().filter(path => {
     if (!rev(checkout, `${tip}:${path}`)) return false;
-    const disk = join(checkout, path);
-    if (existsSync(disk) && readFileSync(disk, 'utf8') === show(checkout, tip, path)) return false;
-    return integrationNewer(checkout, tip, base, path);
+    const seen = new Set([path]);
+    for (const current of seen) {
+      if (outdated(current)) return true;
+      for (const target of scriptImports(current, show(checkout, tip, current))) {
+        if (!seen.has(target) && rev(checkout, `${tip}:${target}`)) seen.add(target);
+      }
+    }
+    return false;
   });
   if (!stale.length) return [];
   const stage = stageWorktree(checkout, integration);
