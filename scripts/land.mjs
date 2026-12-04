@@ -33,7 +33,8 @@
 // push 遇到伺服器端暫時失敗（commit_refs、`[remote rejected] … (failure)`）時間隔 2 分鐘（LAND_PUSH_RETRY_MS）重試 2 次，每次印 PUSH_RETRY <n>/2 <原因>；STOP push 帶出 `remote:` 行的內容。
 // PR 已開著又帶 `--title`、`--body-file` 時以 `gh pr edit` 更新，印 PR_UPDATED <pr>；更新失敗 STOP pr-edit <pr> <原因>，不合併（#300）。
 // stdout：每步一行進度（PUSHED、PR、CHECKS_RERUN <pr> runner-not-acquired <run>、CHECKS_PASSED、RESTAMPED <pr> <新 tip>（合入 main 沒有衝突時是 MAIN_MERGED；名額 0 時之前一行 RESTAMP_CHECKS_DELEGATED <pr> <新 tip>），`--local-checks` 時是 LOCAL_CHECKS <pr> <sha> <結果行>，收尾的 UNBARE、
-//   WORKTREE_RM_FALLBACK selector_not_found <路徑>（Orca 不認得的乾淨 worktree 改用 git worktree remove）、WORKTREE_REMOVED、BRANCH_DELETED，最後 MAIN、SKILL_CHANGED <名稱>（sync-skills 換掉內容的全域 skill，每個一行）、SYNC_SKILLS）；最後一行 LANDED <pr> <merge sha>，或 STOP <原因>
+//   WORKTREE_RM_FALLBACK selector_not_found <路徑>（Orca 不認得的乾淨 worktree 改用 git worktree remove）、WORKTREE_REMOVED、
+//   CWD_REMOVED <路徑> → …（呼叫端 cwd 在被移除的 worktree 之內，realpath 比對；not actionable：LANDED 已完成，只是提醒該 shell 之後的 pwd／tail 會 getcwd 失敗、背景任務可能被報 failed；下次改從主 checkout 執行 node <worktree>/scripts/land.mjs …，retro spay2 4f50b4e0#1）、BRANCH_DELETED，最後 MAIN、SKILL_CHANGED <名稱>（sync-skills 換掉內容的全域 skill，每個一行）、SYNC_SKILLS）；最後一行 LANDED <pr> <merge sha>，或 STOP <原因>
 //   （checked-out-in-main、dirty-worktree、no-branch、no-commits、behind-main、push、no-body、pr-create、pr-edit、ci-failed、ci-not-started、checks-timeout、local-checks-sha、local-checks-failed、local-checks-timeout、restamp-checks-failed、restamp-checks-timeout、slot-timeout、merge、not-merged、worktree-rm）。
 //   LANDED 行由 claude-hook-tab-state.mjs（旁邊的正本）的 DEFAULT_TRIGGERS.landed 以 regex 逐行比對，把分頁切成待 Retro；改這行的格式時一起改那裡的 regex 與 claude-hook-tab-state.test.mjs（#440）。
 // local-checks-timeout、restamp-checks-timeout 是檢查跑到 LAND_LOCAL_CHECKS_TIMEOUT_MS 被中止，不是檢查沒過：結果未知，在該 SHA 跑過檢查才重跑（#297）。
@@ -49,9 +50,9 @@
 //   原本只印 `STOP checks-timeout 682`，要另查 `gh pr checks` 才知道在等什麼、該重跑哪一行。
 // exit：0 已合入；4 STOP；2 用法錯誤；1 其他失敗。
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, relative } from 'node:path';
+import { basename, join, relative, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { slotCommand, slotDelegatedLine, slotTimeoutLine } from './heavy-slot.mjs';
@@ -447,8 +448,20 @@ async function fastForwardBranch(main, branch, tree) {
   await pushOrStop(main, 'origin', branch);
 }
 
+/** 呼叫端的 cwd 在要被移除的 worktree 之內（含子目錄）：移除後那個 shell 的 cwd 消失（retro spay2 4f50b4e0#1）。 */
+function cwdInside(path) {
+  try {
+    const root = realpathSync(path);
+    const cwd = realpathSync(process.cwd());
+    return cwd === root || cwd.startsWith(root + sep);
+  } catch {
+    return false;
+  }
+}
+
 async function cleanup(main, branch, tree) {
   if (tree) {
+    const cwdRemoved = cwdInside(tree.path);
     const cli = process.env.ORCA_CLI_COMMAND;
     try {
       // `orca-ide worktree create --branch` 開的 worktree 用 branch: 選擇器找不到（selector_not_found），path: 才找得到（#49）。
@@ -475,6 +488,7 @@ async function cleanup(main, branch, tree) {
       }
     }
     console.log(`WORKTREE_REMOVED ${tree.path}`);
+    if (cwdRemoved) console.log(`CWD_REMOVED ${tree.path} → 呼叫端 shell 的後續指令會 getcwd 失敗；從主 checkout 執行 node <worktree>/scripts/land.mjs …`);
   }
   if (run('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], main).status === 0) {
     git(main, 'branch', '-D', branch);

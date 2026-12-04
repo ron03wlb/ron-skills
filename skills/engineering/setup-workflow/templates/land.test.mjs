@@ -345,6 +345,39 @@ test('從要被移除的 worktree 執行：收尾仍能還原 bare 並 LANDED', 
   assert.equal(sh(main, 'rev-parse', '--is-bare-repository'), 'false');
 });
 
+// retro spay2 4f50b4e0#1：從要被移除的 worktree 內執行，收尾後呼叫端 shell 的 cwd 消失（後續 pwd／tail 印 getcwd 失敗、背景任務 exit 1 被報 failed）。
+test('在要被移除的 worktree 內執行：WORKTREE_REMOVED 之後、LANDED 之前印 CWD_REMOVED，LANDED 仍是最後一行', t => {
+  const { wt, body, land, prs, last } = fixture(t, { notOrcaWorktree: true });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const lines = result.stdout.trim().split('\n');
+  const index = lines.findIndex(line => line.startsWith('CWD_REMOVED '));
+  assert.ok(index > lines.indexOf(`WORKTREE_REMOVED ${wt}`), result.stdout);
+  assert.ok(lines[index].startsWith(`CWD_REMOVED ${wt} → `), lines[index]);
+  assert.match(lines[index], /從主 checkout 執行 node <worktree>\/scripts\/land\.mjs/);
+  assert.equal(last(result), `LANDED ${prs()[0].number} ${prs()[0].mergeCommit.oid}`);
+});
+
+test('在要被移除的 worktree 的子目錄執行：一樣印 CWD_REMOVED', t => {
+  const { wt, body, land } = fixture(t, { notOrcaWorktree: true });
+  mkdirSync(join(wt, 'sub'));
+
+  const result = land(['feature', '--body-file', body], join(wt, 'sub'));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, new RegExp(`^CWD_REMOVED ${wt} → `, 'm'));
+});
+
+test('從主 checkout 執行：不印 CWD_REMOVED', t => {
+  const { main, wt, body, land, prs, last } = fixture(t, { notOrcaWorktree: true });
+
+  const result = land(['feature', '--body-file', body], main);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, new RegExp(`^WORKTREE_REMOVED ${wt}$`, 'm'));
+  assert.doesNotMatch(result.stdout, /CWD_REMOVED/);
+  assert.equal(last(result), `LANDED ${prs()[0].number} ${prs()[0].mergeCommit.oid}`);
+});
+
 test('CI 紅燈：STOP ci-failed，附新 head 的 run 網址，不合併、不收尾', t => {
   const { wt, body, land, calls, prs, remoteHas, last } = fixture(t, { checks: [PENDING, FAIL] });
 
