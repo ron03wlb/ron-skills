@@ -4,12 +4,12 @@
 // 步驟：sessions.md 有這個 session 的 handoff 行就是已退役，STOP → 改寫 `coordinator` 為 pid 行（原本就是同一個 pid 時保留 since）
 //   → sessions.md 還沒有這個 session 的 start 行才附加（舊格式的 start 行也算）→ 以 pilot-sources --record 記錄傳入的來源。
 // 用法：node scripts/pilot-register.mjs <checkout> [--entry] [--name <session name>] --loop yes|no [--pid <pid>] [--session <id>] [--sources-file <path>] [--main <branch>] [--integration <branch>] [<source>...]
-//   pid、session 預設取 $CLAUDE_PID、$CLAUDE_CODE_SESSION_ID；name 是 ListAgents 印的 "This session is <name>"，省略時取 `<HOME>/.claude/sessions/<pid>.json` 的 `name`
+//   pid、session 預設取 $CLAUDE_PID、$CLAUDE_CODE_SESSION_ID；name 是 ListAgents 印的 "This session is <name>"，省略時取 session 檔（`$CLAUDE_CONFIG_DIR/sessions/<pid>.json`，沒設或空字串才用 `<HOME>/.claude/sessions/<pid>.json`，#787）的 `name`
 //   （#782：coordinator 不必每輪 ListAgents），讀不到（檔不存在、不是 JSON、沒有 name 或含三個連續空白）時只印 `STOP name <檔> …--name <ListAgents 名稱>`、exit 4、不寫任何檔
 //   （在退役與 yield 判定之後、清單檔檢查之前）；source 照 pilot-sources。
 //   --sources-file（#240）：adapter 指定的來源清單檔，一行一個來源（相對 checkout 或絕對路徑，`~` 開頭展開成 $HOME；空行與 `#` 開頭的行略過），
 //   清單檔本身的路徑同樣相對 checkout 或絕對、`~` 展開；讀出的來源接在位置參數後面一起記錄（帶這個旗標時重複的只記一次）。
-// stdout：`REGISTERED pid <pid>   since <since>`；`<HOME>/.claude/sessions/<pid>.json` 的 `name` 與 --name 不同時接 `NAME_CHECK <現名> registered <--name>`
+// stdout：`REGISTERED pid <pid>   since <since>`；同一個 session 檔的 `name` 與 --name 不同時接 `NAME_CHECK <現名> registered <--name>`
 //   （照常登記、exit 0，coordinator 該重取 ListAgents 名稱重跑，#364；檔案不存在、讀不成 JSON 或沒有 name 時不印），有附加 start 行時接 `SESSION_APPENDED`，再接 pilot-sources 的結果行（有來源時）；
 //   最後（checkout 是 git repo 時）照 pilot-probe 的 ADAPTER_AHEAD 判斷 adapter ref（`- **Adapter ref.**`，沒有時是 --integration，預設 pilot/integration；
 //   遠端 ref 先 fetch）比 --main（預設 main）新的 adapter 檔，把 adapter ref 那份寫到 `<checkout>/.scratch/pilot/adapter/<檔名>`，每檔印
@@ -54,8 +54,9 @@ if (!['yes', 'no'].includes(options.loop)) usage(USAGE, '--loop 只能是 yes �
 const dir = storeDir(checkout);
 // Entry 會跑的兩支：其他腳本落後由 probe 的 SCRIPT_AHEAD 報。
 const ENTRY_SCRIPTS = ['scripts/pilot-probe.mjs', 'scripts/pilot-register.mjs'];
-// Claude Code 在 ~/.claude/sessions/<pid>.json 記這個 pid 的 session 名稱（ListAgents 印的那個）；讀不到就回 undefined。
-const sessionFile = pid => join(homedir(), '.claude/sessions', `${pid}.json`);
+// Claude Code 在設定目錄的 sessions/<pid>.json 記這個 pid 的 session 名稱（ListAgents 印的那個）；讀不到就回 undefined。
+// 設定目錄是 $CLAUDE_CONFIG_DIR（Orca 開的 session 會設），沒設或空字串才是 ~/.claude；有設時不退回 ~/.claude，免得讀到別的 profile 的名稱（#787）。
+const sessionFile = pid => join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'sessions', `${pid}.json`);
 function sessionName(pid) {
   try {
     const { name } = JSON.parse(readFileSync(sessionFile(pid), 'utf8'));
