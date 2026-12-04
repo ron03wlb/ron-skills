@@ -19,6 +19,7 @@ maintain-formal-verification-skill
 -maintain-verification-skill
 -make-bot-ui
 -no-comments
+-no-prose
 -poteto-help
 poteto-mode
 principle-attack-the-premise
