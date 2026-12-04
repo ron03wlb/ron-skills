@@ -17,6 +17,7 @@ const UNC = '\\\\wsl.localhost\\Fake';
 const toWin = path => UNC + path.replaceAll('/', '\\');
 const commonDir = spawnSync('git', ['-C', root, 'rev-parse', '--git-common-dir'], { encoding: 'utf8', env }).stdout.trim();
 const expected = toWin(join(dirname(resolve(root, commonDir)), 'skills/productivity/session-handoff'));
+const mainRootTop = dirname(resolve(root, commonDir));
 const listed = readFileSync(join(root, 'windows-skills.txt'), 'utf8').split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'));
 
 // 假 cmd.exe：Windows 原生連結以「目標是 \\ 開頭的 POSIX symlink」表示；WSL 專用 symlink（目標是 / 開頭）不出現在 dir /AL。
@@ -103,7 +104,7 @@ test('同步在 Windows 目標建立指向主 checkout 的原生連結；清單�
   assert.equal(readlinkSync(join(win, 'issue-run')), join(root, 'skills/engineering/issue-run'));
   assert.equal(readFileSync(join(win, 'learned/note.md'), 'utf8'), 'x');
   // WSL 目標照舊收到本 repo 的 skill
-  assert.equal(readlinkSync(join(tmp, 'wsl/session-handoff')), join(root, 'skills/productivity/session-handoff'));
+  assert.equal(readlinkSync(join(tmp, 'wsl/session-handoff')), join(mainRootTop, 'skills/productivity/session-handoff'));
 
   const again = run([]);
   assert.equal(again.status, 0, again.stderr);
@@ -186,7 +187,7 @@ test('mklink 失敗時印 WIN_LINK_FAILED 並 exit 1，WSL 目標仍照常同步
   assert.equal(result.status, 1);
   assert.match(result.stderr, new RegExp(`^WIN_LINK_FAILED ${join(win, 'session-handoff')}：.*開發人員模式`, 'm'));
   assert.match(result.stdout, /^SYNCED \d+ skills/m);
-  assert.equal(readlinkSync(join(tmp, 'wsl/session-handoff')), join(root, 'skills/productivity/session-handoff'));
+  assert.equal(readlinkSync(join(tmp, 'wsl/session-handoff')), join(mainRootTop, 'skills/productivity/session-handoff'));
 });
 
 test('WIN_SKILL_DIR 空字串，或只設 SKILL_DIRS 時略過 Windows 目標並印一行說明', t => {

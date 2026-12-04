@@ -8,8 +8,10 @@
 //            再把新補丁套在上游的乾淨複本上，結果要和編輯目錄完全相同才寫入。
 //   --dir <dir>：編輯目錄，預設 <repo>/.scratch/overlay-edit/<name>（.scratch/ 不進版控）。
 // 上游位置與套用方式沿用 scripts/sync-skills.mjs（MATT_SKILLS、PSTACK_SKILLS）。
-// stdout：OVERLAY_EDIT <dir>、OVERLAY_WRITTEN <patch>。
-// stderr：UNKNOWN_SKILL、OVERLAY_FAILED、EXISTS、NO_EDIT_DIR、NO_CHANGES、ROUNDTRIP_FAILED（exit 1）；參數錯誤印用法並 exit 2。
+//   補丁套不上目前的上游（上游升 pin 後）：以補丁當時的舊 pin（清單檔 git 歷史上的前一個 `# pin:`）為 base，把補丁的改動三方合併到目前上游；舊 pin 的物件不在 checkout 就做不到。
+//   合併乾淨時照常建編輯目錄；有衝突時編輯目錄留 <<<<<<< 標記讓你手改後 --write（#780-1）。
+// stdout：OVERLAY_EDIT <dir>、OVERLAY_REBASED <name>（補丁套不上、改用舊 pin 三方合併且無衝突，在 OVERLAY_EDIT 之前）、OVERLAY_WRITTEN <patch>。
+// stderr：UNKNOWN_SKILL、OVERLAY_FAILED（補丁套不上、三方合併也做不到）、OVERLAY_CONFLICT <name> <file>（三方合併有衝突，每個檔一行，exit 1，編輯目錄保留）、EXISTS、NO_EDIT_DIR、NO_CHANGES、ROUNDTRIP_FAILED（exit 1）；參數錯誤印用法並 exit 2。
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -62,6 +64,70 @@ function makePatch(src, edit) {
   }
 }
 
+/** 清單檔 git 歷史上的 pin，新的在前（去重）；patch 最後修改的 commit 當時的 pin 排最前面。 */
+function pinHistory(list, patchRel) {
+  const git = args => spawnSync('git', ['-C', ROOT, ...args], { env, encoding: 'utf8' });
+  const pinOf = text => /^#\s*pin:\s*([0-9a-f]{7,40})\s*$/m.exec(text)?.[1];
+  const current = pinOf(readFileSync(join(ROOT, list), 'utf8'));
+  const pins = [];
+  const patchCommit = git(['log', '-1', '--format=%H', '--', patchRel]).stdout.trim();
+  if (patchCommit) pins.push(pinOf(git(['show', `${patchCommit}:${list}`]).stdout));
+  for (const commit of git(['log', '--format=%H', '--', list]).stdout.split('\n').filter(Boolean)) pins.push(pinOf(git(['show', `${commit}:${list}`]).stdout));
+  return [...new Set(pins)].filter(pin => pin && pin !== current);
+}
+
+/** 目錄裡所有檔案（相對路徑）。 */
+const filesOf = dir => (existsSync(dir) ? readdirSync(dir, { recursive: true }).map(String).filter(name => statSync(join(dir, name)).isFile()) : []);
+
+/**
+ * 補丁套不上目前上游時：以舊 pin 的上游為 base，補丁的結果為 theirs，逐檔三方合併到 dir（已是目前上游的複本）。
+ * 回傳 { conflicts: [檔名] }；舊 pin 的物件不在、補丁套不上舊版時回傳 null。
+ */
+function rebase(upstream, patch, patchRel, dir) {
+  const probe = args => spawnSync('git', ['-C', upstream.dir, 'rev-parse', ...args], { env, encoding: 'utf8' });
+  const base = probe(['--show-toplevel']).stdout.trim();
+  const rel = probe(['--show-prefix']).stdout.trim().replace(/\/$/, '');
+  if (!base || !rel) return null;
+  const list = upstream.label === 'Matt' ? 'matt-skills.txt' : 'pstack-skills.txt';
+  for (const pin of pinHistory(list, patchRel)) {
+    const tmp = mkdtempSync(join(tmpdir(), 'overlay-rebase-'));
+    try {
+      const baseDir = join(tmp, 'base');
+      mkdirSync(baseDir);
+      const archive = spawnSync('git', ['-C', base, 'archive', `${pin}:${rel}`], { env, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28 });
+      if (archive.status !== 0) continue;
+      if (spawnSync('tar', ['-x', '-C', baseDir], { input: archive.stdout }).status !== 0) continue;
+      const theirs = join(tmp, 'theirs');
+      cpSync(baseDir, theirs, { recursive: true, verbatimSymlinks: true });
+      if (applyPatch(patch, theirs, ['ignore', 'pipe', 'pipe']).status !== 0) continue;
+
+      const conflicts = [];
+      for (const file of new Set([...filesOf(baseDir), ...filesOf(theirs)])) {
+        const [b, o, n] = [join(baseDir, file), join(theirs, file), join(dir, file)];
+        const [hasB, hasO, hasN] = [existsSync(b), existsSync(o), existsSync(n)];
+        if (hasO && hasB && readFileSync(o).equals(readFileSync(b))) continue; // 補丁沒動這個檔：維持目前上游
+        if (!hasB) { // 補丁新增的檔
+          if (hasN && !readFileSync(n).equals(readFileSync(o))) conflicts.push(file);
+          else mkdirSync(dirname(n), { recursive: true }), cpSync(o, n);
+        } else if (!hasO) { // 補丁刪掉的檔
+          if (hasN && readFileSync(n).equals(readFileSync(b))) rmSync(n);
+          else if (hasN) conflicts.push(file);
+        } else if (!hasN) conflicts.push(file); // 補丁改的檔，目前上游已刪
+        else {
+          const merged = spawnSync('git', ['merge-file', '-p', '-L', 'upstream', '-L', `pin ${pin.slice(0, 7)}`, '-L', 'overlay', n, b, o], { env, encoding: 'utf8' });
+          if (merged.status === null || merged.status < 0 || merged.status > 127) { conflicts.push(file); continue; } // merge-file 異常結束：不默默丟掉補丁，當衝突交給 agent
+          writeFileSync(n, merged.stdout);
+          if (merged.status > 0) conflicts.push(file);
+        }
+      }
+      return { conflicts };
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+  return null;
+}
+
 function main(argv) {
   let name, mode, dir;
   for (let i = 0; i < argv.length; i++) {
@@ -105,6 +171,15 @@ function main(argv) {
   mkdirSync(dirname(dir), { recursive: true });
   const error = materialize(upstream.dir, patch, dir);
   if (error) {
+    rmSync(dir, { recursive: true, force: true });
+    cpSync(upstream.dir, dir, { recursive: true, verbatimSymlinks: true });
+    const result = rebase(upstream, patch, `overlays/${name}.patch`, dir);
+    if (result) {
+      if (!result.conflicts.length) console.log(`OVERLAY_REBASED ${name}`);
+      else for (const file of result.conflicts) console.error(`OVERLAY_CONFLICT ${name} ${file}`);
+      console.log(`OVERLAY_EDIT ${dir}`);
+      return result.conflicts.length ? 1 : 0;
+    }
     rmSync(dir, { recursive: true, force: true });
     return fail(`OVERLAY_FAILED ${name}：${patch} 無法套用在目前的 ${upstream.label} 版本（${error.trim()}）`);
   }

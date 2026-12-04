@@ -17,7 +17,8 @@
 // 的第一句與 repo 可見性：log 讀不到，重跑也沒用；原因是帳務時 Push gate 才改用 `--local-checks`，有 step 的失敗照舊是 ci-failed。
 // 失敗的 job 全都是 runner 未取得（0 個 step，failure annotation 含 `not acquired by Runner`；conclusion 可能是 cancelled）時，
 // 等那個 run 結束後以 `gh run rerun <run> --failed` 自動重跑一次（以 API 的 run_attempt 判斷，接續執行也不重複）、印 `CHECKS_RERUN <pr> runner-not-acquired <run>` 後接著等；再發生或重跑失敗印
-// `STOP ci-not-started <pr> runner-not-acquired（…）`。手動取消照舊是 ci-failed（spay2 retro 33b7296d#1，PR #738、#761）。
+// `STOP ci-not-started <pr> runner-not-acquired（…）`。annotation 另含 `capacity constraints`（GitHub 容量不足，PR #761、#781）時上限提高到共 3 次 attempt（RERUN_MAX_ATTEMPTS_CAPACITY，重跑兩次、各印一行 CHECKS_RERUN），
+// 超過才 STOP，原因寫 `GitHub 容量不足 capacity constraints，已自動重跑 2 次`。手動取消照舊是 ci-failed（spay2 retro 33b7296d#1，PR #738、#761）。
 // Orca 從 WSL 移除 worktree 會把主 checkout 設成 bare，所以移除後一律還原：有 scripts/pilot-unbare.sh 就交給它，沒有就自己還原並印 UNBARE。
 // PR 和 main 衝突時（#173；等 CI 之前以 git merge-tree 判斷，等 CI 期間 main 又前進而合併被拒時也一樣）：fetch、把 origin/main 合入分支（在分支的 worktree，沒有就開暫時 worktree）。repo 有
 // scripts/restamp.mjs、衝突檔全在它 export 的 STAMP_FILES 裡時，呼叫它的 restamp(tree, files)（在合併中途：取目標分支版本、重算並 git add，
@@ -87,6 +88,9 @@ function runCheckCommand(main, tree, command, sha, { fallback = false } = {}) {
 /** 伺服器端暫時失敗才重試（retro spay2 86eda4c4#4：GitHub 回 commit_refs，手寫重試迴圈第 3 次成功）；規則拒絕（`pre-receive hook declined`、non-fast-forward）重試無用。 */
 const PUSH_TRANSIENT = /fatal error in commit_refs|\[remote rejected\][^\n]*\(failure\)/;
 const PUSH_RETRIES = 2;
+// runner 未取得時自動重跑的 attempt 上限（含第一次）：一般 2（重跑一次）；annotation 含 `capacity constraints`（GitHub 容量不足）3（重跑兩次）。
+const RERUN_MAX_ATTEMPTS = 2;
+const RERUN_MAX_ATTEMPTS_CAPACITY = 3;
 const PUSH_RETRY_MS = Number(process.env.LAND_PUSH_RETRY_MS || 120000);
 
 class Stop extends Error {}
@@ -226,7 +230,7 @@ const annotationsOf = (cwd, id) => ghJson(cwd, 'api', `repos/{owner}/{repo}/chec
 
 /**
  * 所有失敗的 check（fail 或 cancel）都是 0 個 step、failure annotation 寫 `not acquired by Runner` 的 Actions job 時，
- * 回傳 run id → 這些 job 的最大 attempt，否則 null。attempt 取自 API，所以 land 逾時後接續也知道已經重跑過。
+ * 回傳 run id → { attempt: 這些 job 的最大 attempt, capacity: annotation 是否提到 capacity constraints }，否則 null。attempt 取自 API，所以 land 逾時後接續也知道已經重跑過。
  */
 function unacquiredRuns(cwd, failed) {
   const runs = new Map();
@@ -234,22 +238,28 @@ function unacquiredRuns(cwd, failed) {
     const id = jobId(check.link);
     const job = id && jobInfo(cwd, id);
     if (!notStarted(job)) return null;
-    if (!annotationsOf(cwd, id).some(item => item.annotation_level === 'failure' && /not acquired by Runner/.test(item.message ?? ''))) return null;
+    const annotations = annotationsOf(cwd, id);
+    if (!annotations.some(item => item.annotation_level === 'failure' && /not acquired by Runner/.test(item.message ?? ''))) return null;
     const runId = check.link.match(/\/actions\/runs\/(\d+)\//)[1];
-    runs.set(runId, Math.max(runs.get(runId) ?? 1, job.run_attempt));
+    const previous = runs.get(runId);
+    runs.set(runId, {
+      attempt: Math.max(previous?.attempt ?? 1, job.run_attempt),
+      capacity: (previous?.capacity ?? false) || annotations.some(item => /capacity constraints/i.test(item.message ?? '')),
+    });
   }
   return runs;
 }
 
-/** 還沒重跑過、已結束的 run 各以 `gh run rerun --failed` 重跑一次；重跑過又沒拿到 runner 就 Stop。還在跑的 run（含剛重跑、job 還沒登記）留到下一輪。 */
+/** 還沒重跑過、已結束的 run 各以 `gh run rerun --failed` 重跑（一般共 2 次 attempt，容量不足共 3 次）；達上限又沒拿到 runner 就 Stop。還在跑的 run（含剛重跑、job 還沒登記）留到下一輪；rerunDone 以 run:attempt 記，同一個 run 的下一個 attempt 還能再重跑。 */
 function rerunUnacquired(cwd, number, unacquired, links, rerunDone) {
-  for (const [runId, attempt] of unacquired) {
-    if (attempt > 1) throw new Stop(`ci-not-started ${number} runner-not-acquired（已自動重跑一次） ${links}`);
+  for (const [runId, { attempt, capacity }] of unacquired) {
+    const max = capacity ? RERUN_MAX_ATTEMPTS_CAPACITY : RERUN_MAX_ATTEMPTS;
+    if (attempt >= max) throw new Stop(`ci-not-started ${number} runner-not-acquired（${capacity ? `GitHub 容量不足 capacity constraints，已自動重跑 ${max - 1} 次` : '已自動重跑一次'}） ${links}`);
     const info = ghJson(cwd, 'api', `repos/{owner}/{repo}/actions/runs/${runId}`);
-    if (rerunDone.has(runId) || info?.status !== 'completed' || info.run_attempt > attempt) continue;
+    if (rerunDone.has(`${runId}:${attempt}`) || info?.status !== 'completed' || info.run_attempt > attempt) continue;
     const rerun = run('gh', ['run', 'rerun', runId, '--failed'], cwd);
     if (rerun.status !== 0) throw new Stop(`ci-not-started ${number} runner-not-acquired（自動重跑失敗：${(rerun.stderr ?? '').trim().split('\n')[0]}） ${links}`);
-    rerunDone.add(runId);
+    rerunDone.add(`${runId}:${attempt}`);
     console.log(`CHECKS_RERUN ${number} runner-not-acquired ${runId}`);
   }
 }
