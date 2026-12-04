@@ -136,7 +136,7 @@ test('--mine：自己沒有改動時不輸出；和檔案參數一起給時 exit
 });
 
 // retro spay2 6d21b9cc#4：spay2 沒有 main 這條分支，整合分支是 `feature/ron/#24846`，每輪 collect 都手寫重疊檢查。
-test('--main：沒有 main 分支的 repo 以整合分支當基準；不帶時 git merge-base 失敗，exit 1', t => {
+test('--main：沒有 main 分支的 repo 以整合分支當基準；不帶時印 MAIN_MISSING 與主 checkout 的分支，exit 2（spay2 retro 400508b5#1）', t => {
   const { main, a } = fixture(t);
   git(main, 'branch', '-m', 'main', 'feature/ron/#24846');
   const result = run(a, '--main', 'feature/ron/#24846', '--mine');
@@ -146,7 +146,14 @@ test('--main：沒有 main 分支的 repo 以整合分支當基準；不帶時 g
   const listed = run(main, '--main', 'feature/ron/#24846', 'scripts/x.mjs');
   assert.equal(listed.status, 0, listed.stderr);
   assert.deepEqual(listed.stdout.trim().split('\n'), ['OVERLAP_WT issue/2-b scripts/x.mjs']);
-  assert.equal(run(main, 'scripts/x.mjs').status, 1);
+  // 舊碼照轉 git 的 `Not a valid object name main`、exit 1，不說要帶什麼。
+  for (const cwd of [main, a]) {
+    const missing = run(cwd, 'scripts/x.mjs');
+    assert.equal(missing.status, 2, missing.stderr);
+    assert.equal(missing.stdout, '');
+    assert.equal(missing.stderr.trim(), "MAIN_MISSING main → 加 --main 'feature/ron/#24846'");
+  }
+  assert.equal(run(a, '--mine').status, 2);
 });
 
 // 這支要能複製到沒有 pilot-probe.mjs 的 repo，所以只靠 lib/changed-units.mjs 與 lib/merge-tree.mjs。
