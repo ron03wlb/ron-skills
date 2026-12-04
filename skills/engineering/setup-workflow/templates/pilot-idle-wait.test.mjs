@@ -163,3 +163,25 @@ test('上次逾時超過 15 分鐘才再起：當成新一輪，用 base 上限�
   writeFileSync(join(checkout, '.scratch/pilot/idle-wait.json'), `${JSON.stringify({ timeouts: 2, at: Date.now() - 16 * 60_000 })}\n`);
   assert.equal(run(['--max-wait', '0.1']).stdout, 'IDLE_TIMEOUT 0.1\n');
 });
+
+test('基準有 RETRO_DUE 與 CAPACITY_FULL，之後 CAPACITY_FULL 消失：WAKE capacity <基準那行>（#802）', t => {
+  const due = 'RETRO_DUE spay2 → node scripts/retro-trigger.mjs --start';
+  const full = 'CAPACITY_FULL 3/3 spay2=3';
+  const { run } = fixture(t, [{ lines: [due, 'POOL_EMPTY', full] }, { lines: [due, 'POOL_EMPTY'] }]);
+  const result = run(['--max-wait', '5']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, `WAKE capacity ${full}\n`);
+});
+
+test('基準有 POOL_READY 與 OVER_CAP，OVER_CAP 消失：WAKE capacity（#802）', t => {
+  const { run } = fixture(t, [{ lines: ['POOL_READY 9', 'OVER_CAP 5 4'] }, { lines: ['POOL_READY 9'] }]);
+  const result = run(['--max-wait', '5']);
+  assert.equal(result.stdout, 'WAKE capacity OVER_CAP 5 4\n');
+});
+
+test('近似但不喚醒：基準沒有候選行（RETRO_DUE／POOL_READY／POOL_TRIAGE），CAPACITY_FULL 消失不喚醒（#802）', t => {
+  const { run } = fixture(t, [{ lines: ['POOL_EMPTY', 'CAPACITY_FULL 3/3 spay2=3'] }, { lines: ['POOL_EMPTY'] }]);
+  const result = run(['--max-wait', '0.1']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^IDLE_TIMEOUT /);
+});
