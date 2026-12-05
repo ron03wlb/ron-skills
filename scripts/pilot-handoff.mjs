@@ -99,10 +99,15 @@ async function waitNewCoordinator(file, pid, signal, ms) {
   }
 }
 
-/** 接手分頁的畫面（`terminal read --screen` 的 tail，拆成單行），上限 ORCA_STEP_MS；讀不到（失敗、逾時、中止）傳回 null。 */
-async function readScreen(cli, handle, signal) {
+/**
+ * 接手分頁的畫面（`terminal read --screen` 的 tail，拆成單行）；讀不到（失敗、逾時、中止）傳回 null。
+ * 上限是 ORCA_STEP_MS 與「總預算剩下的時間減 1 秒」的較小值：讀到預算用完，STOP 原因會被蓋成 `timeout`，pid-timeout 的診斷就丟了（#819 審查 r2）。
+ */
+async function readScreen(cli, handle, signal, deadline) {
+  const ms = Math.min(ORCA_STEP_MS, deadline - Date.now() - 1000);
+  if (ms <= 0) return null;
   try {
-    const { tail = [] } = (await orca({ cli, signal: AbortSignal.any([signal, AbortSignal.timeout(ORCA_STEP_MS)]) }, 'terminal', 'read', '--terminal', handle, '--screen')).terminal ?? {};
+    const { tail = [] } = (await orca({ cli, signal: AbortSignal.any([signal, AbortSignal.timeout(ms)]) }, 'terminal', 'read', '--terminal', handle, '--screen')).terminal ?? {};
     return tail.flatMap(line => String(line).split('\n'));
   } catch {
     return null;
@@ -248,13 +253,13 @@ async function handoff(cli, paths, { session, pid, reason, heldCheck, to, deadli
     if (taken === null) {
       // 關分頁前先讀畫面：還在跑就再等一次；STOP 時附上畫面尾巴，分頁關掉後才看得出當時卡在哪（#819）。
       // 讀畫面最多花一個步驟上限，新 session 可能在這段期間登記：每次讀完都重讀 coordinator 檔（等 0 毫秒），不拿讀畫面前的結果關分頁。
-      let screen = await readScreen(cli, receiver, signal);
+      let screen = await readScreen(cli, receiver, signal, deadline);
       taken = await waitNewCoordinator(file, pid, signal, 0);
       const extra = Math.min(WAIT_MS, deadline - Date.now() - 2 * ORCA_STEP_MS);
       if (taken === null && screen && stillRunning(screen) && extra > 0) {
         taken = await waitNewCoordinator(file, pid, signal, extra);
         if (taken === null) {
-          screen = await readScreen(cli, receiver, signal);
+          screen = await readScreen(cli, receiver, signal, deadline);
           taken = await waitNewCoordinator(file, pid, signal, 0);
         }
       }
