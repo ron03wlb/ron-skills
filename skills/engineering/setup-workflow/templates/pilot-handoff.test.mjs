@@ -23,7 +23,9 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !ke
 // 主 checkout 另有既有 session（`--to` 的對象）：term_peer（標題 ron-skills-peer）、兩個標題都是 twin 的分頁；
 // 別的 repo 也有一個標題 ron-skills-peer 的分頁，`--to` 不能選到它。`terminal list --worktree path:<p>` 只回那個 worktree 的分頁。
 // term_peer 在 TAB_STATE_DIR 另有記錄的標題 `處理中｜[維運] renamed-peer`（Orca 讀不回 rename 設的標題，見 tab-state.mjs）。
-function fixture(t, { createError = false, tuiUnsatisfied = 0, sendRejected = false, takeover = true, lateTakeover = false, waitHangs = false, createDelayMs = 0, orphanLate = false, takeoverName = 'ron-skills-ac', waitTimeouts = 0, listHangs = false } = {}) {
+// `screen` 是 `terminal read --screen` 回的畫面（沒給時同 `terminal read`：最後送出的文字）；`screenTakeover` 為真時讀畫面那一刻新 session 才寫 pid 行
+// （等於在第一次 WAIT_MS 之後才登記，#819）；`readFails`／`readHangs` 讓讀畫面失敗或卡住。
+function fixture(t, { createError = false, tuiUnsatisfied = 0, sendRejected = false, takeover = true, lateTakeover = false, waitHangs = false, createDelayMs = 0, orphanLate = false, takeoverName = 'ron-skills-ac', waitTimeouts = 0, listHangs = false, screen = null, screenTakeover = false, readFails = false, readHangs = false } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'pilot-handoff-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const repo = join(temp, 'repo');
@@ -68,6 +70,12 @@ else if (b === 'list') {
   const scope = process.argv.includes('--worktree') ? arg('--worktree').replace(/^path:/, '') : null;
   const terminals = all.filter(terminal => !scope || terminal.worktreePath === scope);
   reply('list', { terminals, totalCount: terminals.length });
+}
+else if (b === 'read' && process.argv.includes('--screen') && ${readFails}) fail('read_failed');
+else if (b === 'read' && process.argv.includes('--screen') && ${readHangs}) setInterval(() => {}, 1000);
+else if (b === 'read' && process.argv.includes('--screen') && ${JSON.stringify(screen)} !== null) {
+  if (${screenTakeover}) fs.writeFileSync(${JSON.stringify(coordinator)}, ${JSON.stringify(`pid 99   loop yes   since 2026-10-30T15:00:00+08:00   name ${takeoverName}\n`)});
+  reply('read', { terminal: { tail: ${JSON.stringify(screen)}, draft: '' } });
 }
 else if (b === 'read') {
   const sent = ${JSON.stringify(log)} + '.sent';
@@ -260,7 +268,7 @@ test('--to 對象沒寫入 pid 行：STOP pid-timeout、還原 coordinator 檔�
   const { coordinator, original, log, handoff } = fixture(t, { takeover: false });
   const result = handoff('42', {}, ['--to', 'term_peer']);
   assert.equal(result.status, 4, result.stderr);
-  assert.equal(result.stdout.trim().split('\n').pop(), 'STOP pid-timeout term_peer');
+  assert.equal(result.stdout.trim().split('\n').pop(), 'STOP pid-timeout term_peer screen /loop /issue-pilot');
   assert.equal(readFileSync(coordinator, 'utf8'), original);
   assert.doesNotMatch(readFileSync(log, 'utf8'), /terminal close /);
 });
@@ -294,7 +302,7 @@ for (const [name, options, cause, opened] of [
   ['create 失敗', { createError: true }, /^STOP create create_failed$/, false],
   ['兩輪 TUI 都未就緒', { tuiUnsatisfied: 2 }, /^STOP tui-timeout term_pilot$/, true],
   ['send 被拒', { sendRejected: true }, /^STOP send term_pilot$/, true],
-  ['新 session 沒寫入 pid 行', { takeover: false }, /^STOP pid-timeout term_pilot$/, true],
+  ['新 session 沒寫入 pid 行', { takeover: false }, /^STOP pid-timeout term_pilot screen \/loop \/issue-pilot$/, true],
 ]) {
   // 開出來的分頁要關：留著的話 `/loop /issue-pilot` 之後仍可能接手，與照常繼續的舊 coordinator 同時活著。
   test(`${name}：STOP、還原 coordinator 檔${opened ? '、關掉新開的分頁' : ''}`, t => {
@@ -314,6 +322,66 @@ test('STOP 時 coordinator 檔已是新 session 的 pid 行：不還原、不蓋
   assert.equal(result.status, 4, result.stderr);
   assert.match(result.stdout.trim(), /^STOP send term_pilot/);
   assert.match(readFileSync(coordinator, 'utf8'), /^pid 99 /);
+});
+
+// #819（investing#823、#635、#638）：高負載下新 session 跑第一個 tick 到登記常超過 WAIT_MS；舊碼逾時就關分頁 STOP，畫面跟著消失、看不出原因，
+// 10–20 分鐘後重試才交接，每次多一個 tick。逾時先讀畫面：Claude 還在跑就用同一個 WAIT_MS 再等一次，不關、不重開；STOP 行附畫面尾巴。
+const BUSY = ['╭──────────────────────╮', '│ > /loop /issue-pilot │', '', '✳ Fiddle-faddling… (1m 32s · ↓ 1.2k tokens)', '  ⎿  Running node scripts/pilot-register.mjs', '   ', '  esc to interrupt'];
+const IDLE = ['● 讀 coordinator 檔失敗', '', '│ ❯                    │', '  ? for shortcuts'];
+const screenReads = calls => (calls.match(/^terminal read --terminal term_pilot --screen /gm) || []).length;
+
+test('等不到登記但畫面顯示 Claude 還在跑，延長期間寫入 pid 行：HANDED_OFF，不關分頁、不重開', t => {
+  const { coordinator, log, handoff } = fixture(t, { takeover: false, screen: BUSY, screenTakeover: true });
+  const result = handoff();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.stdout.trim(), 'HANDED_OFF term_pilot name ron-skills-ac');
+  const calls = readFileSync(log, 'utf8');
+  assert.doesNotMatch(calls, /^terminal close /m);
+  assert.equal((calls.match(/^terminal create /gm) || []).length, 1, calls);
+  assert.match(readFileSync(coordinator, 'utf8'), /^pid 99 /);
+});
+
+test('畫面在跑、延長後仍沒登記：STOP pid-timeout <handle> screen <尾巴>，讀完畫面才關分頁', t => {
+  const { coordinator, original, log, handoff } = fixture(t, { takeover: false, screen: BUSY });
+  const result = handoff();
+  assert.equal(result.status, 4, result.stderr);
+  assert.equal(result.stdout.trim().split('\n').pop(), 'STOP pid-timeout term_pilot screen ╭──────────────────────╮ ⏎ │ > /loop /issue-pilot │'
+    + ' ⏎ ✳ Fiddle-faddling… (1m 32s · ↓ 1.2k tokens) ⏎ ⎿ Running node scripts/pilot-register.mjs ⏎ esc to interrupt');
+  assert.equal(readFileSync(coordinator, 'utf8'), original);
+  const calls = readFileSync(log, 'utf8');
+  assert.equal(screenReads(calls), 2, calls);
+  assert.ok(calls.lastIndexOf('terminal read --terminal term_pilot --screen') < calls.indexOf('terminal close --terminal term_pilot'), calls);
+});
+
+test('畫面不是在跑（閒置提示列）：不延長，STOP pid-timeout 附尾巴並關分頁', t => {
+  const { log, handoff } = fixture(t, { takeover: false, screen: IDLE });
+  const result = handoff();
+  assert.equal(result.status, 4, result.stderr);
+  assert.equal(result.stdout.trim().split('\n').pop(), 'STOP pid-timeout term_pilot screen ● 讀 coordinator 檔失敗 ⏎ │ ❯ │ ⏎ ? for shortcuts');
+  const calls = readFileSync(log, 'utf8');
+  assert.equal(screenReads(calls), 1, calls);
+  assert.match(calls, /^terminal close --terminal term_pilot --json$/m);
+});
+
+for (const [name, options] of [['失敗', { readFails: true }], ['逾時', { readHangs: true }]]) {
+  test(`讀畫面${name}：STOP pid-timeout <handle> screen unavailable，不延長，之後關分頁`, t => {
+    const { coordinator, original, log, handoff } = fixture(t, { takeover: false, ...options });
+    const result = handoff('42', { PILOT_HANDOFF_STEP_MS: '1000' });
+    assert.equal(result.status, 4, result.stderr);
+    assert.equal(result.stdout.trim().split('\n').pop(), 'STOP pid-timeout term_pilot screen unavailable');
+    assert.equal(readFileSync(coordinator, 'utf8'), original);
+    const calls = readFileSync(log, 'utf8');
+    assert.equal(screenReads(calls), 1, calls);
+    assert.ok(calls.indexOf('terminal read --terminal term_pilot --screen') < calls.indexOf('terminal close --terminal term_pilot'), calls);
+  });
+}
+
+test('screenTail：取最後 5 行非空行、行內空白壓成一格、以 ⏎ 連接、截到 200 字元；空畫面是 unavailable', async () => {
+  const { screenTail } = await import(script);
+  assert.equal(screenTail(['a', '', 'b   c', '  ', 'd', 'e', 'f', 'g  ']), 'b c ⏎ d ⏎ e ⏎ f ⏎ g');
+  assert.equal(screenTail(['x'.repeat(300)]).length, 200);
+  assert.equal(screenTail(['', '  ']), 'unavailable');
+  assert.equal(screenTail(['a\nb']), 'a ⏎ b');
 });
 
 // 真實發生過的錯：腳本一路同步等到底，最壞約 15 分鐘，超過 Bash 工具 600 秒上限；被殺時 coordinator 停在 handoff 行，不還原也不印 STOP。

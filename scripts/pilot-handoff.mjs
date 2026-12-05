@@ -11,6 +11,9 @@
 //     沒宣告跑裸 `claude`；宣告值不只英數字與 `._-`，或宣告了不同的值，stderr 印 `WARN coordinator-model-invalid <值>` 或 `WARN coordinator-model-conflict <值>…`，照裸 `claude` 交接
 //     （不 STOP：宣告寫錯不該擋住交接，舊 coordinator 的 context 已經到上限）。`--to` 交給既有 session，不換模型。
 //   → 等新 session 把 `pid ` 行寫進 coordinator 檔，才算交接完成，這時在 `sessions.md` 附加 handoff 行、在 stderr 提醒停掉 watcher。
+//     等滿 WAIT_MS 還沒登記時先讀接手分頁的畫面（`terminal read --screen`，步驟上限 ORCA_STEP_MS）：畫面顯示 Claude 還在跑（`esc to interrupt`
+//     或工作中的 spinner，同 orca-session-send.mjs 判斷送達的那組）就用同一個 WAIT_MS 再等一次（不超過總預算，留兩個步驟上限給讀畫面與關分頁），
+//     不關、不重開分頁；延長最多一次。高負載下新 session 跑到登記常超過 5 分鐘，舊碼直接 STOP 並關分頁，畫面跟著消失、看不出原因（#819，investing#823）。
 // 任一步失敗就還原 coordinator 檔、關掉這次開的分頁（`--to` 的既有 session 不關）並 STOP，舊 session 照常繼續當 coordinator（新分頁若留著，`/loop` 之後仍可能接手，變成兩個 coordinator）。
 // 沒有 coordinator 檔也是 STOP not-coordinator。
 // 總時間有上限：Bash 工具最多等 600 秒，被殺就來不及還原，所以預算到了（STOP timeout）或收到 SIGTERM、SIGINT（STOP signal <名稱>）都中止進行中的步驟（terminal create 例外，見 BUDGET_MS）、走同一條還原路徑，
@@ -24,6 +27,7 @@
 //   create、tui-timeout、send、orca、pid-timeout、timeout、signal）。
 //   `orca` 逾時時帶出步驟與已花時間：`STOP orca timeout terminal list 10003ms`（#535）；單獨的 `STOP timeout` 是總預算。
 //   `tui-timeout` 時 stderr 先印新分頁關掉前的畫面尾巴 `SCREEN_TAIL <handle>`（或 `SCREEN_TAIL_UNAVAILABLE`，#536）。
+//   `pid-timeout` 的完整寫法是 `STOP pid-timeout <handle> screen <尾巴>`：<尾巴> 是關分頁前最後讀到的畫面（screenTail），讀不到時是 `unavailable`（#819）。
 //   HANDED_OFF 行由 claude-hook-tab-state.mjs（旁邊的正本）的 DEFAULT_TRIGGERS['pilot-handoff'] 以 regex 逐行比對，把舊 coordinator 分頁切成待 Retro；
 //   改這行的格式時一起改那裡的 regex 與 claude-hook-tab-state.test.mjs（#440）。
 // stderr：交接完成時提醒停掉本 session 的 watcher；Coordinator model 宣告寫錯時的 WARN（見上）。
@@ -33,7 +37,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { orca, sendToSession } from './orca-session-send.mjs';
+import { SPINNER, orca, sendToSession } from './orca-session-send.mjs';
 import { ADAPTER, pilotFiles, pilotSection } from './pilot-probe.mjs';
 import { MODEL_ID, openSession } from './orca-session-split.mjs';
 import { recordLaunchPrompt, recordedTitle, sameTopic, withState } from './tab-state.mjs';
@@ -83,9 +87,9 @@ export function coordinatorModel(main) {
   return declaredModel([pilotSection(adapter), ...pilotFiles(adapter).map(read)].join('\n'));
 }
 
-/** 等 coordinator 檔出現別人的 `pid ` 行，傳回當時的檔案內容；逾時傳回 null，中止時丟出 AbortError。 */
-async function waitNewCoordinator(file, pid, signal) {
-  const deadline = Date.now() + WAIT_MS;
+/** 等 coordinator 檔出現別人的 `pid ` 行，最多 `ms`，傳回當時的檔案內容；逾時傳回 null，中止時丟出 AbortError。 */
+async function waitNewCoordinator(file, pid, signal, ms) {
+  const deadline = Date.now() + ms;
   for (;;) {
     const text = existsSync(file) ? readFileSync(file, 'utf8') : '';
     const owner = text.match(/^pid (\d+)\b/m)?.[1];
@@ -93,6 +97,25 @@ async function waitNewCoordinator(file, pid, signal) {
     if (Date.now() >= deadline) return null;
     await sleep(POLL_MS, undefined, { signal });
   }
+}
+
+/** 接手分頁的畫面（`terminal read --screen` 的 tail，拆成單行），上限 ORCA_STEP_MS；讀不到（失敗、逾時、中止）傳回 null。 */
+async function readScreen(cli, handle, signal) {
+  try {
+    const { tail = [] } = (await orca({ cli, signal: AbortSignal.any([signal, AbortSignal.timeout(ORCA_STEP_MS)]) }, 'terminal', 'read', '--terminal', handle, '--screen')).terminal ?? {};
+    return tail.flatMap(line => String(line).split('\n'));
+  } catch {
+    return null;
+  }
+}
+
+/** 畫面顯示 Claude 還在跑：保守子集，只認 `esc to interrupt` 與工作中的 spinner；閒置提示列、對話框、shell 都不算（#819）。 */
+const stillRunning = lines => lines.some(line => line.includes('esc to interrupt') || SPINNER.test(line));
+
+/** STOP pid-timeout 的畫面尾巴：最後 5 行非空行、行內空白壓成一格、以 ` ⏎ ` 連成一行，截到 200 字元；沒有非空行時是 `unavailable`。 */
+export function screenTail(tail) {
+  const lines = tail.flatMap(line => String(line).split('\n')).map(line => line.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  return [...lines.slice(-5).join(' ⏎ ')].slice(0, 200).join('') || 'unavailable';
 }
 
 /** 主 checkout 目前的 Orca 分頁。 */
@@ -164,7 +187,7 @@ async function resolveTarget(cli, paths, to, { self, name }, signal) {
 }
 
 /** `signal` 中止時（reason 為 `timeout` 或 `signal <名稱>`）進行中的步驟丟錯，STOP 原因改用 reason。 */
-async function handoff(cli, paths, { session, pid, reason, heldCheck, to }, signal) {
+async function handoff(cli, paths, { session, pid, reason, heldCheck, to, deadline }, signal) {
   const [main] = paths;
   const file = join(main, '.scratch/pilot/coordinator');
   const original = existsSync(file) ? readFileSync(file, 'utf8') : '';
@@ -221,8 +244,17 @@ async function handoff(cli, paths, { session, pid, reason, heldCheck, to }, sign
   const receiver = target?.handle ?? handle;
   let taken;
   try {
-    taken = await waitNewCoordinator(file, pid, signal);
-    if (taken === null) return stop(`pid-timeout ${receiver}`);
+    taken = await waitNewCoordinator(file, pid, signal, WAIT_MS);
+    if (taken === null) {
+      // 關分頁前先讀畫面：還在跑就再等一次；STOP 時附上畫面尾巴，分頁關掉後才看得出當時卡在哪（#819）。
+      let screen = await readScreen(cli, receiver, signal);
+      const extra = Math.min(WAIT_MS, deadline - Date.now() - 2 * ORCA_STEP_MS);
+      if (screen && stillRunning(screen) && extra > 0) {
+        taken = await waitNewCoordinator(file, pid, signal, extra);
+        if (taken === null) screen = await readScreen(cli, receiver, signal);
+      }
+      if (taken === null) return stop(`pid-timeout ${receiver} screen ${screen ? screenTail(screen) : 'unavailable'}`);
+    }
   } catch (error) {
     return stop(error.message);
   }
@@ -244,6 +276,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit(2);
   }
   const controller = new AbortController();
+  options.deadline = Date.now() + BUDGET_MS;
   const budget = setTimeout(() => controller.abort('timeout'), BUDGET_MS);
   for (const name of ['SIGTERM', 'SIGINT']) process.on(name, () => controller.abort(`signal ${name}`));
   try {
