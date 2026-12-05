@@ -29,6 +29,9 @@
 // heredoc 反引號（#498）：分隔字沒加引號的 heredoc（`<<EOF`、`<<-EOF`）本文裡沒跳脫的反引號是指令替換，Markdown 的 code span 會被當指令跑，
 // zsh 印 `command not found`、`parse error`，寫出的檔案不完整，後面的指令照跑（investing session f499bd65）。只看反引號：
 // 本文刻意用的 `$(...)`、`$var` 放行；`<<'EOF'`、`<<"EOF"` 與 heredoc 以外的反引號維持現狀。
+// 裸 log（#830）：zsh 有內建指令 `log`，蓋掉 macOS 的 /usr/bin/log；`log show …` 打到內建指令只印 `zsh:log:1: too many arguments`，
+// 寫了 2>/dev/null 就成了空輸出（investing session 5d60f71c 把它當成「TCC 沒有相關紀錄」，下錯結論）。指令位置的裸字 `log` 後接
+// show／stream／collect／stats／config／erase／repack 才算；引號、heredoc、註解內、`git log`、`/usr/bin/log`、`sudo log` 放行。
 // 命中時 exit 2，stderr 說明原因與改法；$SHELL 不是 zsh（#301）、輸入不合法或不是 Bash 時 exit 0 不輸出。
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -142,6 +145,14 @@ export function backtickHeredocs(command) {
 // 沒跳脫的反引號：前面是偶數個反斜線。
 const BACKTICK = /(?:^|[^\\])(?:\\\\)*`/;
 
+/** 指令位置的裸 `log` 加上 macOS log 的子指令（依出現順序，例如 `log show`）：在 zsh 會打到內建指令 `log`（#830）。 */
+export function bareLogWords(command) {
+  return scan(command).logs;
+}
+
+// macOS /usr/bin/log 的子指令；zsh 內建 `log` 收到任何參數都報錯。
+const LOG_SUBS = new Set(['show', 'stream', 'collect', 'stats', 'config', 'erase', 'repack']);
+
 /** 指令有沒有在 zsh 會展開的地方用到 bash 的 `$PIPESTATUS`。 */
 export function usesPipestatus(command) {
   return scan(command).pipestatus;
@@ -159,6 +170,8 @@ function scan(command) {
   const modifiers = [];
   const assigned = new Set(); // 目前為止以含空白的值賦值、之後沒再改成不含空白的變數
   const splits = [];
+  const logs = [];
+  let afterLog = false; // 上一個字是指令位置的裸 `log`
   let vars = []; // 目前的字裡沒加引號的 `$NAME`
   let cmdStart = true; // 目前的字還在指令名稱之前（指令開頭或前面只有賦值）
   let cmd = null; // 目前這條指令的名稱
@@ -174,6 +187,7 @@ function scan(command) {
     pending = [];
     cmdStart = true;
     cmd = null;
+    afterLog = false;
   };
   const modifier = text => {
     const m = text.match(MODIFIER);
@@ -193,7 +207,11 @@ function scan(command) {
   const end = () => {
     if (word && depth === 0) {
       const assign = word.match(/^([A-Za-z_]\w*)=(.*)$/s);
-      if (cmdStart && !assign) { cmd = word; cmdStart = false; }
+      if (afterLog) {
+        if (LOG_SUBS.has(word)) logs.push(`log ${word}`);
+        afterLog = false;
+      }
+      if (cmdStart && !assign) { cmd = word; cmdStart = false; afterLog = word === 'log'; }
       // 賦值的右邊（`G=$F`）兩種 shell 都不切分。
       if (assign) pending.push([assign[1], /\s/.test(assign[2])]);
       else for (const name of vars) if (assigned.has(name) && !SPLIT_HARMLESS.has(cmd)) splits.push(`$${name}`);
@@ -265,6 +283,7 @@ function scan(command) {
           if (sub.pipestatus) pipestatus = true;
           modifiers.push(...sub.modifiers);
           backticks.push(...sub.backtickHeredocs);
+          logs.push(...sub.logs);
         }
       }
       word += command.slice(i, j + 1);
@@ -322,7 +341,7 @@ function scan(command) {
   end();
   const seen = new Set();
   const unique = modifiers.filter(m => !seen.has(m.word) && seen.add(m.word));
-  return { equals: found, nomatch, pipestatus, forGlobs, argGlobs, modifiers: unique, splits: [...new Set(splits)], backtickHeredocs: backticks };
+  return { equals: found, nomatch, pipestatus, forGlobs, argGlobs, modifiers: unique, splits: [...new Set(splits)], backtickHeredocs: backticks, logs };
 }
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
@@ -334,10 +353,10 @@ if (isMain) {
   const command = input?.tool_input?.command;
   if (input?.tool_name && input.tool_name !== 'Bash') process.exit(0);
   if (typeof command !== 'string') process.exit(0);
-  const { equals, nomatch, pipestatus, modifiers, splits, backtickHeredocs: heredocTicks } = scan(command);
+  const { equals, nomatch, pipestatus, modifiers, splits, backtickHeredocs: heredocTicks, logs } = scan(command);
   const unmatchedFor = unmatchedForGlobs(command, { cwd: input?.cwd });
   const args = unmatchedArgGlobs(command, { cwd: input?.cwd });
-  if (!equals.length && !nomatch.length && !pipestatus && !unmatchedFor.length && !args.length && !modifiers.length && !splits.length && !heredocTicks.length) process.exit(0);
+  if (!equals.length && !nomatch.length && !pipestatus && !unmatchedFor.length && !args.length && !modifiers.length && !splits.length && !heredocTicks.length && !logs.length) process.exit(0);
   const lines = [];
   if (equals.length) lines.push(
     `zsh 會把沒加引號、以 = 開頭的字當 EQUALS 展開成指令路徑：${equals.map(w => `\`${w}\``).join('、')}。`,
@@ -379,6 +398,11 @@ if (isMain) {
     `分隔字沒加引號的 heredoc 本文含反引號：${heredocTicks.map(t => `\`<<${t}\``).join('、')}。反引號會被當成指令替換執行，Markdown 的 code span 變成指令（#498）。`,
     'zsh 印 `command not found`、`parse error`，寫出的檔案內容不完整，後面的指令卻照跑，看起來像成功。',
     `改用 ${heredocTicks.map(t => `\`<<${t[0] === '-' ? `-'${t.slice(1)}'` : `'${t}'`}\``).join('、')}（本文原樣寫入），需要變數時事後代入（例如 \`sed\`）；或用 Write 工具寫檔。`,
+  );
+  if (logs.length) lines.push(
+    `Bash 工具跑的是 zsh，zsh 內建指令 \`log\` 蓋掉 macOS 的 /usr/bin/log：${logs.map(w => `\`${w}\``).join('、')}。`,
+    '內建 log 收到 show／stream 等子指令只印 `zsh:log:1: too many arguments`；寫了 `2>/dev/null` 會把這行錯誤吞成空輸出，看起來像「沒有相關紀錄」，會讓人據此下錯誤結論（#830）。',
+    '改寫成 `/usr/bin/log show …`（完整路徑）。',
   );
   if (pipestatus) lines.push(
     'Bash 工具跑的是 zsh，bash 的 `$PIPESTATUS` 在 zsh 展開成空字串，pipe 前那支指令的 exit code 會不見（#238）。',
