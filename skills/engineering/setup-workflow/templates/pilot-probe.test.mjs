@@ -143,7 +143,7 @@ ${members.map(m => `| ${m.n} | issue/${m.n}-x | ${m.worktree ?? `/w/issue-${m.n}
   }
   const probe = ({ input = 'stdin 不該被 orca 讀到\n', args = [], extraEnv = {} } = {}) =>
     spawnSync('node', [probeScript, repo, ...args], { encoding: 'utf8', input, env: { ...probeEnv, ORCA_CLI_COMMAND: cli, ...extraEnv } });
-  const pilotBatch = (...args) => spawnSync('node', [new URL('./pilot-batch.mjs', import.meta.url).pathname, repo, ...args], { encoding: 'utf8', env: { ...probeEnv, ORCA_CLI_COMMAND: cli, ...FAST } });
+  const pilotBatch = (...args) => spawnSync('node', [new URL('./pilot-batch.mjs', import.meta.url).pathname, repo, ...args], { encoding: 'utf8', env: { ...probeEnv, ORCA_CLI_COMMAND: cli, ...FAST, CLAUDE_CONFIG_DIR: join(repo, '.no-claude') } });
   return { repo, pilot, origin, git, log, batch, probe, probeEnv, cli, temp, pilotBatch, ghLog: join(temp, 'gh.log') };
 }
 
@@ -2944,7 +2944,7 @@ test('batch 一列 stop、一列 done：probe 印 MOVE 不印 STAGEABLE；pilot-
   assert.ok(!before.some(line => line.startsWith('STAGEABLE ')), before.join('\n'));
   const closed = pilotBatch('close-nochange', '515', '515');
   assert.equal(closed.status, 0, closed.stdout + closed.stderr);
-  assert.equal(closed.stdout, 'CLOSED_NOCHANGE 515 515\n');
+  assert.equal(closed.stdout, 'STOP_RETRO_SKIP 515 no-transcript\nCLOSED_NOCHANGE 515 515\n');
   const after = lines(probe());
   assert.ok(after.includes('STAGEABLE 515'), after.join('\n'));
   assert.ok(!after.some(line => line.startsWith('MOVE ')), after.join('\n'));
