@@ -100,7 +100,8 @@ async function waitNewCoordinator(file, pid, signal, ms) {
 }
 
 /**
- * 接手分頁的畫面（`terminal read --screen` 的 tail，拆成單行）；讀不到（失敗、逾時、中止）傳回 null。
+ * 接手分頁的畫面（`terminal read --screen` 的 tail，拆成單行）；讀不到（失敗、步驟逾時）傳回 null。
+ * `signal` 中止（總預算、SIGTERM、SIGINT）時照樣丟出，走 STOP 的原路：吞掉的話，接著重讀到 pid 行會回 HANDED_OFF（#819 驗證輪）。
  * 上限是 ORCA_STEP_MS 與「總預算剩下的時間減 1 秒」的較小值：讀到預算用完，STOP 原因會被蓋成 `timeout`，pid-timeout 的診斷就丟了（#819 審查 r2）。
  */
 async function readScreen(cli, handle, signal, deadline) {
@@ -109,7 +110,8 @@ async function readScreen(cli, handle, signal, deadline) {
   try {
     const { tail = [] } = (await orca({ cli, signal: AbortSignal.any([signal, AbortSignal.timeout(ms)]) }, 'terminal', 'read', '--terminal', handle, '--screen')).terminal ?? {};
     return tail.flatMap(line => String(line).split('\n'));
-  } catch {
+  } catch (error) {
+    if (signal.aborted) throw error;
     return null;
   }
 }
