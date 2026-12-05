@@ -247,11 +247,16 @@ async function handoff(cli, paths, { session, pid, reason, heldCheck, to, deadli
     taken = await waitNewCoordinator(file, pid, signal, WAIT_MS);
     if (taken === null) {
       // 關分頁前先讀畫面：還在跑就再等一次；STOP 時附上畫面尾巴，分頁關掉後才看得出當時卡在哪（#819）。
+      // 讀畫面最多花一個步驟上限，新 session 可能在這段期間登記：每次讀完都重讀 coordinator 檔（等 0 毫秒），不拿讀畫面前的結果關分頁。
       let screen = await readScreen(cli, receiver, signal);
+      taken = await waitNewCoordinator(file, pid, signal, 0);
       const extra = Math.min(WAIT_MS, deadline - Date.now() - 2 * ORCA_STEP_MS);
-      if (screen && stillRunning(screen) && extra > 0) {
+      if (taken === null && screen && stillRunning(screen) && extra > 0) {
         taken = await waitNewCoordinator(file, pid, signal, extra);
-        if (taken === null) screen = await readScreen(cli, receiver, signal);
+        if (taken === null) {
+          screen = await readScreen(cli, receiver, signal);
+          taken = await waitNewCoordinator(file, pid, signal, 0);
+        }
       }
       if (taken === null) return stop(`pid-timeout ${receiver} screen ${screen ? screenTail(screen) : 'unavailable'}`);
     }

@@ -23,9 +23,9 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !ke
 // 主 checkout 另有既有 session（`--to` 的對象）：term_peer（標題 ron-skills-peer）、兩個標題都是 twin 的分頁；
 // 別的 repo 也有一個標題 ron-skills-peer 的分頁，`--to` 不能選到它。`terminal list --worktree path:<p>` 只回那個 worktree 的分頁。
 // term_peer 在 TAB_STATE_DIR 另有記錄的標題 `處理中｜[維運] renamed-peer`（Orca 讀不回 rename 設的標題，見 tab-state.mjs）。
-// `screen` 是 `terminal read --screen` 回的畫面（沒給時同 `terminal read`：最後送出的文字）；`screenTakeover` 為真時讀畫面那一刻新 session 才寫 pid 行
+// `screen` 是 `terminal read --screen` 回的畫面（沒給時同 `terminal read`：最後送出的文字）；`screenTakeover` 為 n 時第 n 次讀畫面那一刻新 session 才寫 pid 行
 // （等於在第一次 WAIT_MS 之後才登記，#819）；`readFails`／`readHangs` 讓讀畫面失敗或卡住。
-function fixture(t, { createError = false, tuiUnsatisfied = 0, sendRejected = false, takeover = true, lateTakeover = false, waitHangs = false, createDelayMs = 0, orphanLate = false, takeoverName = 'ron-skills-ac', waitTimeouts = 0, listHangs = false, screen = null, screenTakeover = false, readFails = false, readHangs = false } = {}) {
+function fixture(t, { createError = false, tuiUnsatisfied = 0, sendRejected = false, takeover = true, lateTakeover = false, waitHangs = false, createDelayMs = 0, orphanLate = false, takeoverName = 'ron-skills-ac', waitTimeouts = 0, listHangs = false, screen = null, screenTakeover = 0, readFails = false, readHangs = false } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'pilot-handoff-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const repo = join(temp, 'repo');
@@ -74,7 +74,8 @@ else if (b === 'list') {
 else if (b === 'read' && process.argv.includes('--screen') && ${readFails}) fail('read_failed');
 else if (b === 'read' && process.argv.includes('--screen') && ${readHangs}) setInterval(() => {}, 1000);
 else if (b === 'read' && process.argv.includes('--screen') && ${JSON.stringify(screen)} !== null) {
-  if (${screenTakeover}) fs.writeFileSync(${JSON.stringify(coordinator)}, ${JSON.stringify(`pid 99   loop yes   since 2026-10-30T15:00:00+08:00   name ${takeoverName}\n`)});
+  const reads = (fs.readFileSync(${JSON.stringify(log)}, 'utf8').match(/^terminal read .*--screen/gm) || []).length;
+  if (reads === ${screenTakeover}) fs.writeFileSync(${JSON.stringify(coordinator)}, ${JSON.stringify(`pid 99   loop yes   since 2026-10-30T15:00:00+08:00   name ${takeoverName}\n`)});
   reply('read', { terminal: { tail: ${JSON.stringify(screen)}, draft: '' } });
 }
 else if (b === 'read') {
@@ -331,7 +332,7 @@ const IDLE = ['● 讀 coordinator 檔失敗', '', '│ ❯                    �
 const screenReads = calls => (calls.match(/^terminal read --terminal term_pilot --screen /gm) || []).length;
 
 test('等不到登記但畫面顯示 Claude 還在跑，延長期間寫入 pid 行：HANDED_OFF，不關分頁、不重開', t => {
-  const { coordinator, log, handoff } = fixture(t, { takeover: false, screen: BUSY, screenTakeover: true });
+  const { coordinator, log, handoff } = fixture(t, { takeover: false, screen: BUSY, screenTakeover: 1 });
   const result = handoff();
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(result.stdout.trim(), 'HANDED_OFF term_pilot name ron-skills-ac');
@@ -340,6 +341,18 @@ test('等不到登記但畫面顯示 Claude 還在跑，延長期間寫入 pid �
   assert.equal((calls.match(/^terminal create /gm) || []).length, 1, calls);
   assert.match(readFileSync(coordinator, 'utf8'), /^pid 99 /);
 });
+
+// 審查 P2：讀畫面要花時間（最多一個步驟上限），新 session 可能在這段期間登記；用讀畫面前的「沒登記」關分頁，會關掉剛接手的 coordinator。
+for (const [name, options] of [['第一次讀畫面時（畫面閒置）', { screen: IDLE, screenTakeover: 1 }], ['延長後重讀畫面時', { screen: BUSY, screenTakeover: 2 }]]) {
+  test(`${name}新 session 才登記：HANDED_OFF，不關分頁`, t => {
+    const { log, sessions, handoff } = fixture(t, { takeover: false, ...options });
+    const result = handoff();
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(result.stdout.trim(), 'HANDED_OFF term_pilot name ron-skills-ac');
+    assert.doesNotMatch(readFileSync(log, 'utf8'), /^terminal close /m);
+    assert.match(readFileSync(sessions, 'utf8'), /→ terminal term_pilot /);
+  });
+}
 
 test('畫面在跑、延長後仍沒登記：STOP pid-timeout <handle> screen <尾巴>，讀完畫面才關分頁', t => {
   const { coordinator, original, log, handoff } = fixture(t, { takeover: false, screen: BUSY });
