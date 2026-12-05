@@ -18,6 +18,11 @@
 // stdout 最後一行（之前的進度行在 stderr：`CI_WAIT <sha> <run url|-> <已等秒數>s <狀態>`，每 60 秒一行）：
 //   CI_PASS <sha> <run url> <job 秒數>s          exit 0
 //   CI_FAIL <sha> <run url> <失敗的 step>        exit 1（job 有跑、沒過；不要退回本機重跑同一個 SHA）
+//     CI_FAIL 之前先讀 `gh run view <run id> --log-failed`，把上游漂移行逐行印在 stdout（去掉 gh log 的 job、step、時間戳前綴；#810），
+//     呼叫端（bin/check、pilot-land）不必再手動查 CI log：
+//       `OVERLAY_FAILED <skill>：<路徑>/<名稱>.patch 無法套用在目前的 <上游> 版本，…`（上游改了 overlay 補的檔）、
+//       `NEW <上游> <skill>（上游新增；…）`、`MISSING <上游> <skill>（上游已移除或改名，…）`（bin/sync-skills 的清單沒跟上）。
+//     讀不到 log 或沒有這些行時只印 CI_FAIL 行（照舊）。結果行一律是 stdout 最後一行。
 //   CI_PENDING <sha> <run url|->                 exit 75（時限內沒跑完；稍後重跑同一行）
 //   CI_UNAVAILABLE <sha> <原因> [<run url>]      exit 76（呼叫端退回本機：heavy-slot.mjs run --fallback）
 //   用法錯誤 exit 2。
@@ -31,6 +36,37 @@ const USAGE = '用法：node scripts/ci-run.mjs [<rev>] [--ref <分支>] [--work
 const PUSH_TRANSIENT = /fatal error in commit_refs|\[remote rejected\][^\n]*\(failure\)|Could not resolve host|Connection (reset|timed out)|HTTP 5\d\d/;
 /** 有結論後可以刪掉的一次性分支：ci-run 自己的 `ci/<sha>`，與 pilot-land Regression 的 `pilot/stage-<key>`（只在本機用，推上去只為了觸發 CI）。 */
 const DISPOSABLE_REF = /^(ci\/|pilot\/stage-[^/]+$)/;
+/** gh `--log-failed` 每行的前綴：`<job>\t<step>\t[BOM]<ISO 時間戳> `。 */
+const GH_LOG_PREFIX = /^[^\t\n]*\t[^\t\n]*\t\uFEFF?(?:\d{4}-\d\d-\d\dT[\d:.]+Z )?/;
+/** 上游漂移行（bin/sync-skills 印的格式）→ 名稱：overlay 補丁檔名，或 `<上游小寫>:<skill>`（移除的加 `(removed)`）。 */
+const DRIFT_PATTERNS = [
+  [/^OVERLAY_FAILED \S+：\S*?([^/\s]+\.patch) 無法套用在目前的 /, m => m[1]],
+  [/^NEW (\S+) (\S+?)（上游新增/, m => `${m[1].toLowerCase()}:${m[2]}`],
+  [/^MISSING (\S+) (\S+?)（上游已移除/, m => `${m[1].toLowerCase()}:${m[2]}(removed)`],
+];
+
+/** 一段輸出（gh `--log-failed` 或本機檢查的 log）→ 上游漂移行（已去掉 gh 前綴，依出現順序、不重複）。 */
+export function upstreamDriftLines(text) {
+  const lines = [];
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const line = raw.replace(GH_LOG_PREFIX, '').replace(/\x1b\[[0-9;]*m/g, '').trim();
+    if (DRIFT_PATTERNS.some(([pattern]) => pattern.test(line)) && !lines.includes(line)) lines.push(line);
+  }
+  return lines;
+}
+
+/** 上游漂移行 → 名稱（如 `grilling.patch`、`pstack:no-prose`），依出現順序、不重複。 */
+export function upstreamDriftNames(text) {
+  const names = [];
+  for (const line of upstreamDriftLines(text)) {
+    for (const [pattern, name] of DRIFT_PATTERNS) {
+      const m = line.match(pattern);
+      if (m && !names.includes(name(m))) names.push(name(m));
+    }
+  }
+  return names;
+}
+
 const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE'].includes(key)));
 
 /** 命令列 → 選項；錯誤時 { error }。 */
@@ -87,7 +123,8 @@ export function shell(cwd = process.cwd()) {
 }
 
 /**
- * 主流程（測試注入 gh、git、now、sleep、log）。傳回 { line, code }：line 是 stdout 的結果行。
+ * 主流程（測試注入 gh、git、now、sleep、log）。傳回 { line, code }：line 是 stdout 的結果行；
+ * CI_FAIL 而 `gh run view --log-failed` 有上游漂移行時另有 drift（那些行，印在結果行之前，#810）。
  */
 export async function ciRun(options, { gh, git, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), log = line => process.stderr.write(`${line}\n`), pollMs = Number(process.env.CI_RUN_POLL_S ?? 15) * 1000 } = {}) {
   const resolved = git(['rev-parse', '--verify', '-q', `${options.rev}^{commit}`]);
@@ -143,7 +180,11 @@ export async function ciRun(options, { gh, git, now = Date.now, sleep = ms => ne
       if (found) {
         const verdict = jobVerdict(found.job, found.run);
         if (verdict.state === 'pass') return finish(`CI_PASS ${sha} ${url} ${verdict.detail}`, 0);
-        if (verdict.state === 'fail') return finish(`CI_FAIL ${sha} ${url} ${verdict.detail}`, 1);
+        if (verdict.state === 'fail') {
+          const failedLog = gh(['run', 'view', String(found.run.databaseId), '--log-failed']);
+          const drift = failedLog.status === 0 ? upstreamDriftLines(failedLog.stdout) : [];
+          return { ...finish(`CI_FAIL ${sha} ${url} ${verdict.detail}`, 1), ...(drift.length ? { drift } : {}) };
+        }
         if (verdict.state === 'unavailable') return finish(`CI_UNAVAILABLE ${sha} ${verdict.detail} ${url}`, CI_UNAVAILABLE_EXIT);
         const queued = !found.job || ['queued', 'waiting', 'pending', 'requested'].includes(found.job.status);
         if (queued && now() - Date.parse(found.run.createdAt) > options.queueTimeoutSec * 1000) return finish(`CI_UNAVAILABLE ${sha} queued ${url}`, CI_UNAVAILABLE_EXIT);
@@ -174,7 +215,8 @@ async function main(argv) {
     process.stderr.write(`${options.error}\n${USAGE}\n`);
     return 2;
   }
-  const { line, code } = await ciRun(options, shell());
+  const { line, code, drift = [] } = await ciRun(options, shell());
+  for (const driftLine of drift) console.log(driftLine);
   console.log(line);
   return code;
 }

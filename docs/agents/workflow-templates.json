@@ -62,8 +62,8 @@
     },
     "scripts/ci-run.mjs": {
       "template": "skills/engineering/setup-workflow/templates/ci-run.mjs",
-      "commit": "289177bde0cce3a7beec3f3f1cfe9be875e0b8c8",
-      "sha256": "eba18be302918e27a8af22e0f3569f631bb2af4066259f093611c9893a68f8fd"
+      "commit": "4f376ea4b790b13cad0d8939752d413c942c27a1",
+      "sha256": "5978232cff659b48deade93c0527f8d523ef91fa4f62ebf8bcb662527aab5159"
     },
     "scripts/claude-hook-bang-space.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-bang-space.mjs",
@@ -87,8 +87,8 @@
     },
     "scripts/claude-hook-tab-state.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-tab-state.mjs",
-      "commit": "3fa2d96a0045a444b3b9d9808a72a2605909ecb0",
-      "sha256": "cf26513a011d8635a86595be7e38dfcac71f14fd868f64183b7b32e6a9c9c102"
+      "commit": "4f376ea4b790b13cad0d8939752d413c942c27a1",
+      "sha256": "4283285d6003a55f398cdb474dce4ac698351225b998f407b071e937ffba7f4d"
     },
     "scripts/claude-hook-unbare.sh": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-unbare.sh",
@@ -242,8 +242,8 @@
     },
     "scripts/pilot-land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-land.mjs",
-      "commit": "e55a5ba7459ada6de2329e49c456928aec26d9d4",
-      "sha256": "46613f34191e7a62674d25bab45bedf24baed9e410726031841eeb5033b85614"
+      "commit": "4f376ea4b790b13cad0d8939752d413c942c27a1",
+      "sha256": "974531ab0353fef935ac6b2632d58fed8b511543a24bbe679cc1d0db3e482f53"
     },
     "scripts/pilot-pr-body.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-pr-body.mjs",

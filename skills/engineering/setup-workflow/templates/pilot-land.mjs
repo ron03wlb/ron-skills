@@ -15,7 +15,7 @@
 //               有一個還在工作、讀不到 terminal 或沒有 ORCA_CLI_COMMAND 時印 `STOP member <n> running (<WORKER 狀態>)，先跑 pilot-probe.mjs --apply`，成員列都不改。
 //   先同步      要重新 stage（不是 RESUME）、主 checkout 有 origin remote 時，load 關卡之後先照 sync-main 讓整合分支包含 origin/<主分支>（#366）：
 //               已包含不印任何行；落後或分叉時同步後印 `SYNCED <sha> ff|<CHECK_PASS 行>`，再從新的 tip stage；
-//               同步失敗印 sync-main 的 STOP 行（`STOP conflict sync-main …`、`STOP regression sync-main <exit>`、`STOP drift`、`STOP load …`、`STOP git fetch …`），不 stage。
+//               同步失敗印 sync-main 的 STOP 行（`STOP conflict sync-main …`、`STOP regression sync-main <exit>`、`STOP upstream-drift sync-main <名稱>…`、`STOP drift`、`STOP load …`、`STOP git fetch …`），不 stage。
 //   Stage       stage worktree 要乾淨；`switch -C pilot/stage-<key> <integration tip>`，依號碼 `merge --no-ff` 每個 done 成員。
 //               衝突時，衝突檔先交給 resolver 的 resolveFile 解（沒有 resolver 就解不了），最後重算戳記檔：
 //                 docs/agents/workflow-templates.json（copy-templates.mjs 的副本清單，每個導入 repo 都有）由本檔的 restampManifest 重算，
@@ -41,10 +41,15 @@
 //               checkpoint 追加 `regression: <sha> exit <code>`（通過、而且輸出最後一行以 `CHECK_PASS ` 開頭時附上那一行），同一次寫入拿掉 regressing 標記。
 //               指令經同目錄 heavy-slot.mjs 的全機共用 slot 執行（label `<主 checkout 目錄名>:regression`，排隊時 log 有 SLOT_WAIT 行）；
 //               等 slot 逾時（exit 75）時 regression 行照記 `exit 75`，印 `STOP load slot-timeout <已等秒數>s`：負載關卡，下一輪重跑同一行，不是 Regression 沒過。
+//               沒過、而 reg-<key>.log（本機輸出，或接在後面的 ci-run 輸出：ci-run 在 CI_FAIL 之前印 CI log 的漂移行）有上游漂移行時，
+//               印 `STOP upstream-drift <名稱>…` 取代 `STOP regression <exit>`（#810：上游 Matt／pstack 改了，與成員無關，要開 tooling fix unit）。
+//               漂移行與名稱見 ci-run.mjs 的 upstreamDriftNames：`OVERLAY_FAILED <skill>：…/<x>.patch 無法套用在目前的 <上游> 版本` → `<x>.patch`；
+//               `NEW <上游> <skill>（上游新增…` → `<上游小寫>:<skill>`；`MISSING <上游> <skill>（上游已移除…` → `<上游小寫>:<skill>(removed)`。
+//               例：`STOP upstream-drift grilling.patch pstack:no-prose`。regression 行照舊記 exit（與 STOP regression 相同）。
 //               repo 的 heavy-slot 名額是 0（印 SLOT_DELEGATED、exit 76，CoS item 67）時不在本機跑，改交給同目錄的
 //               `ci-run.mjs <staged sha> --ref pilot/stage-<key> --timeout $PILOT_CI_TIMEOUT_S`（預設 1800；輸出接在 reg-<key>.log 後面）：
 //                 CI_PASS        regression 行記 `<sha> exit 0 CI_PASS <run url>`，照常往下；
-//                 CI_FAIL        記 `<sha> exit 1 CI_FAIL <run url> <step>`，印 `STOP regression 1`（job 有跑、沒過：不退回本機）；
+//                 CI_FAIL        記 `<sha> exit 1 CI_FAIL <run url> <step>`，印 `STOP regression 1`（job 有跑、沒過：不退回本機；有上游漂移行時印 `STOP upstream-drift …`）；
 //                 CI_PENDING     記 `<sha> exit 75 CI_PENDING <run url>`，印 `STOP load ci-pending <run url>`：負載關卡；重跑時 tip、stage 分支與成員都沒變就
 //                                不重新 stage，印 `RESUME <key> <sha> ci-pending`，接著等同一個 SHA 的 run；
 //                 CI_UNAVAILABLE 以 `heavy-slot.mjs run --fallback` 在本機排隊重跑（結果照上面的本機 Regression 判讀）。
@@ -67,7 +72,8 @@
 //   分叉時先過 load 關卡（同 batch：超過門檻印 `STOP load <load> <門檻>`，stage worktree 與分支都不動），
 //   再 `switch -C pilot/stage-sync-main <tip>`、`merge --no-ff origin/<主分支>`，衝突照 Stage 的解法（`RESOLVED sync-main <解法> <檔案…>`），
 //   解不了 abort 後印 `STOP conflict sync-main <檔>=main:<種類> …`（每個衝突檔一項，#589：來源欄固定是 `main`，合入的是 origin/<主分支>，
-//   衝突就是它與整合分支都改過這個檔；種類同 Stage 的 code／other／entry <名稱>）；在合併 SHA 跑 Regression（reg-sync-main.log），沒過印 `STOP regression sync-main <exit>`；
+//   衝突就是它與整合分支都改過這個檔；種類同 Stage 的 code／other／entry <名稱>）；在合併 SHA 跑 Regression（reg-sync-main.log），沒過印 `STOP regression sync-main <exit>`
+//   （log 有上游漂移行時改印 `STOP upstream-drift sync-main <名稱>…`，名稱同 Regression，#810）；
 //   通過且整合分支的 tip 沒變（變了 `STOP drift`）時，先對每個 `current: merged <sha>`（<sha> 在合併 SHA 裡，還沒推上 origin/<整合分支> 也不在 origin/<主分支>；已推的保留舊行，#523）的
 //   batch 追加 `regression: <sha> exit 0 sync-main <CHECK_PASS 行>`（印 `RECORDED <key>`；Probe 才認得新的 tip、印 RESUME_PUSH，pilot-pr-body.mjs
 //   認得 sync-main 標記、往前驗 staged SHA 那一行；寫不進去時 STOP checkpoint），再快轉整合分支、刪 stage 分支，
@@ -101,7 +107,7 @@
 // 用法：node scripts/pilot-land.mjs <batch key> [--branch retro/<x>] [<選項>…] | sync-main [<選項>…]（在主 checkout 跑；沒有 stage worktree 時要 ORCA_CLI_COMMAND）
 //   | push --title <標題> [<選項>…]
 //   選項：--check-command <指令>、--integration <分支>、--main <分支>、--resolver <模組>、--load-max <n>
-// stdout：最後一行是 `MERGED <key> <sha>`，或 `STOP regression <exit>`、`STOP hold`、`STOP held <n> <gate id>`、`STOP operator-questions <n> <數量>`、`STOP drift`（tip 變了，下一輪重新 stage）、
+// stdout：最後一行是 `MERGED <key> <sha>`，或 `STOP regression <exit>`、`STOP upstream-drift <名稱>…`（Regression 沒過而 log 有上游漂移行，#810）、`STOP hold`、`STOP held <n> <gate id>`、`STOP operator-questions <n> <數量>`、`STOP drift`（tip 變了，下一輪重新 stage）、
 //   `STOP conflict <n> <檔>=<來源>:<種類> …`（已 abort，stage worktree 乾淨；每個衝突檔一項）：來源是 `member <m>`（本次 stage
 //     依號碼先合入、自己的分支改過這個檔的成員）、`integration`（成員開分支之後整合分支改過），或以 + 相連的多個來源（`member 79+integration`、`member 1+member 3`），
 //     都看不出來（不該發生）時是 `unknown`；種類是 resolver 的 conflictKind，沒有時 `code`（程式檔）或 `other`。
@@ -117,7 +123,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import { availableParallelism, loadavg } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { CI_PENDING_EXIT, CI_UNAVAILABLE_EXIT } from './ci-run.mjs';
+import { CI_PENDING_EXIT, CI_UNAVAILABLE_EXIT, upstreamDriftNames } from './ci-run.mjs';
 import { slotCommand, slotDelegatedLine, slotTimeoutLine } from './heavy-slot.mjs';
 import { acquireLanding, batchMembers, CheckpointLocked, dropRegressing, exitIfLocked, gateIssues, heldIssues, openGates, postlandEntries, readWorkerCheckpoint, runInStageWorktree, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
 
@@ -455,8 +461,21 @@ function loadGate(max) {
  * 指令經同目錄 heavy-slot.mjs 的全機 slot 執行（label `<主 checkout 目錄名>:regression`）；等 slot 逾時（exit 75 與 SLOT_TIMEOUT 行）時 `slotTimeout` 是那一行。
  * repo 名額 0（heavy-slot 印 SLOT_DELEGATED、exit 76，CoS item 67）時改交給同目錄的 ci-run.mjs（`<sha> --ref pilot/stage-<key>`），見 ciRegression。
  * ciOnly 是 CI_PENDING 之後的重跑：不經 slot，直接再呼叫 ci-run 接著等同一個 run。
+ * 沒過（不是負載關卡）時 `drift` 是 log 裡的上游漂移名稱（#810，見 regressionStop）。
  */
-function regression(main, tree, key, sha, { ciOnly = false } = {}) {
+function regression(main, tree, key, sha, options = {}) {
+  const result = runRegression(main, tree, key, sha, options);
+  if (result.code === 0 || result.slotTimeout || result.ciPending) return result;
+  return { ...result, drift: upstreamDriftNames(readFileSync(join(main, `.scratch/pilot/reg-${key}.log`), 'utf8')) };
+}
+
+/** Regression 沒過的 STOP：log 有上游漂移行時 `upstream-drift [sync-main ]<名稱>…`，否則 `regression [sync-main ]<exit>`（#810）。 */
+function regressionStop({ code, drift = [] }, scope = '') {
+  const at = scope ? `${scope} ` : '';
+  return new Stop(drift.length ? `upstream-drift ${at}${drift.join(' ')}` : `regression ${at}${code}`);
+}
+
+function runRegression(main, tree, key, sha, { ciOnly = false } = {}) {
   const log = join(main, `.scratch/pilot/reg-${key}.log`);
   mkdirSync(dirname(log), { recursive: true });
   const label = `${basename(main)}:regression`;
@@ -633,7 +652,7 @@ async function land(key, loadMax) {
     appendRegression(file, result.line);
     const load = regressionLoadStop(result);
     if (load) throw load;
-    if (result.code !== 0) throw new Stop(`regression ${result.code}`);
+    if (result.code !== 0) throw regressionStop(result);
   }
 
   if (existsSync(join(main, '.scratch/pilot/hold'))) throw new Stop('hold');
@@ -734,7 +753,7 @@ function syncMain(loadMax, main = mainCheckout(), getTree = () => stageWorktree(
   const load = regressionLoadStop(result);
   if (load) throw load;
   const { code, pass } = result;
-  if (code !== 0) throw new Stop(`regression sync-main ${code}`);
+  if (code !== 0) throw regressionStop(result, 'sync-main');
   if (must(main, 'rev-parse', config.integration) !== tip) throw new Stop('drift');
   // 先寫 checkpoint 再快轉：寫到一半失敗時整合分支還沒動，重跑會重新合併、再寫一次（最後一行為準）；
   // 反過來的話重跑只看到「已包含」，補不回 regression 行，Probe 又印 NOT_IN_MAIN（#193 review）。
