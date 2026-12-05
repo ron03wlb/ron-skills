@@ -192,8 +192,8 @@
     },
     "scripts/pilot-batch.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-batch.mjs",
-      "commit": "949c8dbf5557b06105c13aa36ae67f7859f19263",
-      "sha256": "4cf57b75e0f9a3519cb47f99ed77cabec85a8c221ec8242927f9042222ba243c"
+      "commit": "bdec137d169a3217d502e03918752136a6914d58",
+      "sha256": "b8f74568fa992b63a4b249ad6f949bee730081682f203509ed5222fe2f3fb816"
     },
     "scripts/pilot-capacity.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-capacity.mjs",
@@ -277,8 +277,8 @@
     },
     "scripts/pilot-stop-retro.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-stop-retro.mjs",
-      "commit": "949c8dbf5557b06105c13aa36ae67f7859f19263",
-      "sha256": "301ec07fa852fcf257f5a405b0314b9472a1611f327f2e8ff2e33b91f6924193"
+      "commit": "bdec137d169a3217d502e03918752136a6914d58",
+      "sha256": "9e7dd57c0de56f349f4bddf6e9dcec68c27cda9612fe8f7b90b4e284ea138817"
     },
     "scripts/pilot-unbare.sh": {
       "template": "skills/engineering/setup-workflow/templates/pilot-unbare.sh",

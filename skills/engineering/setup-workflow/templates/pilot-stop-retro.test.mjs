@@ -40,7 +40,7 @@ test('transcriptDir：英數以外的字元都換成 -（Claude Code 專案目�
  * 暫存環境：coordinator checkout（issue-tracker.md 寫 gh、batch-<key>.md）、假 gh（回 issues，記錄參數）、假 Orca、CLAUDE_CONFIG_DIR。
  * `session(id, text, ageSeconds)` 在成員 worktree 的 transcript 目錄寫一個 jsonl。
  */
-function fixture(t, { issues = [], ghFails = false, state = 'stop' } = {}) {
+function fixture(t, { issues = [], ghFails = false, state = 'stop', tuiStuck = false } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'stop-retro-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const checkout = join(temp, 'repo');
@@ -66,7 +66,7 @@ const fs = require('fs'); const [, b] = process.argv.slice(2); const arg = k => 
 fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
 ${orcaReplySource()}
 if (b === 'create') reply('create', { terminal: { handle: 'term_retro' } });
-else if (b === 'wait') reply('wait', { wait: { satisfied: true } });
+else if (b === 'wait') reply('wait', { wait: { satisfied: ${!tuiStuck} } });
 else if (b === 'send') { fs.writeFileSync(${JSON.stringify(log)} + '.sent', arg('--text')); reply('send', { send: { accepted: true } }); }
 else if (b === 'read') reply('read', { terminal: { tail: [fs.existsSync(${JSON.stringify(log)} + '.sent') ? fs.readFileSync(${JSON.stringify(log)} + '.sent', 'utf8') : '❯'] } });
 `);
@@ -110,6 +110,17 @@ test('close-nochange 收 STOP 成員：印 STOP_RETRO（在 CLOSED_NOCHANGE 前�
   const again = fx.node(SCRIPT, fx.checkout, '--start', '515', SID);
   assert.equal(again.stdout, `STOP_RETRO_SKIP 515 started ${SID}\n`);
   assert.equal(fx.orcaCalls().split('\n').filter(line => line.startsWith('terminal create')).length, 1);
+});
+
+test('--start：分頁開了卻沒送出 /retro（tui-timeout）時不寫標記，START_FAILED 帶 handle，重跑偵測仍印 STOP_RETRO', t => {
+  const fx = fixture(t, { tuiStuck: true });
+  fx.session(SID, said('STOP 515 decision x'));
+  const started = fx.node(SCRIPT, fx.checkout, '--start', '515', SID);
+  assert.equal(started.status, 4, started.stderr);
+  assert.equal(started.stdout, 'STOP_RETRO_START_FAILED 515 tui-timeout term_retro\n');
+  assert.equal(fx.sent(), null);
+  assert.equal(existsSync(join(fx.checkout, '.scratch/retro/stop-retro', SID)), false);
+  assert.match(fx.node(SCRIPT, fx.checkout, fx.worktree, '515').stdout, new RegExp(`^STOP_RETRO 515 ${SID} → `));
 });
 
 test('已有標題 retro <前 8 碼> 的 retro-candidates Issue（開著或已關）時不印 STOP_RETRO、不開分頁', t => {
