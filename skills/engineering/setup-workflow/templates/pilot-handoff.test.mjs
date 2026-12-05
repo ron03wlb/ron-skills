@@ -389,6 +389,16 @@ for (const [name, options] of [['失敗', { readFails: true }], ['逾時', { rea
   });
 }
 
+// 審查 r2 P2：逾時時離總預算不遠，讀畫面若照步驟上限卡住，預算先到、原因被蓋成 STOP timeout，pid-timeout 的診斷就丟了；讀畫面以剩餘預算為上限。
+test('等滿 WAIT_MS 時剩餘預算不夠讀完畫面：仍印 STOP pid-timeout <handle> screen unavailable，不變成 STOP timeout', t => {
+  const { coordinator, original, log, handoff } = fixture(t, { takeover: false, readHangs: true });
+  const result = handoff('42', { PILOT_HANDOFF_STEP_MS: '60000', PILOT_HANDOFF_BUDGET_MS: '4000', PILOT_HANDOFF_WAIT_MS: '1500' });
+  assert.equal(result.status, 4, result.stderr);
+  assert.equal(result.stdout.trim().split('\n').pop(), 'STOP pid-timeout term_pilot screen unavailable');
+  assert.equal(readFileSync(coordinator, 'utf8'), original);
+  assert.match(readFileSync(log, 'utf8'), /^terminal close --terminal term_pilot --json$/m);
+});
+
 test('screenTail：取最後 5 行非空行、行內空白壓成一格、以 ⏎ 連接、截到 200 字元；空畫面是 unavailable', async () => {
   const { screenTail } = await import(script);
   assert.equal(screenTail(['a', '', 'b   c', '  ', 'd', 'e', 'f', 'g  ']), 'b c ⏎ d ⏎ e ⏎ f ⏎ g');
