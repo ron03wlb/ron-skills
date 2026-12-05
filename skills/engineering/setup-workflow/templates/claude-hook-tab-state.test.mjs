@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { orcaReplySource } from './test/fake-orca.mjs';
 import { git } from './test/repo-fixture.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
-import { matchedTrigger, triggers } from './claude-hook-tab-state.mjs';
+import { isCoordinator, matchedTrigger, triggers } from './claude-hook-tab-state.mjs';
 
 const script = fileURLToPath(new URL('./claude-hook-tab-state.mjs', import.meta.url));
 const tabStateScript = fileURLToPath(new URL('./tab-state.mjs', import.meta.url));
@@ -347,6 +347,67 @@ test('landed：一般 land.mjs 的標題或內文提到 pilot-land.mjs push 時�
     assert.equal(result.status, 0, result.stderr);
     assert.equal(recorded(), '待 Retro｜#21 文件｜收尾｜land', title);
   }
+});
+
+// #815：現任 coordinator 以 `tail -c 1500 …/tasks/<id>.output` 讀背景 `pilot-land.mjs push` 的輸出，最後一行 LANDED 命中 landed，
+// 分頁被換成待 Retro。landed 帶 notCoordinator：專案 `.scratch/pilot/coordinator` 的 pid 是本 session（hook 的祖先程序或 $CLAUDE_PID）時不套；HANDED_OFF 照套。
+const TAIL = 'tail -c 1500 /tmp/claude-1001/x/tasks/bv7h9svk7.output';
+const TAIL_OUTPUT = 'PID_EXITED 1\nLANDED 809 6bf82def431fb8b509730779b3d9b2a3018bc97f\n\n[exited with code 0]';
+// 測試行程是 hook 子行程的父程序，等同 coordinator 的 Claude 程序；99999999 超過 pid_max，不會是任何祖先。
+const coordinatorFile = (project, pid) => {
+  mkdirSync(join(project, '.scratch/pilot'), { recursive: true });
+  writeFileSync(join(project, '.scratch/pilot/coordinator'), `pid ${pid}   loop yes   since 2026-12-05T08:26:42+08:00   name ron-skills-f8\n`);
+};
+
+test('landed：現任 coordinator 讀背景 pilot-land 輸出（tail …output）看到 LANDED 不換狀態；HANDED_OFF 照換（#815）', t => {
+  const { project, record, recorded, hook, calls } = fixture(t);
+  record('處理中｜[維運] issue-pilot coordinator');
+  coordinatorFile(project, process.pid);
+  const result = hook(bash(TAIL, TAIL_OUTPUT));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(calls(), '');
+  assert.equal(recorded(), '處理中｜[維運] issue-pilot coordinator');
+  assert.equal(hook(bash('node scripts/pilot-handoff.mjs --session s --pid 1 --reason x', 'HANDED_OFF term_new name ron-skills-f9\n')).status, 0);
+  assert.equal(recorded(), '待 Retro｜[維運] issue-pilot coordinator');
+});
+
+test('landed：coordinator 檔是別的 pid、或沒有 coordinator 檔時照舊換成待 Retro（#815）', t => {
+  for (const pid of [99999999, null]) {
+    const { project, record, recorded, hook } = fixture(t);
+    record('處理中｜#809 x｜收尾｜land');
+    if (pid !== null) coordinatorFile(project, pid);
+    assert.equal(hook(bash(TAIL, TAIL_OUTPUT)).status, 0);
+    assert.equal(recorded(), '待 Retro｜#809 x｜收尾｜land', String(pid));
+  }
+});
+
+test('matchedTrigger：coordinator 為真時略過 notCoordinator 的觸發條件；專案觸發條件也能帶 notCoordinator（#815）', t => {
+  const { project } = fixture(t, { config: { triggers: {
+    deployed: { event: 'PostToolUse', match: '^DEPLOYED \\S+$', notCoordinator: true, state: '待 Retro' },
+  } } });
+  const list = triggers(project);
+  assert.equal(matchedTrigger(list, 'PostToolUse', TAIL_OUTPUT, TAIL, undefined, true), null);
+  assert.equal(matchedTrigger(list, 'PostToolUse', TAIL_OUTPUT, TAIL, undefined, () => true), null);
+  assert.equal(matchedTrigger(list, 'PostToolUse', TAIL_OUTPUT, TAIL, undefined, false)?.name, 'landed');
+  assert.equal(matchedTrigger(list, 'PostToolUse', TAIL_OUTPUT, TAIL)?.name, 'landed');
+  assert.equal(matchedTrigger(list, 'PostToolUse', 'DEPLOYED prod', '', undefined, true), null);
+  assert.equal(matchedTrigger(list, 'PostToolUse', 'HANDED_OFF term_new', '', undefined, true)?.name, 'pilot-handoff');
+  // 沒命中 notCoordinator 的觸發條件時不必判斷 coordinator
+  assert.equal(matchedTrigger(list, 'PostToolUse', 'HANDED_OFF term_new', '', undefined, () => { throw new Error('不該判斷'); })?.name, 'pilot-handoff');
+});
+
+test('isCoordinator：coordinator 檔的 pid 在 session pid 裡才算；檔不存在、handoff 行、讀不到都不算（#815）', t => {
+  const { project } = fixture(t);
+  assert.equal(isCoordinator(project, ['123']), false);
+  coordinatorFile(project, 123);
+  assert.equal(isCoordinator(project, ['456', '123']), true);
+  assert.equal(isCoordinator(project, ['1234']), false);
+  coordinatorFile(project, process.ppid);
+  assert.equal(isCoordinator(project), true, '預設的 session pid 含父程序鏈');
+  coordinatorFile(project, 123);
+  writeFileSync(join(project, '.scratch/pilot/coordinator'), 'handoff   from-session s   from-pid 123   at x   reason y\n');
+  assert.equal(isCoordinator(project, ['123']), false);
+  assert.equal(isCoordinator(undefined, ['123']), false);
 });
 
 test('PostToolUse：標題在引號裡含 & ; | 時照樣記下完整標題', t => {
