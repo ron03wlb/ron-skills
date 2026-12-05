@@ -21,6 +21,7 @@ export CHECK_INDEX_TREE=$index_tree
 # 成功時往 stderr 印一行，commit 的輸出就分得出這次是哪一種，證據可直接引用（#512）：
 #   CHECK_TREE_UNCHANGED <tree> 要 commit 的樹和 HEAD 的樹相同（只改訊息的 --amend、--allow-empty），不跑（#621）；沒有 HEAD（第一個 commit）時照常檢查
 #   CHECK_STAMP_FRESH <tree>   bin/check 剛通過同一棵樹，不再跑（#297）；scripts/check-stamp.mjs 只讀本 worktree 的記錄
+#   CHECK_SUPERSEDED <pid> <樹> 背景那份完整 bin/check 檢查的是過時的樹，bin/check --changed 收掉它後照常跑（#821）
 #   CHECK_SUBSET …             跑了 bin/check --changed，印它挑的子集（`steps <群組>,… tests <n>`）或退回完整套件的原因（`full <原因>`）
 #   CHECK_PASS_SUBSET tests …  跑了子集，印 bin/check 的最後一行；退回完整套件時是 CHECK_PASS tests …
 #   CHECK_DELEGATED … 與 CHECK_PASS_LIGHT …  名額 0：只跑了輕量部分，完整檢查交給 PR 的 required checks
@@ -62,5 +63,5 @@ if ((status == 75)) && [[ -n ${slot:-} ]]; then
   exit 1
 fi
 ((status == 0)) || { tail -n 20 "$log" >&2; exit 1; }
-grep '^CHECK_SUBSET ' "$log" >&2 || true
+grep -E '^CHECK_(SUPERSEDED|SUBSET) ' "$log" >&2 || true
 tail -n 1 "$log" >&2
