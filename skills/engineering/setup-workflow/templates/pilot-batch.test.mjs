@@ -26,7 +26,8 @@ function fixture(t, batches, env = {}) {
   const pilot = join(dir, '.scratch/pilot');
   mkdirSync(pilot, { recursive: true });
   for (const [key, text] of Object.entries(batches)) writeFileSync(join(pilot, `batch-${key}.md`), text);
-  const run = (...args) => spawnSync('node', [SCRIPT, dir, ...args], { encoding: 'utf8', env: { ...process.env, ORCA_CLI_COMMAND: '', ...env } });
+  // CLAUDE_CONFIG_DIR 指向空目錄：close-nochange 的 STOP retro 偵測（#824）不讀真的 transcript，stop 成員印 STOP_RETRO_SKIP no-transcript。
+  const run = (...args) => spawnSync('node', [SCRIPT, dir, ...args], { encoding: 'utf8', env: { ...process.env, ORCA_CLI_COMMAND: '', CLAUDE_CONFIG_DIR: join(dir, 'claude'), ...env } });
   const read = key => (existsSync(join(pilot, `batch-${key}.md`)) ? readFileSync(join(pilot, `batch-${key}.md`), 'utf8') : null);
   return { run, read, pilot, dir };
 }
@@ -534,7 +535,7 @@ test('close-nochange：stop 或 done 成員改成 moved nochange、其他格與�
   const { run, read, pilot } = fixture(t, { '515-662': before });
   const result = run('close-nochange', '515-662', '515');
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'CLOSED_NOCHANGE 515-662 515\n');
+  assert.equal(result.stdout, 'STOP_RETRO_SKIP 515 no-transcript\nCLOSED_NOCHANGE 515-662 515\n');
   const after = batchText('515-662', 'dispatched 2026-12-01T10:00:00+08:00', [row(515, 'moved nochange'), row(662, 'done', A)]);
   assert.equal(read('515-662'), after);
   const file = join(pilot, 'batch-515-662.md');
@@ -554,7 +555,7 @@ test('close-nochange：batch 只有這個成員時 current: 寫成 closed moved'
   const { run, read } = fixture(t, { 515: batchText('515', 'dispatched 2026-12-01T10:00:00+08:00', [row(515, 'stop')]) });
   const result = run('close-nochange', '515', '515');
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'CLOSED_NOCHANGE 515 515 closed\n');
+  assert.equal(result.stdout, 'STOP_RETRO_SKIP 515 no-transcript\nCLOSED_NOCHANGE 515 515 closed\n');
   assert.equal(read('515'), batchText('515', 'closed moved', [row(515, 'moved nochange')]));
 });
 
@@ -580,7 +581,7 @@ test('close-nochange：一併刪掉該成員的 held 行，別的成員的 held 
   const { run, read } = fixture(t, { '7-8': `${batchText('7-8', 'dispatched 2026-12-02T09:00:00+08:00', [row(7, 'stop'), row(8, 'stop')])}${held(7)}${held(8)}` });
   const result = run('close-nochange', '7-8', '7');
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'CLOSED_NOCHANGE 7-8 7\n');
+  assert.equal(result.stdout, 'STOP_RETRO_SKIP 7 no-transcript\nCLOSED_NOCHANGE 7-8 7\n');
   assert.equal(read('7-8'), `${batchText('7-8', 'dispatched 2026-12-02T09:00:00+08:00', [row(7, 'moved nochange'), row(8, 'stop')])}${held(8)}`);
   const stale = fixture(t, { 9: `${batchText('9', 'closed moved', [row(9, 'moved nochange')])}${held(9)}` });
   assert.equal(stale.run('close-nochange', '9', '9').stdout, 'CLOSED_NOCHANGE 9 9\n');

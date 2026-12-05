@@ -1,0 +1,134 @@
+#!/usr/bin/env node
+// 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
+// setup-workflow 正本。coordinator 以 `pilot-batch close-nochange` 結案一個 `stop` 成員（不重派）時，對它最後的 worker session 補跑 `/retro <session id>`（#824）：
+// worker 印 STOP 時不跑 retro（等人），之後直接結案的單就永遠沒有 retro（investing#420 的 STOP session 事後補跑才開出 #838）。
+//
+// 用法：node scripts/pilot-stop-retro.mjs <coordinator checkout> <成員 worktree> <n>
+//       node scripts/pilot-stop-retro.mjs <coordinator checkout> --start <n> <session id>
+//   偵測（pilot-batch close-nochange 對 stop 成員在結案前呼叫 detect()，同一行印在 CLOSED_NOCHANGE 之前）：
+//     transcript 目錄是 `${CLAUDE_CONFIG_DIR:-~/.claude}/projects/<worktree 絕對路徑，英數以外換成 ->/`（同 lib/claude-projects.mjs）；
+//     其中含 `DONE <n> …` 或 `STOP <n> …` 結果行（assistant 文字訊息裡獨立的一行）的 jsonl 取 mtime 最新的一個，就是該單最後的 worker session
+//     （人或 retro 在同一 worktree 開、沒有結果行的 session 不遮住它），它最後一個結果行要是 STOP；
+//     coordinator checkout 的 `.scratch/retro/stop-retro/<session id>`（--start 寫的）不在；
+//     tracker（docs/agents/issue-tracker.md：glab 是 GitLab，gh 是 GitHub；其他不查）沒有任何開著或已關的 `retro-candidates` Issue 標題以 `retro <session 前 8 碼>` 開頭（retro 的標題規則）。
+//   --start：在 coordinator checkout 開新分頁（orca-session-split.mjs 的 openCountedSession，標題 `處理中｜retro-<n>`，帳本 kind retro），第一個 prompt `/retro <session id>`，
+//     拿到 handle 就寫 `.scratch/retro/stop-retro/<session id>`（`<ISO 時刻> <handle>`；分頁開了才失敗也寫，下一次不再開第二個）。
+// stdout（一律一行）：
+//   STOP_RETRO <n> <session id> → node scripts/pilot-stop-retro.mjs <checkout> --start <n> <session id>
+//   STOP_RETRO_SKIP <n> <原因>：no-transcript（沒有 transcript 目錄或 jsonl）、no-result（jsonl 都沒有這張單的結果行）、last-done <session id>、
+//     started <session id>（已開過分頁）、retro-exists #<m> <session id>、tracker <錯誤>（查不到 tracker；要補跑就照 STOP_RETRO 的指令手動跑 --start）
+//   --start：STOP_RETRO_STARTED <n> <handle>；STOP_RETRO_START_FAILED <n> <原因>（exit 4；no-orca 時請人在主 checkout 輸入 `/retro <session id>`）；已開過時同上 SKIP started。
+// exit：0 印完；2 用法錯誤；4 STOP_RETRO_START_FAILED。
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { trackerKind } from './lib/hosts.mjs';
+import { openCountedSession, recordFix } from './orca-session-split.mjs';
+
+export const MARKER_DIR = '.scratch/retro/stop-retro';
+const SESSION_ID = /^[0-9a-f]{8}[0-9a-f-]*$/i;
+const USAGE = '用法：node scripts/pilot-stop-retro.mjs <coordinator checkout> <成員 worktree> <n>｜<coordinator checkout> --start <n> <session id>';
+
+/** 成員 worktree 的 Claude Code transcript 目錄。 */
+export const transcriptDir = (worktree, configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')) =>
+  join(configDir, 'projects', resolve(worktree).replace(/[^a-zA-Z0-9]/g, '-'));
+
+/** jsonl 內容裡 assistant 文字訊息的最後一個 `DONE|STOP <n>` 行：{ kind, line } 或 null。 */
+export function lastResult(text, n) {
+  const pattern = new RegExp(`^(DONE|STOP) ${n}(?:\\s|$)`);
+  let last = null;
+  for (const raw of text.split('\n')) {
+    let entry;
+    try { entry = JSON.parse(raw); } catch { continue; }
+    if (entry?.type !== 'assistant' || !Array.isArray(entry.message?.content)) continue;
+    for (const part of entry.message.content) {
+      if (part?.type !== 'text' || typeof part.text !== 'string') continue;
+      for (const line of part.text.split('\n').map(item => item.trim())) {
+        const match = pattern.exec(line);
+        if (match) last = { kind: match[1], line };
+      }
+    }
+  }
+  return last;
+}
+
+/** 最後的 worker session：{ session, kind } 或 { skip }。 */
+export function latestWorker(worktree, n, configDir) {
+  const dir = transcriptDir(worktree, configDir);
+  const files = existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith('.jsonl')) : [];
+  if (!files.length) return { skip: 'no-transcript' };
+  const ordered = files.map(name => ({ name, mtime: statSync(join(dir, name)).mtimeMs })).sort((a, b) => b.mtime - a.mtime);
+  for (const { name } of ordered) {
+    const result = lastResult(readFileSync(join(dir, name), 'utf8'), n);
+    if (result) return { session: name.replace(/\.jsonl$/, ''), kind: result.kind };
+  }
+  return { skip: 'no-result' };
+}
+
+/** 標題以 `retro <id8>` 開頭的 retro-candidates Issue（開著或已關）的編號，沒有時 null；tracker 失敗時 throw。 */
+export function retroIssue(checkout, session) {
+  const prefix = `retro ${session.slice(0, 8)}`;
+  const doc = existsSync(join(checkout, 'docs/agents/issue-tracker.md')) ? readFileSync(join(checkout, 'docs/agents/issue-tracker.md'), 'utf8') : null;
+  const kind = trackerKind(doc);
+  if (kind !== 'github' && kind !== 'gitlab') return null;
+  const [bin, args] = kind === 'gitlab'
+    ? ['glab', ['issue', 'list', '--all', '--label', 'retro-candidates', '--search', prefix, '--per-page', '100', '-O', 'json']]
+    : ['gh', ['issue', 'list', '--state', 'all', '--label', 'retro-candidates', '--limit', '100', '--search', prefix, '--json', 'number,title']];
+  const run = spawnSync(bin, args, { cwd: checkout, encoding: 'utf8', timeout: 120000, maxBuffer: 16 * 1024 * 1024 });
+  if (run.status !== 0) throw new Error(`${bin} exit ${run.status ?? run.error?.code ?? run.signal}：${(run.stderr ?? '').trim().split('\n').at(-1) ?? ''}`);
+  const hit = JSON.parse(run.stdout || '[]').find(issue => typeof issue.title === 'string' && issue.title.startsWith(prefix));
+  return hit ? hit.number ?? hit.iid : null;
+}
+
+const marker = (checkout, session) => join(checkout, MARKER_DIR, session);
+
+/** 偵測：一行 STOP_RETRO 或 STOP_RETRO_SKIP。`checkoutArg` 是印在箭頭指令裡的 checkout（預設同 checkout）。 */
+export function detect({ checkout, worktree, n, configDir, checkoutArg = checkout }) {
+  const worker = latestWorker(worktree, n, configDir);
+  if (worker.skip) return `STOP_RETRO_SKIP ${n} ${worker.skip}`;
+  if (worker.kind !== 'STOP') return `STOP_RETRO_SKIP ${n} last-done ${worker.session}`;
+  if (existsSync(marker(checkout, worker.session))) return `STOP_RETRO_SKIP ${n} started ${worker.session}`;
+  let issue;
+  try {
+    issue = retroIssue(checkout, worker.session);
+  } catch (error) {
+    return `STOP_RETRO_SKIP ${n} tracker ${error.message}`;
+  }
+  if (issue) return `STOP_RETRO_SKIP ${n} retro-exists #${issue} ${worker.session}`;
+  return `STOP_RETRO ${n} ${worker.session} → node scripts/pilot-stop-retro.mjs ${checkoutArg} --start ${n} ${worker.session}`;
+}
+
+/** --start：開分頁送 `/retro <session id>`；{ line, code }。 */
+export async function start({ checkout, n, session, cli, now = new Date() }) {
+  if (existsSync(marker(checkout, session))) return { line: `STOP_RETRO_SKIP ${n} started ${session}`, code: 0 };
+  if (!cli) return { line: `STOP_RETRO_START_FAILED ${n} no-orca（沒有 ORCA_CLI_COMMAND；請人在主 checkout 輸入 /retro ${session}）`, code: 4 };
+  const capacity = { repo: basename(checkout), kind: 'retro' };
+  const opened = await openCountedSession({ cli }, { title: `retro-${n}`, prompt: `/retro ${session}`, main: checkout, newTab: true }, capacity);
+  if (opened.recordError) console.error(`WARN capacity-record ${opened.recordError} → ${recordFix({ ...capacity, ...opened })}`);
+  if (opened.handle) {
+    mkdirSync(join(checkout, MARKER_DIR), { recursive: true });
+    writeFileSync(marker(checkout, session), `${now.toISOString()} ${opened.handle}\n`);
+  }
+  if (opened.stop) return { line: `STOP_RETRO_START_FAILED ${n} ${opened.stop}`, code: 4 };
+  return { line: `STOP_RETRO_STARTED ${n} ${opened.handle}`, code: 0 };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [checkoutArg, second, third, fourth, ...more] = process.argv.slice(2);
+  const fail = () => {
+    console.error(USAGE);
+    process.exit(2);
+  };
+  if (!checkoutArg || checkoutArg.startsWith('--') || more.length) fail();
+  const checkout = resolve(checkoutArg);
+  if (second === '--start') {
+    if (!/^\d+$/.test(third ?? '') || !SESSION_ID.test(fourth ?? '')) fail();
+    const { line, code } = await start({ checkout, n: third, session: fourth, cli: process.env.ORCA_CLI_COMMAND });
+    console.log(line);
+    process.exit(code);
+  }
+  if (!second || second.startsWith('--') || !/^\d+$/.test(third ?? '') || fourth !== undefined) fail();
+  console.log(detect({ checkout, worktree: second, n: third, checkoutArg }));
+}
