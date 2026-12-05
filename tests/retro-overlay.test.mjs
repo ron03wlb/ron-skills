@@ -37,6 +37,10 @@ test('retro overlay 收集模式：每個 session 把候選開成一張 retro-ca
   assert.match(step, /`Chat: <\$CLAUDE_CODE_SESSION_ID>` line when it is not/, '沒有 handle 時第一行要寫 Chat: 行');
   assert.ok(step.indexOf('`Orca: <handle>`') < step.indexOf('`Chat: <$CLAUDE_CODE_SESSION_ID>`'), '有 handle 時仍寫 Orca: 行，Chat: 只是退路');
   assert.match(step, /one Issue labelled `retro-candidates`/, '候選清單不能掛 retro：pilot 會把 retro 單當一般 Issue 派出去');
+  // #824：coordinator 開分頁跑 `/retro <session id>` 補檢討 STOP session，pilot-stop-retro.mjs 以被檢討 session 的前 8 碼查重；
+  // 標題用跑 retro 那個分頁的 session 時認不出已補過，另一個 checkout 會再補一次。
+  assert.match(step, /titled `retro <first 8 characters of the reviewed session's id>: <one-line summary>`/);
+  assert.match(step, /the id `\/retro <session id>` names, else `\$CLAUDE_CODE_SESSION_ID`/);
   assert.match(step, /Implement nothing/);
   assert.match(step, /\/retro-collect/);
   assert.match(step, /Tracker duplicates/, '開單前要照查重段落');
