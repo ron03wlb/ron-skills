@@ -32,18 +32,47 @@ for (const [path, entry] of Object.entries(copies)) {
 // 內容與 sha256 都對，只有最終 verifier 發現。淺 clone 沒有歷史可比：本機整項跳過，GitHub Actions 上算失敗
 // （#769：checks.yml 沒設 fetch-depth 時 CI 一直跳過，main 落了非祖先的 d852173c，PR #761 的 CI 仍全綠）；
 // 完整 clone 裡 commit 不存在（壓掉後被 gc）也算失敗。
+// 合併 commit 的 pre-commit 跑在 HEAD 還是合併前的時候：另一邊帶進來的副本 stamp 是 MERGE_HEAD 的祖先、不是 HEAD 的，
+// 所以合併中時兩邊任一的祖先都算（retro 1206a：land.mjs 把已合入 #824 的 main 併進 retro/1206a，merge commit 被這一項擋下）。
 function staleStamps(entries, cwd) {
   const git = (...args) => spawnSync('git', args, { cwd, encoding: 'utf8' });
   if (git('rev-parse', '--is-shallow-repository').stdout.trim() !== 'false') return null;
+  const heads = ['HEAD', ...(git('rev-parse', '-q', '--verify', 'MERGE_HEAD').status === 0 ? ['MERGE_HEAD'] : [])];
   const result = new Map();
   return entries.filter(([, { commit }]) => {
-    if (!result.has(commit)) result.set(commit, git('merge-base', '--is-ancestor', commit, 'HEAD').status);
-    return result.get(commit) !== 0;
+    if (!result.has(commit)) result.set(commit, heads.some(head => git('merge-base', '--is-ancestor', commit, head).status === 0));
+    return !result.get(commit);
   }).map(([path, { commit }]) => `${path} ${commit}`);
 }
 const STALE_FIX = '清單的 commit 不是 HEAD 的祖先（多半是 --staged 在 wip commit 上記下 HEAD，之後 wip 被 squash 或 rebase）：'
   + '副本內容與正本不同時，在 squash 後的分支 git add 正本後重跑 ' + RECOPY + '（stamp 改記現在的 HEAD）；'
   + '內容相同時它印 SAME、不改 stamp（#769），把清單那筆 commit 改成 git log -1 --format=%H -- <正本> 印的祖先 commit 再一起 commit（#674）';
+
+test('合併進行中：另一邊帶進來的 stamp 是 MERGE_HEAD 的祖先也算，兩邊都不是才算過時（retro 1206a）', () => {
+  const repo = mkdtempSync(join(realTmpdir(), 'template-copies-merge-'));
+  try {
+    const git = (...args) => {
+      const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: repo, encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout.trim();
+    };
+    git('init', '-q', '-b', 'main');
+    writeFileSync(join(repo, 'a'), '1\n'); git('add', 'a'); git('commit', '-qm', 'base');
+    git('switch', '-qc', 'other');
+    writeFileSync(join(repo, 'b'), '1\n'); git('add', 'b'); git('commit', '-qm', 'other');
+    const theirs = git('rev-parse', 'HEAD');
+    git('switch', '-q', 'main');
+    writeFileSync(join(repo, 'c'), '1\n'); git('add', 'c'); git('commit', '-qm', 'mine');
+    const unrelated = git('commit-tree', git('rev-parse', 'HEAD^{tree}'), '-m', 'dangling');
+    const entries = [['scripts/x.mjs', { commit: theirs }], ['scripts/y.mjs', { commit: unrelated }]];
+    // 合併前：另一邊的 stamp 不是 HEAD 的祖先。
+    assert.deepEqual(staleStamps(entries, repo), [`scripts/x.mjs ${theirs}`, `scripts/y.mjs ${unrelated}`]);
+    git('merge', '--no-ff', '--no-commit', 'other');
+    assert.deepEqual(staleStamps(entries, repo), [`scripts/y.mjs ${unrelated}`]);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
 
 test('清單每個副本的 commit 都是 HEAD 的祖先', t => {
   const stale = staleStamps(Object.entries(copies), new URL('..', import.meta.url));
