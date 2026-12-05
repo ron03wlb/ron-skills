@@ -227,8 +227,8 @@
     },
     "scripts/pilot-handoff.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-handoff.mjs",
-      "commit": "650be6b7f2e0a0d4af10918dc165c1d873337ecc",
-      "sha256": "2b89194950e757acec57a029da9f067b547f00542c40f56d4424f7da94aa8b35"
+      "commit": "6f29f2521404c6bdb9e031f4d5bf95bf325e90af",
+      "sha256": "b9af85b094b8f8515ab63d1a7bd0c240b63a0615ee572f25f5e4592de9aed5a0"
     },
     "scripts/pilot-hold.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-hold.mjs",
