@@ -12,7 +12,8 @@
 //     coordinator checkout 的 `.scratch/retro/stop-retro/<session id>`（--start 寫的）不在；
 //     tracker（docs/agents/issue-tracker.md：glab 是 GitLab，gh 是 GitHub；其他不查）沒有任何開著或已關的 `retro-candidates` Issue 標題以 `retro <session 前 8 碼>` 開頭（retro 的標題規則）。
 //   --start：在 coordinator checkout 開新分頁（orca-session-split.mjs 的 openCountedSession，標題 `處理中｜retro-<n>`，帳本 kind retro），第一個 prompt `/retro <session id>`，
-//     拿到 handle 就寫 `.scratch/retro/stop-retro/<session id>`（`<ISO 時刻> <handle>`；分頁開了才失敗也寫，下一次不再開第二個）。
+//     `/retro` 送達後才寫 `.scratch/retro/stop-retro/<session id>`（`<ISO 時刻> <handle>`）；分頁開了才失敗（tui-timeout、send、orca）時不寫，
+//     START_FAILED 行帶那個 handle：先關掉那個分頁再重跑 --start，免得同一個 session 留兩個分頁。
 // stdout（一律一行）：
 //   STOP_RETRO <n> <session id> → node scripts/pilot-stop-retro.mjs <checkout> --start <n> <session id>
 //   STOP_RETRO_SKIP <n> <原因>：no-transcript（沒有 transcript 目錄或 jsonl）、no-result（jsonl 都沒有這張單的結果行）、last-done <session id>、
@@ -107,11 +108,10 @@ export async function start({ checkout, n, session, cli, now = new Date() }) {
   const capacity = { repo: basename(checkout), kind: 'retro' };
   const opened = await openCountedSession({ cli }, { title: `retro-${n}`, prompt: `/retro ${session}`, main: checkout, newTab: true }, capacity);
   if (opened.recordError) console.error(`WARN capacity-record ${opened.recordError} → ${recordFix({ ...capacity, ...opened })}`);
-  if (opened.handle) {
-    mkdirSync(join(checkout, MARKER_DIR), { recursive: true });
-    writeFileSync(marker(checkout, session), `${now.toISOString()} ${opened.handle}\n`);
-  }
+  // 標記只在 /retro 送達後寫：分頁開了卻沒送出（tui-timeout）時寫標記，重跑會被當成已啟動而永遠不補。
   if (opened.stop) return { line: `STOP_RETRO_START_FAILED ${n} ${opened.stop}`, code: 4 };
+  mkdirSync(join(checkout, MARKER_DIR), { recursive: true });
+  writeFileSync(marker(checkout, session), `${now.toISOString()} ${opened.handle}\n`);
   return { line: `STOP_RETRO_STARTED ${n} ${opened.handle}`, code: 0 };
 }
 

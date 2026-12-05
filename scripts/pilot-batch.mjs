@@ -36,7 +36,7 @@
 //          成員要是 stop 或 done，state 改成 `moved nochange`，其他格與其他成員不動；probe 與 pilot-land 照既有規則略過 moved 成員，其餘成員照常 STAGEABLE。
 //          已是 `moved nochange` 時重跑不寫檔、照印同一行（batch 全員 moved 卻沒關時補寫 closed moved）。
 //          成員是 stop、同目錄有 pilot-stop-retro.mjs 時（#824：STOP 後直接結案的單沒有 retro），拿鎖前以它的 detect() 看成員 worktree 最後的 worker session，
-//          結案成功時在 CLOSED_NOCHANGE 之前多印它的一行（`STOP_RETRO <n> <session id> → <指令>` 或 `STOP_RETRO_SKIP <n> <原因>`）；結案失敗時不印。
+//          鎖內確認這一次把成員從 stop 改成 moved nochange 時，在 CLOSED_NOCHANGE 之前多印它的一行（`STOP_RETRO <n> <session id> → <指令>` 或 `STOP_RETRO_SKIP <n> <原因>`）；結案失敗、並行或重跑（成員已不是 stop）時不印。
 //          偵測拋錯時印 `STOP_RETRO_SKIP <n> error <訊息>`；結果行與 exit code 都和沒有偵測時相同。
 //   hold   記下 stop 成員停住的原因（#765：暫緩、資料等，blocker 全關也不能重派）：表格下方寫（已有時覆寫）一行 `held: #<n> <time> <原因>`，Probe 對它不印 UNBLOCKED。
 //   unhold 刪掉那一行；沒有時不寫檔、照印同一行。成員被 move、accept、resume（與 pilot-dispatch 重派）、close-nochange 離開 stop 時那一行也隨之移除。
@@ -286,6 +286,8 @@ function closeNochange(file, key, n) {
   const NOCHANGE = 'moved nochange';
   const { batch, i } = memberRow(file, key, n, ['stop', 'done', NOCHANGE]);
   const changed = stateOf(batch.lines[i]) !== NOCHANGE;
+  // 鎖內確認這一次才把 stop 改成 moved nochange（#824）：並行或重跑的 close-nochange 不再印 STOP retro 偵測行。
+  closedStop = stateOf(batch.lines[i]) === 'stop';
   if (changed) batch.lines[i] = setCells(batch.lines[i], NOCHANGE);
   const closed = closeIfAllMoved(batch.lines);
   // 成員離開 stop，hold 記的停住原因也不再適用：留著的話 batch 檔多一行指向已收尾成員的 held。
@@ -348,6 +350,7 @@ const pilot = storeDir(checkout);
 let run;
 let files;
 let before = null;
+let closedStop = false;
 if (command === 'move') {
   const [key, n, ...more] = rest;
   const { state } = flags(more, ['state']);
@@ -418,7 +421,7 @@ if (command === 'move') {
 
 try {
   const result = await withCheckpointLock(files, run);
-  if (before) console.log(before);
+  if (before && closedStop) console.log(before);
   console.log(result);
 } catch (error) {
   if (!(error instanceof Stop)) {
