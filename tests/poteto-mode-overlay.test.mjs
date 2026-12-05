@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { applyOverlay, upstreamDir } from './helpers/apply-overlay.mjs';
+import { realTmpdir } from './helpers/real-tmpdir.mjs';
 
 const root = new URL('..', import.meta.url).pathname;
 const upstream = upstreamDir('poteto-mode');
@@ -33,4 +35,23 @@ test('repo 文件引用的 poteto-mode playbook 都在上游存在', () => {
       }
     }
   }
+});
+
+// #826：Linked set 寫死 WSL 的 ~/code/ron-skills，主 checkout 在別處的機器（Mac、--dest 驗收目錄）找不到 pstack-skills.txt。
+test('poteto-mode overlay 的 Linked set 指令在任何 checkout 位置都找得到 pstack-skills.txt', t => {
+  for (const name of readdirSync(join(root, 'overlays'))) {
+    assert.doesNotMatch(readFileSync(join(root, 'overlays', name), 'utf8'), /~\/code\/ron-skills/, `overlays/${name} 寫死 ~/code/ron-skills`);
+  }
+  const skill = applyOverlay(t, 'poteto-mode');
+  const line = skill.split('\n').find(text => text.includes('**Linked set.**'));
+  assert.ok(line, 'overlay 沒有 Linked set 行');
+  const command = line.match(/`(\$\([^`]*\)\/pstack-skills\.txt)`/)?.[1];
+  assert.ok(command, `Linked set 沒有可執行的 pstack-skills.txt 路徑指令：${line.slice(0, 160)}`);
+  const skills = mkdtempSync(join(realTmpdir(), 'poteto-linked-'));
+  t.after(() => rmSync(skills, { recursive: true, force: true }));
+  symlinkSync(join(root, 'skills/engineering/issue-run'), join(skills, 'issue-run'));
+  const run = spawnSync('sh', ['-c', `printf '%s' "${command.replaceAll('~/.claude/skills', skills)}"`], { encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(existsSync(run.stdout), `指令解出的 ${run.stdout} 不存在`);
+  assert.equal(realpathSync(run.stdout), realpathSync(join(root, 'pstack-skills.txt')));
 });
