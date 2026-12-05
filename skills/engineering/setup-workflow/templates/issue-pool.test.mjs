@@ -17,6 +17,8 @@ const fixture = name => JSON.parse(readFileSync(new URL(`./test/fixtures/github/
 const SAMPLE = fixture('issues');
 const NODE = SAMPLE.data.repository.issues.nodes[0];
 const VIEW = fixture('issue-view');
+// 認領留言的機器名：子行程一律帶 ISSUE_POOL_HOSTNAME=HOST，不讀 os.hostname()（主機名在測試期間變動會整組失敗，#818）。
+const HOST = 'test-box';
 const hoursAgo = hours => new Date(Date.now() - hours * 3600_000).toISOString();
 
 /** 一張開著的 Issue：沒指定的欄位是空的（沒 label、沒指派、沒相依、沒留言）。comments 是 [內文, 建立時間]，給了就取代 commentAt。 */
@@ -89,10 +91,10 @@ else if (args[0] === 'issue' && args[1] === 'view') {
 }
 `);
   chmodSync(join(dir, 'gh'), 0o755);
-  const runAt = (cwd, ...args) => spawnSync('node', [SCRIPT, '--repo', 'acme/app', ...args], { cwd, encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: join(dir, 'claude'), PATH: `${dir}:${process.env.PATH}`, ...env } });
+  const runAt = (cwd, ...args) => spawnSync('node', [SCRIPT, '--repo', 'acme/app', ...args], { cwd, encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: join(dir, 'claude'), PATH: `${dir}:${process.env.PATH}`, ISSUE_POOL_HOSTNAME: HOST, ...env } });
   const run = (...args) => runAt(repo, ...args);
   // 不帶 --repo：tracker 專案由 script 自己判定。
-  const runBare = (...args) => spawnSync('node', [SCRIPT, ...args], { cwd: repo, encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: join(dir, 'claude'), PATH: `${dir}:${process.env.PATH}` } });
+  const runBare = (...args) => spawnSync('node', [SCRIPT, ...args], { cwd: repo, encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: join(dir, 'claude'), PATH: `${dir}:${process.env.PATH}`, ISSUE_POOL_HOSTNAME: HOST } });
   const calls = () => { try { return readFileSync(join(dir, 'calls.log'), 'utf8').trim().split('\n').map(line => JSON.parse(line)); } catch { return []; } };
   // DONE 留言的 sha 要是整合分支的祖先才算落地（#644）：fixture 先用 DONE_SHA 佔位，整合分支建好後換成真的 commit。
   const fillSha = sha => { for (const file of ['page.json', 'views.json']) writeFileSync(join(dir, file), readFileSync(join(dir, file), 'utf8').replaceAll('@DONE_SHA@', sha)); };
@@ -628,7 +630,6 @@ test('--pickable-blocked 沒帶 --integration 時以目前分支判斷落地；�
   assert.deepEqual(f.calls().filter(([cmd]) => cmd === 'issue'), []);
 });
 
-const HOST = (await import('node:os')).hostname();
 const writes = calls => calls.filter(([cmd, sub]) => cmd === 'issue' && ['edit', 'comment'].includes(sub));
 
 test('claim：先留「認領：<機器>／<session>」，再指派給自己，重讀確認最早的認領是自己', () => {
@@ -859,7 +860,7 @@ test('ISSUE_POOL_HOSTNAME：認領留言、本機認領者判斷都用它取代�
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, 'CLAIMED 7\n');
   assert.deepEqual(writes(claimed.calls())[0], ['issue', 'comment', '7', '--repo', 'acme/app', '--body', mine]);
-  // 認領者的機器名等於覆寫值才讀本機 transcript：box-a 的認領印 STALE_CLAIM，真正主機名的認領當成別台機器。
+  // 認領者的機器名等於覆寫值才讀本機 transcript：box-a 的認領印 STALE_CLAIM，沒覆寫時的機器名（HOST）的認領當成別台機器。
   for (const [host, stale] of [['box-a', true], [HOST, false]]) {
     const { run } = fakeGh({ env, transcripts: { [DEAD]: [3, INTERRUPTED] }, views: [view({ assignees: ['ron'], comments: [['ron', `認領：${host}／${DEAD}`]] })] });
     const stopped = run('claim', '7', '--session', 'sess-1');
@@ -1189,7 +1190,7 @@ else if (/\\/issues\\/\\d+$/.test(endpoint ?? '')) process.stdout.write(JSON.str
 else if (endpoint) process.stdout.write(JSON.stringify(read('samples.json').project));
 `);
   chmodSync(join(dir, 'glab'), 0o755);
-  const run = (...args) => spawnSync('node', [SCRIPT, ...args], { cwd: repo, encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: join(dir, 'claude'), PATH: `${dir}:${process.env.PATH}` } });
+  const run = (...args) => spawnSync('node', [SCRIPT, ...args], { cwd: repo, encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: join(dir, 'claude'), PATH: `${dir}:${process.env.PATH}`, ISSUE_POOL_HOSTNAME: HOST } });
   const calls = () => { try { return readFileSync(join(dir, 'calls.log'), 'utf8').trim().split('\n').map(line => JSON.parse(line)); } catch { return []; } };
   return { run, calls, repo };
 }
