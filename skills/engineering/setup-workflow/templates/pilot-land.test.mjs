@@ -1006,8 +1006,9 @@ test('stop 成員經 pilot-batch close-nochange 收尾後不再 STOP member，do
   assert.equal(blocked.status, 4, blocked.stdout + blocked.stderr);
   assert.equal(blocked.last, 'STOP member 515 stop');
   const batchScript = fileURLToPath(new URL('./pilot-batch.mjs', import.meta.url));
-  const closed = spawnSync('node', [batchScript, f.repo, 'close-nochange', f.key, '515'], { encoding: 'utf8', env: { ...env, ORCA_CLI_COMMAND: '' } });
-  assert.equal(closed.stdout, `CLOSED_NOCHANGE ${f.key} 515\n`, closed.stderr);
+  // CLAUDE_CONFIG_DIR 指向不存在的目錄：close-nochange 的 STOP retro 偵測（#824）不讀真的 transcript。
+  const closed = spawnSync('node', [batchScript, f.repo, 'close-nochange', f.key, '515'], { encoding: 'utf8', env: { ...env, ORCA_CLI_COMMAND: '', CLAUDE_CONFIG_DIR: join(f.repo, '.no-claude') } });
+  assert.equal(closed.stdout, `STOP_RETRO_SKIP 515 no-transcript\nCLOSED_NOCHANGE ${f.key} 515\n`, closed.stderr);
   const result = f.land(f.key);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.last, new RegExp(`^MERGED ${f.key} [0-9a-f]{40}$`));
