@@ -3,7 +3,6 @@ import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { FAST, orcaReplySource } from './test/fake-orca.mjs';
@@ -12,9 +11,11 @@ import { copyScripts } from './test/script-deps.mjs';
 
 const script = new URL('./pilot-dispatch.mjs', import.meta.url).pathname;
 const SESSION = 'sess-me';
-const MINE = `認領：${hostname()}／${SESSION}`;
+// 子行程（issue-pool.mjs 的認領判斷）與測試行程用同一個主機名：不讀 os.hostname()，主機名在測試期間變動（macOS 沒設 HostName 時隨 DHCP／mDNS）就會整組 not-claimed（#818）。
+const HOST = 'test-box';
+const MINE = `認領：${HOST}／${SESSION}`;
 // pre-commit hook 匯出 GIT_DIR 等變數；繼承下去，腳本的 git 會指回本 repo 而不是 fixture。
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))), ISSUE_POOL_HOSTNAME: HOST };
 const git = (cwd, ...args) => {
   const result = spawnSync('git', args, { cwd, encoding: 'utf8', env });
   assert.equal(result.status, 0, result.stderr);
@@ -637,7 +638,7 @@ test('沒有認領留言、或認領只是引用在別的文字裡：STOP not-cl
 
 // claim 以前任 coordinator 的 session 接手（`CLAIMED <n> takeover <session>`）時，留言寫的是前任的 session，照樣算這個 session 的。
 test('認領是 claim 接手的本機前任 coordinator：照常派出', t => {
-  const { repo, dispatch } = fixture(t, { claims: { 133: [`認領：${hostname()}／old-coord`] } });
+  const { repo, dispatch } = fixture(t, { claims: { 133: [`認領：${HOST}／old-coord`] } });
   mkdirSync(join(repo, '.scratch/pilot'), { recursive: true });
   writeFileSync(join(repo, '.scratch/pilot/sessions.md'), '2026-10-31T09:00:00+08:00   session old-coord   pid 4242   coord-1\n'
     + '2026-10-31T10:00:00+08:00   handoff from-session old-coord → terminal term_1   reason 合入 2 批\n'
