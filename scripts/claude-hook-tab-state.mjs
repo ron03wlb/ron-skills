@@ -15,7 +15,7 @@
 // 預設觸發條件見 DEFAULT_TRIGGERS；`/retro` 的待關閉由 retro 最後一步自己呼叫 tab-state，記錄的標題已是待關閉時觸發條件不再降回待 Retro（#327）。專案可以在 `docs/agents/tab-state.json`
 // 新增、覆寫或停用觸發條件：`{ "triggers": { "<名稱>": { "event": "PostToolUse"|"Stop", "match": "<regex，逐行比對>", "skipCommand": "<regex>", "state": "<狀態>" } | null } }`，
 // 同名覆寫、null 停用；PostToolUse 的 match 比對 Bash 的 stdout，Stop 的比對最後一段 assistant 文字；
-// 選填的 skipCommand 命中 Bash 指令時不觸發（Stop 沒有指令，不看它）；選填的 `"worker": true`（Stop）要 match 第一個捕獲群組的 Issue 號碼是這個 session 以 `/issue-run <n> --worker` 開工的（#650）；比對前把引號內含空白的文字換成空字串（標題、訊息裡提到的不算），不含空白的去掉引號照常比對（`'--keep-branch'` 仍是選項）。檔案不存在或不是合法 JSON 就用預設值。
+// 選填的 skipCommand 命中 Bash 指令時不觸發（Stop 沒有指令，不看它）；選填的 `"notCoordinator": true` 在本 session 是現任 pilot coordinator（見 isCoordinator）時不觸發（#815）；選填的 `"worker": true`（Stop）要 match 第一個捕獲群組的 Issue 號碼是這個 session 以 `/issue-run <n> --worker` 開工的（#650）；比對前把引號內含空白的文字換成空字串（標題、訊息裡提到的不算），不含空白的去掉引號照常比對（`'--keep-branch'` 仍是選項）。檔案不存在或不是合法 JSON 就用預設值。
 // 不在 Orca 裡、輸入不合法、Orca 呼叫失敗時一律 exit 0 不輸出。
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -25,9 +25,10 @@ import { STATES, currentTitle, hasState, orcaContext, recordTitle, recordUnconfi
 
 export const DEFAULT_TRIGGERS = {
   // land.mjs 合入後的最後一行；pilot 的 coordinator 以 `--keep-branch` 或 Push gate 入口 `pilot-land.mjs push`（#395，只認指令開頭或 ; & | ( 之後的 node 呼叫）落地整合分支，它還在運作，不算；
-  // `issue-pool.mjs claim` 對已落地的單印的 `LANDED <n> <sha>` 是「別重派」，不是落地（#650：coordinator Dispatch 時認領，分頁被換成待 Retro）
-  landed: { event: 'PostToolUse', match: '^LANDED \\S+ [0-9a-f]{7,40}$', skipCommand: '--keep-branch\\b|(^|[;&|(]\\s*)node\\s+\\S*(pilot-land\\.mjs\\s+push|issue-pool\\.mjs)\\b', state: '待 Retro' },
-  // pilot-handoff.mjs 交接完成，舊 coordinator 退役（行尾可能帶接手 session 的 `name <name>`，#372）
+  // `issue-pool.mjs claim` 對已落地的單印的 `LANDED <n> <sha>` 是「別重派」，不是落地（#650：coordinator Dispatch 時認領，分頁被換成待 Retro）；
+  // 現任 coordinator 一律不套（#815：以 `tail -c 1500 …/tasks/<id>.output` 讀背景 `pilot-land.mjs push` 的輸出，指令不是 pilot-land，skipCommand 認不出）
+  landed: { event: 'PostToolUse', match: '^LANDED \\S+ [0-9a-f]{7,40}$', notCoordinator: true, skipCommand: '--keep-branch\\b|(^|[;&|(]\\s*)node\\s+\\S*(pilot-land\\.mjs\\s+push|issue-pool\\.mjs)\\b', state: '待 Retro' },
+  // pilot-handoff.mjs 交接完成，舊 coordinator 退役，不帶 notCoordinator（行尾可能帶接手 session 的 `name <name>`，#372）
   'pilot-handoff': { event: 'PostToolUse', match: '^HANDED_OFF \\S+( name .+)?$', state: '待 Retro' },
   // L3 worker 寫出自己的 DONE 結果行；worker 見 matchedTrigger（#650：coordinator 轉述 worker 的 DONE 行不算）
   'worker-done': { event: 'Stop', match: '^DONE (\\d+) [0-9a-f]{7,40}$', worker: true, state: '待 Retro' },
@@ -56,17 +57,46 @@ const unquoted = command => String(command ?? '').replace(/"((?:[^"\\]|\\.)*)"|'
 });
 
 /**
+ * 本 session 的 Claude 程序候選：`$CLAUDE_PID`（有設時）加上這個行程的父程序鏈（hook 由 Claude 程序直接或經 shell 啟動；pid 1 以下不算）。
+ * 父程序鏈用 `ps -A -o pid=,ppid=` 一次讀完（Linux、macOS 都有），讀不到就只有 `$CLAUDE_PID`。
+ */
+export function sessionPids() {
+  const pids = process.env.CLAUDE_PID ? [process.env.CLAUDE_PID] : [];
+  const ps = spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 5000 });
+  const parent = new Map(String(ps.stdout ?? '').split('\n').map(line => line.trim().split(/\s+/)).filter(pair => pair.length === 2));
+  for (let pid = String(process.ppid), hops = 0; Number(pid) > 1 && hops < 32; pid = parent.get(pid), hops++) pids.push(pid);
+  return pids;
+}
+
+/**
+ * 本 session 是不是 `project` 的現任 pilot coordinator：`.scratch/pilot/coordinator` 的 `pid <pid> …` 行（pilot-register.mjs 以 `$CLAUDE_PID` 寫入）的 pid 在 `pids` 裡。
+ * 檔不存在、讀不到、是 handoff 行時傳回 false（觸發條件照舊套用）。
+ */
+export function isCoordinator(project, pids = sessionPids()) {
+  try {
+    const pid = project && readFileSync(join(project, '.scratch/pilot/coordinator'), 'utf8').match(/^pid (\d+)\b/m)?.[1];
+    return Boolean(pid) && pids.includes(pid);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 第一個命中 `text`、而且 skipCommand 沒命中 `command` 的觸發條件：`{ state, name, text }`，text 是命中的那段文字；沒有就是 null。
  * 帶 `worker: true` 的觸發條件另要 match 的第一個捕獲群組（Issue 號碼）在 `workers`（這個 session 以 `/issue-run <n> --worker` 開工的號碼，見 workerIssues）裡：
  * coordinator 回報裡轉述的 worker 結果行不算（#650）。`workers` 省略時不檢查（呼叫端行為照舊）。
+ * 帶 `notCoordinator: true` 的觸發條件在 `coordinator`（布林，或傳回布林的函式，只在命中這種觸發條件時才呼叫、最多一次）為真時略過（#815）；省略時不略過。
  * regex 寫壞的觸發條件略過。要記觸發條件名稱的 hook（例如 log 寫 `trigger=<名稱>`）用這個，不要自己再寫一份比對迴圈（investing#529）。
  */
-export function matchedTrigger(list, event, text, command = '', workers) {
+export function matchedTrigger(list, event, text, command = '', workers, coordinator = false) {
+  let isCoordinatorSession;
+  const skipsCoordinator = () => (isCoordinatorSession ??= Boolean(typeof coordinator === 'function' ? coordinator() : coordinator));
   for (const trigger of list.filter(trigger => trigger.event === event)) {
     try {
       if (trigger.skipCommand && new RegExp(trigger.skipCommand).test(unquoted(command))) continue;
       for (const match of String(text ?? '').matchAll(new RegExp(trigger.match, 'gm'))) {
         if (trigger.worker && workers && !workers.includes(match[1])) continue;
+        if (trigger.notCoordinator && skipsCoordinator()) break;
         return { state: trigger.state, name: trigger.name, text: match[0] };
       }
     } catch { /* 略過寫壞的 regex */ }
@@ -75,7 +105,7 @@ export function matchedTrigger(list, event, text, command = '', workers) {
 }
 
 /** matchedTrigger 的狀態；沒有命中時 null。 */
-export const matchedState = (list, event, text, command = '', workers) => matchedTrigger(list, event, text, command, workers)?.state ?? null;
+export const matchedState = (list, event, text, command = '', workers, coordinator) => matchedTrigger(list, event, text, command, workers, coordinator)?.state ?? null;
 
 // 使用者指令 `/issue-run <n> … --worker`：純文字或 slash command 展開的 `<command-name>/issue-run</command-name>\n<command-args><n> --worker …`。
 const WORKER_COMMAND = /\/issue-run(?:<\/command-name>)?\s*(?:<command-args>)?\s*#?(\d+)\b[^\n<]*\s--worker\b/g;
@@ -191,13 +221,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try { input = JSON.parse(readFileSync(0, 'utf8')); } catch { process.exit(0); }
   if (!handle || !input) process.exit(0);
   const ctx = orcaContext();
-  const list = triggers(process.env.CLAUDE_PROJECT_DIR || input.cwd);
+  const project = process.env.CLAUDE_PROJECT_DIR || input.cwd;
+  const list = triggers(project);
+  const coordinator = () => isCoordinator(project);
   try {
     if (String(input.hook_event_name).startsWith('PostToolUse')) {
       if (input.tool_name !== 'Bash') process.exit(0);
       const title = renamedTitle(input.tool_input?.command, handle);
       if (title !== null) recordTitle(handle, title);
-      const state = matchedState(list, 'PostToolUse', output(input.tool_response), String(input.tool_input?.command ?? ''));
+      const state = matchedState(list, 'PostToolUse', output(input.tool_response), String(input.tool_input?.command ?? ''), undefined, coordinator);
       if (state && applies(state, recordedTitle(handle))) await setState(ctx, handle, state);
     } else if (input.hook_event_name === 'Stop') {
       let text = '';
@@ -206,7 +238,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         text = input.transcript_path ? lastAssistantText(input.transcript_path) : '';
         workers = input.transcript_path ? workerIssues(input.transcript_path) : [];
       } catch { /* 讀不到 transcript 就不觸發 */ }
-      const state = matchedState(list, 'Stop', text, '', workers);
+      const state = matchedState(list, 'Stop', text, '', workers, coordinator);
       if (state && applies(state, recordedTitle(handle))) await setState(ctx, handle, state);
       if (!input.stop_hook_active) {
         const title = await currentTitle(ctx, handle);

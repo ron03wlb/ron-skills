@@ -115,6 +115,22 @@ test('名額 0：CI_FAIL 是檢查沒過（exit 1、CHECK_FAIL ci），CI_PENDIN
   }
 });
 
+test('名額 0：ci-run 在 CI_FAIL 之前印上游漂移行（#810）時照印在 CHECK_FAIL ci 之前，結果仍讀最後一行、不退回本機', t => {
+  const drift = [
+    'OVERLAY_FAILED grilling：/home/runner/work/ron-skills/ron-skills/overlays/grilling.patch 無法套用在目前的 Matt 版本，請重做補丁',
+    'NEW pstack no-prose（上游新增；在 pstack-skills.txt 加入或以 -no-prose 略過）',
+  ];
+  const fx = fixture(t);
+  fx.commit();
+  const result = fx.run([], { SLOT_QUOTA: '0', CI_RESULT: [...drift, 'CI_FAIL abc123 https://github.com/ron03wlb/ron-skills/actions/runs/47419683007 Checks_on_upstream_main'].join('\n'), CI_EXIT: '1' });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  const lines = result.stdout.trim().split('\n');
+  assert.equal(lines.at(-1), 'CHECK_FAIL ci https://github.com/ron03wlb/ron-skills/actions/runs/47419683007 Checks_on_upstream_main');
+  for (const line of drift) assert.ok(lines.includes(line), line);
+  assert.equal(fx.read('slot-calls'), '', '不退回本機');
+  assert.equal(fx.read('runs'), '');
+});
+
 test('名額 0：CI 不可用、工作樹不乾淨、CHECK_FULL=1 時以 heavy-slot run --fallback 在本機排隊', t => {
   let fx = fixture(t);
   fx.commit();

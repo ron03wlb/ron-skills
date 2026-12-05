@@ -14,7 +14,8 @@
 #   --changed 子集不經 slot（pre-commit 自己判斷子集大小，#605）；CI（環境變數 CI）與沒有 scripts/heavy-slot.mjs 的 fixture repo 直接跑。
 # heavy-slot 給 ron-skills 的名額是 0（~/.config/orca-heavy-check/repo-slots，CoS item 67）時，完整跑改交給 GitHub Actions：
 #   工作樹乾淨、不是 CHECK_FULL=1 時跑 `node scripts/ci-run.mjs HEAD`（push 到 ci/<sha>、等 checks.yml 的 checks job，最多 $CHECK_CI_TIMEOUT_S 秒，預設 3600），
-#   照它的結果行：CI_PASS → 最後一行 `CHECK_PASS ci <sha> <run url> <秒數>s`、記 stamp、exit 0；CI_FAIL → `CHECK_FAIL ci <run url> <step>`、exit 1；
+#   照它的結果行（ci-run stdout 的最後一行）：CI_PASS → 最後一行 `CHECK_PASS ci <sha> <run url> <秒數>s`、記 stamp、exit 0；CI_FAIL → `CHECK_FAIL ci <run url> <step>`、exit 1
+#   （ci-run 在 CI_FAIL 之前印的上游漂移行 `OVERLAY_FAILED …`、`NEW <上游> <skill>…` 照印在它之前，#810）；
 #   CI_PENDING → `CHECK_CI_PENDING <run url>`、exit 75（稍後重跑同一行接著等）；CI_UNAVAILABLE → 印 `CHECK_CI_FALLBACK <原因>`，以 `heavy-slot.mjs run --fallback` 在本機排隊。
 #   工作樹不乾淨（CI 只能檢查 commit）或 CHECK_FULL=1（使用者明確要本機完整跑）時印 `CHECK_CI_SKIP <dirty|check-full>`，直接 --fallback 在本機排隊。
 # node 測試的併發上限：環境變數 NODE_TEST_CONCURRENCY（預設 6），由 node-test-guarded 帶入 --test-concurrency。
@@ -63,7 +64,8 @@ if [[ -z ${HEAVY_SLOT_HELD:-} && -z ${CI:-} && -z $light && ( -z $changed || -n 
     elif [[ -f scripts/ci-run.mjs ]]; then
       ci_out=$(node scripts/ci-run.mjs HEAD --timeout "${CHECK_CI_TIMEOUT_S:-3600}") || status=$?
       echo "$ci_out"
-      read -r ci_kind ci_sha ci_url ci_rest <<<"$ci_out" || true
+      # 結果行是最後一行：CI_FAIL 之前可能有上游漂移行（#810），讀第一行會把它們當成結果、誤退回本機。
+      read -r ci_kind ci_sha ci_url ci_rest <<<"${ci_out##*$'\n'}" || true
       case $ci_kind in
         CI_PASS) node scripts/check-stamp.mjs record "$(node scripts/check-stamp.mjs tree)" 2>/dev/null || true
           echo "CHECK_PASS ci $ci_sha $ci_url $ci_rest" ;;

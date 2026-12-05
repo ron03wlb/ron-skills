@@ -33,9 +33,11 @@ function write(root, files) {
   }
 }
 
-// 假 regression 指令：每次呼叫在 $FAKE_CHECK_LOG 記下參數，以 $FAKE_CHECK_EXIT 結束（預設 0），通過時印 CHECK_PASS；有 $FAKE_CHECK_SLEEP 時先睡那麼多秒。
+// 假 regression 指令：每次呼叫在 $FAKE_CHECK_LOG 記下參數，以 $FAKE_CHECK_EXIT 結束（預設 0），通過時印 CHECK_PASS；有 $FAKE_CHECK_SLEEP 時先睡那麼多秒；
+// 有 $FAKE_CHECK_OUTPUT 時先印它（#810：上游漂移行）。
 const FAKE_CHECK = `#!/bin/sh
 echo "check $*" >> "$FAKE_CHECK_LOG"
+[ -n "$FAKE_CHECK_OUTPUT" ] && printf '%s\\n' "$FAKE_CHECK_OUTPUT"
 [ -n "$FAKE_CHECK_SLEEP" ] && sleep "$FAKE_CHECK_SLEEP"
 [ "\${FAKE_CHECK_EXIT:-0}" = 0 ] && echo "CHECK_PASS tests 1+2"
 exit "\${FAKE_CHECK_EXIT:-0}"
@@ -809,11 +811,12 @@ function fakeCi(t, quota = 'repo=0') {
 const fs = require('fs'); const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)}, args.join(' ') + '\\n');
 const s = JSON.parse(fs.readFileSync(${JSON.stringify(state)}, 'utf8'));
-if (args[1] === 'list') console.log(JSON.stringify(s.run ? [s.run] : []));
+if (args.includes('--log-failed')) { if (s.failedLog === undefined) process.exit(1); process.stdout.write(s.failedLog); }
+else if (args[1] === 'list') console.log(JSON.stringify(s.run ? [s.run] : []));
 else console.log(JSON.stringify(s.view));
 `);
   chmodSync(join(dir, 'bin/gh'), 0o755);
-  const set = ({ run = null, view = {} }) => writeFileSync(state, JSON.stringify({ run, view }));
+  const set = ({ run = null, view = {}, failedLog }) => writeFileSync(state, JSON.stringify({ run, view, failedLog }));
   set({});
   return { set, calls: () => readFileSync(log, 'utf8'), env: { PATH: `${join(dir, 'bin')}:${process.env.PATH}`, HEAVY_CHECK_REPO_SLOTS: quota, PILOT_CI_TIMEOUT_S: '0' } };
 }
@@ -1010,4 +1013,57 @@ test('stop 成員經 pilot-batch close-nochange 收尾後不再 STOP member，do
   assert.match(result.last, new RegExp(`^MERGED ${f.key} [0-9a-f]{40}$`));
   assert.equal(git(f.repo, 'show', 'pilot/integration:b.txt'), 'b');
   assert.notEqual(spawnSync('git', ['-C', f.repo, 'cat-file', '-e', 'pilot/integration:nochange.txt'], { env }).status, 0);
+});
+
+// #810：真實 run 47418604414 的 `gh run view --log-failed` 片段（上游 Matt 改了 grilling 補的檔、pstack 新增 no-prose）。
+const DRIFT_GH_LOG = [
+  'checks\tChecks on upstream main\t\uFEFF2026-12-04T20:26:39.0855367Z ##[group]Run bin/check --upstream',
+  'checks\tChecks on upstream main\t2026-12-04T20:26:40.5164701Z WARN Matt HEAD 72188b29f453 不是 matt-skills.txt 的 pin 58af1d77d729；驗證後更新 pin',
+  'checks\tChecks on upstream main\t2026-12-04T20:26:40.5291300Z OVERLAY_FAILED grilling：/home/runner/work/ron-skills/ron-skills/overlays/grilling.patch 無法套用在目前的 Matt 版本，請重做補丁',
+  'checks\tChecks on upstream main\t2026-12-04T20:26:40.5839195Z NEW pstack no-prose（上游新增；在 pstack-skills.txt 加入或以 -no-prose 略過）',
+  'checks\tChecks on upstream main\t2026-12-04T20:26:40.6627625Z CHECK_FAIL bin/sync-skills --check',
+  'checks\tChecks on upstream main\t2026-12-04T20:26:40.6840172Z ##[error]Process completed with exit code 1.',
+  '',
+].join('\n');
+// 同一個漂移在本機 `bin/check --upstream` 的輸出（沒有 gh 前綴）。
+const DRIFT_LOCAL = [
+  'OVERLAY_FAILED grilling：/repo/overlays/grilling.patch 無法套用在目前的 Matt 版本，請重做補丁',
+  'NEW pstack no-prose（上游新增；在 pstack-skills.txt 加入或以 -no-prose 略過）',
+  'CHECK_FAIL bin/sync-skills --check',
+].join('\n');
+
+test('名額 0、CI_FAIL 而 CI log 有上游漂移行（#810）：印 STOP upstream-drift grilling.patch pstack:no-prose，reg log 有漂移行，regression 行照舊', t => {
+  const ci = fakeCi(t);
+  ci.set({ ...ciFail, failedLog: DRIFT_GH_LOG });
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: ci.env });
+  const before = git(f.repo, 'rev-parse', 'pilot/integration');
+  const result = f.land(f.key);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(result.last, 'STOP upstream-drift grilling.patch pstack:no-prose');
+  assert.match(f.read(), new RegExp(`^regression: [0-9a-f]{40} exit 1 CI_FAIL ${RUN_URL} Checks_on_upstream_main$`, 'm'));
+  assert.match(ci.calls(), /^run view 7 --log-failed$/m);
+  const log = readFileSync(join(f.repo, `.scratch/pilot/reg-${f.key}.log`), 'utf8');
+  assert.match(log, /^OVERLAY_FAILED grilling：\/home\/runner\/work\/ron-skills\/ron-skills\/overlays\/grilling\.patch 無法套用在目前的 Matt 版本，請重做補丁\nNEW pstack no-prose（上游新增；在 pstack-skills.txt 加入或以 -no-prose 略過）\nCI_FAIL [0-9a-f]{40} /m,
+    'ci-run 把漂移行（去掉 gh 前綴）印在 CI_FAIL 之前');
+  assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), before, '整合分支不動');
+});
+
+test('本機 Regression 沒過而 log 有上游漂移行（#810）：STOP upstream-drift …；沒有漂移行照舊 STOP regression <exit>', t => {
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { FAKE_CHECK_EXIT: '1', FAKE_CHECK_OUTPUT: DRIFT_LOCAL } });
+  const result = f.land(f.key);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(result.last, 'STOP upstream-drift grilling.patch pstack:no-prose');
+  assert.match(f.read(), /^regression: [0-9a-f]{40} exit 1$/m);
+  const plain = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { FAKE_CHECK_EXIT: '1', FAKE_CHECK_OUTPUT: 'CHECK_FAIL tests ✖ x' } });
+  assert.equal(plain.land(plain.key).last, 'STOP regression 1');
+});
+
+test('sync-main 的 Regression 沒過而 log 有上游漂移行（#810）：STOP upstream-drift sync-main …，整合分支不動', t => {
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { FAKE_CHECK_EXIT: '1', FAKE_CHECK_OUTPUT: DRIFT_LOCAL } });
+  withOrigin(f, { upstream: { 'up.txt': 'up\n' }, integration: { 'int.txt': 'int\n' } });
+  const tip = git(f.repo, 'rev-parse', 'pilot/integration');
+  const result = f.land('sync-main');
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(result.last, 'STOP upstream-drift sync-main grilling.patch pstack:no-prose');
+  assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), tip);
 });

@@ -68,7 +68,7 @@
 
 - **Stage conflict.** 見 [pilot-conflict.md](pilot-conflict.md)：`pilot-land.mjs` 印 `RESOLVED` 或 `STOP conflict` 時讀。
 
-- **Regression.** 見 [pilot-exceptions.md](pilot-exceptions.md)：Stage 的 `pilot-land.mjs` 印 `STOP regression <exit>`，或要讀 `regression:` 行與 `reg-<key>.log` 時讀。
+- **Regression.** 見 [pilot-exceptions.md](pilot-exceptions.md)：Stage 的 `pilot-land.mjs` 印 `STOP regression <exit>` 或 `STOP upstream-drift …`，或要讀 `regression:` 行與 `reg-<key>.log` 時讀。
 
 - **Integrate.** 見 [pilot-exceptions.md](pilot-exceptions.md)：Stage 的 `pilot-land.mjs` 印 `STOP hold`、`STOP drift`、`STOP checkpoint …` 或 `RESUME <key> <sha>` 時讀；通過時印 `MERGED <key> <sha>`，接 Push gate。
 
