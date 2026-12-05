@@ -60,6 +60,8 @@ if (${ghFails}) { console.error('HTTP 502'); process.exit(1); }
 console.log(JSON.stringify(${JSON.stringify(issues)}));
 `);
   chmodSync(join(bin, 'gh'), 0o755);
+  writeFileSync(join(bin, 'glab'), readFileSync(join(bin, 'gh'), 'utf8').replace('process.argv.slice(2).join', "'glab ' + process.argv.slice(2).join"));
+  chmodSync(join(bin, 'glab'), 0o755);
   const log = join(temp, 'orca.log');
   writeFileSync(join(bin, 'orca'), `#!/usr/bin/env node
 const fs = require('fs'); const [, b] = process.argv.slice(2); const arg = k => process.argv[process.argv.indexOf(k) + 1];
@@ -188,6 +190,35 @@ test('recheck：帶 session 的 SKIP 行（retro-exists、started、last-done）
   assert.match(recheck({ line: `STOP_RETRO_SKIP 515 started ${OLD}`, ...args }), new RegExp(`^STOP_RETRO 515 ${SID} `));
   assert.match(recheck({ line: `STOP_RETRO_SKIP 515 last-done ${OLD}`, ...args }), new RegExp(`^STOP_RETRO 515 ${SID} `));
   assert.equal(recheck({ line: 'STOP_RETRO_SKIP 515 tracker gh exit 1', ...args }), 'STOP_RETRO_SKIP 515 tracker gh exit 1', 'tracker 失敗不重查');
+});
+
+// review 第 1 輪：自架 GitLab 要帶完整專案網址（協定與連接埠），只帶 host/path 時 glab 會連到錯的端點（HOSTS.md）。
+test('origin 是 GitHub、tracker 是自架 GitLab 時，glab -R 帶完整專案網址', t => {
+  const fx = fixture(t, { tracker: 'Issues 用 `glab issue` 管理：http://192.168.200.202:8081/team/project 。\n' });
+  spawnSync('git', ['init', '-q', fx.checkout]);
+  spawnSync('git', ['-C', fx.checkout, 'remote', 'add', 'origin', 'https://github.com/acme/widgets.git']);
+  fx.session(SID, said('STOP 515 decision x'));
+  assert.match(fx.node(SCRIPT, fx.checkout, fx.worktree, '515').stdout, /^STOP_RETRO 515 /);
+  assert.match(fx.ghCalls(), /^glab issue list -R http:\/\/192\.168\.200\.202:8081\/team\/project --all /m);
+});
+
+// review 第 1 輪：回收過期預留不能有「暫時移走別人的預留」的空檔；回收要先拿 `.reclaim` 鎖，拿不到就不動。
+test('reserve：另一個行程正在回收（.reclaim 鎖在）時不動過期預留、回 null', t => {
+  const dir = mkdtempSync(join(realTmpdir(), 'stop-retro-reclaim-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const starting = join(dir, `${SID}.starting`);
+  const now = new Date();
+  writeFileSync(starting, 'old\n');
+  const old = (now.getTime() - 20 * 60_000) / 1000;
+  utimesSync(starting, old, old);
+  writeFileSync(`${starting}.reclaim`, 'other\n');
+  assert.equal(reserve(starting, now), null);
+  assert.equal(readFileSync(starting, 'utf8'), 'old\n');
+  rmSync(`${starting}.reclaim`);
+  const mine = reserve(starting, now);
+  assert.ok(mine, '回收鎖放開後就能回收');
+  assert.equal(existsSync(`${starting}.reclaim`), false, '回收完放掉鎖');
+  mine.release();
 });
 
 // 重派留言第 3 項：A 判定預留過期之後、回收之前，B 已回收並寫了新預留；A 不能刪掉 B 的。

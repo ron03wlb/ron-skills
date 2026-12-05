@@ -23,7 +23,7 @@
 // exit：0 印完；2 用法錯誤；4 STOP_RETRO_START_FAILED。
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -83,7 +83,8 @@ export function retroIssue(checkout, session) {
   // 程式碼與 tracker 不同種 host 時（同 issue-pool 的 trackerOf），tracker 專案取 issue-tracker.md 的網址；不帶 --repo 時 gh／glab 依 origin 會查錯專案或失敗。
   const origin = spawnSync('git', ['-C', checkout, 'remote', 'get-url', 'origin'], { encoding: 'utf8' });
   const project = codeHost(origin.status === 0 ? origin.stdout : '').value !== kind ? projectInDoc(doc, kind) : null;
-  const target = project ? [kind === 'gitlab' ? '-R' : '--repo', project.host === 'github.com' ? project.path : `${project.host}/${project.path}`] : [];
+  // 自架 GitLab 要帶完整專案網址（協定與連接埠，HOSTS.md、issue-pool 的 gitlab()）；gh 接受 [HOST/]OWNER/REPO。
+  const target = project ? (kind === 'gitlab' ? ['-R', `${project.origin}/${project.path}`] : ['--repo', project.host === 'github.com' ? project.path : `${project.host}/${project.path}`]) : [];
   const [bin, args] = kind === 'gitlab'
     ? ['glab', ['issue', 'list', ...target, '--all', '--label', 'retro-candidates', '--search', prefix, '--per-page', '100', '-O', 'json']]
     : ['gh', ['issue', 'list', ...target, '--state', 'all', '--label', 'retro-candidates', '--limit', '100', '--search', prefix, '--json', 'number,title']];
@@ -139,26 +140,17 @@ const stale = (path, now) => now.getTime() - statSync(path).mtimeMs > STARTING_S
 
 /**
  * 以 `<標記>.starting` 原子預留（wx）：兩個並行的 --start 只有一個開分頁；中斷留下、超過 STARTING_STALE_MS 的預留作廢。
- * 回收過期預留先 rename 到唯一名（同一時刻只有一個回收者拿得到），拿到的若不是過期的（判定之後別人已回收並換上新的）就 link 回去、不預留。
- * 回 { release }（只刪內容仍是自己 token 的預留）或 null（別人正在開）。`beforeReclaim` 只給測試模擬判定與回收之間的競爭。
+ * 回收過期預留要先以 wx 拿 `<預留>.reclaim` 鎖（拿不到表示別人正在回收，回 null），鎖內再判一次過期才刪：
+ * 預留在、又有鎖時沒有別人能寫入或回收，刪掉的一定是過期的那份，也沒有「暫時移走別人的預留」的空檔（review 第 1 輪）。
+ * 回 { release }（在同一把鎖內、內容仍是自己 token 時才刪）或 null（別人正在開或正在回收）。`beforeReclaim` 只給測試在鎖內模擬競爭。
  */
 export function reserve(starting, now, { beforeReclaim } = {}) {
   if (existsSync(starting) && stale(starting, now)) {
-    beforeReclaim?.();
-    const taken = `${starting}.${process.pid}-${randomUUID()}`;
-    try {
-      renameSync(starting, taken);
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-    if (existsSync(taken)) {
-      if (!stale(taken, now)) {
-        try { linkSync(taken, starting); } catch (error) { if (error.code !== 'EEXIST') throw error; }
-        rmSync(taken, { force: true });
-        return null;
-      }
-      rmSync(taken, { force: true });
-    }
+    const done = withReclaimLock(starting, () => {
+      beforeReclaim?.();
+      if (existsSync(starting) && stale(starting, now)) rmSync(starting, { force: true });
+    });
+    if (!done) return null;
   }
   const token = `${now.toISOString()} ${process.pid} ${randomUUID()}\n`;
   try {
@@ -169,15 +161,29 @@ export function reserve(starting, now, { beforeReclaim } = {}) {
   }
   return {
     release() {
-      // 先 rename 到唯一名再比內容：內容不是自己的（被當成過期回收、換成別人的）就 link 回去。
-      const mine = `${starting}.${process.pid}-${randomUUID()}`;
-      try { renameSync(starting, mine); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
-      if (readFileSync(mine, 'utf8') !== token) {
-        try { linkSync(mine, starting); } catch (error) { if (error.code !== 'EEXIST') throw error; }
-      }
-      rmSync(mine, { force: true });
+      // 拿不到鎖（別人正在回收）時留著：它過期後由下一個 --start 回收。
+      withReclaimLock(starting, () => {
+        if (existsSync(starting) && readFileSync(starting, 'utf8') === token) rmSync(starting, { force: true });
+      });
     },
   };
+}
+
+/** 拿 `<預留>.reclaim` 鎖（wx）跑 fn，跑完放鎖；鎖被別人拿著時不跑、回 false。 */
+function withReclaimLock(starting, fn) {
+  const lock = `${starting}.reclaim`;
+  try {
+    writeFileSync(lock, `${process.pid}\n`, { flag: 'wx' });
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    throw error;
+  }
+  try {
+    fn();
+    return true;
+  } finally {
+    rmSync(lock, { force: true });
+  }
 }
 
 /** --start：開分頁送 `/retro <session id>`；{ line, code }。 */
