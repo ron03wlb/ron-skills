@@ -5,6 +5,9 @@
 import { spawnSync } from 'node:child_process';
 import { basename, dirname, resolve } from 'node:path';
 
+/** 工作目錄的 transcript 專案目錄名（絕對路徑的英數以外換成 `-`），pilot-stop-retro.mjs 用（#824）。 */
+export const projectDir = cwd => resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-');
+
 /** 專案子字串 → 判斷專案目錄名是否相符的函式。 */
 export const projectMatcher = project => {
   const needle = project.replace(/[^a-zA-Z0-9]/g, '-');
