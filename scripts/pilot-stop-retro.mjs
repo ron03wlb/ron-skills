@@ -22,10 +22,12 @@
 //     tracker 查不到時 STOP_RETRO_START_FAILED <n> tracker <錯誤>；STOP_RETRO_START_FAILED <n> <原因>（exit 4；no-orca 時請人在主 checkout 輸入 `/retro <session id>`）；已開過時同上 SKIP started。
 // exit：0 印完；2 用法錯誤；4 STOP_RETRO_START_FAILED。
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { projectDir } from './lib/claude-projects.mjs';
 import { codeHost, projectInDoc, trackerKind } from './lib/hosts.mjs';
 import { openCountedSession, recordFix } from './orca-session-split.mjs';
 
@@ -35,7 +37,10 @@ const USAGE = '用法：node scripts/pilot-stop-retro.mjs <coordinator checkout>
 
 /** 成員 worktree 的 Claude Code transcript 目錄。 */
 export const transcriptDir = (worktree, configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')) =>
-  join(configDir, 'projects', resolve(worktree).replace(/[^a-zA-Z0-9]/g, '-'));
+  join(configDir, 'projects', projectDir(worktree));
+
+/** 印在箭頭指令裡的路徑：含 shell 特殊字元（空白等）時加單引號。 */
+const shellArg = value => (/^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`);
 
 /** jsonl 內容裡 assistant 文字訊息的最後一個 `DONE|STOP <n>` 行：{ kind, line } 或 null。 */
 export function lastResult(text, n) {
@@ -106,37 +111,86 @@ export function detect({ checkout, worktree, n, configDir, checkoutArg = checkou
   // 查 tracker 要時間：期間該單若有較新的 worker session 寫了結果行（例如重派後的 DONE），以重讀的為準。
   const again = latestWorker(worktree, n, configDir);
   if (again.session !== worker.session || again.kind !== 'STOP') return detect({ checkout, worktree, n, configDir, checkoutArg });
-  return `STOP_RETRO ${n} ${worker.session} → node scripts/pilot-stop-retro.mjs ${checkoutArg} --start ${n} ${worker.session}`;
+  return `STOP_RETRO ${n} ${worker.session} → node scripts/pilot-stop-retro.mjs ${shellArg(checkoutArg)} --start ${n} ${worker.session}`;
 }
 
-/** close-nochange 拿鎖、結案之後（#824）：STOP_RETRO 行的 session 已不是最後的 STOP worker session（等鎖時有較新的結果行）時重新偵測，否則原行照回。 */
+/** 偵測行根據的最後 worker session：{ session, kind }；no-transcript／no-result 是 {}；tracker、error 等不依 session 的行是 null。 */
+function basis(line) {
+  const go = /^STOP_RETRO \S+ (\S+) /.exec(line);
+  if (go) return { session: go[1], kind: 'STOP' };
+  const skip = /^STOP_RETRO_SKIP \S+ (no-transcript|no-result|last-done|started|retro-exists #\S+) ?(\S*)$/.exec(line);
+  if (!skip) return null;
+  if (skip[1].startsWith('no-')) return {};
+  return { session: skip[2], kind: skip[1] === 'last-done' ? 'DONE' : 'STOP' };
+}
+
+/** close-nochange 拿鎖、結案之後（#824）：偵測行根據的 session 已不是最後的 worker session（等鎖時有較新的結果行）時重新偵測，否則原行照回。
+ *  SKIP 行也重查：舊 STOP 已有候選（retro-exists）時，等鎖期間出現的新 STOP 不能沿用舊的 SKIP。 */
 export function recheck({ line, checkout, worktree, n, configDir, checkoutArg = checkout }) {
-  const session = /^STOP_RETRO \S+ (\S+) /.exec(line ?? '')?.[1];
-  if (!session) return line;
+  const before = basis(line ?? '');
+  if (!before) return line;
   const worker = latestWorker(worktree, n, configDir);
-  return worker.session === session && worker.kind === 'STOP' ? line : detect({ checkout, worktree, n, configDir, checkoutArg });
+  return worker.session === before.session && worker.kind === before.kind ? line : detect({ checkout, worktree, n, configDir, checkoutArg });
 }
 
 export const STARTING_STALE_MS = 15 * 60_000;
+
+const stale = (path, now) => now.getTime() - statSync(path).mtimeMs > STARTING_STALE_MS;
+
+/**
+ * 以 `<標記>.starting` 原子預留（wx）：兩個並行的 --start 只有一個開分頁；中斷留下、超過 STARTING_STALE_MS 的預留作廢。
+ * 回收過期預留先 rename 到唯一名（同一時刻只有一個回收者拿得到），拿到的若不是過期的（判定之後別人已回收並換上新的）就 link 回去、不預留。
+ * 回 { release }（只刪內容仍是自己 token 的預留）或 null（別人正在開）。`beforeReclaim` 只給測試模擬判定與回收之間的競爭。
+ */
+export function reserve(starting, now, { beforeReclaim } = {}) {
+  if (existsSync(starting) && stale(starting, now)) {
+    beforeReclaim?.();
+    const taken = `${starting}.${process.pid}-${randomUUID()}`;
+    try {
+      renameSync(starting, taken);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    if (existsSync(taken)) {
+      if (!stale(taken, now)) {
+        try { linkSync(taken, starting); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+        rmSync(taken, { force: true });
+        return null;
+      }
+      rmSync(taken, { force: true });
+    }
+  }
+  const token = `${now.toISOString()} ${process.pid} ${randomUUID()}\n`;
+  try {
+    writeFileSync(starting, token, { flag: 'wx' });
+  } catch (error) {
+    if (error.code === 'EEXIST') return null;
+    throw error;
+  }
+  return {
+    release() {
+      // 先 rename 到唯一名再比內容：內容不是自己的（被當成過期回收、換成別人的）就 link 回去。
+      const mine = `${starting}.${process.pid}-${randomUUID()}`;
+      try { renameSync(starting, mine); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
+      if (readFileSync(mine, 'utf8') !== token) {
+        try { linkSync(mine, starting); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+      }
+      rmSync(mine, { force: true });
+    },
+  };
+}
 
 /** --start：開分頁送 `/retro <session id>`；{ line, code }。 */
 export async function start({ checkout, n, session, cli, now = new Date() }) {
   if (existsSync(marker(checkout, session))) return { line: `STOP_RETRO_SKIP ${n} started ${session}`, code: 0 };
   if (!cli) return { line: `STOP_RETRO_START_FAILED ${n} no-orca（沒有 ORCA_CLI_COMMAND；請人在主 checkout 輸入 /retro ${session}）`, code: 4 };
-  // 原子預留（wx）：兩個並行的 --start 只有一個開分頁；中斷留下、超過 STARTING_STALE_MS 的預留當作作廢。
-  const starting = `${marker(checkout, session)}.starting`;
   mkdirSync(join(checkout, MARKER_DIR), { recursive: true });
-  if (existsSync(starting) && now.getTime() - statSync(starting).mtimeMs > STARTING_STALE_MS) rmSync(starting, { force: true });
-  try {
-    writeFileSync(starting, `${now.toISOString()} ${process.pid}\n`, { flag: 'wx' });
-  } catch (error) {
-    if (error.code === 'EEXIST') return { line: `STOP_RETRO_SKIP ${n} starting ${session}`, code: 0 };
-    throw error;
-  }
+  const reserved = reserve(`${marker(checkout, session)}.starting`, now);
+  if (!reserved) return { line: `STOP_RETRO_SKIP ${n} starting ${session}`, code: 0 };
   try {
     return await startReserved({ checkout, n, session, cli, now });
   } finally {
-    rmSync(starting, { force: true });
+    reserved.release();
   }
 }
 

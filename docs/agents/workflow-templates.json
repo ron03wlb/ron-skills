@@ -137,8 +137,8 @@
     },
     "scripts/lib/claude-projects.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/claude-projects.mjs",
-      "commit": "3260cc30f94b9a83bbe320553609dcf322f392a5",
-      "sha256": "075741508309eb85860b1c524877b8f753062b21b07dccd775723829da2981c6"
+      "commit": "a86564d36e77f119994e7e17732295843c72bb33",
+      "sha256": "950ec3e2f5d24e4fb9c37e14a7879456d5ab346de14bacb8f67bc9c8dd26e58b"
     },
     "scripts/lib/hosts.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/hosts.mjs",
@@ -192,8 +192,8 @@
     },
     "scripts/pilot-batch.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-batch.mjs",
-      "commit": "92ea43fae14f5094e7811f258913d35ec74d6c4d",
-      "sha256": "d5c6b6c2dd1eabfb876d86822460b6e8220229347c60d4adc338f6fba1a13be1"
+      "commit": "a86564d36e77f119994e7e17732295843c72bb33",
+      "sha256": "e1cab18e4133f22db6cf7f4ecf783b1881141fc889c492bababa39dc7e99d6f4"
     },
     "scripts/pilot-capacity.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-capacity.mjs",
@@ -277,8 +277,8 @@
     },
     "scripts/pilot-stop-retro.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-stop-retro.mjs",
-      "commit": "92ea43fae14f5094e7811f258913d35ec74d6c4d",
-      "sha256": "de7f8b425717cf4c5547e44b44af6183ff2d4ad190cf54f32119d156cf14cee5"
+      "commit": "a86564d36e77f119994e7e17732295843c72bb33",
+      "sha256": "04326fb432c19e681e5a6638da70a378f1f053c937278ee9db2f59c1e9c8e68d"
     },
     "scripts/pilot-unbare.sh": {
       "template": "skills/engineering/setup-workflow/templates/pilot-unbare.sh",
