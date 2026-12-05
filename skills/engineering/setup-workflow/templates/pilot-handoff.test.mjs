@@ -520,6 +520,26 @@ for (const name of ['SIGTERM', 'SIGINT']) {
   });
 }
 
+// 驗證輪 P2：讀畫面時收到訊號，中止不能被讀畫面吞掉、接著因重讀到 pid 行就回 HANDED_OFF；照等待中收到訊號的原路 STOP signal。
+test('讀畫面時收到 SIGTERM（新 session 同時登記）：仍是 STOP signal SIGTERM，不附加 sessions.md', async t => {
+  const { coordinator, sessions, log, start } = fixture(t, { takeover: false, readHangs: true });
+  const child = start({ PILOT_HANDOFF_STEP_MS: '60000' });
+  let stdout = '';
+  child.stdout.on('data', chunk => { stdout += chunk; });
+  const deadline = Date.now() + 10000;
+  while (!/--screen/.test(readFileSync(log, 'utf8'))) {
+    assert.ok(Date.now() < deadline, '10 秒內沒有讀畫面');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  writeFileSync(coordinator, 'pid 99   loop yes   since 2026-10-30T15:00:00+08:00   name ron-skills-ac\n');
+  child.kill('SIGTERM');
+  const [status] = await once(child, 'exit');
+  assert.equal(status, 4);
+  assert.equal(stdout.trim().split('\n').pop(), 'STOP signal SIGTERM');
+  assert.equal(existsSync(sessions), false);
+  assert.match(readFileSync(coordinator, 'utf8'), /^pid 99 /, '已登記的 pid 行不被還原蓋掉');
+});
+
 test('用法錯誤 exit 2', t => {
   const { repo } = fixture(t);
   const run = args => spawnSync('node', [script, ...args], { cwd: repo, encoding: 'utf8', env: { ...env, ORCA_CLI_COMMAND: 'x' } });
