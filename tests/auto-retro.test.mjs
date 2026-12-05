@@ -21,7 +21,7 @@ test('worker 在寫 DONE 報告之前以 Skill tool 跑 retro（只在有 Retro 
   assert.match(worker, /when the adapter has a \*\*Retro collect\*\* entry \(check with `node scripts\/adapter-line\.mjs --list \| grep -q ' Retro collect\$'` when the repo has it: it prints only entry names[^)]*\), run `retro`/);
   assert.ok(worker.indexOf('Before writing a `DONE` report') < retro, '跑 retro 要排在寫 DONE 報告之前');
   assert.ok(retro < worker.indexOf('still ending with the `DONE` line'), 'retro 之後的報告仍以 DONE 收尾');
-  assert.match(worker, /A `STOP` waits on the human, so it runs no retro/);
+  assert.match(worker, /A `STOP` waits on the human, so it runs no retro itself; when the coordinator then closes the Issue without redispatching it, `pilot-batch close-nochange` finds that STOP session and the coordinator starts `\/retro <session id>` for it/);
 });
 
 test('coordinator 在 HANDED_OFF、停 loop 之後跑 retro；不再要求人打 /retro', () => {
