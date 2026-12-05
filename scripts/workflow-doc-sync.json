@@ -1,9 +1,9 @@
 {
   "sources": {
-    "skills/engineering/issue-run/SKILL.md": "543e2b6dcafb18b7c70a18bb5140934fd70db683beebbd3e1cc75abaa6349916",
+    "skills/engineering/issue-run/SKILL.md": "00fc22810ae2fae59b83818efbf4b50d674c686c0b57a16a9280dd8d75d8ae9f",
     "skills/engineering/issue-pilot/SKILL.md": "57c0a1f5af15966774d6c125955e48644f1fbc306e5bcb283705d4823b5a0bae",
     "skills/engineering/retro-collect/SKILL.md": "3b7b059e2a655caf4e391e9bdb4a2022c658737ff588a11d87b3e4c61f637b7e",
-    "skills/engineering/setup-workflow/SKILL.md": "458f7772559cc9696314b1bc844211f177af8f0b55dd19d2cc4f03dbe3256df6",
+    "skills/engineering/setup-workflow/SKILL.md": "a74ab90e527ef53c9b48489c19768a2722872e345c1b9d35a8975af057eb19fd",
     "skills/engineering/issue-run/ADAPTER.md": "37dc2db380dfa832e02fd463944039f8afba60aed74b18b12fbc3363716ba02c"
   }
 }
