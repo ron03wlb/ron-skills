@@ -312,9 +312,9 @@ async function stopRetroLine(file, n, checkoutArg) {
   }
 }
 
-/** 結案後重確認 STOP_RETRO 行（#824）：等鎖期間該單若有較新的結果行，改印重新偵測的一行；失敗時印 error 的 SKIP。 */
+/** 結案後重確認偵測行（#824，STOP_RETRO 與帶 session 的 SKIP 都算）：等鎖期間該單若有較新的結果行，改印重新偵測的一行；失敗時印 error 的 SKIP。 */
 async function stopRetroRecheck(line, file, n, checkoutArg) {
-  if (!line.startsWith('STOP_RETRO ')) return line;
+  if (/^STOP_RETRO_SKIP \S+ error /.test(line)) return line;
   try {
     const { recheck } = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'pilot-stop-retro.mjs')).href);
     const batch = load(file);

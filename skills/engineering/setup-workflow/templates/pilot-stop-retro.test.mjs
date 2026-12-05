@@ -3,10 +3,10 @@ import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { lastResult, recheck, transcriptDir } from './pilot-stop-retro.mjs';
+import { lastResult, recheck, reserve, transcriptDir } from './pilot-stop-retro.mjs';
 import { FAST, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
@@ -166,9 +166,61 @@ test('recheck：結案前偵測的 session 已被較新的 DONE 取代時改印�
   const config = join(fx.checkout, '..', 'claude');
   const line = `STOP_RETRO 515 ${SID} → cmd`;
   assert.equal(recheck({ line, checkout: fx.checkout, worktree: fx.worktree, n: '515', configDir: config }), line);
-  assert.equal(recheck({ line: 'STOP_RETRO_SKIP 515 no-result', checkout: fx.checkout, worktree: fx.worktree, n: '515', configDir: config }), 'STOP_RETRO_SKIP 515 no-result');
+  assert.equal(recheck({ line: 'STOP_RETRO_SKIP 515 tracker x', checkout: fx.checkout, worktree: fx.worktree, n: '515', configDir: config }), 'STOP_RETRO_SKIP 515 tracker x');
   fx.session(OLD, said('DONE 515 abcdef0'), 10);
   assert.equal(recheck({ line, checkout: fx.checkout, worktree: fx.worktree, n: '515', configDir: config }), `STOP_RETRO_SKIP 515 last-done ${OLD}`);
+});
+
+// 重派留言第 1 項：舊 STOP 已有候選（SKIP retro-exists），等鎖期間又出現沒有候選的新 STOP 時，結案不能沿用舊的 SKIP。
+test('recheck：帶 session 的 SKIP 行（retro-exists、started、last-done）在較新的 STOP 出現時也重新偵測', t => {
+  const fx = fixture(t);
+  const config = join(fx.checkout, '..', 'claude');
+  // recheck 在本行程裡查 tracker：用 fixture 的假 gh。
+  const path = process.env.PATH;
+  process.env.PATH = `${join(dirname(fx.checkout), 'bin')}:${path}`;
+  t.after(() => { process.env.PATH = path; });
+  fx.session(OLD, said('STOP 515 decision x'), 600);
+  const args = { checkout: fx.checkout, worktree: fx.worktree, n: '515', configDir: config };
+  const exists = `STOP_RETRO_SKIP 515 retro-exists #838 ${OLD}`;
+  assert.equal(recheck({ line: exists, ...args }), exists, 'session 沒變時原行照回');
+  fx.session(SID, said('STOP 515 decision y'), 10);
+  assert.equal(recheck({ line: exists, ...args, checkoutArg: '/co' }), `STOP_RETRO 515 ${SID} → node scripts/pilot-stop-retro.mjs /co --start 515 ${SID}`);
+  assert.match(recheck({ line: `STOP_RETRO_SKIP 515 started ${OLD}`, ...args }), new RegExp(`^STOP_RETRO 515 ${SID} `));
+  assert.match(recheck({ line: `STOP_RETRO_SKIP 515 last-done ${OLD}`, ...args }), new RegExp(`^STOP_RETRO 515 ${SID} `));
+  assert.equal(recheck({ line: 'STOP_RETRO_SKIP 515 tracker gh exit 1', ...args }), 'STOP_RETRO_SKIP 515 tracker gh exit 1', 'tracker 失敗不重查');
+});
+
+// 重派留言第 3 項：A 判定預留過期之後、回收之前，B 已回收並寫了新預留；A 不能刪掉 B 的。
+test('reserve：回收過期預留時若已被換成新的，保留新的並回 false；釋放只刪自己的', t => {
+  const dir = mkdtempSync(join(realTmpdir(), 'stop-retro-reserve-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const starting = join(dir, `${SID}.starting`);
+  const now = new Date();
+  writeFileSync(starting, 'old\n');
+  const old = (now.getTime() - 20 * 60_000) / 1000;
+  utimesSync(starting, old, old);
+  const raced = reserve(starting, now, { beforeReclaim: () => writeFileSync(starting, 'B\n') });
+  assert.equal(raced, null);
+  assert.equal(readFileSync(starting, 'utf8'), 'B\n', 'B 的新預留還在');
+  rmSync(starting);
+  const mine = reserve(starting, now);
+  assert.equal(typeof mine?.release, 'function');
+  writeFileSync(starting, 'C\n');
+  mine.release();
+  assert.equal(readFileSync(starting, 'utf8'), 'C\n', '別人的預留不刪');
+  rmSync(starting);
+  const again = reserve(starting, now);
+  again.release();
+  assert.equal(existsSync(starting), false);
+});
+
+test('箭頭指令：checkout 路徑含空白時加引號', t => {
+  const fx = fixture(t);
+  fx.session(SID, said('STOP 515 decision x'));
+  const spaced = join(dirname(fx.checkout), 'my repo');
+  symlinkSync(fx.checkout, spaced);
+  const out = fx.node(SCRIPT, spaced, fx.worktree, '515').stdout;
+  assert.equal(out, `STOP_RETRO 515 ${SID} → node scripts/pilot-stop-retro.mjs '${spaced}' --start 515 ${SID}\n`);
 });
 
 test('已有標題 retro <前 8 碼> 的 retro-candidates Issue（開著或已關）時不印 STOP_RETRO、不開分頁', t => {
