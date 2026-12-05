@@ -277,8 +277,8 @@
     },
     "scripts/pilot-stop-retro.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-stop-retro.mjs",
-      "commit": "bdec137d169a3217d502e03918752136a6914d58",
-      "sha256": "9e7dd57c0de56f349f4bddf6e9dcec68c27cda9612fe8f7b90b4e284ea138817"
+      "commit": "700645506c529875f4726dff32423f289f77fba2",
+      "sha256": "d5e6aa85ca605f192a72d95857181408b6ddce7575bb1f71396c594be776b945"
     },
     "scripts/pilot-unbare.sh": {
       "template": "skills/engineering/setup-workflow/templates/pilot-unbare.sh",

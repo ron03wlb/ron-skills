@@ -10,10 +10,10 @@
 //     其中含 `DONE <n> …` 或 `STOP <n> …` 結果行（assistant 文字訊息裡獨立的一行）的 jsonl 取 mtime 最新的一個，就是該單最後的 worker session
 //     （人或 retro 在同一 worktree 開、沒有結果行的 session 不遮住它），它最後一個結果行要是 STOP；
 //     coordinator checkout 的 `.scratch/retro/stop-retro/<session id>`（--start 寫的）不在；
-//     tracker（docs/agents/issue-tracker.md：glab 是 GitLab，gh 是 GitHub；其他不查）沒有任何開著或已關的 `retro-candidates` Issue 標題以 `retro <session 前 8 碼>` 開頭（retro 的標題規則）。
+//     tracker（docs/agents/issue-tracker.md：glab 是 GitLab，gh 是 GitHub；其他不查；origin 是另一種 host 時以該文件裡的專案網址帶 --repo／-R）沒有任何開著或已關的 `retro-candidates` Issue 標題以 `retro <session 前 8 碼>` 開頭（retro 的標題規則）。
 //   --start：在 coordinator checkout 開新分頁（orca-session-split.mjs 的 openCountedSession，標題 `處理中｜retro-<n>`，帳本 kind retro），第一個 prompt `/retro <session id>`，
 //     `/retro` 送達後才寫 `.scratch/retro/stop-retro/<session id>`（`<ISO 時刻> <handle>`）；分頁開了才失敗（tui-timeout、send、orca）時不寫，
-//     START_FAILED 行帶那個 handle：先關掉那個分頁再重跑 --start，免得同一個 session 留兩個分頁。
+//     START_FAILED 行帶那個 handle（原因裡沒有時接在行尾）：先關掉那個分頁再重跑 --start，免得同一個 session 留兩個分頁。
 // stdout（一律一行）：
 //   STOP_RETRO <n> <session id> → node scripts/pilot-stop-retro.mjs <checkout> --start <n> <session id>
 //   STOP_RETRO_SKIP <n> <原因>：no-transcript（沒有 transcript 目錄或 jsonl）、no-result（jsonl 都沒有這張單的結果行）、last-done <session id>、
@@ -25,7 +25,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { trackerKind } from './lib/hosts.mjs';
+import { codeHost, projectInDoc, trackerKind } from './lib/hosts.mjs';
 import { openCountedSession, recordFix } from './orca-session-split.mjs';
 
 export const MARKER_DIR = '.scratch/retro/stop-retro';
@@ -74,9 +74,13 @@ export function retroIssue(checkout, session) {
   const doc = existsSync(join(checkout, 'docs/agents/issue-tracker.md')) ? readFileSync(join(checkout, 'docs/agents/issue-tracker.md'), 'utf8') : null;
   const kind = trackerKind(doc);
   if (kind !== 'github' && kind !== 'gitlab') return null;
+  // 程式碼與 tracker 不同種 host 時（同 issue-pool 的 trackerOf），tracker 專案取 issue-tracker.md 的網址；不帶 --repo 時 gh／glab 依 origin 會查錯專案或失敗。
+  const origin = spawnSync('git', ['-C', checkout, 'remote', 'get-url', 'origin'], { encoding: 'utf8' });
+  const project = codeHost(origin.status === 0 ? origin.stdout : '').value !== kind ? projectInDoc(doc, kind) : null;
+  const target = project ? [kind === 'gitlab' ? '-R' : '--repo', project.host === 'github.com' ? project.path : `${project.host}/${project.path}`] : [];
   const [bin, args] = kind === 'gitlab'
-    ? ['glab', ['issue', 'list', '--all', '--label', 'retro-candidates', '--search', prefix, '--per-page', '100', '-O', 'json']]
-    : ['gh', ['issue', 'list', '--state', 'all', '--label', 'retro-candidates', '--limit', '100', '--search', prefix, '--json', 'number,title']];
+    ? ['glab', ['issue', 'list', ...target, '--all', '--label', 'retro-candidates', '--search', prefix, '--per-page', '100', '-O', 'json']]
+    : ['gh', ['issue', 'list', ...target, '--state', 'all', '--label', 'retro-candidates', '--limit', '100', '--search', prefix, '--json', 'number,title']];
   const run = spawnSync(bin, args, { cwd: checkout, encoding: 'utf8', timeout: 120000, maxBuffer: 16 * 1024 * 1024 });
   if (run.status !== 0) throw new Error(`${bin} exit ${run.status ?? run.error?.code ?? run.signal}：${(run.stderr ?? '').trim().split('\n').at(-1) ?? ''}`);
   const hit = JSON.parse(run.stdout || '[]').find(issue => typeof issue.title === 'string' && issue.title.startsWith(prefix));
@@ -98,6 +102,9 @@ export function detect({ checkout, worktree, n, configDir, checkoutArg = checkou
     return `STOP_RETRO_SKIP ${n} tracker ${error.message}`;
   }
   if (issue) return `STOP_RETRO_SKIP ${n} retro-exists #${issue} ${worker.session}`;
+  // 查 tracker 要時間：期間該單若有較新的 worker session 寫了結果行（例如重派後的 DONE），以重讀的為準。
+  const again = latestWorker(worktree, n, configDir);
+  if (again.session !== worker.session || again.kind !== 'STOP') return detect({ checkout, worktree, n, configDir, checkoutArg });
   return `STOP_RETRO ${n} ${worker.session} → node scripts/pilot-stop-retro.mjs ${checkoutArg} --start ${n} ${worker.session}`;
 }
 
@@ -109,7 +116,8 @@ export async function start({ checkout, n, session, cli, now = new Date() }) {
   const opened = await openCountedSession({ cli }, { title: `retro-${n}`, prompt: `/retro ${session}`, main: checkout, newTab: true }, capacity);
   if (opened.recordError) console.error(`WARN capacity-record ${opened.recordError} → ${recordFix({ ...capacity, ...opened })}`);
   // 標記只在 /retro 送達後寫：分頁開了卻沒送出（tui-timeout）時寫標記，重跑會被當成已啟動而永遠不補。
-  if (opened.stop) return { line: `STOP_RETRO_START_FAILED ${n} ${opened.stop}`, code: 4 };
+  // 分頁開了才失敗時行裡一定要有 handle（orca 例外的 stop 文字不帶），人才關得掉它再重跑。
+  if (opened.stop) return { line: `STOP_RETRO_START_FAILED ${n} ${opened.stop}${opened.handle && !opened.stop.includes(opened.handle) ? ` ${opened.handle}` : ''}`, code: 4 };
   mkdirSync(join(checkout, MARKER_DIR), { recursive: true });
   writeFileSync(marker(checkout, session), `${now.toISOString()} ${opened.handle}\n`);
   return { line: `STOP_RETRO_STARTED ${n} ${opened.handle}`, code: 0 };

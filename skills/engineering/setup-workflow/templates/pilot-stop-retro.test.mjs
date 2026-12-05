@@ -40,14 +40,14 @@ test('transcriptDir：英數以外的字元都換成 -（Claude Code 專案目�
  * 暫存環境：coordinator checkout（issue-tracker.md 寫 gh、batch-<key>.md）、假 gh（回 issues，記錄參數）、假 Orca、CLAUDE_CONFIG_DIR。
  * `session(id, text, ageSeconds)` 在成員 worktree 的 transcript 目錄寫一個 jsonl。
  */
-function fixture(t, { issues = [], ghFails = false, state = 'stop', tuiStuck = false } = {}) {
+function fixture(t, { issues = [], ghFails = false, state = 'stop', tuiStuck = false, orcaLost = false, tracker = 'Issues 用 `gh issue` 管理。\n' } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'stop-retro-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const checkout = join(temp, 'repo');
   const worktree = join(temp, 'workspaces/repo/issue-515');
   mkdirSync(join(checkout, 'docs/agents'), { recursive: true });
   mkdirSync(join(checkout, '.scratch/pilot'), { recursive: true });
-  writeFileSync(join(checkout, 'docs/agents/issue-tracker.md'), 'Issues 用 `gh issue` 管理。\n');
+  writeFileSync(join(checkout, 'docs/agents/issue-tracker.md'), tracker);
   const row = `| 515 | issue/515-x | ${worktree} | term_515 | 2026-12-01T10:00:00+08:00 | 90m | ${state} | |`;
   writeFileSync(join(checkout, '.scratch/pilot/batch-515.md'), `# batch 515\ncurrent: dispatched 2026-12-01T10:00:00+08:00\nintegration: pilot/integration @ 370114b\n\n${HEADER}${row}\n`);
   const config = join(temp, 'claude');
@@ -66,6 +66,7 @@ const fs = require('fs'); const [, b] = process.argv.slice(2); const arg = k => 
 fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
 ${orcaReplySource()}
 if (b === 'create') reply('create', { terminal: { handle: 'term_retro' } });
+else if (b === 'wait' && ${orcaLost}) fail('connection_lost');
 else if (b === 'wait') reply('wait', { wait: { satisfied: ${!tuiStuck} } });
 else if (b === 'send') { fs.writeFileSync(${JSON.stringify(log)} + '.sent', arg('--text')); reply('send', { send: { accepted: true } }); }
 else if (b === 'read') reply('read', { terminal: { tail: [fs.existsSync(${JSON.stringify(log)} + '.sent') ? fs.readFileSync(${JSON.stringify(log)} + '.sent', 'utf8') : '❯'] } });
@@ -121,6 +122,23 @@ test('--start：分頁開了卻沒送出 /retro（tui-timeout）時不寫標記�
   assert.equal(fx.sent(), null);
   assert.equal(existsSync(join(fx.checkout, '.scratch/retro/stop-retro', SID)), false);
   assert.match(fx.node(SCRIPT, fx.checkout, fx.worktree, '515').stdout, new RegExp(`^STOP_RETRO 515 ${SID} → `));
+});
+
+test('--start：分頁開了才遇到 Orca 例外時，START_FAILED 行尾帶 handle、不寫標記', t => {
+  const fx = fixture(t, { orcaLost: true });
+  const started = fx.node(SCRIPT, fx.checkout, '--start', '515', SID);
+  assert.equal(started.status, 4, started.stderr);
+  assert.match(started.stdout, /^STOP_RETRO_START_FAILED 515 orca .*connection_lost.* term_retro\n$/);
+  assert.equal(existsSync(join(fx.checkout, '.scratch/retro/stop-retro', SID)), false);
+});
+
+test('origin 與 tracker 不同種 host 時，tracker 查詢以 issue-tracker.md 的專案網址帶 --repo', t => {
+  const fx = fixture(t, { tracker: 'Issues 用 `gh issue` 管理：https://github.com/acme/widgets 。\n' });
+  spawnSync('git', ['init', '-q', fx.checkout]);
+  spawnSync('git', ['-C', fx.checkout, 'remote', 'add', 'origin', 'http://192.168.200.202/acme/widgets.git']);
+  fx.session(SID, said('STOP 515 decision x'));
+  assert.match(fx.node(SCRIPT, fx.checkout, fx.worktree, '515').stdout, /^STOP_RETRO 515 /);
+  assert.match(fx.ghCalls(), /^issue list --repo acme\/widgets --state all /m);
 });
 
 test('已有標題 retro <前 8 碼> 的 retro-candidates Issue（開著或已關）時不印 STOP_RETRO、不開分頁', t => {
