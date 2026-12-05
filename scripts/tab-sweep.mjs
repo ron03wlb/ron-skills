@@ -66,6 +66,8 @@ const DONE_LINE = /✻\s+\S+\s+for\s.*·\s*done\s+(\d{1,2}):(\d{2})\s*([AP])M\b/
  * （spay2 的本地版沒有匯出 SPINNER），本腳本只向它要 `orca({ cli, signal }, ...args)`。
  */
 const SPINNER = /^\s*[·✢✳✶✻✽*]\s+\S[^…]*…\s*\((?:\d|esc\b)/u;
+/** 沒帶 `(12s)` 的 spinner 狀態行（`✶ Pondering…`、`✻ Compacting conversation…`）：行首 spinner 字元、`…ing` 動詞、`…`；內文裡的 `grilling：…` 不算（#813）。 */
+const SPINNER_ING = /^\s*[·✢✳✶✻✽*]\s+\w+ing\b[^…]*…/u;
 export const STATE_FILE = '.scratch/pilot/tab-sweep.json';
 export const UNCLEAR = ['idle-unknown', 'screen-unreadable', 'screen-no-prompt', 'roster-failed'];
 const RETRO = '待 Retro｜';
@@ -98,14 +100,14 @@ export function rosterRows(output) {
 }
 
 /**
- * 畫面閒置判斷：工作中（`esc to interrupt`、spinner、`…ing…`）→ busy；有未送出的 draft → draft；
+ * 畫面閒置判斷：工作中（`esc to interrupt`、spinner、行首 spinner 字元的 `…ing…` 狀態行）→ busy；有未送出的 draft → draft；
  * 沒有一行空的 `❯` 提示列 → no-prompt（看不清楚）；都不是 → null（閒置）。
  * `launched` 是這個分頁記下的啟動 prompt（#713）：draft 等於其中一則、最後一行 `❯` 是空的，就是 Orca 的殘留、不算草稿；
  * 沒有記錄（空陣列）時，draft 是 `/` 開頭的單行、最後一行 `❯` 是空的才算殘留。
  */
 export function screenBusy(tail, draft = '', launched = []) {
   const lines = (Array.isArray(tail) ? tail : [tail ?? '']).flatMap(line => String(line).split('\n'));
-  if (lines.some(line => line.includes('esc to interrupt') || SPINNER.test(line) || /\b\w+ing\b.*…/u.test(line))) return 'screen-busy';
+  if (lines.some(line => line.includes('esc to interrupt') || SPINNER.test(line) || SPINNER_ING.test(line))) return 'screen-busy';
   const text = String(draft ?? '').trim();
   if (text) {
     const lastPrompt = lines.filter(line => /^[\s│]*❯/u.test(line)).at(-1);
