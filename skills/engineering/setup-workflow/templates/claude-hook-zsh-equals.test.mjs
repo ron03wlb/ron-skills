@@ -5,7 +5,7 @@ import { spawnHook, unfinishedExports, unfinishedHookRuns } from './test/hook-ti
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { argGlobWords, backtickHeredocs, equalsWords, forGlobWords, modifierWords, nomatchWords, splitWords, unmatchedArgGlobs, unmatchedForGlobs, usesPipestatus } from './claude-hook-zsh-equals.mjs';
+import { argGlobWords, backtickHeredocs, bareLogWords, equalsWords, forGlobWords, modifierWords, nomatchWords, splitWords, unmatchedArgGlobs, unmatchedForGlobs, usesPipestatus } from './claude-hook-zsh-equals.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const HOOK = fileURLToPath(new URL('./claude-hook-zsh-equals.mjs', import.meta.url));
@@ -362,13 +362,55 @@ test('同一行或同一條指令有多個 heredoc 時只擋本文含反引號�
   assert.deepEqual(backtickHeredocs('cat <<A\nok\nA\ncat <<B\n`x`\nB\ncat <<C\n$(y)\nC'), ['B']);
 });
 
+// investing retro 1206a（sessions 5d60f71c、c7bf20a3）：zsh 內建 `log` 蓋掉 /usr/bin/log，`log show … 2>/dev/null` 印空白，被當成「沒有相關紀錄」（#830）。
+test('指令位置的裸 log 後接 show／stream 等子指令被擋下，exit 2 並說明改寫 /usr/bin/log', () => {
+  const result = bash('log show --last 20m --style compact --predicate \'subsystem == "com.apple.TCC"\' 2>/dev/null | tail -14');
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /`log show`/);
+  assert.match(result.stderr, /\/usr\/bin\/log/);
+  assert.match(result.stderr, /too many arguments/);
+  assert.match(result.stderr, /2>\/dev\/null/);
+  for (const [command, words] of [
+    ['log show --last 20m --style compact --predicate \'subsystem == "com.apple.TCC"\' 2>/dev/null | tail -14', ['log show']],
+    ['log show --start "2026-11-20 09:05:00" --end "2026-11-20 09:20:00" 2>&1 | head -60', ['log show']],
+    ['x=$(log show --last 1m)', ['log show']],
+    ['a && log stream', ['log stream']],
+    ['echo hi; log show', ['log show']],
+    ['echo "$(log show --last 1m)"', ['log show']],
+    ['log collect; log stats; log config; log erase; log repack', ['log collect', 'log stats', 'log config', 'log erase', 'log repack']],
+  ]) {
+    assert.deepEqual(bareLogWords(command), words, command);
+    assert.equal(bash(command).status, 2, command);
+  }
+});
+
+test('引號、註解、heredoc 裡的 log show 與 git log、/usr/bin/log、sudo log、log 不接子指令放行', () => {
+  for (const command of [
+    "echo 'log show'",
+    'git log --oneline',
+    'git log show',
+    '/usr/bin/log show --last 1m',
+    'tail -f x.log',
+    '# log show',
+    "cat <<'EOF'\nlog show\nEOF",
+    'cat <<EOF\nlog show\nEOF',
+    'sudo log show',
+    'log',
+    'log --help',
+    'log; show',
+  ]) {
+    assert.deepEqual(bareLogWords(command), [], command);
+    assert.equal(bash(command).status, 0, command);
+  }
+});
+
 // #687-1：切字迴圈不前進時 hook 會卡死（git-bypass 3dae65e）；每個解析指令的 export 與整支 hook 都以 shell 形狀語料跑過，必須在逾時內結束。
 test('shell 形狀語料：每個解析指令的 export 與整支 hook 都在逾時內結束', async () => {
   const dir = mkdtempSync(join(realTmpdir(), 'zsh-equals-shapes-'));
   try {
     assert.deepEqual(unfinishedExports(new URL('./claude-hook-zsh-equals.mjs', import.meta.url), {
       equalsWords: [], nomatchWords: [], forGlobWords: [], argGlobWords: [], unmatchedForGlobs: [{ cwd: dir, home: dir }],
-      unmatchedArgGlobs: [{ cwd: dir, home: dir }], modifierWords: [], splitWords: [], backtickHeredocs: [], usesPipestatus: [],
+      unmatchedArgGlobs: [{ cwd: dir, home: dir }], modifierWords: [], splitWords: [], backtickHeredocs: [], usesPipestatus: [], bareLogWords: [],
     }, { cwd: dir }), []);
     assert.deepEqual(await unfinishedHookRuns(HOOK, { cwd: dir, env: { ...process.env, SHELL: '/bin/zsh' } }), []);
   } finally {
