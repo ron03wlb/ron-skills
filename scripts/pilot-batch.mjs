@@ -35,6 +35,9 @@
 //   close-nochange 收尾 No-change decision 的成員（#744：結論無 diff、coordinator 已用 consumer 的結案指令關掉 Issue；手改成 stop 的列讓 probe 只印 MOVE、不印 STAGEABLE）：
 //          成員要是 stop 或 done，state 改成 `moved nochange`，其他格與其他成員不動；probe 與 pilot-land 照既有規則略過 moved 成員，其餘成員照常 STAGEABLE。
 //          已是 `moved nochange` 時重跑不寫檔、照印同一行（batch 全員 moved 卻沒關時補寫 closed moved）。
+//          成員是 stop、同目錄有 pilot-stop-retro.mjs 時（#824：STOP 後直接結案的單沒有 retro），拿鎖前以它的 detect() 看成員 worktree 最後的 worker session，
+//          鎖內確認這一次把成員從 stop 改成 moved nochange 時，在 CLOSED_NOCHANGE 之前多印它的一行（`STOP_RETRO <n> <session id> → <指令>` 或 `STOP_RETRO_SKIP <n> <原因>`）；結案失敗、並行或重跑（成員已不是 stop）時不印。
+//          偵測拋錯時印 `STOP_RETRO_SKIP <n> error <訊息>`；結果行與 exit code 都和沒有偵測時相同。
 //   hold   記下 stop 成員停住的原因（#765：暫緩、資料等，blocker 全關也不能重派）：表格下方寫（已有時覆寫）一行 `held: #<n> <time> <原因>`，Probe 對它不印 UNBLOCKED。
 //   unhold 刪掉那一行；沒有時不寫檔、照印同一行。成員被 move、accept、resume（與 pilot-dispatch 重派）、close-nochange 離開 stop 時那一行也隨之移除。
 //   搬完舊 batch 的成員全是 moved 時，把 `current:` 寫成 `closed moved`（重跑已做完的 move 也補寫，pilot-dispatch --fresh 共用同一個函式，#205；close-nochange 同）。
@@ -50,7 +53,8 @@
 // exit：0 成功；4 STOP；3 CHECKPOINT_LOCKED；2 用法錯誤（--reason 不能空白、含換行、三個連續空白或 `|`；--note 不能空白或含換行；resume 沒有 ORCA_CLI_COMMAND；accept 的 <sha> 不是 7–40 碼十六進位）。
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { closeIfAllMoved, dropHeld, exitIfLocked, heldLine, isField, now, storeDir, tableCells, usage, withCheckpointLock, writeCheckpoint } from './lib/pilot-store.mjs';
 import { orca, sendToSession } from './orca-session-send.mjs';
 import { resultMatch, resultText, scrollbackMatch } from './pilot-probe.mjs';
@@ -282,6 +286,8 @@ function closeNochange(file, key, n) {
   const NOCHANGE = 'moved nochange';
   const { batch, i } = memberRow(file, key, n, ['stop', 'done', NOCHANGE]);
   const changed = stateOf(batch.lines[i]) !== NOCHANGE;
+  // 鎖內確認這一次才把 stop 改成 moved nochange（#824）：並行或重跑的 close-nochange 不再印 STOP retro 偵測行。
+  closedStop = stateOf(batch.lines[i]) === 'stop';
   if (changed) batch.lines[i] = setCells(batch.lines[i], NOCHANGE);
   const closed = closeIfAllMoved(batch.lines);
   // 成員離開 stop，hold 記的停住原因也不再適用：留著的話 batch 檔多一行指向已收尾成員的 held。
@@ -289,6 +295,33 @@ function closeNochange(file, key, n) {
   const after = dropHeld(before, n);
   if (changed || closed || after !== before) writeCheckpoint(file, after);
   return `CLOSED_NOCHANGE ${key} ${n}${closed ? ' closed' : ''}`;
+}
+
+/** close-nochange 之前（#824）：stop 成員交給同目錄 pilot-stop-retro.mjs 的 detect()，回一行；不是 stop、沒有那支或讀不到列時 null。 */
+async function stopRetroLine(file, n, checkoutArg) {
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'pilot-stop-retro.mjs');
+  if (!existsSync(script) || !existsSync(file)) return null;
+  const batch = load(file);
+  const rows = batch.rows(n);
+  if (rows.length !== 1 || stateOf(batch.lines[rows[0]]) !== 'stop') return null;
+  try {
+    const { detect } = await import(pathToFileURL(script).href);
+    return detect({ checkout: resolve(checkoutArg), worktree: tableCells(batch.lines[rows[0]])[2], n, checkoutArg });
+  } catch (error) {
+    return `STOP_RETRO_SKIP ${n} error ${String(error.message).split('\n')[0]}`;
+  }
+}
+
+/** 結案後重確認偵測行（#824，STOP_RETRO 與帶 session 的 SKIP 都算）：等鎖期間該單若有較新的結果行，改印重新偵測的一行；失敗時印 error 的 SKIP。 */
+async function stopRetroRecheck(line, file, n, checkoutArg) {
+  if (/^STOP_RETRO_SKIP \S+ error /.test(line)) return line;
+  try {
+    const { recheck } = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'pilot-stop-retro.mjs')).href);
+    const batch = load(file);
+    return recheck({ line, checkout: resolve(checkoutArg), worktree: tableCells(batch.lines[onlyRow(batch, n)])[2], n, checkoutArg });
+  } catch (error) {
+    return `STOP_RETRO_SKIP ${n} error ${String(error.message).split('\n')[0]}`;
+  }
 }
 
 /** hold（#765）：stop 成員的停住原因寫成表格下方唯一一行 held（已有時換掉）。 */
@@ -328,6 +361,8 @@ if (!checkout || checkout.startsWith('--')) usage(USAGE);
 const pilot = storeDir(checkout);
 let run;
 let files;
+let before = null;
+let closedStop = false;
 if (command === 'move') {
   const [key, n, ...more] = rest;
   const { state } = flags(more, ['state']);
@@ -378,6 +413,9 @@ if (command === 'move') {
   const [key, n, ...more] = rest;
   if (!isKey(key) || !isNumber(n) || more.length) usage(USAGE);
   files = [join(pilot, `batch-${key}.md`)];
+  // 偵測在拿鎖前（要讀 transcript、查 tracker），結案成功後才印。
+  const line = await stopRetroLine(files[0], n, checkout);
+  if (line) before = () => stopRetroRecheck(line, files[0], n, checkout);
   run = () => closeNochange(files[0], key, n);
 } else if (command === 'hold') {
   const [key, n, ...more] = rest;
@@ -395,7 +433,9 @@ if (command === 'move') {
 } else usage(USAGE);
 
 try {
-  console.log(await withCheckpointLock(files, run));
+  const result = await withCheckpointLock(files, run);
+  if (before && closedStop) console.log(await before());
+  console.log(result);
 } catch (error) {
   if (!(error instanceof Stop)) {
     exitIfLocked(error);
