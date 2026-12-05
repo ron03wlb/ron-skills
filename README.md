@@ -115,4 +115,4 @@ pilot 已達標，2026-10-21 起是唯一編排：`deliver-batch`、`deliver-spe
 
 ## session-handoff
 
-Orca bot 專用：owner 開新 Home chat 前（或對話變長、一段工作告一段落時，bot 可自行觸發），把對話中仍在進行的狀態落地到 bot 自己的 `MEMORY.md` 與 items，並在 `memory/session-handoff.md` 寫一份固定位置的快照，新 chat 從那裡接續；`orca bot new-chat` 一律由 owner 執行。透過 `windows-skills.txt` 連到 Windows `~/.claude/skills`，5 個 bot 一處安裝即全有。設計與散佈紀錄見同目錄的 `PROPOSAL.md`。
+Orca bot 專用：owner 開新 Home chat 前（或對話變長、一段工作告一段落時，bot 可自行觸發），把對話中仍在進行的狀態落地到 bot 自己的 `MEMORY.md` 與 items，並在 `memory/session-handoff.md` 寫一份固定位置的快照，新 chat 從那裡接續；`orca bot new-chat` 一律由 owner 執行。bot 讀所在機器的 `~/.claude/skills`（bot 工作目錄 `~/.orca/bots/<bot>/` 沒有自己的 skill 目錄），一處安裝即全部 bot 都有：Mac（以及 bot 與 repo 在同一個環境的機器）由一般的 `bin/sync-skills` 連到 `~/.claude/skills` 即可；`windows-skills.txt` 只為 Windows 上的 bot，把它連到 Windows 的 `~/.claude/skills`。設計與散佈紀錄見同目錄的 `PROPOSAL.md`。
