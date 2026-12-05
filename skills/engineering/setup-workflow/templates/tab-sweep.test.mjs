@@ -216,6 +216,17 @@ test('screenBusy：esc to interrupt、spinner、…ing…、草稿、沒有空�
   assert.equal(screenBusy([]), 'screen-no-prompt');
 });
 
+// #813：scrollback 的一般內文「OVERLAY_FAILED grilling：…/overlays/grilling.patch」被 `\w+ing…` 當成狀態行，閒置的待關閉分頁 159 分鐘清不掉。
+test('screenBusy：內文裡的 xxxing… 不算工作中；只認行首 spinner 字元的 …ing… 狀態行', () => {
+  const retroText = ['● 回報', '  OVERLAY_FAILED grilling：…/overlays/grilling.patch', '  - Pending checks: running… later', ''];
+  assert.equal(screenBusy([...retroText, '❯']), null);
+  assert.equal(screenBusy([...retroText, ...IDLE_SCREEN]), null);
+  assert.equal(screenBusy([...retroText, '✻ Baking… (12s)', '❯']), 'screen-busy');
+  assert.equal(screenBusy([...retroText, '· Thinking…', '❯']), 'screen-busy');
+  assert.equal(screenBusy([...retroText, '✶ Pondering…', '❯']), 'screen-busy');
+  assert.equal(screenBusy([...retroText, '  Running tests (esc to interrupt)', '❯']), 'screen-busy');
+});
+
 // #713：Orca 的 draft 留著分頁啟動時送的 prompt（`/loop /issue-pilot`），畫面輸入框卻是空的 `❯`，每輪 TAB_SKIP screen-draft、分頁 193 分鐘沒關。
 // G51 定案：draft 等於這個分頁已記下的啟動 prompt、最後一行 ❯ 提示列是空的，才當殘留；沒有記錄時退到「`/` 開頭的單行」加空提示列。
 test('screenBusy：draft 是已記下的啟動 prompt、最後一行 ❯ 是空的才當殘留；沒有記錄時只放過 / 開頭的單行', () => {
