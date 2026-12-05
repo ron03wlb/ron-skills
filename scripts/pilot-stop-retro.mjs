@@ -18,10 +18,11 @@
 //   STOP_RETRO <n> <session id> → node scripts/pilot-stop-retro.mjs <checkout> --start <n> <session id>
 //   STOP_RETRO_SKIP <n> <原因>：no-transcript（沒有 transcript 目錄或 jsonl）、no-result（jsonl 都沒有這張單的結果行）、last-done <session id>、
 //     started <session id>（已開過分頁）、retro-exists #<m> <session id>、tracker <錯誤>（查不到 tracker；要補跑就照 STOP_RETRO 的指令手動跑 --start）
-//   --start：STOP_RETRO_STARTED <n> <handle>；STOP_RETRO_START_FAILED <n> <原因>（exit 4；no-orca 時請人在主 checkout 輸入 `/retro <session id>`）；已開過時同上 SKIP started。
+//   --start（開分頁前再查一次 tracker，並以 `<標記>.starting` 原子預留）：STOP_RETRO_STARTED <n> <handle>；已有候選時 SKIP retro-exists，另一個 --start 正在開時 SKIP starting <session id>，
+//     tracker 查不到時 STOP_RETRO_START_FAILED <n> tracker <錯誤>；STOP_RETRO_START_FAILED <n> <原因>（exit 4；no-orca 時請人在主 checkout 輸入 `/retro <session id>`）；已開過時同上 SKIP started。
 // exit：0 印完；2 用法錯誤；4 STOP_RETRO_START_FAILED。
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -108,10 +109,47 @@ export function detect({ checkout, worktree, n, configDir, checkoutArg = checkou
   return `STOP_RETRO ${n} ${worker.session} → node scripts/pilot-stop-retro.mjs ${checkoutArg} --start ${n} ${worker.session}`;
 }
 
+/** close-nochange 拿鎖、結案之後（#824）：STOP_RETRO 行的 session 已不是最後的 STOP worker session（等鎖時有較新的結果行）時重新偵測，否則原行照回。 */
+export function recheck({ line, checkout, worktree, n, configDir, checkoutArg = checkout }) {
+  const session = /^STOP_RETRO \S+ (\S+) /.exec(line ?? '')?.[1];
+  if (!session) return line;
+  const worker = latestWorker(worktree, n, configDir);
+  return worker.session === session && worker.kind === 'STOP' ? line : detect({ checkout, worktree, n, configDir, checkoutArg });
+}
+
+export const STARTING_STALE_MS = 15 * 60_000;
+
 /** --start：開分頁送 `/retro <session id>`；{ line, code }。 */
 export async function start({ checkout, n, session, cli, now = new Date() }) {
   if (existsSync(marker(checkout, session))) return { line: `STOP_RETRO_SKIP ${n} started ${session}`, code: 0 };
   if (!cli) return { line: `STOP_RETRO_START_FAILED ${n} no-orca（沒有 ORCA_CLI_COMMAND；請人在主 checkout 輸入 /retro ${session}）`, code: 4 };
+  // 原子預留（wx）：兩個並行的 --start 只有一個開分頁；中斷留下、超過 STARTING_STALE_MS 的預留當作作廢。
+  const starting = `${marker(checkout, session)}.starting`;
+  mkdirSync(join(checkout, MARKER_DIR), { recursive: true });
+  if (existsSync(starting) && now.getTime() - statSync(starting).mtimeMs > STARTING_STALE_MS) rmSync(starting, { force: true });
+  try {
+    writeFileSync(starting, `${now.toISOString()} ${process.pid}\n`, { flag: 'wx' });
+  } catch (error) {
+    if (error.code === 'EEXIST') return { line: `STOP_RETRO_SKIP ${n} starting ${session}`, code: 0 };
+    throw error;
+  }
+  try {
+    return await startReserved({ checkout, n, session, cli, now });
+  } finally {
+    rmSync(starting, { force: true });
+  }
+}
+
+async function startReserved({ checkout, n, session, cli, now }) {
+  if (existsSync(marker(checkout, session))) return { line: `STOP_RETRO_SKIP ${n} started ${session}`, code: 0 };
+  // 偵測之後、重跑之前可能已有 retro 開出候選：開分頁前再查一次 tracker。
+  let issue;
+  try {
+    issue = retroIssue(checkout, session);
+  } catch (error) {
+    return { line: `STOP_RETRO_START_FAILED ${n} tracker ${error.message}`, code: 4 };
+  }
+  if (issue) return { line: `STOP_RETRO_SKIP ${n} retro-exists #${issue} ${session}`, code: 0 };
   const capacity = { repo: basename(checkout), kind: 'retro' };
   const opened = await openCountedSession({ cli }, { title: `retro-${n}`, prompt: `/retro ${session}`, main: checkout, newTab: true }, capacity);
   if (opened.recordError) console.error(`WARN capacity-record ${opened.recordError} → ${recordFix({ ...capacity, ...opened })}`);

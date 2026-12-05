@@ -312,6 +312,18 @@ async function stopRetroLine(file, n, checkoutArg) {
   }
 }
 
+/** 結案後重確認 STOP_RETRO 行（#824）：等鎖期間該單若有較新的結果行，改印重新偵測的一行；失敗時印 error 的 SKIP。 */
+async function stopRetroRecheck(line, file, n, checkoutArg) {
+  if (!line.startsWith('STOP_RETRO ')) return line;
+  try {
+    const { recheck } = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'pilot-stop-retro.mjs')).href);
+    const batch = load(file);
+    return recheck({ line, checkout: resolve(checkoutArg), worktree: tableCells(batch.lines[onlyRow(batch, n)])[2], n, checkoutArg });
+  } catch (error) {
+    return `STOP_RETRO_SKIP ${n} error ${String(error.message).split('\n')[0]}`;
+  }
+}
+
 /** hold（#765）：stop 成員的停住原因寫成表格下方唯一一行 held（已有時換掉）。 */
 function hold(file, key, n, reason) {
   const { batch } = memberRow(file, key, n, ['stop']);
@@ -402,7 +414,8 @@ if (command === 'move') {
   if (!isKey(key) || !isNumber(n) || more.length) usage(USAGE);
   files = [join(pilot, `batch-${key}.md`)];
   // 偵測在拿鎖前（要讀 transcript、查 tracker），結案成功後才印。
-  before = await stopRetroLine(files[0], n, checkout);
+  const line = await stopRetroLine(files[0], n, checkout);
+  if (line) before = () => stopRetroRecheck(line, files[0], n, checkout);
   run = () => closeNochange(files[0], key, n);
 } else if (command === 'hold') {
   const [key, n, ...more] = rest;
@@ -421,7 +434,7 @@ if (command === 'move') {
 
 try {
   const result = await withCheckpointLock(files, run);
-  if (before && closedStop) console.log(before);
+  if (before && closedStop) console.log(await before());
   console.log(result);
 } catch (error) {
   if (!(error instanceof Stop)) {

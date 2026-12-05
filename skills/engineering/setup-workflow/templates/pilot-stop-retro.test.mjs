@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { lastResult, transcriptDir } from './pilot-stop-retro.mjs';
+import { lastResult, recheck, transcriptDir } from './pilot-stop-retro.mjs';
 import { FAST, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
@@ -139,6 +139,36 @@ test('origin 與 tracker 不同種 host 時，tracker 查詢以 issue-tracker.md
   fx.session(SID, said('STOP 515 decision x'));
   assert.match(fx.node(SCRIPT, fx.checkout, fx.worktree, '515').stdout, /^STOP_RETRO 515 /);
   assert.match(fx.ghCalls(), /^issue list --repo acme\/widgets --state all /m);
+});
+
+test('--start：開分頁前再查 tracker，已有候選時不開；另一個 --start 的預留還新時不開，過期的預留作廢', t => {
+  const exists = fixture(t, { issues: [{ number: 838, title: 'retro 1a2b3c4d: x' }] });
+  const skipped = exists.node(SCRIPT, exists.checkout, '--start', '515', SID);
+  assert.equal(skipped.status, 0, skipped.stderr);
+  assert.equal(skipped.stdout, `STOP_RETRO_SKIP 515 retro-exists #838 ${SID}\n`);
+  assert.equal(exists.orcaCalls(), '');
+  const fx = fixture(t);
+  const dir = join(fx.checkout, '.scratch/retro/stop-retro');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${SID}.starting`), 'x\n');
+  assert.equal(fx.node(SCRIPT, fx.checkout, '--start', '515', SID).stdout, `STOP_RETRO_SKIP 515 starting ${SID}\n`);
+  assert.equal(fx.orcaCalls(), '');
+  const old = (Date.now() - 20 * 60_000) / 1000;
+  utimesSync(join(dir, `${SID}.starting`), old, old);
+  assert.equal(fx.node(SCRIPT, fx.checkout, '--start', '515', SID).stdout, 'STOP_RETRO_STARTED 515 term_retro\n');
+  assert.equal(existsSync(join(dir, `${SID}.starting`)), false);
+  assert.equal(existsSync(join(dir, SID)), true);
+});
+
+test('recheck：結案前偵測的 session 已被較新的 DONE 取代時改印重新偵測的一行，否則原行照回', t => {
+  const fx = fixture(t);
+  fx.session(SID, said('STOP 515 decision x'), 600);
+  const config = join(fx.checkout, '..', 'claude');
+  const line = `STOP_RETRO 515 ${SID} → cmd`;
+  assert.equal(recheck({ line, checkout: fx.checkout, worktree: fx.worktree, n: '515', configDir: config }), line);
+  assert.equal(recheck({ line: 'STOP_RETRO_SKIP 515 no-result', checkout: fx.checkout, worktree: fx.worktree, n: '515', configDir: config }), 'STOP_RETRO_SKIP 515 no-result');
+  fx.session(OLD, said('DONE 515 abcdef0'), 10);
+  assert.equal(recheck({ line, checkout: fx.checkout, worktree: fx.worktree, n: '515', configDir: config }), `STOP_RETRO_SKIP 515 last-done ${OLD}`);
 });
 
 test('已有標題 retro <前 8 碼> 的 retro-candidates Issue（開著或已關）時不印 STOP_RETRO、不開分頁', t => {
