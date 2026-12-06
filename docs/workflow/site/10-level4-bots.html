@@ -100,11 +100,11 @@
 </ul>
 <h2 id="coordinator-的-gate-怎麼送到專案-bot">coordinator 的 gate 怎麼送到專案 bot</h2>
 <p>L3 的 coordinator 遇到需要判斷的 gate 時，本來是等 owner 回到它的分頁回答。L4 用一條 standing order 改道：在 coordinator 的 <code>.scratch/pilot/preferences.md</code> 加一條，讓提問與 gate 確認改送專案 bot：</p>
-<pre><code class="language-bash">orca-ide orchestration send --to bot:&lt;專案 bot&gt; --from &lt;coordinator 分頁的 handle&gt; \
+<pre><code class="language-bash">&lt;orca 指令&gt; orchestration send --to bot:&lt;專案 bot&gt; --from &lt;coordinator 分頁的 handle&gt; \
   --type question --subject &quot;&lt;gate 編號與主題&gt;&quot; --body-file &lt;主 checkout 的 .scratch/ 下的檔&gt;</code></pre>
 <ul>
 <li><code>--from</code> 帶 coordinator 自己分頁的 terminal handle，回覆才回得到這個分頁。</li>
-<li>指令寫字面的 <code>orca-ide orchestration send …</code>：允許規則比對字面前綴，用變數展開的指令對不上。<code>--body-file</code> 放在主 checkout 的 <code>.scratch/</code> 下（Claude 的 scratchpad 路徑 Orca 讀不到），或改用 <code>--body &lt;文字&gt;</code>。</li>
+<li><code>&lt;orca 指令&gt;</code> 依機器而定：WSL 是 <code>orca-ide</code>；macOS 是 <code>orca</code>（Orca.app 內的 <code>Contents/Resources/bin/orca</code>，也在 PATH 上）；Linux 用 <code>ORCA_CLI_COMMAND</code> 設的絕對路徑（<code>orca</code> 這個名稱可能是螢幕閱讀器）。指令寫字面的 <code>&lt;orca 指令&gt; orchestration send …</code>：允許規則比對字面前綴，用變數展開的指令對不上。允許規則各機器寫在自己的 <code>.claude/settings.local.json</code>（例如 WSL 放行 <code>orca-ide orchestration send</code>、macOS 放行 <code>orca orchestration send</code>），不進共用的 <code>settings.json</code>，同 <a href="../../agents/pilot-exceptions.md"><code>pilot-exceptions.md</code></a> 的機器專屬放行。<code>--body-file</code> 放在主 checkout 的 <code>.scratch/</code> 下（Claude 的 scratchpad 路徑 Orca 讀不到），或改用 <code>--body &lt;文字&gt;</code>。</li>
 <li>同一條 preference 寫明 bot 的代答範圍（照專案 bot 的 A／A2），以及保留給 owner 本人的項目（照 B）。</li>
 <li>專案 bot 收到後照自己的決策分級回答：A、A2 直接回 coordinator；<strong>只有 B 級才轉給 owner</strong>，開 item 附 gate 編號等答案。</li>
 <li>送 bot 的指令被 auto mode 分類器擋下時，coordinator 只記 gate，不重試、不換通道繞路。</li>
