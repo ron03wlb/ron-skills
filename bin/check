@@ -19,6 +19,7 @@
 #   CI_PENDING → `CHECK_CI_PENDING <run url>`、exit 75（稍後重跑同一行接著等）；CI_UNAVAILABLE → 印 `CHECK_CI_FALLBACK <原因>`，以 `heavy-slot.mjs run --fallback` 在本機排隊。
 #   工作樹不乾淨（CI 只能檢查 commit）或 CHECK_FULL=1（使用者明確要本機完整跑）時印 `CHECK_CI_SKIP <dirty|check-full>`，直接 --fallback 在本機排隊。
 # node 測試的併發上限：環境變數 NODE_TEST_CONCURRENCY（預設 6），由 node-test-guarded 帶入 --test-concurrency。
+# 單一測試逾時：環境變數 NODE_TEST_TIMEOUT_MS（預設 300000），每組 node 測試都帶 --test-timeout（#840）。
 # 環境變數 MATT_SKILLS、PSTACK_SKILLS 同 bin/sync-skills；--upstream 會覆寫它們。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -147,6 +148,9 @@ fi
 # HOME 不動，--upstream 的 clone 照常用使用者的設定。
 printf '[user]\n\tuseConfigOnly = true\n' > "$tmp/gitconfig"
 isolated=(env GIT_CONFIG_GLOBAL="$tmp/gitconfig" GIT_CONFIG_NOSYSTEM=1)
+# #840：macOS CI 卡在某個測試 6 小時沒有輸出，log 看不出是哪一個。每組 node 測試都帶單一測試逾時（遠大於最慢的正常測試，約十幾秒），
+# 卡住的測試以 ✖ 與名稱失敗、CHECK_FAIL 帶出它；node-test-guarded 單獨重跑時也照帶。
+test_timeout=(--test-timeout="${NODE_TEST_TIMEOUT_MS:-300000}")
 
 # --changed：scripts/check-subset.mjs 挑出要跑的步驟群組（want <群組>）與測試檔；子集通過時最後一行是 CHECK_PASS_SUBSET，
 # 不記 stamp，也不會被 pilot-land.mjs 當成 Regression 通過（它只認 `CHECK_PASS `）。
@@ -214,7 +218,7 @@ fi
 step=docs-rules
 if want docs-rules; then
 docs_rules=(tests/template-copies.test.mjs tests/pilot-split.test.mjs tests/setup-workflow-stations.test.mjs tests/gh-tracker.test.mjs tests/check-coordinator-permissions.test.mjs tests/pilot-probe-adapter-entries.test.mjs tests/pilot-push-gate-scripts.test.mjs tests/pilot-project-flags.test.mjs tests/pilot-store-usage.test.mjs tests/pilot-probe-lines.test.mjs tests/pilot-store-contract.test.mjs)
-"${isolated[@]}" node --test --test-reporter=spec "${docs_rules[@]}" > "$tmp/docs-rules.log" 2>&1 || { sed -n '/failing tests:/,$p' "$tmp/docs-rules.log"; false; }
+"${isolated[@]}" node --test --test-reporter=spec "${test_timeout[@]}" "${docs_rules[@]}" > "$tmp/docs-rules.log" 2>&1 || { sed -n '/failing tests:/,$p' "$tmp/docs-rules.log"; false; }
 fi
 if [[ -n $light ]]; then
   echo "CHECK_PASS_LIGHT ${subset:+subset }static"
@@ -230,18 +234,18 @@ fi
 : > "$tmp/tests.log"
 # 每組測試各印一行 `ℹ tests <n>`，只看尾段會漏掉前面幾組（retro a6：PR #63、#64 只記到第二組的 120），所以最後彙總成一行。
 # 帶 --test-force-exit 的組一律經 node-test-guarded 跑，補跑靜默遺失的測試（#483：高負載時這組少了 31 個測試仍印 CHECK_PASS、exit 0）。
-[[ ${#test_files[@]} -eq 0 ]] || "${isolated[@]}" node skills/engineering/setup-workflow/templates/node-test-guarded.mjs --test-reporter=spec --test-force-exit "${test_files[@]}" | tee "$tmp/tests.log"
+[[ ${#test_files[@]} -eq 0 ]] || "${isolated[@]}" node skills/engineering/setup-workflow/templates/node-test-guarded.mjs --test-reporter=spec --test-force-exit "${test_timeout[@]}" "${test_files[@]}" | tee "$tmp/tests.log"
 # setup-workflow 的 script 正本與測試：先列出檔名（node --test 的輸出不帶檔名），再以正本的 node-test-guarded 跑，它會補跑靜默遺失的測試。
 step=template-tests
 echo "TEMPLATE_TESTS ${#templates[@]}: ${templates[@]+${templates[*]##*/}}"
-[[ ${#templates[@]} -eq 0 ]] || "${isolated[@]}" node skills/engineering/setup-workflow/templates/node-test-guarded.mjs --test-force-exit "${templates[@]}" | tee -a "$tmp/tests.log"
+[[ ${#templates[@]} -eq 0 ]] || "${isolated[@]}" node skills/engineering/setup-workflow/templates/node-test-guarded.mjs --test-force-exit "${test_timeout[@]}" "${templates[@]}" | tee -a "$tmp/tests.log"
 # 用到假 Orca 的測試再以 macOS 樣本跑一次（樣本見 templates/test/fake-orca.mjs 檔頭，#101）。
 step=fake-orca-macos
 # 空陣列寫成 ${a[@]+"${a[@]}"}：macOS 的 bash 3.2 在 set -u 下展開空陣列會報 unbound variable（--changed 時兩組都可能是空的）。
 orca_tests=()
 [[ ${#test_files[@]} -eq 0 && ${#templates[@]} -eq 0 ]] || orca_tests=($(grep -l orcaReplySource ${test_files[@]+"${test_files[@]}"} ${templates[@]+"${templates[@]}"} || true))
 echo "FAKE_ORCA_PLATFORM=macos ${#orca_tests[@]}: ${orca_tests[@]+${orca_tests[*]##*/}}"
-[[ ${#orca_tests[@]} -eq 0 ]] || "${isolated[@]}" FAKE_ORCA_PLATFORM=macos node skills/engineering/setup-workflow/templates/node-test-guarded.mjs --test-force-exit "${orca_tests[@]}" | tee -a "$tmp/tests.log"
+[[ ${#orca_tests[@]} -eq 0 ]] || "${isolated[@]}" FAKE_ORCA_PLATFORM=macos node skills/engineering/setup-workflow/templates/node-test-guarded.mjs --test-force-exit "${test_timeout[@]}" "${orca_tests[@]}" | tee -a "$tmp/tests.log"
 [[ -n $subset || -z $stamp_tree ]] || node scripts/check-stamp.mjs record "$stamp_tree" 2>/dev/null || true
 # paste 要帶 `-`：macOS 的 BSD paste 沒有檔案參數時不讀 stdin，只印 usage，數字整段消失（#98）。
 # --changed 挑不到任何測試時 tests.log 是空的，印 0。

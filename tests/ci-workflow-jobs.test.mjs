@@ -36,3 +36,10 @@ test('macOS job 除了 if 與 runs-on，內容（steps、node-version）與 ubun
   assert.match(ubuntu, /^ {4}steps:\n/m);
   assert.equal(shared(byRunner('macos-latest')), ubuntu);
 });
+
+// #840：macOS job 卡住 6 小時才被 GitHub 預設逾時取消。兩個 job 都要有上限，而且同一個值（除了 if 與 runs-on 一字不差）。
+test('ubuntu 與 macOS job 都有 timeout-minutes: 45', () => {
+  for (const runner of ['ubuntu-latest', 'macos-latest']) {
+    assert.match(byRunner(runner), /^ {4}timeout-minutes: 45$/m, `${runner} job 沒有 timeout-minutes: 45`);
+  }
+});
