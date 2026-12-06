@@ -36,20 +36,54 @@ while (($#)); do
   shift
 done
 # 同一棵工作樹只跑一份（#479：背景通知早到，worker 以為中斷又重跑兩次，三份 bin/check 同寫一個 log，全部作廢重跑）。
-# pid 記在這棵工作樹自己的 git 目錄；記下的行程還活著、而且是 bin/check 時印 `CHECK_BUSY <pid>`、exit 3，不開第二份。
+# pid 記在這棵工作樹自己的 git 目錄（`<pid>`；完整跑寫成 `<pid> full <樹>`，<樹> 是 check-stamp.mjs tree 算的工作樹）；
+# 記下的行程還活著、而且是 bin/check 時印 `CHECK_BUSY <pid>`、exit 3，不開第二份。
+# 例外（#821：背景完整跑檢查樹 A，worker 修正成樹 B 後 commit，pre-commit 碰到 CHECK_BUSY 失敗、等了 414 秒，而樹 A 已經作廢）：
+# 這份帶 --changed、持有者是完整跑、它記的樹和目前工作樹不同時，印 `CHECK_SUPERSEDED <pid> <舊樹>`，收掉持有者整棵行程樹
+# （含 heavy-slot 與 node --test 子行程，不留著跑、也不記 stamp），接手 pid 檔照常開跑。同一棵樹、或持有者沒記樹時照舊 CHECK_BUSY。
+# 目前的樹只在碰到完整跑的持有者時才算，pre-commit 平常不多花這一步。
 # 行程已結束（含被 kill、沒跑到 EXIT trap）或 pid 被別的程式重用時視為沒人持有，照常開跑。
 # 持有者是自己的祖先（測試在本 repo 跑 bin/check，例如 tests/pre-commit-git-env.test.mjs）時不擋、也不接手：以繼承的 CHECK_LOCK_PID 認出。
 # 沒有 pid 檔時以 noclobber 原子建立，兩份同時開跑只有一份建得成；建不成才讀持有者判斷。
 lock=$(git rev-parse --path-format=absolute --git-path check.pid)
-holder=$(cat "$lock" 2>/dev/null) || holder=
+# pid 檔第一欄是持有者的 pid；讀不到時是空字串。
+lock_pid() { local p= rest=; { read -r p rest < "$lock"; } 2>/dev/null || true; echo "$p"; }
+# 印 $1 與它所有子孫的 pid（ps 一次讀完整張表，macOS 與 Linux 都有 -o pid= -o ppid=）。
+proc_tree() {
+  ps -A -o pid= -o ppid= | awk -v root="$1" -v self="$$" '{ kids[$2] = kids[$2] " " $1 }
+    END { n = split(root, q, " "); for (i = 1; i <= n; i++) { if (q[i] != self) print q[i]; m = split(kids[q[i]], c, " "); for (j = 1; j <= m; j++) q[++n] = c[j] } }'
+}
+full=
+[[ -n $light || ( -n $changed && -z ${CHECK_FULL:-} ) ]] || full=1
+holder=$(lock_pid)
 if [[ -z ${CHECK_LOCK_PID:-} || $holder != "$CHECK_LOCK_PID" ]]; then
-  if ! (set -C; echo $$ > "$lock") 2>/dev/null; then
-    holder=$(cat "$lock" 2>/dev/null) || holder=
+  my_tree=
+  [[ -z $full ]] || my_tree=$(node scripts/check-stamp.mjs tree 2>/dev/null) || my_tree=
+  if ! (set -C; echo "$$${my_tree:+ full $my_tree}" > "$lock") 2>/dev/null; then
+    holder= holder_kind= holder_tree=
+    { read -r holder holder_kind holder_tree < "$lock"; } 2>/dev/null || true
     if [[ $holder =~ ^[0-9]+$ && $holder != "$$" ]] && ps -p "$holder" -o command= 2>/dev/null | grep -q 'bin/check'; then
-      echo "CHECK_BUSY $holder"
-      exit 3
+      cur_tree=
+      if [[ -n $changed && $holder_kind == full && -n $holder_tree ]]; then
+        cur_tree=${my_tree:-$(node scripts/check-stamp.mjs tree 2>/dev/null)} || cur_tree=
+      fi
+      if [[ -z $cur_tree || $cur_tree == "$holder_tree" ]]; then
+        echo "CHECK_BUSY $holder"
+        exit 3
+      fi
+      echo "CHECK_SUPERSEDED $holder $holder_tree"
+      # 先 TERM 整棵樹，最多等 5 秒，還活著的再 KILL。
+      victims=$(proc_tree "$holder")
+      kill -TERM $victims 2>/dev/null || true
+      waited=0
+      while ((waited++ < 50)); do
+        # 殭屍（已結束、等父行程回收）不算還活著；ps -p 吃逗號分隔的清單，macOS 與 Linux 相同。
+        ps -o stat= -p "$(echo $victims | tr ' ' ',')" 2>/dev/null | grep -qv '^ *Z' || break
+        sleep 0.1
+      done
+      for p in $victims; do kill -KILL "$p" 2>/dev/null || true; done
     fi
-    echo $$ > "$lock"
+    echo "$$${my_tree:+ full $my_tree}" > "$lock"
   fi
   export CHECK_LOCK_PID=$$
 fi
@@ -74,13 +108,13 @@ if [[ -z ${HEAVY_SLOT_HELD:-} && -z ${CI:-} && -z $light && ( -z $changed || -n 
         *) echo "CHECK_CI_FALLBACK ${ci_out:-ci-run exit $status}"; status=0 ;;
       esac
       if [[ $ci_kind == CI_PASS || $ci_kind == CI_FAIL || $ci_kind == CI_PENDING ]]; then
-        [[ $(cat "$lock" 2>/dev/null) != "$$" ]] || rm -f "$lock"
+        [[ $(lock_pid) != "$$" ]] || rm -f "$lock"
         exit $status
       fi
     fi
   fi
   node scripts/heavy-slot.mjs run ${fallback} --label ron-skills:bin-check -- bin/check ${args[@]+"${args[@]}"} || status=$?
-  [[ $(cat "$lock" 2>/dev/null) != "$$" ]] || rm -f "$lock"
+  [[ $(lock_pid) != "$$" ]] || rm -f "$lock"
   exit $status
 fi
 # 這次檢查的樹：通過時記下，pre-commit 遇到同一棵樹不再跑（scripts/check-stamp.mjs，#297）。取不到不影響檢查。
@@ -90,7 +124,7 @@ stamp_tree=$(node scripts/check-stamp.mjs tree 2>/dev/null) || stamp_tree=
 index_tree=${CHECK_INDEX_TREE:-}
 [[ -z $index_tree || $index_tree == "$stamp_tree" ]] || stamp_tree=
 
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"; [[ $(cat "$lock" 2>/dev/null) != "$$" ]] || rm -f "$lock"' EXIT
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"; [[ $(lock_pid) != "$$" ]] || rm -f "$lock"' EXIT
 # 失敗時最後一行印 `CHECK_FAIL <步驟> [<失敗的測試>｜…]`，和成功時的 CHECK_PASS 對稱：失敗的測試名稱從各組的 log 抽 `✖` 行，
 # 只看尾段就知道是哪個測試，不必整條重跑存 log 再 grep（#267：`bin/check | tail -8` 只拿到 stack trace）。<步驟> 是 $step，沒設時是失敗的指令。
 step=
