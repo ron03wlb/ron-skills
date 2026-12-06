@@ -16,7 +16,7 @@
 // 工作中、跑 pre-commit 的 worker 也一樣），所以缺省或 null 一律視為空字串，不另 STOP（曾因此對 pre-commit 中的 worker 三次 STOP draft-unavailable，#643）；
 // 沒打進去的文字仍由「`draft` 要出現 prompt 開頭才補 Enter」擋下（STOP send），不會盲送 Enter。
 // 忙碌中 session 的真實 `terminal read` 樣本：test/fixtures/orca/read-working.json（WSL、Orca 1.4.271 錄，#507；spinner 行與未送出的 `draft` 都在）；
-// macOS 那份尚未錄，macos/ 下是同形狀的副本。
+// macos/ 下那份是 macOS Orca 1.4.288 錄的（#828）。
 //
 // 用法：node scripts/orca-session-send.mjs --terminal <handle> --prompt <text> [--queue]
 // stdout 最後一行：SENT <handle>、QUEUED <handle>（--queue），或 STOP <原因>（tui-timeout <handle>、send <handle>、draft-not-empty <handle>（只在 --queue）、orca <錯誤碼>）。

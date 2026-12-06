@@ -172,8 +172,8 @@
     },
     "scripts/orca-session-send.mjs": {
       "template": "skills/engineering/setup-workflow/templates/orca-session-send.mjs",
-      "commit": "1a093160b10080c1f62b6f4fb9af49de3ecdf533",
-      "sha256": "802014ae34ea5e3a9035139af4a71623b5342e31ec6f5ee682e5928fa3b5a4f1"
+      "commit": "1b28982c5cb4d134c9228d0b12b990655a749432",
+      "sha256": "75035d4123e58f7a2e082f5df6bdb0f60544c62807304899dfc8bea832468407"
     },
     "scripts/orca-session-split.mjs": {
       "template": "skills/engineering/setup-workflow/templates/orca-session-split.mjs",
