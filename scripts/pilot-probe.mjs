@@ -112,7 +112,7 @@
 //   batch：dispatched 的 batch 沒有 running 成員時（這一輪剛讀到 DONE／STOP 的照結果算；moved（含 `moved batch-<n>`）的成員已移到別的 batch，不算）：
 //          每個成員都 done 印 STAGEABLE <key>；有 done 也有 stop、parked 印 MOVE <key> <不是 done 的成員…>（先用 pilot-batch 移走）；
 //          pilot-land 的鎖（主 checkout 的 `.scratch/pilot/landing.pid`，Stage 與 push 共用）還活著（landAlive）時，STAGEABLE <key> 改印
-//          STAGE_WAIT <key> <stage|push> pid=<pid> out=<輸出檔>（#837：照 STAGEABLE 跑 Stage 只得到 STOP busy，exit 4；等持鎖的 pilot-land 完成再跑），也不印 CONFLICT；
+//          STAGE_WAIT <key> <command> pid=<pid> out=<輸出檔>（#837：照 STAGEABLE 跑 Stage 只得到 STOP busy，exit 4；等持鎖的 pilot-land 完成再跑），也不印 CONFLICT；
 //          STAGEABLE 之後緊接 CONFLICT <key> <n> <m|integration> <檔…>（#376：done 成員的本機分支兩兩、再各自對整合分支（沒有時主分支）的 tip
 //          以 lib/merge-tree.mjs 試合併，有衝突的每一對一行，號碼小的在前、檔依路徑排序；是 git 合併真的會衝突的檔，pilot-land 的解法
 //          （restamp、--resolver）解不掉的就會 STOP conflict 在這些檔；
