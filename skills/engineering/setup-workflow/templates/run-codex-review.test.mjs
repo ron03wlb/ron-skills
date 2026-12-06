@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { source, run, git } from './test/repo-fixture.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
-// 假 codex：記錄 argv／stdin（每次的 -m 另附加到 FAKE_ARGV.models），-m 屬於 FAKE_CAPACITY 時印容量不足並 exit 1；否則輸出 FAKE_LOG，依 FAKE_WRITES 寫檔（相對路徑落在 -C worktree），必要時寫 -o 報告，以 FAKE_EXIT 結束。
+// 假 codex：記錄 argv／stdin（每次的 -m 另附加到 FAKE_ARGV.models），-m 屬於 FAKE_CAPACITY 時印容量不足、屬於 FAKE_NOTFOUND 時印 model_not_found 並 exit 1；否則輸出 FAKE_LOG，依 FAKE_WRITES 寫檔（相對路徑落在 -C worktree），必要時寫 -o 報告，以 FAKE_EXIT 結束。
 // `login status`：FAKE_LOGIN 為 fail 時印 Not logged in 並 exit 1；其餘 exit 0，且不記 argv。FAKE_SLEEP_MS：review 呼叫先睡這麼久（測 timeout）。
 // FAKE_CHECK_SPEC：像真 Codex 一樣以 -C worktree 解析 prompt 的 Spec 路徑，找不到時改寫 retro fc336d0c#1 的真實報告句。
 const FAKE = `#!/usr/bin/env node
@@ -21,6 +21,9 @@ const stdin = fs.readFileSync(0, 'utf8'); fs.writeFileSync(process.env.FAKE_ARGV
 const model = argv[argv.indexOf('-m') + 1]; fs.appendFileSync(process.env.FAKE_ARGV + '.models', model + '\\n');
 if ((process.env.FAKE_CAPACITY || '').split(',').includes(model)) {
   process.stdout.write('ERROR: Selected model is at capacity. Please try a different model.\\n'); process.exit(1);
+}
+if ((process.env.FAKE_NOTFOUND || '').split(',').includes(model)) {
+  process.stdout.write('ERROR: {"type":"error","status":400,"error":{"type":"invalid_request_error","message":"The \\'' + model + '\\' model is not supported when using Codex with a ChatGPT account.","code":"model_not_found","subreason":"model_not_in_accessible_catalog"}}\\n'); process.exit(1);
 }
 process.stdout.write(process.env.FAKE_LOG);
 for (const [file, content] of JSON.parse(process.env.FAKE_WRITES || '[]')) fs.writeFileSync(path.resolve(argv[argv.indexOf('-C') + 1], file), content);
@@ -124,6 +127,23 @@ test('主模型容量不足時改用 gpt-6.2-astra 重跑一次並以其比對 M
   assert.equal(error(both.result), 'CODEX_EXIT'); assert.equal(both.models.length, 2);
   const other = review(t, { exit: 3 });
   assert.equal(error(other.result), 'CODEX_EXIT'); assert.equal(other.models.length, 1);
+});
+
+test('主模型回報 model_not_found（ChatGPT 帳號不支援）時同樣改用 fallback 模型重跑一次', t => {
+  const { result, out, models } = review(t, { env: { FAKE_NOTFOUND: 'gpt-6.2-sol' }, log: header('gpt-6.2-astra'), outDir: 'reviews/r1' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(models, ['gpt-6.2-sol', 'gpt-6.2-astra']);
+  const json = JSON.parse(result.stdout.trim().split('\n').at(-1));
+  assert.equal(json.model, 'gpt-6.2-astra'); assert.equal(json.fallbackFrom, 'gpt-6.2-sol');
+  assert.match(readFileSync(join(out, 'codex.gpt-6.2-sol.log'), 'utf8'), /model_not_found/);
+});
+
+test('CODEX_REVIEW_MODEL／CODEX_REVIEW_FALLBACK_MODEL 覆寫主模型與 fallback 並以 -m 傳給 Codex', t => {
+  const { result, models } = review(t, { env: { CODEX_REVIEW_MODEL: 'm-main', CODEX_REVIEW_FALLBACK_MODEL: 'm-fb', FAKE_NOTFOUND: 'm-main' }, log: header('m-fb') });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(models, ['m-main', 'm-fb']);
+  const json = JSON.parse(result.stdout.trim().split('\n').at(-1));
+  assert.equal(json.model, 'm-fb'); assert.equal(json.fallbackFrom, 'm-main');
 });
 
 test('以固定模型、effort、workspace-write（開放網路）與持久 session 呼叫 Codex，並回報 OK', t => {

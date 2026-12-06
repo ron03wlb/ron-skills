@@ -1083,6 +1083,7 @@ function freshDraft(main, key, integration, { n, branch }, allowOverlap) {
     `- fresh worktree 的 ${branch} 已從 ${integration} 的 tip 開出：只 \`git merge --no-ff ${prior}\`，不要再 merge ${integration}（已經含著；衝突沒解完時第二個 merge 只回 \`Merging is not possible because you have unmerged files\`）。`,
     '- 兩邊的測試都保留，但改到符合 prior 的新簽章與新行為；解完以測試結果為準，不以衝突標記清乾淨為準。',
     '- 列了「兩邊都改過的函式」的檔：檢查一邊的新路徑會不會餵給另一邊的新讀取，並為交會的那條路徑補一個測試；「怎麼整併」不要只寫兩邊沒有設計取捨。',
+    '- 「怎麼整併」的每項 finding 寫修完要成立的性質（例如「兩個並行的 --start 不會開兩個分頁，也不刪別人的預留」）；要指定做法時只當建議，並標明「做法未驗證，以性質為準」，fresh worker 依性質做 ruling，不照抄做法（#833：重派留言指定的 rename 回收做法本身有競態，多一輪 fix → re-review）。',
     ...entrySurvivalLines(main, integration),
     '',
     ...dirtySection(main, priorTree, n),

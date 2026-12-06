@@ -14,7 +14,7 @@
 
 - **Sources.** 見 [pilot-round.md](pilot-round.md)：Reconcile 判斷來源是否改變，或 adapter 新增、拆出 coordinator 要讀的檔時讀；整條用 `node scripts/adapter-line.mjs 'Sources'` 取。
 
-- **Decisions.** `decisions.md` 只用 `node scripts/pilot-decision.mjs <主 checkout> --decision <決定> --reason <理由> --evidence <證據> --result <結果>` 附加，不手寫表格列；欄位不能有 `|`。Probe 或任何讀取發現表格散掉（`pilot-unbare.sh` 在檔案不存在時只附加列）時跑 `node scripts/pilot-decision.mjs <主 checkout> --repair`，`MALFORMED` 的行回報人。
+- **Decisions.** `decisions.md` 只用 `node scripts/pilot-decision.mjs <主 checkout> --decision <決定> --reason <理由> --evidence <證據> --result <結果>` 附加，不手寫表格列；欄位不能有 `|`。任何一列要寫背景 task id（watcher、push、regression 等，不只 Handoff 備忘）時，等啟動結果回來後照抄，不和啟動放在同一則訊息平行送出（#823：watcher 的 id 寫成猜的 `bxpm`，實際是 `b83t2xjkq`，多一列更正）。Probe 或任何讀取發現表格散掉（`pilot-unbare.sh` 在檔案不存在時只附加列）時跑 `node scripts/pilot-decision.mjs <主 checkout> --repair`，`MALFORMED` 的行回報人。
 
 - **Requests.** 見 [pilot-exceptions.md](pilot-exceptions.md)：Probe 印 `REQUEST` 時讀。
 
