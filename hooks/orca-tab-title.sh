@@ -10,10 +10,11 @@
 
 payload=$(cat)
 [ -n "${ORCA_TERMINAL_HANDLE:-}" ] || exit 0
+# 預設 orca-ide 是 WSL 的指令名；macOS、Linux 由 ORCA_CLI_COMMAND 指定（docs/workflow/01-tooling.md）
 orca=${ORCA_CLI_COMMAND:-orca-ide}
 command -v "$orca" >/dev/null 2>&1 || exit 0
 
-# orca CLI 需呼叫 Windows 程式，放背景執行以免拖慢提示送出與回合結束
+# orca CLI 可能很慢（WSL 的 orca-ide 要呼叫 Windows 程式），放背景執行以免拖慢提示送出與回合結束
 (
   printf %s "$payload" | python3 -I -c '
 import json, os, re, subprocess, sys
