@@ -104,12 +104,12 @@ L4 不改 L1–L3 的任何契約：coordinator、worker、adapter、檢查入�
 L3 的 coordinator 遇到需要判斷的 gate 時，本來是等 owner 回到它的分頁回答。L4 用一條 standing order 改道：在 coordinator 的 `.scratch/pilot/preferences.md` 加一條，讓提問與 gate 確認改送專案 bot：
 
 ```bash
-orca-ide orchestration send --to bot:<專案 bot> --from <coordinator 分頁的 handle> \
+<orca 指令> orchestration send --to bot:<專案 bot> --from <coordinator 分頁的 handle> \
   --type question --subject "<gate 編號與主題>" --body-file <主 checkout 的 .scratch/ 下的檔>
 ```
 
 - `--from` 帶 coordinator 自己分頁的 terminal handle，回覆才回得到這個分頁。
-- 指令寫字面的 `orca-ide orchestration send …`：允許規則比對字面前綴，用變數展開的指令對不上。`--body-file` 放在主 checkout 的 `.scratch/` 下（Claude 的 scratchpad 路徑 Orca 讀不到），或改用 `--body <文字>`。
+- `<orca 指令>` 依機器而定：WSL 是 `orca-ide`；macOS 是 `orca`（Orca.app 內的 `Contents/Resources/bin/orca`，也在 PATH 上）；Linux 用 `ORCA_CLI_COMMAND` 設的絕對路徑（`orca` 這個名稱可能是螢幕閱讀器）。指令寫字面的 `<orca 指令> orchestration send …`：允許規則比對字面前綴，用變數展開的指令對不上。允許規則各機器寫在自己的 `.claude/settings.local.json`（例如 WSL 放行 `orca-ide orchestration send`、macOS 放行 `orca orchestration send`），不進共用的 `settings.json`，同 [`pilot-exceptions.md`](../agents/pilot-exceptions.md) 的機器專屬放行。`--body-file` 放在主 checkout 的 `.scratch/` 下（Claude 的 scratchpad 路徑 Orca 讀不到），或改用 `--body <文字>`。
 - 同一條 preference 寫明 bot 的代答範圍（照專案 bot 的 A／A2），以及保留給 owner 本人的項目（照 B）。
 - 專案 bot 收到後照自己的決策分級回答：A、A2 直接回 coordinator；**只有 B 級才轉給 owner**，開 item 附 gate 編號等答案。
 - 送 bot 的指令被 auto mode 分類器擋下時，coordinator 只記 gate，不重試、不換通道繞路。
