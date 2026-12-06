@@ -2903,6 +2903,31 @@ test('merged 的 batch 待推、push 鎖的 pid 還活著：印 PUSHING <key> pi
   assert.ok(!lines_.some(line => line.startsWith('PUSHING ')), lines_.join('\n'));
 });
 
+// #837：Stage 與 push 共用 `.scratch/pilot/landing.pid`；前一批的 push（或 Stage）還在跑時，另一批全員 done 印 STAGEABLE，
+// coordinator 照跑 Stage 只得到 `STOP busy push pilot/integration pid=…`（exit 4）。鎖的 pid 還活著時改印 `STAGE_WAIT <key> <command> pid=<pid> out=<檔>`，
+// 不印 STAGEABLE、也不印 CONFLICT；pid 已死照舊 STAGEABLE。
+test('dispatched 的 batch 全員 done、landing 鎖的 pid 還活著：印 STAGE_WAIT，不印 STAGEABLE；pid 已死照舊', t => {
+  const { batch, probe, pilot, temp } = fixture(t);
+  batch('22', 'dispatched 2026-10-30T17:31:36+08:00', [{ n: 22, state: 'done', candidate: 'abc1234' }]);
+  const file = join(temp, 'pilot-land.mjs');
+  writeFileSync(file, 'setTimeout(() => {}, 60000);\n');
+  const child = spawn(process.execPath, [file], { stdio: 'ignore' });
+  t.after(() => child.kill());
+  const out = join(pilot, 'landing-push.out');
+  const lock = join(pilot, 'landing.pid');
+  for (const command of ['push', 'stage']) {
+    writeFileSync(lock, `pid=${child.pid} command=${command} key=pilot/integration out=${out}\n`);
+    const lines_ = lines(probe());
+    assert.ok(lines_.includes(`STAGE_WAIT 22 ${command} pid=${child.pid} out=${out}`), lines_.join('\n'));
+    assert.ok(!lines_.some(line => /^(STAGEABLE|CONFLICT) /.test(line)), lines_.join('\n'));
+  }
+  const gone = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout;
+  writeFileSync(lock, `pid=${gone} command=push key=pilot/integration out=${out}\n`);
+  const lines_ = lines(probe());
+  assert.ok(lines_.includes('STAGEABLE 22'), lines_.join('\n'));
+  assert.ok(!lines_.some(line => line.startsWith('STAGE_WAIT ')), lines_.join('\n'));
+});
+
 // #724（#720-A）：743810d1 的暫停情境，owner 暫停後 coordinator 下一輪：hold 檔已是 pause（pilot-hold pause 寫的 kind pause、by），
 // Probe 照印 HOLD（既有讀者不改），多印 PAUSED <原因>，不印 Pick／Dispatch 行（POOL_READY／POOL_TRIAGE／POOL_EMPTY、UNPARK、UNPARK_FRESH、UNBLOCKED），也不印 HANDOFF_DUE。
 const PAUSE_HOLD = '{"since":"2026-11-27T14:05:00+08:00","reason":"owner 暫停：先收 retro 1127a","session":"743810d1-0000-4000-8000-000000000000","kind":"pause","by":"owner"}\n';
