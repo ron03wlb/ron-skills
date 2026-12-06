@@ -14,6 +14,8 @@ permissions:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    # #840：卡住時 45 分鐘收場，不佔 runner 6 小時（近況 Linux 約 7 分鐘、macOS 6～18 分鐘）。
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -29,6 +31,8 @@ jobs:
   checks-macos:
     if: contains(fromJSON('["pull_request", "schedule", "workflow_dispatch"]'), github.event_name)
     runs-on: macos-latest
+    # #840：卡住時 45 分鐘收場，不佔 runner 6 小時（近況 Linux 約 7 分鐘、macOS 6～18 分鐘）。
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
