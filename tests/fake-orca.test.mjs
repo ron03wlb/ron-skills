@@ -34,6 +34,19 @@ test('WSL 樣本的每個欄位在 macOS 樣本都在、型別相同：腳本讀
   }
 });
 
+// #828：和 WSL 逐位元組相同的 macOS 樣本，可能只是 WSL 畫面的副本；每一份都要在 fake-orca.mjs 檔頭的核對行點名，
+// 寫明是 macOS 錄的或已在 macOS 核對結構相同，副本才不會無聲地被當成 macOS 真實輸出。
+test('和 WSL 相同的每份 macOS 樣本都在 fake-orca.mjs 檔頭的 macOS 核對行點名', () => {
+  const marker = '// 與 WSL 逐位元組相同的 macOS 樣本';
+  const line = readFileSync(`${templates}fake-orca.mjs`, 'utf8').split('\n').find(text => text.startsWith(marker));
+  assert.ok(line, `fake-orca.mjs 檔頭缺「${marker}」開頭的核對行`);
+  const json = name => name.endsWith('.json');
+  for (const name of readdirSync(`${templates}fixtures/orca/macos`).filter(json)) {
+    const same = readFileSync(`${templates}fixtures/orca/macos/${name}`, 'utf8') === readFileSync(`${templates}fixtures/orca/${name}`, 'utf8');
+    if (same) assert.ok(line.includes(name.replace(/\.json$/, '')), `${name} 和 WSL 相同，核對行沒點名`);
+  }
+});
+
 // #429：tests/helpers 下的正本鏡像由 copy-templates 對 ron-skills 本身同步（MIRRORS）；這裡守住每一份，含 real-tmpdir 與兩邊各自多出的樣本。
 test('tests/helpers 的 fake-orca、real-tmpdir 與 Orca 樣本和 setup-workflow 正本一致', () => {
   for (const file of ['fake-orca.mjs', 'real-tmpdir.mjs']) assert.equal(readFileSync(`${helpers}${file}`, 'utf8'), readFileSync(`${templates}${file}`, 'utf8'), file);

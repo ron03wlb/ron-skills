@@ -4,7 +4,7 @@
 // 樣本在 fixtures/orca/<名稱>.json，是 `"$ORCA_CLI_COMMAND" terminal <子指令> --json` 的 `result`（字串已去識別化）；Orca 改版時重錄樣本：
 //   "$ORCA_CLI_COMMAND" terminal wait --terminal <h> --for tui-idle --timeout-ms 3000 --json → wait.json，其餘依檔名類推。
 // 平台：fixtures/orca/ 是 WSL 上錄的，fixtures/orca/macos/ 是 macOS Orca 1.4.245 重錄的（create、list、read、send 多出欄位，
-// 其餘相同，WSL 的欄位都在且型別相同）。`FAKE_ORCA_PLATFORM=macos` 換成 macOS 樣本，兩份都要跑：檢查入口要以它再跑一次
+// 其餘 WSL 的欄位都在且型別相同）。`FAKE_ORCA_PLATFORM=macos` 換成 macOS 樣本，兩份都要跑：檢查入口要以它再跑一次
 // 呼叫 `orcaReplySource` 的測試檔（ron-skills 的 bin/check 以 `grep -l orcaReplySource` 挑檔；採用的 repo 自行接進自己的檢查入口）。
 // list-visual.json 是 `terminal list --include-visual-layouts` 的 result，形狀依 WSL 真實輸出；macos/ 那份是同形狀的副本，還沒在 macOS 重錄。
 // worktree-list.json 是 `worktree list --json` 的 result（WSL Orca 錄，只留一列，路徑是 WSL 的 UNC 形式 `\\wsl.localhost\<distro>\…`）；
@@ -12,7 +12,13 @@
 // chat-rename.json、agent-list.json、bot-chats.json 是 `chat rename`、`agent list`、`bot chats` 的 result（macOS Orca 1.4.271 錄，#335，只留一列並去識別化）；
 // 頂層 fixtures/orca/ 那份是同形狀的副本，Orca 聊天只在 macOS 錄過。
 // read-working.json 是工作中 Claude Code session 的 `terminal read` result（WSL Orca 1.4.271 錄，#507：畫面有 spinner 行、`draft` 是未送出的草稿）；
-// macos/ 那份是同形狀的副本，還沒在 macOS 重錄。
+// macos/ 那份是 macOS Orca 1.4.288 錄的（#828，Claude Code v2.1.337；指令同 #507：自己的丟棄式分頁送長工作、打不送出的草稿、spinner 還在時
+// `"$ORCA_CLI_COMMAND" terminal read --terminal <h> --json`），回應行開頭是 `⏺`（WSL 是 `●`），spinner 行是 `· Drizzling… (16s …)`。
+// 與 WSL 逐位元組相同的 macOS 樣本（agent-list、bot-chats、chat-rename、close、rename、wait）在 macOS 核對過（#828，Orca 1.4.288）：
+// close、rename、wait 以丟棄式分頁重跑同一條指令，結構相同；
+// agent-list、bot-chats 是 macOS 錄的（見上），重跑後樣本的欄位與型別都還在；真實輸出另有變化：`lastAssistantMessage`、`lastSaid` 可能是 null，
+// 部分 chat 列沒有 `repo` 鍵（樣本那列有；本 repo 的腳本不讀 agent 的 `repo`）；
+// chat-rename 是 macOS 1.4.271 錄的，Orca 沒有關掉 chat 的指令、改名會動到真的 chat，沒有重跑。
 // 用法：在假 CLI 的原始碼裡放 `${orcaReplySource()}`，之後 `reply('wait', { wait: { satisfied } })` 印出 `{ ok: true, result }`。
 // patch 只能覆寫樣本已有的欄位；寫了樣本沒有的欄位會丟錯，替身因此無法自創真實 Orca 沒有的形狀。陣列整個取代，每個元素以樣本第一個元素為底。
 // 物件 patch 逐鍵合併：樣本有、patch 沒寫的兄弟鍵照樣留下（陣列元素也一樣，以樣本第一個元素為底）。例如 list-visual 的

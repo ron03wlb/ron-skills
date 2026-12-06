@@ -23,6 +23,20 @@ bin/sync-skills           # 重建 ~/.claude/skills 與 ~/.agents/skills 的連�
 bin/sync-skills --list    # 列出所有可用 skill：user/model、名稱、來源（在專案目錄執行會含專案 skill）
 ```
 
+**註冊全域 hook `orca-tab-title.sh`**：`bin/sync-skills` 只把 `hooks/orca-tab-title.sh` 連到 `~/.claude/hooks/`，不會註冊；換機或新裝時要自己在使用者層 `~/.claude/settings.json` 的 `hooks` 加三個事件：`UserPromptSubmit`、`Stop`、`PostToolUse`（matcher `Bash`），三個用同一條指令（沒有 `ORCA_TERMINAL_HANDLE` 或連結不存在時不動作，一律 exit 0）：
+
+```json
+"hooks": {
+  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "[ -n \"${ORCA_TERMINAL_HANDLE-}\" ] && [ -x \"$HOME/.claude/hooks/orca-tab-title.sh\" ] && \"$HOME/.claude/hooks/orca-tab-title.sh\"; exit 0" }] }],
+  "Stop":             [{ "hooks": [{ "type": "command", "command": "[ -n \"${ORCA_TERMINAL_HANDLE-}\" ] && [ -x \"$HOME/.claude/hooks/orca-tab-title.sh\" ] && \"$HOME/.claude/hooks/orca-tab-title.sh\"; exit 0" }] }],
+  "PostToolUse":      [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "[ -n \"${ORCA_TERMINAL_HANDLE-}\" ] && [ -x \"$HOME/.claude/hooks/orca-tab-title.sh\" ] && \"$HOME/.claude/hooks/orca-tab-title.sh\"; exit 0" }] }]
+}
+```
+
+已有其他 hook 的事件，把這一組加進該事件的陣列，不要整段覆蓋。
+
+Windows（WSL）與 macOS 共用這份寫法（macOS 2026-12-06 依此註冊，`sh hooks/orca-tab-title.test.sh` 全數 PASS；WSL 端既有註冊若寫法不同，以實際寫法為準並補在這裡）。hook 找 Orca CLI 用 `ORCA_CLI_COMMAND`，沒設時用 WSL 的 `orca-ide`，找不到就靜默結束，所以 macOS 要先在 `~/.zshrc` 設好 `ORCA_CLI_COMMAND`（[01-tooling](docs/workflow/01-tooling.md)）。用途：Orca 分頁標題只寫「#單號＋描述」（單號取自 issue worktree 的分支）；標題已帶 `scripts/tab-state.mjs` 的狀態前綴（`處理中｜`、`待 Retro｜`、`待關閉｜`）時完全不動標題。它和 tab-state 不互相取代：tab-state 管有狀態前綴的工作流標題，這支只補沒走 tab-state 的分頁。
+
 `--check` 也對 `~/.claude/skills`、`~/.agents/skills` 裡連結來源所在的 repo 比 `HEAD..@{upstream}`：只用上次 fetch 的結果、不連網，落後時在 stderr 印 `SKILLS_BEHIND <repo> <落後 commit 數>`（只提示，不影響 exit；沒有 upstream 或不落後的 repo 不印）。看到就到那個 repo `git pull --ff-only` 再跑 `bin/sync-skills`。本 repo 不預設在 session 開頭提示；想要的人自行在 `~/.claude/settings.json` 掛 `SessionStart` hook 跑 `bin/sync-skills --check`（#380）。
 
 升級 Matt：`~/code/skills` 是 fork（ron03wlb/skills），不會自動跟上 mattpocock 上游，先 `gh repo sync ron03wlb/skills` 再 `git -C ~/code/skills pull --ff-only`；`--check` 通過並試跑後，更新 `matt-skills.txt` 的 `# pin:`，再跑 `bin/sync-skills`。升級 pstack：`git -C ~/code/pstack pull`，`--check` 通過並試跑後，更新 `pstack-skills.txt` 的 `# pin:`。出現 `OVERLAY_FAILED` 代表上游改到補丁位置，連結保持舊版，重做該補丁後再同步。本機 `~/code/skills`／`~/code/pstack` 的 HEAD 不是 pin、又沒設 `MATT_SKILLS`／`PSTACK_SKILLS` 時，`bin/sync-skills` 自動改用主 checkout 的 `.scratch/upstream-pin/<matt|pstack>-<pin12>` pin 版快取（印 `UPSTREAM_PIN_CACHE`），worker 的 `bin/check`、pre-commit 與合入後的同步不必先手動同步 fork；抓不到 pin 時印 `UPSTREAM_PIN_UNAVAILABLE` 與 fetch 修法，這時的 `OVERLAY_FAILED` 是上游沒跟上，不是補丁壞了（#785）。
