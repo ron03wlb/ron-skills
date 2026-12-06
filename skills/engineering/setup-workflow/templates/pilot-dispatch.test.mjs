@@ -1676,6 +1676,9 @@ test('--fresh 不帶 --note：印 NOTE_DRAFT，草稿有原 Issue、prior、merg
   assert.ok(notice.includes(`只 \`git merge --no-ff ${fx.candidate}\`，不要再 merge pilot/integration`), notice);
   assert.match(notice, /改到符合 prior 的新簽章/);
   assert.match(notice, /交會的那條路徑補一個測試/);
+  // #833：finding 寫要成立的性質，指定的做法標明未驗證。
+  assert.match(notice, /每項 finding 寫修完要成立的性質/);
+  assert.match(notice, /做法未驗證，以性質為準/);
   assert.doesNotMatch(draft, /member-only|integration-only|later\.txt/);
   // 不印完整 diff。
   assert.doesNotMatch(draft, /^@@|^[-+]- \*\*|成員改的|整合分支改的|a = 46|b = 99/m);

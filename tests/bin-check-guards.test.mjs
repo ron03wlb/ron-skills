@@ -49,22 +49,29 @@ function fixture(t) {
   mkdirSync(join(repo, 'scripts'));
   cpSync(join(root, 'bin/check'), join(repo, 'bin/check'));
   chmodSync(join(repo, 'bin/check'), 0o755);
-  writeFileSync(join(repo, 'scripts/check-node-version.mjs'), "await new Promise(done => setTimeout(done, Number(process.env.HOLD_MS ?? 0)));\n");
+  // 替身在 HOLD_PID_FILE 記下自己的 pid，測試才查得到持有者底下的子行程有沒有一起收掉。
+  writeFileSync(join(repo, 'scripts/check-node-version.mjs'), "import { writeFileSync } from 'node:fs';\nif (process.env.HOLD_PID_FILE) writeFileSync(process.env.HOLD_PID_FILE, String(process.pid));\nawait new Promise(done => setTimeout(done, Number(process.env.HOLD_MS ?? 0)));\n");
+  // 真的 check-stamp.mjs：完整跑在 pid 檔記下它檢查的樹（#821）。
+  cpSync(join(root, 'scripts/check-stamp.mjs'), join(repo, 'scripts/check-stamp.mjs'));
   const lock = join(repo, '.git/check.pid');
-  const run = (extra = {}) => spawnSync('bin/check', { cwd: repo, encoding: 'utf8', env: { ...env, ...extra }, timeout: 60_000 });
+  const run = (extra = {}, args = []) => spawnSync('bin/check', args, { cwd: repo, encoding: 'utf8', env: { ...env, ...extra }, timeout: 60_000 });
   return { repo, lock, run };
 }
 
 /** 背景起一份會停在替身 30 秒的 bin/check，等它寫好 pid 檔後回傳它的 pid。 */
-async function startHolder(t, { repo, lock }) {
-  const first = spawn('bin/check', { cwd: repo, env: { ...env, HOLD_MS: '30000' }, stdio: 'ignore', detached: true });
+async function startHolder(t, { repo, lock }, extra = {}) {
+  const first = spawn('bin/check', { cwd: repo, env: { ...env, HOLD_MS: '30000', ...extra }, stdio: 'ignore', detached: true });
   t.after(() => first.kill());
   // bin/check 底下等待中的 node 替身也要收掉：detached 讓它自成行程群組。
   t.after(() => { try { process.kill(-first.pid, 'SIGKILL'); } catch { /* 已結束 */ } });
-  for (const until = Date.now() + 30_000; !(existsSync(lock) && readFileSync(lock, 'utf8').trim() === String(first.pid)) && Date.now() < until;) await sleep(50);
-  assert.equal(readFileSync(lock, 'utf8').trim(), String(first.pid));
+  for (const until = Date.now() + 30_000; !(existsSync(lock) && lockPid(lock) === String(first.pid)) && Date.now() < until;) await sleep(50);
+  assert.equal(lockPid(lock), String(first.pid));
   return first.pid;
 }
+
+/** pid 檔第一欄是持有者的 pid；完整跑在後面記 `full <樹>`（#821）。 */
+const lockPid = lock => readFileSync(lock, 'utf8').trim().split(/\s+/)[0];
+const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 test('同一棵工作樹已有一份 bin/check 在跑：第二份印 CHECK_BUSY <pid>、exit 3，不開跑（#479）', async t => {
   const fx = fixture(t);
@@ -72,7 +79,41 @@ test('同一棵工作樹已有一份 bin/check 在跑：第二份印 CHECK_BUSY 
   const second = fx.run();
   assert.equal(second.stdout, `CHECK_BUSY ${pid}\n`, second.stderr);
   assert.equal(second.status, 3);
-  assert.equal(readFileSync(fx.lock, 'utf8').trim(), String(pid), '第二份不能動第一份的 pid 檔');
+  assert.equal(lockPid(fx.lock), String(pid), '第二份不能動第一份的 pid 檔');
+});
+
+// #821：背景的完整 bin/check 跑在樹 A，worker 改檔成樹 B 後 commit，pre-commit 的 --changed 碰到 CHECK_BUSY、exit 3，commit 失敗等了 414 秒，
+// 而那份完整跑檢查的樹已經作廢。--changed 遇到「完整跑、樹不同」的持有者：印 CHECK_SUPERSEDED、收掉它整棵行程樹（含底下的 node），照常開跑。
+test('完整跑的持有者檢查的樹已過時：--changed 印 CHECK_SUPERSEDED <pid> <舊樹>、收掉持有者與子行程後照常開跑，不印 CHECK_BUSY', async t => {
+  const fx = fixture(t);
+  const pidFile = join(fx.repo, '.git/hold-child.pid');
+  const pid = await startHolder(t, fx, { HOLD_PID_FILE: pidFile });
+  for (const until = Date.now() + 30_000; !existsSync(pidFile) && Date.now() < until;) await sleep(50);
+  const child = Number(readFileSync(pidFile, 'utf8'));
+  const oldTree = spawnSync('node', ['scripts/check-stamp.mjs', 'tree'], { cwd: fx.repo, encoding: 'utf8', env }).stdout.trim();
+  writeFileSync(join(fx.repo, 'fix.txt'), 'worker 的修正\n');
+  // 非同步跑：spawnSync 會卡住 event loop，被收掉的持有者成了沒人回收的殭屍。
+  const second = spawn('bin/check', ['--changed'], { cwd: fx.repo, env: { ...env, HOLD_MS: '0' } });
+  t.after(() => second.kill());
+  const commit = { stdout: '', stderr: '' };
+  second.stdout.on('data', chunk => { commit.stdout += chunk; });
+  second.stderr.on('data', chunk => { commit.stderr += chunk; });
+  await new Promise(done => second.on('close', done));
+  assert.doesNotMatch(commit.stdout, /CHECK_BUSY/, commit.stderr);
+  assert.equal(commit.stdout.split('\n')[0], `CHECK_SUPERSEDED ${pid} ${oldTree}`, commit.stdout + commit.stderr);
+  assert.match(commit.stdout, /^CHECK_FAIL /m, '收掉持有者後照常開跑（fixture 走到不存在的檢查腳本才停）');
+  assert.equal(alive(pid), false, '過時的持有者要結束');
+  assert.equal(alive(child), false, '持有者底下的 node 不能留著');
+  assert.equal(existsSync(join(fx.repo, '.git/check-pass')), false, '過時的那份不記 stamp');
+});
+
+test('完整跑的持有者檢查的是同一棵樹：--changed 照舊印 CHECK_BUSY <pid>、exit 3，不收掉它', async t => {
+  const fx = fixture(t);
+  const pid = await startHolder(t, fx);
+  const commit = fx.run({}, ['--changed']);
+  assert.equal(commit.stdout, `CHECK_BUSY ${pid}\n`, commit.stderr);
+  assert.equal(commit.status, 3);
+  assert.equal(alive(pid), true);
 });
 
 test('持有者是自己的祖先（繼承的 CHECK_LOCK_PID 相同）：不擋、不改 pid 檔', async t => {
@@ -81,7 +122,7 @@ test('持有者是自己的祖先（繼承的 CHECK_LOCK_PID 相同）：不擋�
   const nested = fx.run({ CHECK_LOCK_PID: String(pid) });
   assert.doesNotMatch(nested.stdout, /CHECK_BUSY/);
   assert.match(nested.stdout, /^CHECK_FAIL /m);
-  assert.equal(readFileSync(fx.lock, 'utf8').trim(), String(pid));
+  assert.equal(lockPid(fx.lock), String(pid));
 });
 
 test('pid 檔記的行程已結束：照常開跑，結束時清掉自己的 pid 檔', t => {

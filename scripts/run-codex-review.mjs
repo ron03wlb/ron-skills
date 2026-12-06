@@ -49,6 +49,8 @@
 // 所以歷史報告照常納入比對，Codex 改寫或新增 review-r<n>.md 也判 REVIEW_WROTE_REPO（spay2 retro 1126b Codex review P2）。
 // 模型降級：主模型回報容量不足（log 行首 `ERROR: Selected model is at capacity`）時，把該次 log 改名為 codex.<model>.log，
 // 改用 FALLBACK_MODEL 重跑一次，MODEL_MISMATCH 改以實際使用的模型比對；stdout JSON 降級時另帶 fallbackFrom。
+// 主模型被帳號拒絕（log 行首 `ERROR:` 且含 model_not_found／model_not_in_accessible_catalog，如 ChatGPT 帳號不支援）時走同一條降級路徑。
+// 環境變數 CODEX_REVIEW_MODEL／CODEX_REVIEW_FALLBACK_MODEL 可覆寫主模型與 fallback 模型（預設 gpt-6.2-sol／gpt-6.2-astra）。
 // 沙箱開放網路（sandbox_workspace_write.network_access=true）：網路關閉時 seccomp 擋下 Node 建 stdio pipe，reviewer 的 spawnSync 回 EPERM、無法跑 fixture 測試。
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -56,9 +58,11 @@ import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, 
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
-const MODEL = 'gpt-6.2-sol';
-const FALLBACK_MODEL = 'gpt-6.2-astra';
+const MODEL = process.env.CODEX_REVIEW_MODEL || 'gpt-6.2-sol';
+const FALLBACK_MODEL = process.env.CODEX_REVIEW_FALLBACK_MODEL || 'gpt-6.2-astra';
 const AT_CAPACITY = /^ERROR: Selected model is at capacity/m;
+// ChatGPT 帳號登入的 Codex 不支援某些模型時回 400 model_not_found／model_not_in_accessible_catalog，同樣改用 FALLBACK_MODEL。
+const MODEL_UNAVAILABLE = /^ERROR: .*(model_not_found|model_not_in_accessible_catalog)/m;
 // 帳務問題，重跑無用（retro spay2 86eda4c4#2：只回 CODEX_EXIT 時要讀 log 才知道）。比對行首，diff 引用這句時不算。
 // workspace credits 會由 workspace owner 補充或重置（CoS item 124），不是永久用完：hint 只說本輪退回，下一輪照樣先試 Codex。
 // Codex CLI 0.166.0 的用量上限另印 `You've hit your usage limit`，撇號可能是彎撇號 ’（spay2 CoS item 124 review）。
@@ -338,7 +342,7 @@ const exec = model => {
   return run;
 };
 let expectedModel = MODEL; let result = exec(expectedModel); let fallbackFrom;
-if (!result.error && result.status !== 0 && AT_CAPACITY.test(readFileSync(logPath, 'utf8'))) {
+if (!result.error && result.status !== 0 && (t => AT_CAPACITY.test(t) || MODEL_UNAVAILABLE.test(t))(readFileSync(logPath, 'utf8'))) {
   renameSync(logPath, join(outDir, `codex.${MODEL}.log`)); own.add(resolve(outDir, `codex.${MODEL}.log`));
   fallbackFrom = MODEL; expectedModel = FALLBACK_MODEL; result = exec(expectedModel);
 }
