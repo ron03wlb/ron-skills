@@ -65,7 +65,7 @@ test('改了編輯目錄再 --write：新補丁套用後就是編輯後的內容
 
   const again = edit(repo, 'wizard', '--dir', dir);
   assert.equal(again.status, 1);
-  assert.match(again.stderr, /^EXISTS /);
+  assert.match(again.stderr, /^EXISTS /m);
   assert.equal(readFileSync(join(dir, 'SKILL.md'), 'utf8'), changed, '沒有 --reset 不能蓋掉改到一半的內容');
 
   assert.equal(edit(repo, 'wizard', '--write', '--dir', dir).status, 0);
@@ -86,7 +86,7 @@ test('沒有 overlay 的上游 skill：編輯目錄就是上游原版；沒改�
   assert.equal(readFileSync(join(repo, '.scratch/overlay-edit', name, 'SKILL.md'), 'utf8'), readFileSync(join(upstreamDir(name), 'SKILL.md'), 'utf8'));
   const written = edit(repo, name, '--write');
   assert.equal(written.status, 1);
-  assert.match(written.stderr, /^NO_CHANGES /);
+  assert.match(written.stderr, /^NO_CHANGES /m);
   assert.equal(existsSync(join(repo, 'overlays', `${name}.patch`)), false);
 });
 
@@ -95,7 +95,7 @@ test('清單沒有的名稱印 UNKNOWN_SKILL；缺名稱或未知旗標印用法
   mkdirSync(join(repo, '.scratch'), { recursive: true });
   const unknown = edit(repo, 'no-such-skill');
   assert.equal(unknown.status, 1);
-  assert.match(unknown.stderr, /^UNKNOWN_SKILL no-such-skill/);
+  assert.match(unknown.stderr, /^UNKNOWN_SKILL no-such-skill/m);
   for (const args of [[], ['wizard', '--bogus'], ['wizard', '--write', '--reset']]) {
     const result = edit(repo, ...args);
     assert.equal(result.status, 2, args.join(' '));
@@ -181,6 +181,6 @@ test('舊 pin 的上游物件不在（checkout 沒有那個 commit）：印原�
   });
   const result = run('foo');
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /^OVERLAY_FAILED foo/);
+  assert.match(result.stderr, /^OVERLAY_FAILED foo/m);
   assert.equal(existsSync(join(home, '.scratch/overlay-edit/foo')), false);
 });
