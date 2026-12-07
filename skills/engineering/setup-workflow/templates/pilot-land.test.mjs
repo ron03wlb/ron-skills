@@ -991,6 +991,44 @@ test('Stage 期間持有 landing.pid（含本行程 pid、子命令、key、輸�
   assert.equal(readFileSync(out, 'utf8').trim().split('\n').at(-1), result.last);
 });
 
+// #844（investing batch-447）：coordinator 以 run_in_background 跑 pilot-land，交接時 session 收尾殺掉背景任務的整個程序群組（exit 144），
+// Regression 跟著死，繼任者要重跑。pilot-land 把工作交給脫離呼叫端 session 與程序樹的行程（landing.pid 記它的 pid），前景那支只轉印輸出：
+// 殺掉前景那支（及其程序群組）之後，工作行程照樣跑完，landing-<key>.out 持續寫入直到結果行，checkpoint 寫出 regression 行與 merged。
+test('前景那支連同程序群組被 SIGTERM：工作行程不在它的程序樹裡、照樣跑完，landing.pid 指向它，輸出檔寫到 MERGED', async t => {
+  const f = fixture(t, { members: [{ n: 447, files: { 'a.txt': 'a\n' } }] });
+  const lock = join(f.repo, '.scratch/pilot/landing.pid');
+  const out = join(f.repo, `.scratch/pilot/landing-${f.key}.out`);
+  const release = join(f.temp, 'release');
+  // Regression 等 release 檔出現才通過：殺前景那支時它一定還在跑。暫存目錄被清掉（測試中途失敗）時也結束，不留孤兒迴圈。
+  const caller = spawn(process.execPath, [script, f.key, '--check-command', `while [ ! -e '${release}' ] && [ -d '${f.temp}' ]; do sleep 0.05; done; echo 'CHECK_PASS tests 1'`],
+    { cwd: f.repo, env: { ...env, FAKE_CHECK_LOG: join(f.temp, 'check.log') }, stdio: 'ignore', detached: true });
+  t.after(() => caller.kill());
+  const exited = new Promise(resolve => caller.on('exit', (code, signal) => resolve({ code, signal })));
+  let holder;
+  for (let i = 0; i < 400 && !(holder = existsSync(lock) && readFileSync(lock, 'utf8').match(/^pid=(\d+) command=stage /)?.[1]); i++) await sleep(25);
+  assert.ok(holder, 'landing.pid 沒出現');
+  const worker = Number(holder);
+  t.after(() => { try { process.kill(worker, 'SIGKILL'); } catch { /* 已結束 */ } });
+  assert.notEqual(worker, caller.pid, 'landing.pid 要指向工作行程，不是前景那支');
+  for (let i = 0; i < 400 && !/^STAGED /m.test(existsSync(out) ? readFileSync(out, 'utf8') : ''); i++) await sleep(25);
+  assert.match(readFileSync(out, 'utf8'), /^STAGED 447 /m);
+  // 工作行程不在前景那支的程序樹裡（session 收尾逐一殺子孫也殺不到）。
+  const ppid = spawnSync('ps', ['-o', 'ppid=', '-p', String(worker)], { encoding: 'utf8' }).stdout.trim();
+  assert.notEqual(ppid, String(caller.pid));
+
+  process.kill(-caller.pid, 'SIGTERM');
+  assert.deepEqual(await exited, { code: null, signal: 'SIGTERM' });
+  process.kill(worker, 0);
+  assert.equal(readFileSync(lock, 'utf8').match(/^pid=(\d+) /)?.[1], String(worker));
+
+  writeFileSync(release, '');
+  for (let i = 0; i < 400 && existsSync(lock); i++) await sleep(25);
+  assert.ok(!existsSync(lock), '工作行程結束時移除 landing.pid');
+  assert.match(readFileSync(out, 'utf8').trim().split('\n').at(-1), /^MERGED 447 [0-9a-f]{40}$/);
+  assert.match(f.read(), /^regression: [0-9a-f]{40} exit 0 CHECK_PASS tests 1$/m);
+  assert.match(f.read(), /^current: merged [0-9a-f]{40}$/m);
+});
+
 test('STOP 結束（例如 STOP hold）也移除 landing.pid', t => {
   const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }] });
   writeFileSync(join(f.repo, '.scratch/pilot/hold'), '');
