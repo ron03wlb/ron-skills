@@ -38,6 +38,7 @@
 | `git stash pop` 套上了別的 session 的改動 | stash 清單是所有 worktree 共用的 | worktree 之間不用 stash 搬東西；要暫存就用 WIP commit，非用 stash 不可時加唯一訊息、記下 SHA、以 `git stash apply <sha>` 還原 |
 | 本機全綠，CI 一跑就紅 | 本機的上游 checkout（fork）落後上游 | acceptance 對上游最新版跑一次（ron-skills：`bin/check --upstream`） |
 | 背景工作看起來像 timeout | 背景行程繼承了忽略 SIGINT 的設定 | 先在前景與背景各單獨重跑一次，再判斷是不是負載 |
+| 交接後前任背景跑的 land 以 exit 144 結束、Probe 印 `RESTAGE <key> regression-killed` | session 收尾時停掉這個 session 的背景任務 | `pilot-land` 把工作交給脫離 session 的行程，前景那支只轉印；照舊被殺時重跑同一行，不當成 Regression 沒過（#844） |
 | 貼到終端的 SQL 或多行設定執行結果不對 | 換行被轉成 CRLF，或被終端折行 | 以檔案交付，請人用檔案執行，不要貼上 |
 
 ## 權限與規則
