@@ -169,10 +169,8 @@ test('remote 來源的 fetch 不寫 consumer 的 FETCH_HEAD（使用者上一次
   assert.equal(readFileSync(fetchHead, 'utf8'), 'mine\n');
 });
 
-test('consumer 以 eol=crlf 檢出副本：照工作樹的位元組比（同 copy-templates 的判定）', t => {
-  const { temp, consumer } = fixture();
-  t.after(() => rmSync(temp, { recursive: true, force: true }));
-  // copy-templates 雜湊工作樹的 CRLF 位元組寫進清單；git 的 blob 仍是 LF。
+/** consumer 以 eol=crlf 檢出 .mjs：清單記工作樹的 CRLF 位元組（copy-templates 雜湊的是工作樹），git 的 blob 仍是 LF。 */
+function crlfConsumer(consumer) {
   write(consumer, '.gitattributes', '*.mjs text eol=crlf\n');
   const manifestPath = join(consumer, 'docs/agents/workflow-templates.json');
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
@@ -182,9 +180,30 @@ test('consumer 以 eol=crlf 檢出副本：照工作樹的位元組比（同 cop
   sh(consumer, 'rm', '-q', '-r', '--cached', 'scripts');
   sh(consumer, 'reset', '-q', '--hard');
   assert.equal(readFileSync(join(consumer, `scripts/${UNCHANGED}`), 'utf8'), `// v1 ${UNCHANGED}\r\n`);
-  // 工作樹是 CRLF、正本是 LF：copy-templates --dry-run 對沒變的 adapter-line.mjs 也印 UPDATE。
-  const expected = [UNCHANGED, ...BEHIND].map(file => `scripts/${file}`).sort();
-  assert.deepEqual(templatesBehind(consumer), [`TEMPLATES_BEHIND ${expected.length} ${expected.join(',')}`]);
+}
+
+test('consumer 以 eol=crlf 檢出副本：清單記的 CRLF 雜湊算沒手改，落後與否照 git 正規化後的內容比', t => {
+  const { temp, consumer } = fixture();
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  crlfConsumer(consumer);
+  // 沒變的 adapter-line.mjs 只差行尾：同步後 git 看不到差異，不算落後。
+  assert.deepEqual(templatesBehind(consumer), [behindLine]);
+});
+
+test('正本與副本都以 CRLF 檢出、內容相同：不算落後', t => {
+  const { temp, consumer, source } = fixture({ update: [] });
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  crlfConsumer(consumer);
+  write(source, '.gitattributes', '*.mjs text eol=crlf\n');
+  assert.deepEqual(templatesBehind(consumer), []);
+});
+
+test('工作樹多了未追蹤的 .gitattributes：主分支副本照樣以清單記的雜湊判定沒手改', t => {
+  const { temp, consumer } = fixture();
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  write(consumer, '.git/info/attributes', '*.mjs text eol=crlf\n');
+  write(consumer, '.gitattributes', '*.mjs text eol=crlf\n');
+  assert.deepEqual(templatesBehind(consumer), [behindLine]);
 });
 
 test('copy-templates --all 不會更新的副本（測試、fixtures）不算落後', t => {
