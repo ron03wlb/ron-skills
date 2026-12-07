@@ -20,14 +20,19 @@ export const SCRIPT_NOT_LINE_KEYWORDS = {
   // 要清掉的 git 環境變數名稱。
   'pilot-watch.mjs': new Set(['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']),
   'pilot-idle-wait.mjs': new Set(),
-  // git 的 ref、tracker 的狀態值、process.on 的信號名稱，以及草稿裡提到別支腳本（port-entries、merge-line-inserts）印的行。
-  'pilot-dispatch.mjs': new Set(['HEAD', 'OPEN', 'SIGINT', 'SIGTERM', 'NO_MATCH', 'AMBIGUOUS', 'LINE_CONFLICT']),
+  // git 的 ref、tracker 的狀態值，以及草稿裡提到別支腳本（port-entries、merge-line-inserts）印的行。
+  'pilot-dispatch.mjs': new Set(['HEAD', 'OPEN', 'NO_MATCH', 'AMBIGUOUS', 'LINE_CONFLICT']),
 };
 
+// Node 錯誤碼（ENOENT、EPERM）與信號名稱（SIGKILL、SIGTERM）寫法同輸出行關鍵字，卻不是輸出行，已在 #693、#741、#844 各被誤抓一次（#846）。
+// 信號名稱一律略過（SIG 開頭沒有輸出行用）；錯誤碼不能只靠 `E[A-Z]+`，會吃掉真輸出行 EXITED、EXTERNAL_FIX_*，所以看緊接在前的 `.code ===`、`code:` 之類脈絡。
+const NOT_LINE_CONTEXT = /(?:\.code\s*[!=]==?\s*|\bcode:\s*|killSignal:\s*|process\.on\(\s*|\.kill\(\s*)$/;
 export function probeKeywords(source, notLineKeywords = NOT_LINE_KEYWORDS) {
   const code = source.split('\n').filter(line => !/^\s*(\/\/|\/\*|\*)/.test(line)).join('\n');
   const keywords = new Set();
-  for (const [, word] of code.matchAll(/(?<![\w$])['"`]([A-Z][A-Z_]+)(?=[ '"`]|\$\{)/g)) {
+  for (const match of code.matchAll(/(?<![\w$])['"`]([A-Z][A-Z_]+)(?=[ '"`]|\$\{)/g)) {
+    const word = match[1];
+    if (/^SIG[A-Z]+$/.test(word) || NOT_LINE_CONTEXT.test(code.slice(0, match.index))) continue;
     if (!notLineKeywords.has(word)) keywords.add(word);
   }
   return keywords;
@@ -110,6 +115,20 @@ test('抽取：輸出行的關鍵字都抽到，非輸出行的字面值與註�
     "const line = `${fresh ? 'UNPARK_FRESH' : 'UNPARK'} ${n}`;",
   ].join('\n'));
   assert.deepEqual([...keywords].sort(), ['BUDGET', 'DIRTY', 'HOLD', 'STUCK', 'UNPARK', 'UNPARK_FRESH']);
+});
+
+// #846：比對 error.code 的 Node 錯誤碼與信號名稱不是輸出行關鍵字（#693 EPERM、#741 SIGKILL、#844 ENOENT），真輸出行（STOP、BUDGET、EXITED）照舊算。
+test('錯誤碼與信號名稱不算輸出行關鍵字（#693、#741、#844）', () => {
+  const keywords = probeKeywords([
+    "try { x(); } catch (error) { return error?.code !== 'ENOENT'; }",
+    "if (error.code === 'EPERM') return;",
+    "spawnSync('x', { killSignal: 'SIGKILL' });",
+    "for (const name of ['SIGTERM', 'SIGINT']) process.on(name, stop);",
+    "out.push('STOP ');",
+    'out.push(`BUDGET ${x}`);',
+    'out.push(`EXITED ${n}`);',
+  ].join('\n'), new Set());
+  assert.deepEqual([...keywords].sort(), ['BUDGET', 'EXITED', 'STOP']);
 });
 
 // 證明（#556 驗收）：de46b4f 的 pilot-probe.mjs 印 BUDGET，檔頭卻沒寫；這裡把現在正本檔頭的 BUDGET 拿掉重現同一個缺口。

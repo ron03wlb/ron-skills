@@ -4,7 +4,7 @@ import './test/isolate-orca-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { IDLE_MS, STATE_FILE, coordinatorHandle, inMain, lastDoneAt, rosterRows, screenBusy, sweep } from './tab-sweep.mjs';
@@ -337,6 +337,29 @@ test('送出失敗記 TAB_FAILED 不記 sent；enabled false 不呼叫 Orca；dr
   }
 });
 
+test('關成功、close 回 terminal_handle_stale 時刪標題記錄（forget），其他失敗與 dry-run 不刪', async () => {
+  const main = fixture();
+  try {
+    const forgotten = [];
+    const forget = handle => forgotten.push(handle);
+    const closed = await run(main, { forget });
+    assert.ok(closed.lines.includes('TAB_CLOSED term_close 待關閉｜issue-queue 1125'));
+    assert.deepEqual(forgotten, ['term_close']);
+    forgotten.length = 0;
+    const stale = await run(main, { forget, fake: fakeOrca({ fail: { close: 'terminal_handle_stale' } }) });
+    assert.ok(stale.lines.includes('TAB_FAILED term_close close terminal_handle_stale'), stale.lines.join('\n'));
+    assert.deepEqual(forgotten, ['term_close']);
+    forgotten.length = 0;
+    const other = await run(main, { forget, fake: fakeOrca({ fail: { close: 'internal_error' } }) });
+    assert.ok(other.lines.includes('TAB_FAILED term_close close internal_error'));
+    assert.deepEqual(forgotten, []);
+    await run(main, { forget, dryRun: true });
+    assert.deepEqual(forgotten, []);
+  } finally {
+    rmSync(main, { recursive: true, force: true });
+  }
+});
+
 test('inMain、coordinatorHandle、rosterRows', () => {
   assert.ok(inMain(MAIN, MAIN));
   assert.ok(inMain(`${MAIN}/`, MAIN));
@@ -380,10 +403,16 @@ else fail('unknown');
     const none = cli({});
     assert.equal(none.status, 0, none.stderr);
     assert.equal(none.stdout.trim(), 'TAB_SWEEP_FAILED no-orca');
+    // 關掉的分頁連標題記錄一起刪（retro 1208a）；送 /retro 的分頁記錄留著。
+    mkdirSync(join(temp, 'titles'));
+    writeFileSync(join(temp, 'titles/term_c'), '待關閉｜c');
+    writeFileSync(join(temp, 'titles/term_r'), '待 Retro｜r');
     const result = cli({ ORCA_CLI_COMMAND: join(bin, 'orca'), ORCA_TERMINAL_HANDLE: 'term_me' });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /^TAB_RETRO_SENT term_r 待 Retro｜r$/m);
     assert.match(result.stdout, /^TAB_CLOSED term_c 待關閉｜c$/m);
+    assert.ok(!existsSync(join(temp, 'titles/term_c')), '關掉的分頁標題記錄已刪');
+    assert.ok(existsSync(join(temp, 'titles/term_r')), '送 /retro 的分頁記錄留著');
     const calls = readFileSync(log, 'utf8');
     assert.match(calls, /^terminal send --terminal term_r --text \/retro --enter --json$/m);
     assert.match(calls, /^terminal close --terminal term_c --tab --json$/m);
