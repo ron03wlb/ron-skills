@@ -179,6 +179,26 @@ test('copy-templates --all 不會更新的副本（測試、fixtures）不算落
   assert.deepEqual(templatesBehind(consumer), [behindLine]);
 });
 
+test('程式副本引用的 fixture 副本（--all 會走訪到）落後時要算', t => {
+  const { temp, consumer } = fixture({ update: [] });
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const manifestPath = join(consumer, 'docs/agents/workflow-templates.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const appText = "const dir = new URL('./x', import.meta.url); read('fixtures/runtime');\n";
+  write(consumer, 'scripts/app.mjs', appText);
+  write(consumer, 'scripts/fixtures/runtime/config.json', '{"v":1}\n');
+  manifest.copies['scripts/app.mjs'] = { template: `${TEMPLATES}/app.mjs`, commit: 'a'.repeat(40), sha256: sha256(appText) };
+  manifest.copies['scripts/fixtures/runtime/config.json'] = { template: `${TEMPLATES}/fixtures/runtime/config.json`, commit: 'a'.repeat(40), sha256: sha256('{"v":1}\n') };
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+  commit(consumer, 'fixture copies');
+  const pusher = join(temp, 'pusher');
+  write(pusher, `${TEMPLATES}/app.mjs`, appText);
+  write(pusher, `${TEMPLATES}/fixtures/runtime/config.json`, '{"v":2}\n');
+  commit(pusher, 'fixture v2');
+  sh(pusher, 'push', '-q', 'origin', 'main');
+  assert.deepEqual(templatesBehind(consumer), ['TEMPLATES_BEHIND 1 scripts/fixtures/runtime/config.json']);
+});
+
 test('來源路徑含空白（包在 code span 裡）照樣比對', t => {
   const { temp, consumer } = fixture({ declare: ({ source, temp }) => { const spaced = join(temp, 'source checkout'); sh(temp, 'clone', '-q', join(temp, 'ron-skills.git'), spaced); return spaced; } });
   t.after(() => rmSync(temp, { recursive: true, force: true }));
