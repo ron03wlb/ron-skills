@@ -1074,6 +1074,15 @@ test('轉印檔準備失敗：stderr 印 WARN detach-prepare，照常在本行�
   assert.equal(f.checks(), 'check \n');
 });
 
+// #844 review P2：NODE_OPTIONS=--title 把命令列整條換掉（ps 印不出 pilot-land），轉印迴圈也不能誤判工作行程已死。
+test('NODE_OPTIONS=--title：Regression 跑超過一秒時前景那支照樣等到工作行程的 MERGED，exit 0', t => {
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { NODE_OPTIONS: '--title=coordinator' } });
+  const result = f.land(f.key, '--check-command', 'sleep 3; bin/check');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.last, /^MERGED 1 [0-9a-f]{40}$/);
+  assert.doesNotMatch(result.stderr, /沒留下 exit code/);
+});
+
 // 中介行程起了卻寫不出 pid 檔：工作行程可能已在跑，前景那支印 STOP detach（帶 pid 檔與輸出檔）、exit 1，不在本行程重跑。
 test('中介行程寫不出 pid 檔：前景那支印 STOP detach、exit 1，子指令只由工作行程跑一次', async t => {
   const preload = join(realTmpdir(), `pilot-land-nopid-${process.pid}.cjs`);

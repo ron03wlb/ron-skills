@@ -133,7 +133,7 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CI_PENDING_EXIT, CI_UNAVAILABLE_EXIT, upstreamDriftNames } from './ci-run.mjs';
 import { slotCommand, slotDelegatedLine, slotTimeoutLine } from './heavy-slot.mjs';
-import { acquireLanding, batchMembers, CheckpointLocked, dropRegressing, exitIfLocked, gateIssues, heldIssues, landAlive, openGates, pidAlive, postlandEntries, readWorkerCheckpoint, runInStageWorktree, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
+import { acquireLanding, batchMembers, CheckpointLocked, dropRegressing, exitIfLocked, gateIssues, heldIssues, openGates, pidAlive, postlandEntries, readWorkerCheckpoint, runInStageWorktree, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
 
 const USAGE = '用法：node scripts/pilot-land.mjs <batch key> [--branch retro/<x>] [--check-command <指令>] [--integration <分支>] [--main <分支>] [--resolver <模組>] [--load-max <n>] [--worker-state <路徑>] | sync-main [同上選項，不含 --branch] | push --title <標題> [同 sync-main 的選項]（--branch 時 key 是 req-<n>；門檻預設 $PILOT_LOAD_MAX，再來 3 × 核心數；在主 checkout 跑；沒有 stage worktree 時要 ORCA_CLI_COMMAND）';
 const LOAD = /^\d+(\.\d+)?$/;
@@ -891,6 +891,7 @@ async function detachAndRelay(detached) {
     process.stderr.write(`pilot-land: 中介行程（exit ${started.status ?? started.signal}）沒寫出工作行程的 pid；工作行程可能已在跑，不在本行程重跑，看 landing.pid 與 ${files.out}\n`);
     return 1;
   }
+  const since = workerStart(pid);
   const fds = { out: openSync(files.out, 'r'), err: openSync(files.err, 'r') };
   const offset = { out: 0, err: 0 };
   const buffer = Buffer.alloc(65536);
@@ -903,13 +904,13 @@ async function detachAndRelay(detached) {
     }
   };
   const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  // 工作行程結束時寫 exit 檔；沒寫就不在了（被 kill）時每秒查一次（landAlive 也認得出殭屍與被重用的 pid）。
-  for (let i = 1; !existsSync(files.exit) && (i % 20 || landAlive(pid)); i++) {
+  // 工作行程結束時寫 exit 檔；沒寫就不在了（被 kill）時每秒查一次（workerAlive 也認得出殭屍與被重用的 pid）。
+  for (let i = 1; !existsSync(files.exit) && (i % 20 || workerAlive(pid, since)); i++) {
     drain();
     pause(50);
   }
   // exit 檔寫在工作行程的 exit hook 最前面：等它真的結束（landing.pid 已移除）再返回，呼叫端緊接著重跑不會撞 STOP busy。
-  for (let i = 0; i < 100 && landAlive(pid); i++) pause(20);
+  for (let i = 0; i < 100 && workerAlive(pid, since); i++) pause(20);
   drain();
   const exitText = existsSync(files.exit) ? readFileSync(files.exit, 'utf8').trim() : '';
   for (const fd of Object.values(fds)) closeSync(fd);
@@ -917,6 +918,29 @@ async function detachAndRelay(detached) {
   if (/^\d+$/.test(exitText)) return Number(exitText);
   process.stderr.write(`pilot-land: 工作行程 ${pid} 沒留下 exit code 就結束（被 kill？）\n`);
   return 1;
+}
+
+/** 行程的開始時間（`ps -o lstart=`），讀不到時 undefined。 */
+function workerStart(pid) {
+  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', env: childEnv, stdio: ['ignore', 'pipe', 'ignore'] });
+  return ps.status === 0 ? ps.stdout.trim() || undefined : undefined;
+}
+
+/**
+ * 自己起的工作行程還在：kill 0 成功（或 EPERM）、不是殭屍，而且開始時間還是起它時讀到的（pid 沒被重用）。
+ * 不看命令列：`--title` 或 ps 的輸出寬度都會讓命令列裡沒有 `pilot-land`，活著的工作行程被當成已死（#844 review）。ps 跑不起來時只看 kill 0。
+ */
+function workerAlive(pid, since) {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error.code !== 'EPERM') return false;
+  }
+  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'stat=', '-o', 'lstart='], { encoding: 'utf8', env: childEnv, stdio: ['ignore', 'pipe', 'ignore'] });
+  if (ps.error) return true;
+  const [, stat, start] = ps.stdout.trim().match(/^(\S+)\s+(.*)$/) ?? [];
+  if (ps.status !== 0 || !stat || stat.startsWith('Z')) return false;
+  return since === undefined || start === since;
 }
 
 /**

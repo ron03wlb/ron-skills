@@ -1216,12 +1216,13 @@ export function restageLines(key, current, regression, regressionExit, liveLandS
 /** reg log 的失敗行：bin/check 的 `CHECK_FAIL …`、ci-run 的 `CI_FAIL …`（行首）。 */
 const REG_LOG_FAILURE = /^(CHECK_FAIL|CI_FAIL)\b/m;
 
-/** `<pilot>/reg-<key>.log` 有失敗行；沒有這個檔時 false。 */
+/** `<pilot>/reg-<key>.log` 有失敗行；沒有這個檔時 false，讀不了（權限等）時當成有（#844 review：讀不到不能斷定沒失敗，不印 regression-killed）。 */
 export function regLogFailed(pilot, key) {
+  const log = join(pilot, `reg-${key}.log`);
   try {
-    return REG_LOG_FAILURE.test(readFileSync(join(pilot, `reg-${key}.log`), 'utf8'));
+    return REG_LOG_FAILURE.test(readFileSync(log, 'utf8'));
   } catch {
-    return false;
+    return existsSync(log);
   }
 }
 
@@ -1660,7 +1661,7 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
     const liveLandSha = /^staged\b/.test(current)
       ? (regressing && landAlive(regressing.pid) ? regressing.sha : !markDead && regLogActive(pilot, key) ? current.split(' ')[1] : undefined)
       : undefined;
-    // #844：標記的 land 已不在、reg log 不再寫也沒有失敗行：land 被中斷（session 收尾殺掉），不是 Regression 沒過。
+    // #844：標記的 land 已不在（pid 已不存在，或 reg log 也不再寫），reg log 又沒有失敗行：land 被中斷（session 收尾殺掉），不是 Regression 沒過。
     const killedLandSha = /^staged\b/.test(current) && regressing && !liveLandSha && !regLogFailed(pilot, key) ? regressing.sha : undefined;
     out.push(...restageLines(key, current, regression, regressionExit, liveLandSha, killedLandSha));
     if (/^(merged|pushed)\b/.test(current)) landing.push({ key, sha, regression, regressionExit, merged: /^merged\b/.test(current) });
