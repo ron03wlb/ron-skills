@@ -30,6 +30,8 @@
 //     6. 待關閉另外要：--roster 有給時，它的輸出沒有這個 handle 的 DONE／PENDING 列（spay2 這類宣告 roster 的專案：retro 檔還沒收就不關）；
 //        同一分頁沒有其他 pane（`terminal close --tab` 會一起關）。
 //   通過後：待 Retro → `terminal send --text /retro --enter`，記 sent[handle]（同一 handle 只送一次）；待關閉 → `terminal close --terminal <handle> --tab`。
+//   關成功、或 close 回 `terminal_handle_stale`（分頁已不在，結果行仍是 TAB_FAILED）時刪掉 tab-state 的標題記錄（tab-state.mjs 的 forgetTitleRecord）：
+//   沒刪的記錄會讓 `/retro-collect` 的關來源分頁把早已關掉的分頁當成待關閉再關一次（retro 1208a，#843 第 1 項）。
 //   --roster <指令>：以 sh -c 在主 checkout 跑，輸出每行 `<DONE|PENDING|COLLECTED> <session> <handle|-> …`（spay2 的 `node scripts/retro-collect.mjs --status`）；
 //     只在有待關閉分頁時跑。沒給時待關閉直接可關（ron-skills：/retro 已把候選開成 Issue 才換待關閉）。
 // stdout 每個主 checkout 分頁一行，最後一行 SUMMARY（decisions.md 有一列沒記到時，其後再多一行 TAB_RECORD_FAILED）：
@@ -57,7 +59,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { orca as orcaCall } from './orca-session-send.mjs';
-import { launchPrompts, recordLaunchPrompt, recordedTitle, tabTitleOf } from './tab-state.mjs';
+import { forgetTitleRecord, launchPrompts, recordLaunchPrompt, recordedTitle, tabTitleOf } from './tab-state.mjs';
 
 export const IDLE_MS = 10 * 60_000;
 const DONE_LINE = /✻\s+\S+\s+for\s.*·\s*done\s+(\d{1,2}):(\d{2})\s*([AP])M\b/iu;
@@ -72,6 +74,7 @@ export const STATE_FILE = '.scratch/pilot/tab-sweep.json';
 export const UNCLEAR = ['idle-unknown', 'screen-unreadable', 'screen-no-prompt', 'roster-failed'];
 const RETRO = '待 Retro｜';
 const CLOSE = '待關閉｜';
+const STALE = 'terminal_handle_stale';
 const STATE_PREFIX = /^(?:處理中|待 Retro|待關閉)｜/;
 const SCREEN_LINES = 40;
 const ORCA_MS = 15_000;
@@ -212,11 +215,12 @@ export function readState(file) {
  * 整支流程；Orca（async）、roster、decisions 寫入都可注入，測試不碰真的 terminal。
  * @param {{ main: string, orca: (...args: string[]) => Promise<any>, roster?: (() => string) | null, record?: (line: string, reason: string) => void,
  *   self?: string|null, now: number, dryRun?: boolean, log?: (line: string) => void, recorded?: (handle: string) => string|null,
- *   launched?: (handle: string) => string[], remember?: (handle: string, prompt: string) => void }} ctx
+ *   launched?: (handle: string) => string[], remember?: (handle: string, prompt: string) => void, forget?: (handle: string) => void }} ctx
  *   launched／remember：讀、記這個分頁的啟動 prompt（CLI 用 tab-state.mjs 的 launchPrompts／recordLaunchPrompt；缺省不讀不寫）。
+ *   forget：關掉（或 stale）之後刪這個 handle 的標題記錄（CLI 用 tab-state.mjs 的 forgetTitleRecord；缺省不刪）；刪不掉只在 stderr 說，不影響結果行。
  */
 export async function sweep({ main, orca, roster = null, record = () => {}, self = null, now, dryRun = false, log = () => {}, recorded = () => null,
-  launched = () => [], remember = () => {} }) {
+  launched = () => [], remember = () => {}, forget = () => {} }) {
   const lines = [];
   const emit = (line, reason) => {
     const out = dryRun && /^TAB_(RETRO_SENT|CLOSED)/.test(line) ? `${line} dry-run` : line;
@@ -270,6 +274,9 @@ export async function sweep({ main, orca, roster = null, record = () => {}, self
     return rows;
   };
   const counts = { sent: 0, closed: 0, skipped: 0, failed: 0 };
+  const forgetRecord = handle => {
+    try { forget(handle); } catch (error) { console.error(`TAB_RECORD_KEPT ${handle} ${firstLine(error)}`); }
+  };
   const noted = {};
   const skip = (handle, reason, key = reason.split(' ')[0]) => {
     counts.skipped++;
@@ -320,12 +327,17 @@ export async function sweep({ main, orca, roster = null, record = () => {}, self
         counts.sent++;
         emit(`TAB_RETRO_SENT ${handle} ${action.title}`, '待 Retro 分頁閒置 ≥10 分鐘、畫面閒置、未送過');
       } else {
-        if (!dryRun) await orca('terminal', 'close', '--terminal', handle, '--tab');
+        if (!dryRun) {
+          await orca('terminal', 'close', '--terminal', handle, '--tab');
+          forgetRecord(handle);
+        }
         delete state.sent[handle];
         counts.closed++;
         emit(`TAB_CLOSED ${handle} ${action.title}`, '待關閉分頁閒置 ≥10 分鐘、畫面閒置、retro 已收或沒有 roster');
       }
     } catch (error) {
+      // 分頁已不在（手動關掉、list 之後才關）：記錄留著也沒用，刪掉；結果行照舊是 TAB_FAILED。
+      if (step === 'close' && (error?.code === STALE || String(error?.message ?? '').includes(STALE))) forgetRecord(handle);
       counts.failed++;
       emit(`TAB_FAILED ${handle} ${step} ${firstLine(error)}`, '失敗只記錄，不開 gate；下個 tick 再試');
     }
@@ -404,7 +416,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       await sweep({
         main, roster, record, now, dryRun, self: process.env.ORCA_TERMINAL_HANDLE || null,
         orca: (...rest) => orcaCall({ cli, signal: AbortSignal.timeout(ORCA_MS) }, ...rest),
-        recorded: recordedTitle, launched: launchPrompts, remember: recordLaunchPrompt, log: line => console.log(line),
+        recorded: recordedTitle, launched: launchPrompts, remember: recordLaunchPrompt, forget: forgetTitleRecord, log: line => console.log(line),
       });
     } finally {
       finish(); // sweep 意外拋錯時，先前漏記的列也要報
