@@ -12,9 +12,9 @@ import { fileURLToPath } from 'node:url';
  * awk 只比 pilot/integration 時，停在 pilot/stage-* 會撈空）。不是主 checkout 的副本（已在 stage worktree、正本、測試）、沒有 stage worktree、或那邊沒有這支腳本時直接返回，照常跑本檔。
  * @param {string} scriptUrl 呼叫端的 import.meta.url
  * @param {string[]} args 原樣轉交的參數
- * @param {{integration?: string}} [options] 整合分支名稱
+ * @param {{integration?: string, env?: NodeJS.ProcessEnv}} [options] 整合分支名稱；env 是轉交行程的環境（省略時繼承本行程）
  */
-export function runInStageWorktree(scriptUrl, args, { integration = 'pilot/integration' } = {}) {
+export function runInStageWorktree(scriptUrl, args, { integration = 'pilot/integration', env } = {}) {
   const list = spawnSync('git', ['worktree', 'list', '--porcelain'], { encoding: 'utf8' });
   if (list.status !== 0) return;
   const trees = list.stdout.split(/\n\n+/).map(block => ({ path: block.match(/^worktree (.*)$/m)?.[1], branch: block.match(/^branch refs\/heads\/(.*)$/m)?.[1] })).filter(({ path }) => path);
@@ -24,7 +24,7 @@ export function runInStageWorktree(scriptUrl, args, { integration = 'pilot/integ
   const stage = trees.slice(1).find(({ path, branch }) => existsSync(path) && (branch === integration || branch?.startsWith('pilot/stage-')));
   const target = stage && join(stage.path, 'scripts', basename(self));
   if (!target || !existsSync(target)) return;
-  process.exit(spawnSync(process.execPath, [target, ...args], { stdio: 'inherit' }).status ?? 1);
+  process.exit(spawnSync(process.execPath, [target, ...args], { stdio: 'inherit', env }).status ?? 1);
 }
 
 export const storeDir = checkout => join(resolve(checkout), '.scratch/pilot');
@@ -139,6 +139,7 @@ export const dropRegressing = text => text.replace(/^regressing:.*\n?/gm, '');
 /**
  * 標記的 pid 還是一支 pilot-land：行程在（kill 0 成功或 EPERM），而且 `ps` 印的命令列含 `pilot-land`
  * （land 被 kill -9、重開機之後 pid 可能被別的行程重用，只看 pid 會一直印 REGRESSING）。ps 跑不起來時只看 kill 0。
+ * `-ww` 讓命令列不依 COLUMNS 或終端寬度截短：截短時 node 的長路徑就把 `pilot-land` 擠掉，活著的 land 被當成已死（#844）。
  */
 export function landAlive(pid) {
   try {
@@ -146,7 +147,7 @@ export function landAlive(pid) {
   } catch (error) {
     if (error.code !== 'EPERM') return false;
   }
-  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  const ps = spawnSync('ps', ['-ww', '-p', String(pid), '-o', 'command='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   if (ps.error) return true;
   return ps.status === 0 && ps.stdout.includes('pilot-land');
 }
