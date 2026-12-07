@@ -672,8 +672,8 @@ const fetchError = stderr => {
  * - remote 網址的來源 fetch 到 `refs/pilot/template-source/<宣告值 sha256 前 16 碼>`。來源 ref 只解析一次，整次比對用同一個 SHA。
  * - 只給測試的掛鉤：`beforeFetchLock` 在讀完過期 stamp、拿鎖之前，`onStaleLock` 見 claimFetchLock，`afterSourceRev` 在解析來源 ref 之後呼叫。
  * - 主分支的副本清單（docs/agents/workflow-templates.json）讀不到印 `TEMPLATES_SKIPPED no-manifest <清單路徑>`。
- * - 比對同 `copy-templates.mjs <repo> --all --dry-run --no-tests` 的 UPDATE：從清單的程式副本（.mjs／.sh，測試、fixtures 與 localExceptions 除外）照來源 ref 的正本走訪相依（templateClosure）走到的副本，在主分支的內容與清單記的 sha256 一致（沒手改）、
- *   和正本不同時算落後（副本照 .gitattributes 轉成工作樹的位元組再雜湊，同 copy-templates）；有 n > 0 份時印一行 `TEMPLATES_BEHIND <n> <副本路徑,…>`（依路徑排序），全部一致時不印。
+ * - 比對同 `copy-templates.mjs <repo> --all --dry-run --no-tests` 的 UPDATE：從清單的程式副本（.mjs／.sh，測試、fixtures 與 localExceptions 除外）照來源 ref 的正本走訪相依（templateClosure）走到的副本，在主分支的內容與清單記的 sha256 一致（沒手改；照 .gitattributes 轉出的檢出位元組一致也算）、
+ *   git 正規化後的 blob 和正本的 blob 不同時算落後（只差行尾不算）；有 n > 0 份時印一行 `TEMPLATES_BEHIND <n> <副本路徑,…>`（依路徑排序），全部一致時不印。
  * - 走訪中明列或被引用的正本（含引用的 fixtures 目錄）在來源不存在時 copy-templates 會失敗：改印 `TEMPLATES_SKIPPED missing-source templates/<路徑>[（templates/<引用檔>）]`，不印 TEMPLATES_BEHIND。
  * 每種情況最多一行，probe 照常完成。
  */
@@ -750,12 +750,18 @@ export function templatesBehind(checkout, { main = 'main', pilot = join(checkout
   // copy-templates --all 會 exit 2 的來源：印 TEMPLATES_BEHIND 只會導向一張同步不了的單（#845 review）。
   if (missing.length) return [`TEMPLATES_SKIPPED missing-source ${missing[0]}`];
   const entries = [...reached.keys()].map(file => [`scripts/${file}`, file]).filter(([dest]) => typeof manifest.copies[dest]?.sha256 === 'string');
-  const copies = blobs(checkout, entries.map(([dest]) => `${head}:${dest}`), { filters: true });
+  const specs = entries.map(([dest]) => `${head}:${dest}`);
+  // 沒手改：清單記的是 copy-templates 雜湊的工作樹位元組，對上 blob 本身或照 .gitattributes 轉出的檢出位元組（eol=crlf 等）都算。
+  // 落後：照 git 正規化後的 blob 比正本的 blob，只差行尾的副本同步後 git 看不到差異，不算（#845 review）。
+  const copies = blobs(checkout, specs);
+  const checkedOut = blobs(checkout, specs, { filters: true });
   const behind = entries.filter(([dest, file]) => {
-    const copy = copies.get(`${head}:${dest}`);
+    const spec = `${head}:${dest}`;
+    const copy = copies.get(spec);
     if (!copy) return false;
-    const current = sha256(copy);
-    return current === manifest.copies[dest].sha256 && current !== sha256(reached.get(file));
+    const recorded = manifest.copies[dest].sha256;
+    const untouched = sha256(copy) === recorded || (checkedOut.get(spec) && sha256(checkedOut.get(spec)) === recorded);
+    return untouched && !copy.equals(reached.get(file));
   }).map(([dest]) => dest).sort();
   return behind.length ? [`TEMPLATES_BEHIND ${behind.length} ${behind.join(',')}`] : [];
 }
