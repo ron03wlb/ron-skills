@@ -60,6 +60,11 @@
 //            run-in 是分支為整合分支或 pilot/stage-* 的 worktree，在主 checkout 以 `<stage worktree>/scripts/…` 跑；那個 worktree 不存在或也沒有這個檔時是 sync-main）｜
 //            HOOK_BEHIND <scripts/路徑>（主分支落後整合分支時，主分支 `.claude/settings.json` 的 hook 指令引用、整合分支內容不同而且不比主分支舊的檔；
 //            依指令順序，每個檔一次：hook 跑的是主 checkout 的舊版）
+//   範本落後（#845）：TEMPLATES_BEHIND <n> <副本路徑,…>（主分支的 adapter 有 `Template source: <正本 repo 的 checkout 路徑或 git remote>` 行時，主分支副本清單
+//            中 `copy-templates.mjs --all --no-tests` 會處理的（照來源的正本走訪相依）有 n 份副本與清單記的 sha256 一致、和來源 main 的正本不同，即 copy-templates.mjs --dry-run 的 UPDATE；依路徑排序，全部一致時不印）｜
+//            TEMPLATES_SKIPPED <no-checkout｜fetch-failed｜no-manifest｜missing-source> <細節>（比不了：路徑不存在或不是 git checkout、fetch 失敗或逾時 30 秒、主分支讀不到清單、
+//            來源缺 copy-templates 要的正本：`templates/<路徑>[（templates/<引用檔>）]`，依路徑排序的第一個，`--all` 會 exit 2）。
+//            fetch 每小時最多一次（stamp `.scratch/pilot/templates-source.json`，格式見 PILOT-STORE.md），一小時內照上次 fetch 的 ref 比、上次失敗就重印同一行；沒有宣告時不印、不連網
 //   開著的列：REQUEST <requests.md 原文>｜GATE <id> <Issue> <question 或段落標題>｜GATE_MALFORMED <id> <把 resolved 寫進別的欄位的那一行>｜
 //            GATE_DEADLINE <id> <剩餘整分鐘>（#741：開著的段落有 `- deadline：<時間>`，無條件進位、過期為 0；依檔案順序、在 GATE 行之後；舊的 `- done-check：` 欄位只是文字，不執行）｜
 //            GATE_RESOLVED <id> by <resolver|?> <how>（#466：`## G<n>` 段落的 `- by：` 是 sessions.md 的 coordinator session，已 resolved、沒有 `- applied`，
@@ -172,7 +177,8 @@
 //   全機上限：CAPACITY_ENV_MISSING PILOT_MACHINE_WORKER_CAP、OVER_CAP <合計> <上限>｜CAPACITY_FULL <合計>/<上限> [<repo>=<n>...]（帶 --capacity 時，見上）
 // exit：0 印完；2 用法錯誤；3 `--apply` 的 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，該 batch 沒寫、其他行照印，#345）；1 其他失敗（Bare guard 或 git status 失敗、APPLY_MISS、PARENT_APPLY_FAILED 等）。
 import { spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -484,6 +490,280 @@ export function hookBehind(checkout, { integration = 'pilot/integration', main =
     const blob = rev(checkout, `${tip}:${path}`);
     return blob && blob !== rev(checkout, `${base}:${path}`) && integrationNewer(checkout, tip, base, path);
   }).map(path => `HOOK_BEHIND ${path}`);
+}
+
+/** adapter 的 `Template source:` 行宣告的範本正本來源（正本 repo 的 checkout 路徑或 git remote，可包在 code span 裡）；沒有這一行時 undefined（#845）。 */
+export function templateSource(adapter) {
+  // 包在 code span 裡時取整段（路徑可以有空白），否則取第一個不含空白的字。
+  const match = (adapter ?? '').match(/^(?:[-*]\s+)?Template source:[ \t]*(?:`([^`\n]+)`|([^`\s]+))/m);
+  return match ? (match[1] ?? match[2]).trim() || undefined : undefined;
+}
+
+/** templatesBehind 的 stamp 檔（`.scratch/pilot/` 下）：上次 fetch 的來源、時間與失敗原因。 */
+export const TEMPLATES_STAMP = 'templates-source.json';
+const TEMPLATES_TTL_MS = 60 * 60 * 1000;
+const TEMPLATES_FETCH_TIMEOUT_MS = 30_000;
+/** fetch 鎖（`.scratch/pilot/` 下）：並行的 probe 看到它就不再 fetch；比 fetch 逾時久得多仍在的鎖是被殺的 probe 留下的，收掉重拿。 */
+const TEMPLATES_LOCK = 'templates-source.lock';
+const TEMPLATES_LOCK_STALE_MS = 4 * TEMPLATES_FETCH_TIMEOUT_MS;
+
+/**
+ * 拿 fetch 鎖：{ state: 'claimed', token }（用 releaseFetchLock 放）、{ state: 'busy' }（別的 probe 正在 fetch）或
+ * { state: 'unavailable' }（目錄寫不進去：照樣 fetch，只少了並行保護）。鎖檔內容是持有者的 token。
+ * 未滿 TEMPLATES_LOCK_STALE_MS 的鎖不回收（#845 review）：看起來過期的鎖先改名搬走，再以搬走那個檔自己的 mtime 判一次；
+ * 判定與搬走之間鎖已換成別人剛拿的新鎖時，搬到的是新鎖，放回去、這一輪不 fetch。`onStaleLock` 只給測試：判定過期之後、搬走之前呼叫。
+ */
+function claimFetchLock(lock, onStaleLock) {
+  const token = `${process.pid}-${randomBytes(6).toString('hex')}`;
+  const fresh = path => Date.now() - statSync(path).mtimeMs < TEMPLATES_LOCK_STALE_MS;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      mkdirSync(dirname(lock), { recursive: true });
+      writeFileSync(lock, token, { flag: 'wx' });
+      return { state: 'claimed', token };
+    } catch (error) {
+      if (error.code !== 'EEXIST') return { state: 'unavailable' };
+      try { if (fresh(lock)) return { state: 'busy' }; } catch { continue; }
+      onStaleLock?.();
+      const moved = `${lock}.${token}`;
+      try { renameSync(lock, moved); } catch { continue; }
+      let stale;
+      try { stale = !fresh(moved); } catch { stale = false; }
+      if (!stale) {
+        // 搬到的是別人剛拿的鎖：放回去。已經又有第三個 probe 拿了新鎖時 link 失敗，由那個持有者擋著別人。
+        try { linkSync(moved, lock); } catch { /* 見上 */ }
+        try { unlinkSync(moved); } catch { /* 已不在 */ }
+        return { state: 'busy' };
+      }
+      try { unlinkSync(moved); } catch { /* 已不在 */ }
+    }
+  }
+  return { state: 'busy' };
+}
+
+/** 鎖還是自己的（內容是自己的 token）才刪：過期被回收後別人拿的鎖不動。 */
+function releaseFetchLock(lock, token) {
+  try { if (readFileSync(lock, 'utf8') === token) unlinkSync(lock); } catch { /* 已不在 */ }
+}
+// remote 網址形式的來源 fetch 到 consumer 自己的這個 ref（不是 remote-tracking ref，不干擾使用者的 remote）。
+const TEMPLATES_REMOTE_REF = 'refs/pilot/template-source';
+
+/** 清掉繼承的 GIT_DIR 等（同 git()）；`extra` 是額外的環境變數。 */
+const gitEnv = (extra = {}) => ({ ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE'].includes(key))), ...extra });
+
+/**
+ * `git cat-file --batch` 一次讀多個 `<ref>:<path>`：Map spec → Buffer（不存在或不是 blob 時 undefined）。失敗時 throw。
+ * `filters`：照 .gitattributes 轉成檢出到工作樹的位元組（eol=crlf 等），同 copy-templates 雜湊工作樹檔的結果（#845 review）。
+ * git 2.43 的 `--batch --filters` 丟掉路徑（`fatal: missing path`），所以逐檔跑 `cat-file --filters`。
+ */
+function blobs(repo, specs, { filters = false } = {}) {
+  if (filters) return new Map(specs.map(spec => {
+    const result = spawnSync('git', ['-C', repo, 'cat-file', '--filters', spec], { env: gitEnv(), maxBuffer: 1 << 28 });
+    return [spec, result.status === 0 ? result.stdout : undefined];
+  }));
+  const map = new Map();
+  if (!specs.length) return map;
+  const result = spawnSync('git', ['-C', repo, 'cat-file', '--batch'], { input: `${specs.join('\n')}\n`, env: gitEnv(), maxBuffer: 1 << 28 });
+  if (result.status !== 0) throw new Error(`git cat-file exit ${result.status}：${String(result.stderr).trim()}`);
+  const out = result.stdout;
+  let pos = 0;
+  for (const spec of specs) {
+    const end = out.indexOf(10, pos);
+    const header = out.toString('utf8', pos, end).match(/^\S+ (\w+) (\d+)$/);
+    pos = end + 1;
+    if (!header) { map.set(spec, undefined); continue; }
+    const size = Number(header[2]);
+    map.set(spec, header[1] === 'blob' ? out.subarray(pos, pos + size) : undefined);
+    pos += size + 1;
+  }
+  return map;
+}
+
+/** setup-workflow 正本在正本 repo 裡的目錄（copy-templates.mjs 的 TEMPLATES）。 */
+const TEMPLATE_ROOT = 'skills/engineering/setup-workflow/templates';
+
+/** 一行裡 `index` 之前沒有未閉合的引號、也不是註解行（copy-templates.mjs 的 inCode）。 */
+function inCode(text, index) {
+  const start = text.lastIndexOf('\n', index - 1) + 1;
+  const before = text.slice(start, index);
+  if (/^\s*(?:\/\/|\/\*|\*)/.test(before)) return false;
+  let quote = null;
+  for (let i = 0; i < before.length; i++) {
+    const char = before[i];
+    if (char === '\\') i++;
+    else if (quote) { if (char === quote) quote = null; }
+    else if (char === "'" || char === '"' || char === '`') quote = char;
+  }
+  return quote === null;
+}
+
+/** 正本 `file`（templates/ 下的路徑）引用的同目錄檔與 fixtures 目錄（copy-templates.mjs 的 references，規則照抄）：{ files, dirs }。 */
+function templateRefs(file, text) {
+  const at = name => posix.join(posix.dirname(file), name);
+  const files = [...text.matchAll(/^(?:\/\/|#) copy-templates: requires (.+)$/gm)].flatMap(m => m[1].trim().split(/\s+/).map(at));
+  if (file.endsWith('.sh')) return { files: [...files, ...[...text.matchAll(/"\$\(dirname "\$0"\)\/([\w.-]+)"/g)].map(m => at(m[1]))], dirs: [] };
+  const patterns = [
+    [/^\s*(?:(?:import|export)\b[^'"`;]*?\bfrom|\}\s*from|import)\s*(['"])(\.\/(?:(?!\1).)+)\1/gm],
+    [/\bimport\(\s*(['"])(\.\/(?:(?!\1).)+)\1\s*\)/g, inCode],
+    [/new URL\(\s*(['"])(\.\/(?:(?!\1).)+)\1/g],
+  ];
+  files.push(...patterns.flatMap(([pattern, keep]) => [...text.matchAll(pattern)].filter(m => !keep || keep(text, m.index)).map(m => at(m[2]))));
+  const dirs = [...text.matchAll(/'(fixtures\/[^'/]+)'/g), ...text.matchAll(/new URL\(\s*`\.\/((?:[^`$/]+\/)*fixtures\/[^`$/]+)\//g)].map(m => at(m[1]));
+  return { files, dirs };
+}
+
+/**
+ * `copy-templates.mjs --all --no-tests` 會處理的檔（#845 review）：從 `named` 出發照正本走訪相依，正本讀 `repo` 的 `ref`（不是工作樹）。
+ * 回傳 { reached: Map templates/ 下的路徑 → 正本內容, missing: [`templates/<路徑>[（templates/<引用檔>）]`] }；被 `excluded` 的檔不走。
+ * missing 是 copy-templates 會失敗的檔：明列或被引用的正本不存在、是目錄，或引用的 fixtures 目錄不存在（它 exit 2 或丟錯，同步不了）。
+ */
+function templateClosure(repo, ref, named, excluded) {
+  // -z：非 ASCII 路徑不加引號跳脫（#845 review：`"…\347\271\201…"` 對不上清單就漏報）。
+  const list = spawnSync('git', ['-C', repo, 'ls-tree', '-r', '-z', '--name-only', ref, '--', `${TEMPLATE_ROOT}/`], { encoding: 'utf8', env: gitEnv(), maxBuffer: 1 << 26 });
+  if (list.status !== 0) throw new Error(`git ls-tree exit ${list.status}：${String(list.stderr).trim()}`);
+  const all = list.stdout.split('\0').filter(Boolean).map(path => path.slice(TEMPLATE_ROOT.length + 1));
+  const known = new Set(all);
+  const reached = new Map();
+  const missing = new Set();
+  const lack = (file, from) => missing.add(`templates/${file}${from ? `（templates/${from}）` : ''}`);
+  let layer = named.map(file => [file]);
+  while (layer.length) {
+    const fresh = new Map();
+    for (const [file, from] of layer) {
+      if (reached.has(file) || fresh.has(file) || excluded(file)) continue;
+      if (known.has(file)) fresh.set(file, from);
+      else lack(file, from);
+    }
+    const texts = blobs(repo, [...fresh.keys()].map(file => `${ref}:${TEMPLATE_ROOT}/${file}`));
+    layer = [];
+    for (const file of fresh.keys()) {
+      const text = texts.get(`${ref}:${TEMPLATE_ROOT}/${file}`);
+      if (!text) { lack(file, fresh.get(file)); continue; }
+      reached.set(file, text);
+      if (!/\.(mjs|sh)$/.test(file)) continue;
+      const { files, dirs } = templateRefs(file, text.toString('utf8'));
+      layer.push(...files.map(path => [path, file]));
+      for (const dir of dirs) {
+        const inside = all.filter(path => path.startsWith(`${dir}/`));
+        if (inside.length) layer.push(...inside.map(path => [path, file]));
+        else lack(dir, file);
+      }
+    }
+  }
+  return { reached, missing: [...missing].sort() };
+}
+
+const sha256 = buffer => createHash('sha256').update(buffer).digest('hex');
+
+/** git fetch 的 stderr 摘成一行：`fatal:`／`error:` 開頭的那行（後面的說明行常只剩半句），沒有就取最後一行。 */
+const fetchError = stderr => {
+  const lines = String(stderr).trim().split('\n').map(line => line.trim()).filter(Boolean);
+  return lines.find(line => /^(fatal|error):/.test(line)) ?? lines.pop();
+};
+
+/**
+ * consumer 的 setup-workflow 副本落後正本（#845，investing#841：副本落後 5 天、六份，要撞到舊行為才發現）。
+ * 主分支的 adapter 沒有 `Template source:` 行（正本 repo 本身也沒有）時回空陣列、不連網。有宣告時：
+ * - 不是網址形式（`<scheme>://`、`[user@]host:path`）的值是正本 repo 的 checkout 路徑（相對路徑以 consumer checkout 為基準）：在那裡 `git fetch origin main`，比 refs/remotes/origin/main；
+ *   不存在或不是 git checkout 印 `TEMPLATES_SKIPPED no-checkout <路徑>`。其他值當 git remote 網址：fetch 它的 main 到 consumer 的 refs/pilot/template-source/<雜湊>（見下）。
+ * - fetch 帶 30 秒逾時、不寫 FETCH_HEAD（不換掉使用者上一次 fetch 的結果）；一小時內（stamp 檔 `.scratch/pilot/templates-source.json` 記的同一個來源）不再 fetch，照上次 fetch 的 ref 在本機比對，
+ *   上次失敗就重印同一行 `TEMPLATES_SKIPPED fetch-failed <錯誤>`。fetch 時拿 `.scratch/pilot/templates-source.lock`：別的 probe 正拿著（2 分鐘內）就不 fetch，照上次的 ref 比、還沒有 ref 時不印。
+ * - fetch 之後才把主分支定成一個 SHA，宣告、清單與副本都從它讀（宣告在等待中被改掉時不印）。
+ * - remote 網址的來源 fetch 到 `refs/pilot/template-source/<宣告值 sha256 前 16 碼>`。來源 ref 只解析一次，整次比對用同一個 SHA。
+ * - 只給測試的掛鉤：`beforeFetchLock` 在讀完過期 stamp、拿鎖之前，`onStaleLock` 見 claimFetchLock，`afterSourceRev` 在解析來源 ref 之後呼叫。
+ * - 主分支的副本清單（docs/agents/workflow-templates.json）讀不到印 `TEMPLATES_SKIPPED no-manifest <清單路徑>`。
+ * - 比對同 `copy-templates.mjs <repo> --all --dry-run --no-tests` 的 UPDATE：從清單的程式副本（.mjs／.sh，測試、fixtures 與 localExceptions 除外）照來源 ref 的正本走訪相依（templateClosure）走到的副本，在主分支的內容與清單記的 sha256 一致（沒手改；照 .gitattributes 轉出的檢出位元組一致也算）、
+ *   git 正規化後的 blob 和正本的 blob 不同時算落後（只差行尾不算）；有 n > 0 份時印一行 `TEMPLATES_BEHIND <n> <副本路徑,…>`（依路徑排序），全部一致時不印。
+ * - 走訪中明列或被引用的正本（含引用的 fixtures 目錄）在來源不存在時 copy-templates 會失敗：改印 `TEMPLATES_SKIPPED missing-source templates/<路徑>[（templates/<引用檔>）]`，不印 TEMPLATES_BEHIND。
+ * 每種情況最多一行，probe 照常完成。
+ */
+export function templatesBehind(checkout, { main = 'main', pilot = join(checkout, '.scratch/pilot'), now = Date.now(), beforeFetchLock, onStaleLock, afterSourceRev } = {}) {
+  const base = `refs/heads/${main}`;
+  const declared = templateSource(show(checkout, base, ADAPTER));
+  if (!declared) return [];
+  // 網址形式（`<scheme>://`、scp 形式的 `[user@]host:path`）是 remote，其餘是 checkout 路徑（相對路徑以 consumer checkout 為基準）。
+  const local = !/^[a-z][a-z0-9+.-]*:\/\//i.test(declared) && !/^[^/\s:]+:/.test(declared);
+  const path = local ? resolve(checkout, declared.replace(/^~(?=\/|$)/, homedir())) : undefined;
+  // 要是 checkout 的根：子目錄的 rev-parse 會往上找到父層 repo，fetch 與比對就跑到別的 repo。
+  if (local && (!existsSync(path) || git(path, 'rev-parse', '--show-toplevel').stdout.trim() !== realpathSync(path))) return [`TEMPLATES_SKIPPED no-checkout ${path}`];
+  // fetch 前先看一次清單：沒有清單就不必連網。fetch 之後再從定下的 SHA 讀一次。
+  if (!templateManifest(show(checkout, base, TEMPLATE_MANIFEST))?.copies) return [`TEMPLATES_SKIPPED no-manifest ${TEMPLATE_MANIFEST}`];
+
+  // remote 來源各 fetch 到自己的 ref（以宣告值的雜湊區分）：換了來源時，舊來源 fetch 過的 ref 不會被拿來比。
+  const [repo, ref] = local ? [path, 'refs/remotes/origin/main'] : [checkout, `${TEMPLATES_REMOTE_REF}/${sha256(declared).slice(0, 16)}`];
+  const stampFile = join(pilot, TEMPLATES_STAMP);
+  /** stamp 記的同一個來源、一小時內的上次結果：{ error }；沒有或過期時 undefined。 */
+  const recent = () => {
+    let stamp;
+    try { stamp = JSON.parse(readFileSync(stampFile, 'utf8')); } catch { return undefined; }
+    const at = Date.parse(stamp?.at);
+    // 上限取實際時間：拿鎖後重讀時，別的 probe 在這個 probe 開始之後寫的 stamp 也算（#845 review）。
+    return stamp?.source === declared && at <= Math.max(now, Date.now()) && now - at < TEMPLATES_TTL_MS ? { error: stamp.error } : undefined;
+  };
+  const lock = join(pilot, TEMPLATES_LOCK);
+  let last = recent();
+  let error;
+  if (last) error = last.error;
+  else {
+    beforeFetchLock?.();
+    const { state: held, token } = claimFetchLock(lock, onStaleLock);
+    // 拿到鎖之後再讀一次 stamp：讀過期 stamp 到拿鎖之間，別的 probe 可能剛 fetch 完、放了鎖。
+    last = held === 'unavailable' ? undefined : recent();
+    if (held === 'busy') {
+      // 別的 probe 正在 fetch（節流不被並行繞過）：照上次的結果與這個來源的 ref 比，還沒有 ref 時這一輪不印，下一輪照新 stamp。
+      error = last?.error;
+      if (!error && !rev(repo, ref)) return [];
+    } else if (last) error = last.error;
+    else {
+      const fetched = spawnSync('git', ['-C', repo, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', local ? 'origin' : declared, `+refs/heads/main:${ref}`],
+        { encoding: 'utf8', env: gitEnv({ GIT_TERMINAL_PROMPT: '0' }), stdio: ['ignore', 'pipe', 'pipe'], timeout: TEMPLATES_FETCH_TIMEOUT_MS });
+      error = /TIMEDOUT/.test(fetched.error?.code ?? '') ? `timeout ${TEMPLATES_FETCH_TIMEOUT_MS / 1000}s`
+        : fetched.status === 0 ? undefined : fetchError(fetched.stderr) || `exit ${fetched.status ?? fetched.signal}`;
+      // stamp 寫不進去只少了節流，下一次照樣 fetch；不讓 probe 失敗。
+      try {
+        mkdirSync(pilot, { recursive: true });
+        writeFileSync(stampFile, `${JSON.stringify({ source: declared, at: new Date(now).toISOString(), ...(error ? { error } : {}) })}\n`);
+      } catch { /* 見上 */ }
+    }
+    if (held === 'claimed') releaseFetchLock(lock, token);
+  }
+  // fetch 可能等了 30 秒（Wait then act）：主分支這時才定成一個 SHA，宣告、清單與副本都從它讀，失敗行也一樣。
+  // 宣告換了或拿掉時這一輪不印，下一輪照新宣告。
+  const head = rev(checkout, base);
+  if (!head || templateSource(show(checkout, head, ADAPTER)) !== declared) return [];
+  if (error) return [`TEMPLATES_SKIPPED fetch-failed ${error}`];
+  // 來源 ref 在比對途中可能被另一個 probe 的 fetch 更新或刪掉：只解析這一次，走訪與讀內容都用這個 SHA（#845 review）。
+  const sourceSha = rev(repo, ref);
+  if (!sourceSha) return [`TEMPLATES_SKIPPED fetch-failed ${ref} missing`];
+  afterSourceRev?.();
+  const manifest = templateManifest(show(checkout, head, TEMPLATE_MANIFEST));
+  if (!manifest?.copies || typeof manifest.copies !== 'object') return [`TEMPLATES_SKIPPED no-manifest ${TEMPLATE_MANIFEST}`];
+
+  // localExceptions 的路徑以 templates/ 為根（同 copy-templates.mjs 的 templatePath）。
+  const exceptions = (Array.isArray(manifest.localExceptions) ? manifest.localExceptions : []).filter(item => typeof item === 'string' && item)
+    .map(item => item.replace(/^(\.\/)?(scripts\/)?/, '').replace(/\/+$/, ''));
+  const excluded = file => exceptions.some(item => file === item || file.startsWith(`${item}/`));
+  // `--all` 明列的名稱：清單裡的程式副本（.mjs／.sh），測試、fixtures 與 localExceptions 除外；再照正本走訪相依（templateClosure）。
+  const named = Object.keys(manifest.copies).map(dest => dest.replace(/^scripts\//, ''))
+    .filter(file => /\.(mjs|sh)$/.test(file) && !file.endsWith('.test.mjs') && !/(^|\/)fixtures\//.test(file) && !excluded(file));
+  const { reached, missing } = templateClosure(repo, sourceSha, named, excluded);
+  // copy-templates --all 會 exit 2 的來源：印 TEMPLATES_BEHIND 只會導向一張同步不了的單（#845 review）。
+  if (missing.length) return [`TEMPLATES_SKIPPED missing-source ${missing[0]}`];
+  const entries = [...reached.keys()].map(file => [`scripts/${file}`, file]).filter(([dest]) => typeof manifest.copies[dest]?.sha256 === 'string');
+  const specs = entries.map(([dest]) => `${head}:${dest}`);
+  // 沒手改：清單記的是 copy-templates 雜湊的工作樹位元組，對上 blob 本身或照 .gitattributes 轉出的檢出位元組（eol=crlf 等）都算。
+  // 落後：照 git 正規化後的 blob 比正本的 blob，只差行尾的副本同步後 git 看不到差異，不算（#845 review）。
+  const copies = blobs(checkout, specs);
+  const checkedOut = blobs(checkout, specs, { filters: true });
+  const behind = entries.filter(([dest, file]) => {
+    const spec = `${head}:${dest}`;
+    const copy = copies.get(spec);
+    if (!copy) return false;
+    const recorded = manifest.copies[dest].sha256;
+    const untouched = sha256(copy) === recorded || (checkedOut.get(spec) && sha256(checkedOut.get(spec)) === recorded);
+    return untouched && !copy.equals(reached.get(file));
+  }).map(([dest]) => dest).sort();
+  return behind.length ? [`TEMPLATES_BEHIND ${behind.length} ${behind.join(',')}`] : [];
 }
 
 /** `.scratch/pilot/` 裡的 batch checkpoint 檔名，依名稱排序。 */
@@ -1598,6 +1878,8 @@ export async function maintainSessions(ctx, repo, file = ledgerPath(), now = new
 
 export async function probe(ctx, checkout, { integration = 'pilot/integration', main = 'main', apply = false, status = false, capacity, skipLabels = [], handoffAfter = 2, retroCollectIn } = {}) {
   const pilot = join(checkout, '.scratch/pilot');
+  // 範本比對可能等 fetch 到 30 秒：最先做，之後才讀 batch、gate、hold 與 tracker，這一輪的判斷才不會用等待前的狀態（Wait then act）。
+  const templates = templatesBehind(checkout, { main, pilot });
   // 開著的 batch checkpoint 的成員：Pool 不再挑它們，池子摘要也略過。
   const batched = new Set(batchFiles(pilot).map(file => parseBatch(readFileSync(join(pilot, file), 'utf8')))
     .filter(({ current }) => !/^closed\b/.test(current)).flatMap(({ members }) => members.map(({ n }) => n)));
@@ -1610,7 +1892,7 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
   const tracker = trackerLines(checkout, batched, projects, gates, integrationLanded(checkout, integration), skipLabels, resolvedGates(readStore(pilot, 'gates.md')), manifest);
   const source = adapterRef(checkout, `refs/heads/${main}`, integration);
   const ahead = adapterAhead(checkout, { integration, main, source });
-  const out = [...checkoutState(checkout, main), ...(source.fetchError ? [`FETCH_FAILED adapter-ref ${source.fetchError}`] : []), ...ahead, ...scriptsAhead(checkout, ahead, { integration, main }), ...hookBehind(checkout, { integration, main }), ...openRows(pilot), ...tracker.lines];
+  const out = [...checkoutState(checkout, main), ...(source.fetchError ? [`FETCH_FAILED adapter-ref ${source.fetchError}`] : []), ...ahead, ...scriptsAhead(checkout, ahead, { integration, main }), ...hookBehind(checkout, { integration, main }), ...templates, ...openRows(pilot), ...tracker.lines];
   if (apply) out.push(...applyParentFixes(checkout, tracker.fixes));
   // session 列（#622）在數成員之前維護：它要等 Orca，放在數完與寫帳本之間會拉長兩者的間隔（Wait then act）。
   if (capacity) await maintainSessions(ctx, capacity, undefined, undefined, { collectIn: retroCollectIn ?? checkout });
