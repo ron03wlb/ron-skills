@@ -61,7 +61,7 @@
 //            HOOK_BEHIND <scripts/路徑>（主分支落後整合分支時，主分支 `.claude/settings.json` 的 hook 指令引用、整合分支內容不同而且不比主分支舊的檔；
 //            依指令順序，每個檔一次：hook 跑的是主 checkout 的舊版）
 //   範本落後（#845）：TEMPLATES_BEHIND <n> <副本路徑,…>（主分支的 adapter 有 `Template source: <正本 repo 的 checkout 路徑或 git remote>` 行時，主分支副本清單
-//            的程式副本（測試、fixtures、localExceptions 除外）有 n 份副本與清單記的 sha256 一致、和來源 main 的正本不同，即 copy-templates.mjs --dry-run 的 UPDATE；依路徑排序，全部一致時不印）｜
+//            的程式副本與它們引用的 fixtures（測試、localExceptions 除外）有 n 份副本與清單記的 sha256 一致、和來源 main 的正本不同，即 copy-templates.mjs --dry-run 的 UPDATE；依路徑排序，全部一致時不印）｜
 //            TEMPLATES_SKIPPED <no-checkout｜fetch-failed｜no-manifest> <細節>（比不了：路徑不存在或不是 git checkout、fetch 失敗或逾時 30 秒、主分支讀不到清單）。
 //            fetch 每小時最多一次（stamp `.scratch/pilot/templates-source.json`，格式見 PILOT-STORE.md），一小時內照上次 fetch 的 ref 比、上次失敗就重印同一行；沒有宣告時不印、不連網
 //   開著的列：REQUEST <requests.md 原文>｜GATE <id> <Issue> <question 或段落標題>｜GATE_MALFORMED <id> <把 resolved 寫進別的欄位的那一行>｜
@@ -528,6 +528,9 @@ function blobs(repo, specs) {
   return map;
 }
 
+/** fixtures 下的副本路徑：[整段, `fixtures/` 之前的目錄（含結尾 `/`）, fixtures 下第一層名稱]。 */
+const FIXTURE = /^(.*?\/?)fixtures\/([^/]+)\//;
+
 const sha256 = buffer => createHash('sha256').update(buffer).digest('hex');
 
 /** git fetch 的 stderr 摘成一行：`fatal:`／`error:` 開頭的那行（後面的說明行常只剩半句），沒有就取最後一行。 */
@@ -544,7 +547,7 @@ const fetchError = stderr => {
  * - fetch 帶 30 秒逾時；一小時內（stamp 檔 `.scratch/pilot/templates-source.json` 記的同一個來源）不再 fetch，照上次 fetch 的 ref 在本機比對，
  *   上次失敗就重印同一行 `TEMPLATES_SKIPPED fetch-failed <錯誤>`。
  * - 主分支的副本清單（docs/agents/workflow-templates.json）讀不到印 `TEMPLATES_SKIPPED no-manifest <清單路徑>`。
- * - 比對同 `copy-templates.mjs <repo> --all --dry-run --no-tests` 的 UPDATE：清單的程式副本（.mjs／.sh，測試、fixtures 與 localExceptions 除外）在主分支的內容與清單記的 sha256 一致（沒手改）、
+ * - 比對同 `copy-templates.mjs <repo> --all --dry-run --no-tests` 的 UPDATE：清單的程式副本（.mjs／.sh，測試與 localExceptions 除外）與同目錄程式以 `fixtures/<名稱>` 引用的 fixtures 副本，在主分支的內容與清單記的 sha256 一致（沒手改）、
  *   和正本不同時算落後；有 n > 0 份時印一行 `TEMPLATES_BEHIND <n> <副本路徑,…>`（依路徑排序），全部一致時不印。正本已刪的副本不算。
  * 每種情況最多一行，probe 照常完成。
  */
@@ -586,13 +589,19 @@ export function templatesBehind(checkout, { main = 'main', pilot = join(checkout
     .map(item => item.replace(/^(\.\/)?(scripts\/)?/, '').replace(/\/+$/, ''));
   const entries = Object.entries(manifest.copies).filter(([dest, entry]) => {
     const file = dest.replace(/^scripts\//, '');
-    // 只比 `copy-templates.mjs --all --no-tests` 會列的程式副本：測試與 fixtures 不在其中，列了同步單也消不掉。
-    if (!/\.(mjs|sh)$/.test(file) || file.endsWith('.test.mjs') || /(^|\/)fixtures\//.test(file)) return false;
+    // 只比 `copy-templates.mjs --all --no-tests` 會走到的副本：測試不算（列了同步單也消不掉）；fixtures 下面見後。
+    if (file.endsWith('.test.mjs') || !(/\.(mjs|sh)$/.test(file) || FIXTURE.test(file))) return false;
     return typeof entry?.template === 'string' && typeof entry.sha256 === 'string' && !exceptions.some(item => file === item || file.startsWith(`${item}/`));
   });
   const copies = blobs(checkout, entries.map(([dest]) => `${base}:${dest}`));
   const templates = blobs(repo, entries.map(([, entry]) => `${ref}:${entry.template}`));
-  const behind = entries.filter(([dest, entry]) => {
+  // fixtures 下的副本只在同目錄的程式副本以 `fixtures/<名稱>` 引用時算（copy-templates 照這個字樣帶入整個目錄；只有測試引用的，--no-tests 不帶）。
+  const programs = entries.filter(([dest]) => !FIXTURE.test(dest)).map(([dest]) => [dirname(dest), copies.get(`${base}:${dest}`)?.toString('utf8') ?? '']);
+  const reached = dest => {
+    const [, dir, name] = dest.match(FIXTURE);
+    return programs.some(([programDir, text]) => programDir === (dir.replace(/\/$/, '') || '.') && text.includes(`fixtures/${name}`));
+  };
+  const behind = entries.filter(([dest]) => !FIXTURE.test(dest) || reached(dest)).filter(([dest, entry]) => {
     const copy = copies.get(`${base}:${dest}`);
     const template = templates.get(`${ref}:${entry.template}`);
     if (!copy || !template) return false;
@@ -1714,6 +1723,8 @@ export async function maintainSessions(ctx, repo, file = ledgerPath(), now = new
 
 export async function probe(ctx, checkout, { integration = 'pilot/integration', main = 'main', apply = false, status = false, capacity, skipLabels = [], handoffAfter = 2, retroCollectIn } = {}) {
   const pilot = join(checkout, '.scratch/pilot');
+  // 範本比對可能等 fetch 到 30 秒：最先做，之後才讀 batch、gate、hold 與 tracker，這一輪的判斷才不會用等待前的狀態（Wait then act）。
+  const templates = templatesBehind(checkout, { main, pilot });
   // 開著的 batch checkpoint 的成員：Pool 不再挑它們，池子摘要也略過。
   const batched = new Set(batchFiles(pilot).map(file => parseBatch(readFileSync(join(pilot, file), 'utf8')))
     .filter(({ current }) => !/^closed\b/.test(current)).flatMap(({ members }) => members.map(({ n }) => n)));
@@ -1723,8 +1734,6 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
   const held = heldIssues(gates);
   // 副本清單同樣取主分支的（#747）：主分支有的副本才算外部 blocker 的修正已同步。
   const manifest = templateManifest(show(checkout, `refs/heads/${main}`, TEMPLATE_MANIFEST));
-  // 範本比對可能等 fetch 到 30 秒：先做，再讀 tracker，`--apply` 才不會照等待前的狀態重開母單（Wait then act）。
-  const templates = templatesBehind(checkout, { main, pilot });
   const tracker = trackerLines(checkout, batched, projects, gates, integrationLanded(checkout, integration), skipLabels, resolvedGates(readStore(pilot, 'gates.md')), manifest);
   const source = adapterRef(checkout, `refs/heads/${main}`, integration);
   const ahead = adapterAhead(checkout, { integration, main, source });
