@@ -24,4 +24,6 @@
 
 - **Entry summaries.** review 判斷題：新增或修改條目開頭的摘要句（`adapter-line.mjs --head` 印的那一句）時，摘要每列一條結果行，作者先跑 `node scripts/doc-excerpt.mjs '<結果行>' <檔> --width 600`，把本文對那一行的每個前提、例外與禁止動作（「不」「先」「跳過」「優先」）都寫進摘要，寫不下就把那一行移到「其他行查」；Spec reviewer 用同一條指令逐行對照，不只讀摘要本身（#797：兩任 worker、五輪 review 每輪只抓到下一層漏的條件，如 `NOT_MAIN` 不進 Push gate、`STAGEABLE` 時延後 Pick）。
 
+- **Waiting until.** pilot worker 照 Issue 或已確認的決策等某個排程時點（例如決策寫明 18:00 實測）才能做下一步時，進入等待前在自己的 checkpoint 追加一行 `waiting-until: <ISO 時間>`（帶時區，例如 `2026-12-08T18:00:00+08:00`；照 [issue-run.md](issue-run.md) 的 `>>` 追加，不另造寫入指令）；時間到、恢復工作時，以及寫結果行（`DONE`／`STOP`）之前追加 `waiting-until: none` 清掉。probe 只讀檔內最後一行 `waiting-until`：超過 stuck-after 且時間未到印 `WORKER <n> WAITING until <時間>`、不印 STUCK；等 heavy-slot、等 review、等人回答都不寫這行（各有自己的訊號或本來就該被回報，#849）。
+
 - **Safety-fact wrappers.** SKILL **Safety fact.** 的類別除預設外，還有 `.claude/settings.json` 放行的寫入 wrapper（`gh-tracker.mjs`、`land.mjs`、`pilot-close.mjs`，見 [pilot-exceptions.md](pilot-exceptions.md) 的 **Permissions.**）：review 點名寫入目標固定、參數白名單封閉兩項事實，並對每個從檔案（批次檔、狀態檔、checkpoint）進到 gh argv 的值試偽造的內容（#451：手改 `created` 可把 `../`、網址或 `-R` 送進 gh，`bin/check` 全綠）。

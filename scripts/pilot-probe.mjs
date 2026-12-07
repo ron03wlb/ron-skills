@@ -99,7 +99,10 @@
 //                 WORKER <n> DONE <sha> from-state（#466：terminal 已結束、畫面沒有結果行，worker checkpoint 最後一行 `State:` 是 `done, candidate <sha>`
 //                 而 sha 等於成員 worktree 的 HEAD；<sha> 是完整的 HEAD，--apply 與 DONE 一樣寫回）｜
 //                 WORKER <n> STUCK exited|stuck-after <分鐘>|orca <錯誤碼>|no-orca|checkpoint <欄位> <值>
-//                 （terminal 已結束卻沒有結果行、超過 stuck-after、讀不到 terminal、沒有 ORCA_CLI_COMMAND、checkpoint 的時間欄位解析不了）｜
+//                 （terminal 已結束卻沒有結果行、超過 stuck-after、讀不到 terminal、沒有 ORCA_CLI_COMMAND、checkpoint 的時間欄位解析不了，
+//                 含 worker checkpoint 最後的 `waiting-until` 值不是 none 也不是 ISO 時間：STUCK checkpoint waiting-until <值>）｜
+//                 WORKER <n> WAITING until <時間>（#849：超過 stuck-after、worker checkpoint 最後一行 `waiting-until: <ISO 時間>` 還沒到：
+//                 worker 照決策等排程時點，不是卡住；算 running、--apply 不寫。已過期、`none`、沒有這行時照舊判 SLOT_*／STUCK）｜
 //                 ORCA_UNAVAILABLE <訊息>（#665 第 3 項：讀 terminal 的錯誤是 Orca 本身不能用，例如自動更新期間的 `Unable to locate Orca.exe next to "…"`：
 //                 整輪只印一行（第一個讀到的訊息），這些成員不印 WORKER 行、不算 STUCK、--apply 不寫，照 running 算容量；下一輪重試）｜
 //                 WORKER <n> SLOT_WAIT <秒>｜WORKER <n> SLOT_HELD <秒>（#644 第 3 項：超過 stuck-after、但旁邊的 heavy-slot.mjs 有排隊者或持有者的 cwd
@@ -1326,9 +1329,29 @@ export async function workerState(ctx, member, now = Date.now(), saved = null) {
   if (!limit) return `STUCK checkpoint stuck-after ${member.stuckAfter}`;
   const minutes = Math.floor((now - started) / 60000);
   if (minutes <= Number(limit)) return `RUNNING ${minutes}`;
-  // 超過 stuck-after 時先看全機重型檢查 slot（#644 第 3 項）：worker 的 pre-commit、bin/check 在排隊或正在跑時不是卡住。
+  // 超過 stuck-after 時先看 worker 自己記的排程等待（#849）：未過期就不是卡住，過期或沒寫照舊往下判。
+  const waiting = waitingUntil(readWorkerCheckpoint(member, ctx.workerState), now);
+  if (waiting) return waiting;
+  // 再看全機重型檢查 slot（#644 第 3 項）：worker 的 pre-commit、bin/check 在排隊或正在跑時不是卡住。
   const slot = await heavySlotState(member.worktree, now);
   return slot ?? `STUCK stuck-after ${minutes}`;
+}
+
+// `waiting-until` 的值：ISO 8601 的日期加時間（時區可省，省略時照 Date.parse 當本地時間）。
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/;
+
+/**
+ * worker checkpoint 最後一行 `waiting-until: <ISO 時間>`（冒號可省，行首可有 `- `／`* `，#849）：worker 照決策等排程時點時寫，恢復工作時寫 `none` 清掉。
+ * 時間還沒到時傳回 `WAITING until <原值>`；值解析不了（不是 `none` 也不是 ISO 時間）時傳回 `STUCK checkpoint waiting-until <值>`；
+ * 已過期、`none`、沒有這一行或讀不到檔時 undefined，照舊判斷。
+ */
+export function waitingUntil(text, now = Date.now()) {
+  const values = [...(text ?? '').matchAll(/^[ \t]*(?:[-*][ \t]+)?waiting-until:?[ \t]+(\S.*?)[ \t]*\r?$/gm)];
+  const value = values.at(-1)?.[1];
+  if (value === undefined || value === 'none') return undefined;
+  const until = ISO_TIME.test(value) ? Date.parse(value) : NaN;
+  if (Number.isNaN(until)) return `STUCK checkpoint waiting-until ${value}`;
+  return until > now ? `WAITING until ${value}` : undefined;
 }
 
 /**
