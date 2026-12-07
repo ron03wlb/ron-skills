@@ -100,7 +100,9 @@
 //   新 session、不在呼叫端程序樹裡的工作行程，由它做上面的全部工作（landing.pid、`regressing:` 標記的 pid 都是它）；前景那支只把它的 stdout／stderr
 //   從 `<主 checkout>/.scratch/pilot/land-relay-<前景 pid>.{out,err}` 轉印出來，以它的 exit code 結束（結果行與 exit 不變）。前景那支被殺時工作行程照樣跑完，
 //   輸出照舊寫進 landing-<key>.out；工作行程是自己程序群組的 leader，持鎖的行程（它或轉交的同名腳本）都在這個群組裡，要中止時
-//   `kill -- -$(ps -o pgid= -p <landing.pid 的 pid> | tr -d ' ')` 停整個群組（只 kill 那個 pid，它起的 land.mjs、Regression 照跑）。不在 git repo、起不了工作行程時照舊在本行程跑。
+//   `kill -- -$(ps -o pgid= -p <landing.pid 的 pid> | tr -d ' ')` 停整個群組（只 kill 那個 pid，它起的 land.mjs、Regression 照跑）。不在 git repo、連中介行程都起不了時照舊在本行程跑。
+//   中介行程把工作行程的 pid 寫進 `land-relay-<前景 pid>.pid`（不看它的 stdout：NODE_OPTIONS 預載的模組可能印字）；中介行程起了卻讀不到 pid 時，
+//   工作行程可能已在跑，前景那支不退回本行程再跑一次，印 `STOP detach <pid 檔> <輸出檔>`、exit 1，轉印檔留著備查（#844 review）。
 // resolver 模組的契約（都可省略；ron-skills 的 scripts/pilot-resolve.mjs 是一例）：
 //   resolveFile(tree, path, kinds)  合併中途、不是戳記檔的衝突檔：傳回合併後的全文（本檔寫回並 git add），解不了傳回 undefined；
 //                                   用到的解法名稱加進 Set kinds，依加入順序出現在 RESOLVED 行。
@@ -832,16 +834,16 @@ function holdLanding(key) {
   };
 }
 
-/** 已脫離的工作行程（與它經 runInStageWorktree 轉交的同名腳本）帶這個環境變數，不再脫離一次。 */
+/** 已脫離的工作行程（與它經 runInStageWorktree 轉交的同名腳本）帶這個環境變數，不再脫離一次；啟動時就從 process.env 拿掉，只明確轉交給同名腳本（resolver 與它的子行程看不到）。 */
 const DETACHED_ENV = 'PILOT_LAND_DETACHED';
 /** 工作行程才有：JSON `[<轉印檔前綴>, <前景那支的 pid>]`（前綴可能含空白），結束時寫 `<前綴>.exit`；啟動時就從 process.env 拿掉，轉交的腳本不會重寫。 */
 const RELAY_ENV = 'PILOT_LAND_RELAY';
 
-/** 中介行程：以 detached（新 session、新程序群組）起工作行程，stdout／stderr 接到轉印檔，印出 pid 就結束，工作行程因此不在前景那支的程序樹裡。 */
-const SPAWNER = `const { spawn } = require('node:child_process'); const { openSync } = require('node:fs');
-const [exec, args, cwd, out, err] = JSON.parse(process.argv[1]);
+/** 中介行程：以 detached（新 session、新程序群組）起工作行程，stdout／stderr 接到轉印檔，pid 寫進 pid 檔就結束，工作行程因此不在前景那支的程序樹裡。 */
+const SPAWNER = `const { spawn } = require('node:child_process'); const { openSync, writeFileSync } = require('node:fs');
+const [exec, args, cwd, out, err, pidFile] = JSON.parse(process.argv[1]);
 const child = spawn(exec, args, { cwd, detached: true, stdio: ['ignore', openSync(out, 'a'), openSync(err, 'a')] });
-child.unref(); process.stdout.write(String(child.pid));`;
+child.unref(); writeFileSync(pidFile, String(child.pid));`;
 
 /**
  * #844（investing batch-447）：coordinator 以 run_in_background 跑本檔，交接時 session 收尾殺掉背景任務（exit 144），Regression 跟著死、繼任者要整個重跑。
@@ -851,27 +853,38 @@ child.unref(); process.stdout.write(String(child.pid));`;
  * 輸出照舊寫進 landing-<key>.out，繼任者的 Probe 照舊印 STAGE_WAIT／REGRESSING／PUSHING。工作行程是自己程序群組的 leader，持鎖的（它本身，或 sync-main、push
  * 經 runInStageWorktree 轉交的同名腳本）都在這個群組裡：要中止 land 時 `kill -- -$(ps -o pgid= -p <landing.pid 的 pid> | tr -d ' ')` 停整個群組
  * （只 kill 那個 pid 時，它起的 land.mjs、Regression 等子行程照跑）。
- * 找不到主 checkout（不在 git repo）或起不了工作行程時傳回 undefined，照常在本行程跑；否則傳回工作行程的 exit code（沒留下 exit code 就結束時 1）。
+ * 找不到主 checkout（不在 git repo）或連中介行程都起不了時傳回 undefined，照常在本行程跑；中介行程起了卻讀不到 pid 時印 STOP detach、傳回 1
+ * （工作行程可能已在跑，退回本行程會同一次呼叫跑兩次）；否則傳回工作行程的 exit code（沒留下 exit code 就結束時 1）。
+ * @param {boolean} detached 本行程已是工作行程（或轉交的同名腳本）
  */
-async function detachAndRelay() {
-  if (process.env[DETACHED_ENV]) return undefined;
+async function detachAndRelay(detached) {
+  if (detached) return undefined;
   const list = spawnSync('git', ['worktree', 'list', '--porcelain'], { encoding: 'utf8', env: childEnv, stdio: ['ignore', 'pipe', 'ignore'] });
   if (list.status !== 0) return undefined;
   const dir = join(list.stdout.split('\n')[0].replace(/^worktree /, ''), '.scratch/pilot');
   const base = join(dir, `land-relay-${process.pid}`);
-  const files = { out: `${base}.out`, err: `${base}.err`, exit: `${base}.exit` };
+  const files = { out: `${base}.out`, err: `${base}.err`, exit: `${base}.exit`, pid: `${base}.pid` };
   try {
     mkdirSync(dir, { recursive: true });
     for (const name of ['out', 'err']) writeFileSync(files[name], '');
-    rmSync(files.exit, { force: true });
+    for (const name of ['exit', 'pid']) rmSync(files[name], { force: true });
   } catch { return undefined; }
   const cleanup = () => { for (const file of Object.values(files)) rmSync(file, { force: true }); };
-  const started = spawnSync(process.execPath, ['-e', SPAWNER, JSON.stringify([process.execPath, [...process.execArgv, process.argv[1], ...process.argv.slice(2)], process.cwd(), files.out, files.err])],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, [DETACHED_ENV]: '1', [RELAY_ENV]: JSON.stringify([base, process.pid]) } });
-  const pid = Number(started.stdout?.trim());
-  if (started.status !== 0 || !Number.isInteger(pid) || pid < 1) {
+  // 中介行程的 stdout 不接（預載模組可能印字），pid 只從 pid 檔讀。
+  const started = spawnSync(process.execPath, ['-e', SPAWNER, JSON.stringify([process.execPath, [...process.execArgv, process.argv[1], ...process.argv.slice(2)], process.cwd(), files.out, files.err, files.pid])],
+    { stdio: ['ignore', 'ignore', 'inherit'], env: { ...process.env, [DETACHED_ENV]: '1', [RELAY_ENV]: JSON.stringify([base, process.pid]) } });
+  if (started.error) {
+    // 中介行程本身沒起來：工作行程一定沒起，照常在本行程跑。
     cleanup();
     return undefined;
+  }
+  let text = '';
+  try { text = readFileSync(files.pid, 'utf8').trim(); } catch { /* 沒寫出 pid 檔 */ }
+  const pid = /^\d+$/.test(text) ? Number(text) : 0;
+  if (pid < 1) {
+    process.stdout.write(`STOP detach ${files.pid} ${files.out}\n`);
+    process.stderr.write(`pilot-land: 中介行程（exit ${started.status ?? started.signal}）沒寫出工作行程的 pid；工作行程可能已在跑，不在本行程重跑，看 landing.pid 與 ${files.out}\n`);
+    return 1;
   }
   const fds = { out: openSync(files.out, 'r'), err: openSync(files.err, 'r') };
   const offset = { out: 0, err: 0 };
@@ -893,10 +906,10 @@ async function detachAndRelay() {
   // exit 檔寫在工作行程的 exit hook 最前面：等它真的結束（landing.pid 已移除）再返回，呼叫端緊接著重跑不會撞 STOP busy。
   for (let i = 0; i < 100 && landAlive(pid); i++) pause(20);
   drain();
-  const text = existsSync(files.exit) ? readFileSync(files.exit, 'utf8').trim() : '';
+  const exitText = existsSync(files.exit) ? readFileSync(files.exit, 'utf8').trim() : '';
   for (const fd of Object.values(fds)) closeSync(fd);
   cleanup();
-  if (/^\d+$/.test(text)) return Number(text);
+  if (/^\d+$/.test(exitText)) return Number(exitText);
   process.stderr.write(`pilot-land: 工作行程 ${pid} 沒留下 exit code 就結束（被 kill？）\n`);
   return 1;
 }
@@ -917,14 +930,16 @@ function reportToRelay() {
         writeFileSync(`${base}.exit`, String(code ?? process.exitCode ?? 0));
         return;
       }
-      rmSync(`${base}.out`, { force: true });
+      for (const suffix of ['out', 'pid']) rmSync(`${base}.${suffix}`, { force: true });
       if (!statSync(`${base}.err`).size) rmSync(`${base}.err`, { force: true });
     } catch { /* 轉印檔已不在 */ }
   });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const relayed = await detachAndRelay();
+  const detached = Boolean(process.env[DETACHED_ENV]);
+  delete process.env[DETACHED_ENV];
+  const relayed = await detachAndRelay(detached);
   if (relayed !== undefined) {
     // 等 stdout／stderr 寫完再結束（pipe 在 macOS 是非同步的）。
     await Promise.all([process.stdout, process.stderr].map(stream => new Promise(done => stream.write('', done))));
@@ -942,7 +957,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const { request, title, check = config.check, integration = config.integration, main = config.main, resolver, workerState = config.workerState } = options;
   // --title 只給 push，push 一定要有。
   if ((key === 'push') !== (title !== undefined) || (title !== undefined && !title.trim())) bad = true;
-  if ((key === 'sync-main' || key === 'push') && !bad) runInStageWorktree(import.meta.url, process.argv.slice(2), { integration });
+  if ((key === 'sync-main' || key === 'push') && !bad) runInStageWorktree(import.meta.url, process.argv.slice(2), { integration, env: detached ? { ...process.env, [DETACHED_ENV]: '1' } : undefined });
   // 本檔所在 checkout 的根：副本在 <root>/scripts/，正本在 <root>/skills/engineering/setup-workflow/templates/，都以 scripts/ 的上一層為準。
   const resolverPath = resolver === undefined ? undefined : resolve(here, '..', resolver);
   const branchName = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
