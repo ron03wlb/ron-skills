@@ -252,8 +252,8 @@
     },
     "scripts/pilot-probe.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-probe.mjs",
-      "commit": "cd2334e9453cb2961dd9ffd8d6b2ac8ee3d8f9d3",
-      "sha256": "45432d02b25ef0865c483166bea4fe20e12c8bc2baa9976eeec64ee4dcc889a9"
+      "commit": "b7420dfd7fd6812e8fc9d13a751b75c9014313a6",
+      "sha256": "2462e15cfb1ad655bb53cc56a574a21f09b4b15703862f66ad9e0bb18e149524"
     },
     "scripts/pilot-register.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-register.mjs",

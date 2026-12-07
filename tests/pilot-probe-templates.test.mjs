@@ -160,6 +160,33 @@ test('來源宣告成 remote 網址：fetch 它的 main 比對，結果相同', 
   assert.deepEqual(templatesBehind(consumer), [behindLine]);
 });
 
+test('remote 來源的 fetch 不寫 consumer 的 FETCH_HEAD（使用者上一次 fetch 的結果不被換掉）', t => {
+  const { temp, consumer } = fixture({ declare: ({ origin }) => `file://${origin}` });
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const fetchHead = join(consumer, '.git/FETCH_HEAD');
+  writeFileSync(fetchHead, 'mine\n');
+  assert.deepEqual(templatesBehind(consumer), [behindLine]);
+  assert.equal(readFileSync(fetchHead, 'utf8'), 'mine\n');
+});
+
+test('consumer 以 eol=crlf 檢出副本：照工作樹的位元組比（同 copy-templates 的判定）', t => {
+  const { temp, consumer } = fixture();
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  // copy-templates 雜湊工作樹的 CRLF 位元組寫進清單；git 的 blob 仍是 LF。
+  write(consumer, '.gitattributes', '*.mjs text eol=crlf\n');
+  const manifestPath = join(consumer, 'docs/agents/workflow-templates.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  for (const file of ALL.filter(file => file !== HAND_EDITED)) manifest.copies[`scripts/${file}`].sha256 = sha256(`// v1 ${file}\r\n`);
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+  commit(consumer, 'crlf');
+  sh(consumer, 'rm', '-q', '-r', '--cached', 'scripts');
+  sh(consumer, 'reset', '-q', '--hard');
+  assert.equal(readFileSync(join(consumer, `scripts/${UNCHANGED}`), 'utf8'), `// v1 ${UNCHANGED}\r\n`);
+  // 工作樹是 CRLF、正本是 LF：copy-templates --dry-run 對沒變的 adapter-line.mjs 也印 UPDATE。
+  const expected = [UNCHANGED, ...BEHIND].map(file => `scripts/${file}`).sort();
+  assert.deepEqual(templatesBehind(consumer), [`TEMPLATES_BEHIND ${expected.length} ${expected.join(',')}`]);
+});
+
 test('copy-templates --all 不會更新的副本（測試、fixtures）不算落後', t => {
   const { temp, consumer } = fixture();
   t.after(() => rmSync(temp, { recursive: true, force: true }));
