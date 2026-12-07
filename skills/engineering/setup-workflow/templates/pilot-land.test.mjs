@@ -1050,6 +1050,30 @@ test('NODE_OPTIONS 預載模組往 stdout 印字：子指令只跑一次，前�
   assert.notEqual(readFileSync(pgid, 'utf8').trim(), own, '子指令在前景那支裡跑了（退回本行程）');
 });
 
+// #844 review P2：轉印迴圈每秒確認工作行程還在；ps 的命令列被 COLUMNS 截短時也不能誤判它已死、提早以 1 結束。
+test('COLUMNS=20：Regression 跑超過一秒時前景那支照樣等到工作行程的 MERGED，exit 0', t => {
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { COLUMNS: '20' } });
+  const result = f.land(f.key, '--check-command', 'sleep 3; bin/check');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.last, /^MERGED 1 [0-9a-f]{40}$/);
+  assert.doesNotMatch(result.stderr, /沒留下 exit code/);
+});
+
+// #844 review P3：轉印檔準備不起來時工作行程還沒起，退回本行程跑不會重跑，但要明確印一行 WARN detach-prepare，不能無聲退回。
+test('轉印檔準備失敗：stderr 印 WARN detach-prepare，照常在本行程跑到 MERGED、子指令只跑一次', t => {
+  const preload = join(realTmpdir(), `pilot-land-noprep-${process.pid}.cjs`);
+  // 只在前景那支（不是 node -e 的中介行程，也還沒脫離）讓 land-relay-*.out 寫不進去。
+  writeFileSync(preload, "if (!process.execArgv.includes('-e') && !process.env.PILOT_LAND_DETACHED) { const fs = require('node:fs'); const write = fs.writeFileSync;\n"
+    + "  fs.writeFileSync = (file, ...rest) => { if (/land-relay-\\d+\\.out$/.test(String(file))) throw Object.assign(new Error('denied'), { code: 'EACCES' }); return write(file, ...rest); }; require('node:module').syncBuiltinESMExports(); }\n");
+  t.after(() => rmSync(preload, { force: true }));
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { NODE_OPTIONS: `--require=${preload}` } });
+  const result = f.land(f.key);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.last, /^MERGED 1 [0-9a-f]{40}$/);
+  assert.match(result.stderr, /^WARN detach-prepare \S+\/land-relay-\d+ EACCES/m);
+  assert.equal(f.checks(), 'check \n');
+});
+
 // 中介行程起了卻寫不出 pid 檔：工作行程可能已在跑，前景那支印 STOP detach（帶 pid 檔與輸出檔）、exit 1，不在本行程重跑。
 test('中介行程寫不出 pid 檔：前景那支印 STOP detach、exit 1，子指令只由工作行程跑一次', async t => {
   const preload = join(realTmpdir(), `pilot-land-nopid-${process.pid}.cjs`);

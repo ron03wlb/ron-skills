@@ -100,7 +100,8 @@
 //   新 session、不在呼叫端程序樹裡的工作行程，由它做上面的全部工作（landing.pid、`regressing:` 標記的 pid 都是它）；前景那支只把它的 stdout／stderr
 //   從 `<主 checkout>/.scratch/pilot/land-relay-<前景 pid>.{out,err}` 轉印出來，以它的 exit code 結束（結果行與 exit 不變）。前景那支被殺時工作行程照樣跑完，
 //   輸出照舊寫進 landing-<key>.out；工作行程是自己程序群組的 leader，持鎖的行程（它或轉交的同名腳本）都在這個群組裡，要中止時
-//   `kill -- -$(ps -o pgid= -p <landing.pid 的 pid> | tr -d ' ')` 停整個群組（只 kill 那個 pid，它起的 land.mjs、Regression 照跑）。不在 git repo、連中介行程都起不了時照舊在本行程跑。
+//   `kill -- -$(ps -o pgid= -p <landing.pid 的 pid> | tr -d ' ')` 停整個群組（只 kill 那個 pid，它起的 land.mjs、Regression 照跑）。不在 git repo、連中介行程都起不了時照舊在本行程跑；
+//   轉印檔準備不起來時也照舊在本行程跑，但先在 stderr 印 `WARN detach-prepare <轉印檔前綴> <錯誤碼>`（這時工作行程還沒起，不會重跑）。
 //   中介行程把工作行程的 pid 寫進 `land-relay-<前景 pid>.pid`（不看它的 stdout：NODE_OPTIONS 預載的模組可能印字）；中介行程起了卻讀不到 pid 時，
 //   工作行程可能已在跑，前景那支不退回本行程再跑一次，印 `STOP detach <pid 檔> <輸出檔>`、exit 1，轉印檔留著備查（#844 review）。
 // resolver 模組的契約（都可省略；ron-skills 的 scripts/pilot-resolve.mjs 是一例）：
@@ -853,7 +854,7 @@ child.unref(); writeFileSync(pidFile, String(child.pid));`;
  * 輸出照舊寫進 landing-<key>.out，繼任者的 Probe 照舊印 STAGE_WAIT／REGRESSING／PUSHING。工作行程是自己程序群組的 leader，持鎖的（它本身，或 sync-main、push
  * 經 runInStageWorktree 轉交的同名腳本）都在這個群組裡：要中止 land 時 `kill -- -$(ps -o pgid= -p <landing.pid 的 pid> | tr -d ' ')` 停整個群組
  * （只 kill 那個 pid 時，它起的 land.mjs、Regression 等子行程照跑）。
- * 找不到主 checkout（不在 git repo）或連中介行程都起不了時傳回 undefined，照常在本行程跑；中介行程起了卻讀不到 pid 時印 STOP detach、傳回 1
+ * 找不到主 checkout（不在 git repo）或連中介行程都起不了時傳回 undefined，照常在本行程跑；轉印檔準備不起來時也是，但先在 stderr 印 `WARN detach-prepare <轉印檔前綴> <錯誤碼>`；中介行程起了卻讀不到 pid 時印 STOP detach、傳回 1
  * （工作行程可能已在跑，退回本行程會同一次呼叫跑兩次）；否則傳回工作行程的 exit code（沒留下 exit code 就結束時 1）。
  * @param {boolean} detached 本行程已是工作行程（或轉交的同名腳本）
  */
@@ -868,7 +869,11 @@ async function detachAndRelay(detached) {
     mkdirSync(dir, { recursive: true });
     for (const name of ['out', 'err']) writeFileSync(files[name], '');
     for (const name of ['exit', 'pid']) rmSync(files[name], { force: true });
-  } catch { return undefined; }
+  } catch (error) {
+    // 工作行程還沒起，退回本行程不會重跑；但要明確說沒有脫離 session（#844 review）。
+    process.stderr.write(`WARN detach-prepare ${base} ${error?.code ?? error?.message}：轉印檔準備不起來，不脫離 session，在本行程跑\n`);
+    return undefined;
+  }
   const cleanup = () => { for (const file of Object.values(files)) rmSync(file, { force: true }); };
   // 中介行程的 stdout 不接（預載模組可能印字），pid 只從 pid 檔讀。
   const started = spawnSync(process.execPath, ['-e', SPAWNER, JSON.stringify([process.execPath, [...process.execArgv, process.argv[1], ...process.argv.slice(2)], process.cwd(), files.out, files.err, files.pid])],
