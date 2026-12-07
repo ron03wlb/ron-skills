@@ -178,7 +178,7 @@ import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:p
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { changedUnits } from './lib/changed-units.mjs';
 import { mergeConflicts } from './lib/merge-tree.mjs';
-import { batchMembers, CheckpointLocked, checkpointCandidate, gateLines, gateSections, heldIssues, heldLine, isResolvedSection, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, readWorkerCheckpoint, regressingMark, requestBatchKey, tableCells, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
+import { batchMembers, CheckpointLocked, checkpointCandidate, gateLines, gateSections, heldIssues, heldLine, isResolvedSection, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, pidAlive, readWorkerCheckpoint, regressingMark, requestBatchKey, tableCells, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
 import { SPINNER, orca } from './orca-session-send.mjs';
 import { PENDING, check as capacityCheck, closeSession, envMissingLines, ledgerPath, machineCap, readLedger, report, sessionRows, touchSessions, validRepo } from './pilot-capacity.mjs';
 import { POOL_FIELDS, blockerOpenScope, landedOn, mainPause, pool, prerequisiteOf } from './issue-pool.mjs';
@@ -1655,8 +1655,10 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
     // 已合入（merged／pushed）的 batch 不再 Stage，範圍改了也不印（#563）。
     if (!/^(closed|merged|pushed)\b/.test(current)) out.push(...scopeChangedLines(key, active, results, tracker.issues));
     // 只有 staged 而且留了標記的 batch 才查行程（ps），其他 batch 不多花一次 spawn；判斷不出來時看 reg-<key>.log 是否還在寫（#563）。
+    // 標記的 pid 確定不在（kill 0 失敗）時不看 log：land 已被中斷，剛寫過的 log 不代表還在跑（#844 review）。
+    const markDead = regressing && !pidAlive(regressing.pid);
     const liveLandSha = /^staged\b/.test(current)
-      ? (regressing && landAlive(regressing.pid) ? regressing.sha : regLogActive(pilot, key) ? current.split(' ')[1] : undefined)
+      ? (regressing && landAlive(regressing.pid) ? regressing.sha : !markDead && regLogActive(pilot, key) ? current.split(' ')[1] : undefined)
       : undefined;
     // #844：標記的 land 已不在、reg log 不再寫也沒有失敗行：land 被中斷（session 收尾殺掉），不是 Regression 沒過。
     const killedLandSha = /^staged\b/.test(current) && regressing && !liveLandSha && !regLogFailed(pilot, key) ? regressing.sha : undefined;

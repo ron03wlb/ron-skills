@@ -593,7 +593,7 @@ test('staged、沒有 regression 行、regressing 標記的 land 已死、reg lo
     writeFileSync(join(pilot, `reg-${key}.log`), text);
     utimesSync(join(pilot, `reg-${key}.log`), old, old);
   };
-  for (const key of ['447', '448', '449']) {
+  for (const key of ['447', '448', '449', '450']) {
     batch(key, `staged ${staged} onto ${onto}`, [{ n: Number(key), state: 'done', candidate: 'abc1234' }]);
     append(key, [`regressing: ${staged} pid ${gone}`]);
   }
@@ -601,11 +601,14 @@ test('staged、沒有 regression 行、regressing 標記的 land 已死、reg lo
   log('447', 'SLOT_ACQUIRED investing:regression\n▶ tests/a.test.mjs\n.... [ 61%]\n');
   log('448', '.... [ 89%]\nCHECK_FAIL tests a.test.mjs\n');
   log('449', 'CI_FAIL https://example.invalid/run/1 tests\n');
+  // 450：log 剛寫過（10 分鐘內），但標記的 pid 確定不在（kill 0 失敗）：log 新舊不再當成 land 還在跑的依據（#844 review）。
+  writeFileSync(join(pilot, 'reg-450.log'), '.... [ 61%]\n');
   const out = lines(probe());
   assert.deepEqual(out.filter(line => /^(RESTAGE|REGRESSING) /.test(line)), [
     'RESTAGE 447 regression-killed',
     'RESTAGE 448 regression-failed none',
     'RESTAGE 449 regression-failed none',
+    'RESTAGE 450 regression-killed',
   ], out.join('\n'));
 });
 
