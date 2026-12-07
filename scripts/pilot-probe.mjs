@@ -551,8 +551,16 @@ const TEMPLATES_REMOTE_REF = 'refs/pilot/template-source';
 /** 清掉繼承的 GIT_DIR 等（同 git()）；`extra` 是額外的環境變數。 */
 const gitEnv = (extra = {}) => ({ ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE'].includes(key))), ...extra });
 
-/** `git cat-file --batch` 一次讀多個 `<ref>:<path>`：Map spec → Buffer（不存在或不是 blob 時 undefined）。失敗時 throw。 */
-function blobs(repo, specs) {
+/**
+ * `git cat-file --batch` 一次讀多個 `<ref>:<path>`：Map spec → Buffer（不存在或不是 blob 時 undefined）。失敗時 throw。
+ * `filters`：照 .gitattributes 轉成檢出到工作樹的位元組（eol=crlf 等），同 copy-templates 雜湊工作樹檔的結果（#845 review）。
+ * git 2.43 的 `--batch --filters` 丟掉路徑（`fatal: missing path`），所以逐檔跑 `cat-file --filters`。
+ */
+function blobs(repo, specs, { filters = false } = {}) {
+  if (filters) return new Map(specs.map(spec => {
+    const result = spawnSync('git', ['-C', repo, 'cat-file', '--filters', spec], { env: gitEnv(), maxBuffer: 1 << 28 });
+    return [spec, result.status === 0 ? result.stdout : undefined];
+  }));
   const map = new Map();
   if (!specs.length) return map;
   const result = spawnSync('git', ['-C', repo, 'cat-file', '--batch'], { input: `${specs.join('\n')}\n`, env: gitEnv(), maxBuffer: 1 << 28 });
@@ -658,14 +666,14 @@ const fetchError = stderr => {
  * 主分支的 adapter 沒有 `Template source:` 行（正本 repo 本身也沒有）時回空陣列、不連網。有宣告時：
  * - 不是網址形式（`<scheme>://`、`[user@]host:path`）的值是正本 repo 的 checkout 路徑（相對路徑以 consumer checkout 為基準）：在那裡 `git fetch origin main`，比 refs/remotes/origin/main；
  *   不存在或不是 git checkout 印 `TEMPLATES_SKIPPED no-checkout <路徑>`。其他值當 git remote 網址：fetch 它的 main 到 consumer 的 refs/pilot/template-source/<雜湊>（見下）。
- * - fetch 帶 30 秒逾時；一小時內（stamp 檔 `.scratch/pilot/templates-source.json` 記的同一個來源）不再 fetch，照上次 fetch 的 ref 在本機比對，
+ * - fetch 帶 30 秒逾時、不寫 FETCH_HEAD（不換掉使用者上一次 fetch 的結果）；一小時內（stamp 檔 `.scratch/pilot/templates-source.json` 記的同一個來源）不再 fetch，照上次 fetch 的 ref 在本機比對，
  *   上次失敗就重印同一行 `TEMPLATES_SKIPPED fetch-failed <錯誤>`。fetch 時拿 `.scratch/pilot/templates-source.lock`：別的 probe 正拿著（2 分鐘內）就不 fetch，照上次的 ref 比、還沒有 ref 時不印。
  * - fetch 之後才把主分支定成一個 SHA，宣告、清單與副本都從它讀（宣告在等待中被改掉時不印）。
  * - remote 網址的來源 fetch 到 `refs/pilot/template-source/<宣告值 sha256 前 16 碼>`。來源 ref 只解析一次，整次比對用同一個 SHA。
  * - 只給測試的掛鉤：`beforeFetchLock` 在讀完過期 stamp、拿鎖之前，`onStaleLock` 見 claimFetchLock，`afterSourceRev` 在解析來源 ref 之後呼叫。
  * - 主分支的副本清單（docs/agents/workflow-templates.json）讀不到印 `TEMPLATES_SKIPPED no-manifest <清單路徑>`。
  * - 比對同 `copy-templates.mjs <repo> --all --dry-run --no-tests` 的 UPDATE：從清單的程式副本（.mjs／.sh，測試、fixtures 與 localExceptions 除外）照來源 ref 的正本走訪相依（templateClosure）走到的副本，在主分支的內容與清單記的 sha256 一致（沒手改）、
- *   和正本不同時算落後；有 n > 0 份時印一行 `TEMPLATES_BEHIND <n> <副本路徑,…>`（依路徑排序），全部一致時不印。
+ *   和正本不同時算落後（副本照 .gitattributes 轉成工作樹的位元組再雜湊，同 copy-templates）；有 n > 0 份時印一行 `TEMPLATES_BEHIND <n> <副本路徑,…>`（依路徑排序），全部一致時不印。
  * - 走訪中明列或被引用的正本（含引用的 fixtures 目錄）在來源不存在時 copy-templates 會失敗：改印 `TEMPLATES_SKIPPED missing-source templates/<路徑>[（templates/<引用檔>）]`，不印 TEMPLATES_BEHIND。
  * 每種情況最多一行，probe 照常完成。
  */
@@ -707,7 +715,7 @@ export function templatesBehind(checkout, { main = 'main', pilot = join(checkout
       if (!error && !rev(repo, ref)) return [];
     } else if (last) error = last.error;
     else {
-      const fetched = spawnSync('git', ['-C', repo, 'fetch', '-q', '--no-tags', local ? 'origin' : declared, `+refs/heads/main:${ref}`],
+      const fetched = spawnSync('git', ['-C', repo, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', local ? 'origin' : declared, `+refs/heads/main:${ref}`],
         { encoding: 'utf8', env: gitEnv({ GIT_TERMINAL_PROMPT: '0' }), stdio: ['ignore', 'pipe', 'pipe'], timeout: TEMPLATES_FETCH_TIMEOUT_MS });
       error = /TIMEDOUT/.test(fetched.error?.code ?? '') ? `timeout ${TEMPLATES_FETCH_TIMEOUT_MS / 1000}s`
         : fetched.status === 0 ? undefined : fetchError(fetched.stderr) || `exit ${fetched.status ?? fetched.signal}`;
@@ -742,7 +750,7 @@ export function templatesBehind(checkout, { main = 'main', pilot = join(checkout
   // copy-templates --all 會 exit 2 的來源：印 TEMPLATES_BEHIND 只會導向一張同步不了的單（#845 review）。
   if (missing.length) return [`TEMPLATES_SKIPPED missing-source ${missing[0]}`];
   const entries = [...reached.keys()].map(file => [`scripts/${file}`, file]).filter(([dest]) => typeof manifest.copies[dest]?.sha256 === 'string');
-  const copies = blobs(checkout, entries.map(([dest]) => `${head}:${dest}`));
+  const copies = blobs(checkout, entries.map(([dest]) => `${head}:${dest}`), { filters: true });
   const behind = entries.filter(([dest, file]) => {
     const copy = copies.get(`${head}:${dest}`);
     if (!copy) return false;
