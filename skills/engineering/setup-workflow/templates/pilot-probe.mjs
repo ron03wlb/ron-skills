@@ -61,7 +61,7 @@
 //            HOOK_BEHIND <scripts/路徑>（主分支落後整合分支時，主分支 `.claude/settings.json` 的 hook 指令引用、整合分支內容不同而且不比主分支舊的檔；
 //            依指令順序，每個檔一次：hook 跑的是主 checkout 的舊版）
 //   範本落後（#845）：TEMPLATES_BEHIND <n> <副本路徑,…>（主分支的 adapter 有 `Template source: <正本 repo 的 checkout 路徑或 git remote>` 行時，主分支副本清單
-//            （localExceptions 除外）有 n 份副本與清單記的 sha256 一致、和來源 main 的正本不同，即 copy-templates.mjs --dry-run 的 UPDATE；依路徑排序，全部一致時不印）｜
+//            的程式副本（測試、fixtures、localExceptions 除外）有 n 份副本與清單記的 sha256 一致、和來源 main 的正本不同，即 copy-templates.mjs --dry-run 的 UPDATE；依路徑排序，全部一致時不印）｜
 //            TEMPLATES_SKIPPED <no-checkout｜fetch-failed｜no-manifest> <細節>（比不了：路徑不存在或不是 git checkout、fetch 失敗或逾時 30 秒、主分支讀不到清單）。
 //            fetch 每小時最多一次（stamp `.scratch/pilot/templates-source.json`，格式見 PILOT-STORE.md），一小時內照上次 fetch 的 ref 比、上次失敗就重印同一行；沒有宣告時不印、不連網
 //   開著的列：REQUEST <requests.md 原文>｜GATE <id> <Issue> <question 或段落標題>｜GATE_MALFORMED <id> <把 resolved 寫進別的欄位的那一行>｜
@@ -177,7 +177,7 @@
 // exit：0 印完；2 用法錯誤；3 `--apply` 的 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，該 batch 沒寫、其他行照印，#345）；1 其他失敗（Bare guard 或 git status 失敗、APPLY_MISS、PARENT_APPLY_FAILED 等）。
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -493,7 +493,9 @@ export function hookBehind(checkout, { integration = 'pilot/integration', main =
 
 /** adapter 的 `Template source:` 行宣告的範本正本來源（正本 repo 的 checkout 路徑或 git remote，可包在 code span 裡）；沒有這一行時 undefined（#845）。 */
 export function templateSource(adapter) {
-  return (adapter ?? '').match(/^(?:[-*]\s+)?Template source:\s*`?([^`\s]+)`?/m)?.[1];
+  // 包在 code span 裡時取整段（路徑可以有空白），否則取第一個不含空白的字。
+  const match = (adapter ?? '').match(/^(?:[-*]\s+)?Template source:[ \t]*(?:`([^`\n]+)`|([^`\s]+))/m);
+  return match ? (match[1] ?? match[2]).trim() || undefined : undefined;
 }
 
 /** templatesBehind 的 stamp 檔（`.scratch/pilot/` 下）：上次 fetch 的來源、時間與失敗原因。 */
@@ -528,6 +530,12 @@ function blobs(repo, specs) {
 
 const sha256 = buffer => createHash('sha256').update(buffer).digest('hex');
 
+/** git fetch 的 stderr 摘成一行：`fatal:`／`error:` 開頭的那行（後面的說明行常只剩半句），沒有就取最後一行。 */
+const fetchError = stderr => {
+  const lines = String(stderr).trim().split('\n').map(line => line.trim()).filter(Boolean);
+  return lines.find(line => /^(fatal|error):/.test(line)) ?? lines.pop();
+};
+
 /**
  * consumer 的 setup-workflow 副本落後正本（#845，investing#841：副本落後 5 天、六份，要撞到舊行為才發現）。
  * 主分支的 adapter 沒有 `Template source:` 行（正本 repo 本身也沒有）時回空陣列、不連網。有宣告時：
@@ -536,7 +544,7 @@ const sha256 = buffer => createHash('sha256').update(buffer).digest('hex');
  * - fetch 帶 30 秒逾時；一小時內（stamp 檔 `.scratch/pilot/templates-source.json` 記的同一個來源）不再 fetch，照上次 fetch 的 ref 在本機比對，
  *   上次失敗就重印同一行 `TEMPLATES_SKIPPED fetch-failed <錯誤>`。
  * - 主分支的副本清單（docs/agents/workflow-templates.json）讀不到印 `TEMPLATES_SKIPPED no-manifest <清單路徑>`。
- * - 比對同 `copy-templates.mjs <repo> --dry-run` 的 UPDATE：清單的副本（扣掉 localExceptions）在主分支的內容與清單記的 sha256 一致（沒手改）、
+ * - 比對同 `copy-templates.mjs <repo> --all --dry-run --no-tests` 的 UPDATE：清單的程式副本（.mjs／.sh，測試、fixtures 與 localExceptions 除外）在主分支的內容與清單記的 sha256 一致（沒手改）、
  *   和正本不同時算落後；有 n > 0 份時印一行 `TEMPLATES_BEHIND <n> <副本路徑,…>`（依路徑排序），全部一致時不印。正本已刪的副本不算。
  * 每種情況最多一行，probe 照常完成。
  */
@@ -546,7 +554,8 @@ export function templatesBehind(checkout, { main = 'main', pilot = join(checkout
   if (!declared) return [];
   const local = /^[/~.]/.test(declared);
   const path = local ? resolve(checkout, declared.replace(/^~(?=\/|$)/, homedir())) : undefined;
-  if (local && (!existsSync(path) || git(path, 'rev-parse', '--git-dir').status !== 0)) return [`TEMPLATES_SKIPPED no-checkout ${path}`];
+  // 要是 checkout 的根：子目錄的 rev-parse 會往上找到父層 repo，fetch 與比對就跑到別的 repo。
+  if (local && (!existsSync(path) || git(path, 'rev-parse', '--show-toplevel').stdout.trim() !== realpathSync(path))) return [`TEMPLATES_SKIPPED no-checkout ${path}`];
   const manifest = templateManifest(show(checkout, base, TEMPLATE_MANIFEST));
   if (!manifest?.copies || typeof manifest.copies !== 'object') return [`TEMPLATES_SKIPPED no-manifest ${TEMPLATE_MANIFEST}`];
 
@@ -562,9 +571,12 @@ export function templatesBehind(checkout, { main = 'main', pilot = join(checkout
     const fetched = spawnSync('git', ['-C', repo, 'fetch', '-q', '--no-tags', local ? 'origin' : declared, refspec],
       { encoding: 'utf8', env: gitEnv({ GIT_TERMINAL_PROMPT: '0' }), stdio: ['ignore', 'pipe', 'pipe'], timeout: TEMPLATES_FETCH_TIMEOUT_MS });
     error = /TIMEDOUT/.test(fetched.error?.code ?? '') ? `timeout ${TEMPLATES_FETCH_TIMEOUT_MS / 1000}s`
-      : fetched.status === 0 ? undefined : (fetched.stderr.trim().split('\n').pop() || `exit ${fetched.status ?? fetched.signal}`);
-    mkdirSync(pilot, { recursive: true });
-    writeFileSync(stampFile, `${JSON.stringify({ source: declared, at: new Date(now).toISOString(), ...(error ? { error } : {}) })}\n`);
+      : fetched.status === 0 ? undefined : fetchError(fetched.stderr) || `exit ${fetched.status ?? fetched.signal}`;
+    // stamp 寫不進去只少了節流，下一次照樣 fetch；不讓 probe 失敗。
+    try {
+      mkdirSync(pilot, { recursive: true });
+      writeFileSync(stampFile, `${JSON.stringify({ source: declared, at: new Date(now).toISOString(), ...(error ? { error } : {}) })}\n`);
+    } catch { /* 見上 */ }
   }
   if (error) return [`TEMPLATES_SKIPPED fetch-failed ${error}`];
   if (!rev(repo, ref)) return [`TEMPLATES_SKIPPED fetch-failed ${ref} missing`];
@@ -574,6 +586,8 @@ export function templatesBehind(checkout, { main = 'main', pilot = join(checkout
     .map(item => item.replace(/^(\.\/)?(scripts\/)?/, '').replace(/\/+$/, ''));
   const entries = Object.entries(manifest.copies).filter(([dest, entry]) => {
     const file = dest.replace(/^scripts\//, '');
+    // 只比 `copy-templates.mjs --all --no-tests` 會列的程式副本：測試與 fixtures 不在其中，列了同步單也消不掉。
+    if (!/\.(mjs|sh)$/.test(file) || file.endsWith('.test.mjs') || /(^|\/)fixtures\//.test(file)) return false;
     return typeof entry?.template === 'string' && typeof entry.sha256 === 'string' && !exceptions.some(item => file === item || file.startsWith(`${item}/`));
   });
   const copies = blobs(checkout, entries.map(([dest]) => `${base}:${dest}`));
@@ -1709,10 +1723,12 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
   const held = heldIssues(gates);
   // 副本清單同樣取主分支的（#747）：主分支有的副本才算外部 blocker 的修正已同步。
   const manifest = templateManifest(show(checkout, `refs/heads/${main}`, TEMPLATE_MANIFEST));
+  // 範本比對可能等 fetch 到 30 秒：先做，再讀 tracker，`--apply` 才不會照等待前的狀態重開母單（Wait then act）。
+  const templates = templatesBehind(checkout, { main, pilot });
   const tracker = trackerLines(checkout, batched, projects, gates, integrationLanded(checkout, integration), skipLabels, resolvedGates(readStore(pilot, 'gates.md')), manifest);
   const source = adapterRef(checkout, `refs/heads/${main}`, integration);
   const ahead = adapterAhead(checkout, { integration, main, source });
-  const out = [...checkoutState(checkout, main), ...(source.fetchError ? [`FETCH_FAILED adapter-ref ${source.fetchError}`] : []), ...ahead, ...scriptsAhead(checkout, ahead, { integration, main }), ...hookBehind(checkout, { integration, main }), ...templatesBehind(checkout, { main, pilot }), ...openRows(pilot), ...tracker.lines];
+  const out = [...checkoutState(checkout, main), ...(source.fetchError ? [`FETCH_FAILED adapter-ref ${source.fetchError}`] : []), ...ahead, ...scriptsAhead(checkout, ahead, { integration, main }), ...hookBehind(checkout, { integration, main }), ...templates, ...openRows(pilot), ...tracker.lines];
   if (apply) out.push(...applyParentFixes(checkout, tracker.fixes));
   // session 列（#622）在數成員之前維護：它要等 Orca，放在數完與寫帳本之間會拉長兩者的間隔（Wait then act）。
   if (capacity) await maintainSessions(ctx, capacity, undefined, undefined, { collectIn: retroCollectIn ?? checkout });
