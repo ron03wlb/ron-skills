@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { env, git, write } from './helpers/git-fixture.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
 
@@ -671,4 +671,28 @@ test('#568：來源 checkout 落後 upstream 時 stderr 印 SOURCE_BEHIND、exit
   const caughtUp = run(copier, target, 'a');
   assert.equal(caughtUp.status, 0, caughtUp.stderr);
   assert.equal(readFileSync(join(target, 'scripts/b.mjs'), 'utf8'), 'export const b = 2;\n');
+});
+
+// #855：macOS 的 stdout 管道（Node 的 socketpair）緩衝小，寫不進去的輸出排在行程內的佇列；
+// 印完整份 diff 就 process.exit 會丟掉佇列，PR #852 的 checks-macos 因此只讀到前 20 行 UPDATE。
+// Linux 的緩衝較大，這裡讓讀端先不讀，把多 MB 的 diff 塞爆緩衝，重現同一條路徑。
+test('#855：讀端慢時，--dry-run 印完 diff 後的結果行照樣送到（不因 process.exit 截斷）', async t => {
+  const { source, target, copier } = fixture(t);
+  write(source, { 'skills/engineering/setup-workflow/templates/big.mjs': `${'// '.padEnd(100, 'x')}\n`.repeat(8000) });
+  git(source, 'add', '.');
+  git(source, 'commit', '-qm', 'big');
+  write(target, { 'scripts/big.mjs': 'old\n' });
+  const child = spawn('node', [copier, target, '--dry-run', 'big'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  // 先掛 listener 再 pause：沒有 listener 的 stdout 在子行程 exit 時會被 Node resume 掉、資料直接丟。
+  const out = [];
+  child.stdout.on('data', chunk => out.push(chunk)).pause();
+  child.stderr.resume();
+  await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 2000))]);
+  child.stdout.resume();
+  assert.equal(await closed, 0);
+  const lines = Buffer.concat(out).toString('utf8').trimEnd().split('\n');
+  assert.equal(lines[0], 'DIFF scripts/big.mjs');
+  assert.equal(lines.at(-1), 'PLANNED 1');
 });
