@@ -290,6 +290,11 @@
       "commit": "3eaff1e2a66b9b77b101d0ee67e6ae5026fcc88e",
       "sha256": "9efbaee237a6c4227c494ba5fe5cfd1b3ed7fa7184c6f20327fcc19d3ac48f9e"
     },
+    "scripts/retro-tab-close.mjs": {
+      "template": "skills/engineering/setup-workflow/templates/retro-tab-close.mjs",
+      "commit": "cd2334e9453cb2961dd9ffd8d6b2ac8ee3d8f9d3",
+      "sha256": "d13dcc5e0f6b0322d2cd203c39b2dd494003b8f1fd28992b9808d9b2a6d4875a"
+    },
     "scripts/run-codex-review.mjs": {
       "template": "skills/engineering/setup-workflow/templates/run-codex-review.mjs",
       "commit": "949c8dbf5557b06105c13aa36ae67f7859f19263",
@@ -307,8 +312,8 @@
     },
     "scripts/tab-sweep.mjs": {
       "template": "skills/engineering/setup-workflow/templates/tab-sweep.mjs",
-      "commit": "4f520eddd7a3d462faf2bcf2ffbc7c5f3c7da4e0",
-      "sha256": "02ffce0ccf92a166f6bf86cd15290621a2bb01ce1545d4e6c62680c551eb1a22"
+      "commit": "cd2334e9453cb2961dd9ffd8d6b2ac8ee3d8f9d3",
+      "sha256": "0cca31c1fb93d075f676dc1632b2b61328783a09d5a7e66b2b0cabe30fe3017b"
     },
     "scripts/token-usage.mjs": {
       "template": "skills/engineering/setup-workflow/templates/token-usage.mjs",
