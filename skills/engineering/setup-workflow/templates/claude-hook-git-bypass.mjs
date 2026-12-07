@@ -49,6 +49,7 @@
 //   訊息「會讓 HEAD 離開分支（detached HEAD）」；actionable：讀舊版用 `git show <rev>:<path>`（retro spay2 db00b6a5#1：worktree 內 `git checkout -q 7da0a2eae -- 2>/dev/null`
 //   想讀舊檔，HEAD 離開任務分支）；暫存 clone 用 `git switch -c <tmp> <rev>`（spay2 retro c31287e9#1：scratchpad 內 clone 的 `git checkout --detach` 被擋，只加訊息、不放寬規則）。不分主 checkout 或 worktree：主 checkout 的 claude-hook-main-checkout.mjs 放行 `checkout … --` 與非本機分支的 rev，兩邊都會踩到。
 //   唯一的例外是 `--detach`／`-d <本機分支>` 在本來就 detached HEAD 的工作樹上（#548：investing 的 collector-develop 以 `git checkout --detach develop` 刷新）：只有這時呼叫 git 查工作樹（見 detachedOnBranch）。
+//   前段只能是 `git fetch`（可接 `| tail`／`| head`）或 `cd` 到 cwd 本身（#848）；其他前段照擋，訊息說明只能單獨一個呼叫或只接在 `git fetch` 之後。
 //   不帶 `--detach` 的 `git checkout <rev>` 不呼叫 git，`<rev>` 以字面判斷：7–40 位十六進位、含 `~`／`^`／`@{`（`@{-N}` 同 `-`，不算）、`HEAD` 開頭帶後綴，或 `origin/`、`refs/remotes/`、`refs/tags/` 開頭；
 //   分支名稱、`-`、建分支（`-b`／`-B`／`--orphan`）與帶路徑的 `git checkout <rev> -- <path>`、`git checkout <rev> <path>` 放行。
 // `--background-only` 另有內建項目 BUILTIN_BACKGROUND_ONLY（`orca-session-send.mjs --when-idle`，retro spay2 1a01bf03#8），訊息同 `--background-only`。
@@ -58,7 +59,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // 引號內會被執行的情形：shell 的 -c、eval、ssh、watch；另一支直譯器的 -c／-e；管線或 here-string 餵給 shell。
@@ -808,14 +809,29 @@ const REDIRECT_WORD = /^(?:\d+|&)?(?:>>?|<)(?:&?\S*)$/;
  * 例外（#548）：`--detach`／`-d` 只帶一個 rev、工作樹本來就是 detached HEAD、rev 是本機分支時放行：HEAD 本來就不在分支上
  * （investing 的 collector-develop 以 `git checkout --detach develop` 刷新）。查詢以 cwd 為工作目錄、原樣帶指令的 `-C` 序列，路徑語意（符號連結、`..`）交給 git。
  * 只放行查得到的情形，其餘照擋：指令帶 `-C` 以外的 git 全域選項（`--git-dir`、`--work-tree`、`-c`…）或 `VAR=` 前綴、
- * 同一指令前段有 `git fetch` 以外的指令（`cd`、`git switch main` 等會改變目錄或 HEAD）、git 查不到狀態。
+ * 同一指令前段有安全前段以外的指令（`cd` 到別處、`git switch main` 等會改變目錄或 HEAD）、git 查不到狀態。
+ * 安全前段（#848）：`git fetch`、接在 fetch 之後只帶選項與數字的 `tail`／`head`（`2>&1 | tail -2`）、路徑解析後就是 cwd 的 `cd <path>`。
  * @param {string} command Bash tool 的完整指令
  * @param {string} [cwd] 指令執行的目錄（hook 輸入的 cwd）
  * @returns {string|null} 命中的指令摘要；未命中為 null
  */
 export function detachReason(command, cwd = process.cwd()) {
-  // 前段只有 `git fetch` 時，執行到這一段時的目錄與 HEAD 仍是現在查得到的。
+  return detachFinding(command, cwd)?.summary ?? null;
+}
+
+// fetch 輸出的過濾段：`tail`／`head` 只帶選項與數字（不讀檔）。
+const OUTPUT_FILTER = words => /^(?:tail|head)$/.test(words[0]) && words.slice(1).every(arg => /^(?:-[nc]?\d*|\d+)$/.test(arg));
+
+/**
+ * detachReason 的判定；prefix 為 true 表示 `--detach`／`-d` 前有無法判定為安全的前段（拒絕訊息據此說明，#848）。
+ * @param {string} command Bash tool 的完整指令
+ * @param {string} cwd 指令執行的目錄
+ * @returns {{summary: string, prefix: boolean}|null}
+ */
+function detachFinding(command, cwd) {
+  // 前段只有安全前段時，執行到這一段時的目錄與 HEAD 仍是現在查得到的。
   let priorSafe = true;
+  let afterFetch = false;
   for (const raw of simpleCommands(command)) {
     const words = [];
     for (let i = 0; i < raw.length; i++) {
@@ -826,7 +842,12 @@ export function detachReason(command, cwd = process.cwd()) {
     let assigns = false;
     for (; at < words.length && (LEADING_WORD.test(words[at]) || /^\w+=/.test(words[at])); at++) if (/^\w+=/.test(words[at])) assigns = true;
     const prior = priorSafe;
+    const fetched = afterFetch;
     priorSafe = false;
+    afterFetch = false;
+    const head = words.slice(at);
+    if (!assigns && head.length === 2 && head[0] === 'cd' && resolve(cwd, head[1]) === resolve(cwd)) priorSafe = prior;
+    if (!assigns && fetched && OUTPUT_FILTER(head)) priorSafe = afterFetch = prior;
     if (!/^(?:\S*\/)?git$/.test(words[at] ?? '')) continue;
     at++;
     const chdirs = [];
@@ -837,23 +858,23 @@ export function detachReason(command, cwd = process.cwd()) {
       at += GIT_GLOBAL_WITH_ARG.has(words[at]) ? 2 : 1;
     }
     const [sub, ...rest] = words.slice(at);
-    if (sub === 'fetch') priorSafe = prior;
+    if (sub === 'fetch') priorSafe = afterFetch = prior;
     const detachedToBranch = () => prior && onlyChdir && detachedOnBranch(cwd, chdirs, rest);
     if (sub === 'switch' && rest.some(arg => arg === '--detach' || arg === '-d')) {
       if (detachedToBranch()) continue;
-      return `git switch ${rest.includes('-d') ? '-d' : '--detach'}`;
+      return { summary: `git switch ${rest.includes('-d') ? '-d' : '--detach'}`, prefix: !prior };
     }
     if (sub !== 'checkout') continue;
     if (rest.includes('--detach')) {
       if (detachedToBranch()) continue;
-      return 'git checkout --detach';
+      return { summary: 'git checkout --detach', prefix: !prior };
     }
     if (rest.some(arg => ['-b', '-B', '--orphan'].includes(arg) || arg.startsWith('--pathspec-from-file'))) continue;
     const dash = rest.indexOf('--');
     const before = (dash < 0 ? rest : rest.slice(0, dash)).filter(arg => !arg.startsWith('-'));
     const after = dash < 0 ? [] : rest.slice(dash + 1);
     if (before.length !== 1 || after.length) continue;
-    if (DETACHING_REV.test(before[0])) return `git checkout ${before[0]}${dash < 0 ? '' : ' --'}`;
+    if (DETACHING_REV.test(before[0])) return { summary: `git checkout ${before[0]}${dash < 0 ? '' : ' --'}`, prefix: false };
   }
   return null;
 }
@@ -901,9 +922,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       + (excerpt ? "改用 `node scripts/doc-excerpt.mjs '<詞>' <檔案>…`（前後各取 60 字，`--width <n>` 調整）。\n"
         : '改用 Python 讀檔，以 `re.finditer` 取比對處前後的字。\n'));
   }
-  const detach = detachReason(command, hookInput?.cwd || process.cwd());
+  const detach = detachFinding(command, hookInput?.cwd || process.cwd());
   if (detach) {
-    deny(`拒絕：\`${detach}\` 會讓 HEAD 離開分支（detached HEAD），之後的 commit 不在任務分支上。只要讀舊版內容用 \`git show <rev>:<path>\``
+    deny(`拒絕：\`${detach.summary}\` 會讓 HEAD 離開分支（detached HEAD），之後的 commit 不在任務分支上。`
+      + (detach.prefix ? '在本來就 detached 的工作樹上切到本機分支時，`git checkout --detach` 只能單獨一個呼叫或只接在 `git fetch` 之後'
+        + '（前面可以有 `cd` 到目前目錄，fetch 可接 `| tail -N`／`| head -N`）：其他前段可能改變目錄或 HEAD，hook 無法判定；把前段拆到另一個呼叫。' : '')
+      + '只要讀舊版內容用 `git show <rev>:<path>`'
       + '（整棵樹用 `git archive <rev> | tar -x -C <暫存目錄>`）；要把檔案還原成舊版用 `git checkout <rev> -- <path>`（帶路徑，HEAD 不動）。'
       + '暫存 clone 用 `git switch -c <tmp> <rev>`。\n');
   }
