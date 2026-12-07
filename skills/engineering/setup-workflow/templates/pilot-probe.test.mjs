@@ -2699,6 +2699,50 @@ test('超過 stuck-after、成員 worktree 的檢查正持有 heavy-slot：印 S
   assert.ok(lines(result).some(line => /^WORKER 561 SLOT_HELD \d+$/.test(line)), result.stdout);
 });
 
+// #849（investing #827）：worker 照決策等 18:00、21:00 的排程實測，Probe 每輪印 STUCK stuck-after 111…305，coordinator 要另讀畫面才知是誤報。
+// worker 在自己的 checkpoint 寫 `waiting-until: <ISO 時間>`，超過 stuck-after 時 Probe 讀最後一行：未來時間印 WAITING，算 running、--apply 不寫。
+test('waiting-until：超過 stuck-after、checkpoint 最後的 waiting-until 在未來時印 WAITING until <時間>，不印 STUCK，--apply 不寫回', t => {
+  const { pilot, batch, probe, temp } = fixture(t, { screens: { term_849: { status: 'running', tail: ['❯'] } } });
+  const worktree = join(temp, 'w', 'issue-849');
+  mkdirSync(join(worktree, '.scratch/issue-run-849'), { recursive: true });
+  const until = new Date(Date.now() + 3 * 3600000).toISOString();
+  writeFileSync(join(worktree, '.scratch/issue-run-849/state.md'), `# issue-run 849\n\n## notes\nwaiting-until: none\nwaiting-until: ${until}\n`);
+  batch('849', 'dispatched 2026-12-08T05:00:00+08:00', [{ n: 849, started: ago(200), worktree }]);
+  const before = readFileSync(join(pilot, 'batch-849.md'), 'utf8');
+  const result = probe({ args: ['--apply'] });
+  assert.equal(result.status, 0, result.stderr);
+  const out = lines(result);
+  assert.ok(out.includes(`WORKER 849 WAITING until ${until}`), result.stdout);
+  assert.ok(!out.some(line => /STUCK/.test(line)), result.stdout);
+  assert.equal(readFileSync(join(pilot, 'batch-849.md'), 'utf8'), before);
+});
+
+test('waiting-until：已過期照舊 STUCK stuck-after、解析不了印 STUCK checkpoint、最後是 none 或沒有檔照舊；沒超過 stuck-after 不讀', t => {
+  const ns = [851, 852, 853, 854, 855];
+  const { batch, probe, temp } = fixture(t, { screens: Object.fromEntries(ns.map(n => [`term_${n}`, { status: 'running', tail: ['❯'] }])) });
+  const worktree = n => join(temp, 'w', `issue-${n}`);
+  const state = (n, text) => {
+    mkdirSync(join(worktree(n), `.scratch/issue-run-${n}`), { recursive: true });
+    writeFileSync(join(worktree(n), `.scratch/issue-run-${n}/state.md`), text);
+  };
+  const future = new Date(Date.now() + 3600000).toISOString();
+  state(851, `waiting-until: ${future}\n- waiting-until: 2026-01-01T00:00:00+08:00\n`);
+  state(852, 'waiting-until: 明天 18:00\n');
+  state(853, `waiting-until: ${future}\nwaiting-until: none\n`);
+  // 854 沒有 checkpoint 檔；855 還沒超過 stuck-after，值寫壞也不讀。
+  state(855, 'waiting-until: 明天 18:00\n');
+  batch('851-855', 'dispatched 2026-12-08T05:00:00+08:00', ns.map(n => ({ n, started: ago(n === 855 ? 10 : 120), worktree: worktree(n) })));
+  const result = probe();
+  assert.equal(result.status, 0, result.stderr);
+  const out = lines(result);
+  assert.ok(out.some(line => /^WORKER 851 STUCK stuck-after 12[01]$/.test(line)), result.stdout);
+  assert.ok(out.includes('WORKER 852 STUCK checkpoint waiting-until 明天 18:00'), result.stdout);
+  assert.ok(out.some(line => /^WORKER 853 STUCK stuck-after 12[01]$/.test(line)), result.stdout);
+  assert.ok(out.some(line => /^WORKER 854 STUCK stuck-after 12[01]$/.test(line)), result.stdout);
+  assert.ok(out.some(line => /^WORKER 855 RUNNING 1[01]$/.test(line)), result.stdout);
+  assert.ok(!out.some(line => /WAITING/.test(line)), result.stdout);
+});
+
 // #368：交接門檻（合入 2 批）原本由 coordinator 自己數；investing 66e552ea 把前任派的 381、383 算進來，誤判已達門檻。
 // probe 以 coordinator 檔的 pid 在 sessions.md 找本 session 的 start 行，只數成員 started 不早於它、已合入的 batch。
 const handoffOutput = result => result.stdout.split('\n').filter(line => /^HANDOFF_/.test(line) && !line.startsWith('HANDOFF_CONTEXT '));
