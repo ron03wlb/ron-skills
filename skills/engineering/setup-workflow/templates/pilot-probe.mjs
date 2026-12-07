@@ -131,6 +131,8 @@
 //          其中這個 staged SHA 還沒有 regression 行、checkpoint 的 `regressing: <sha> pid <pid>` 是同一個 SHA、那個 pid 還是 pilot-land（ps 的命令列）時
 //          改印 REGRESSING <key> <staged sha>（#361：land 還在跑 Regression，coordinator 等它，不重 stage）；標記的 pid 判斷不出來，但這個 staged SHA 還沒有
 //          regression 行、`reg-<key>.log` 在 REG_LOG_ACTIVE_MS（10 分鐘）內還有寫入時也印 REGRESSING（#563：investing 670、637、672 回歸中印 RESTAGE … none）；
+//          這個 staged SHA 還沒有 regression 行、`regressing:` 標記是同一個 SHA，但那個 pid 已不是 pilot-land、reg log 也沒在寫，而且 reg log 沒有失敗行
+//          （行首 `CHECK_FAIL`、`CI_FAIL`；沒有 log 也算）時改印 RESTAGE <key> regression-killed（#844：land 被 session 收尾殺掉，不是 Regression 沒過）；
 //          沒關的 batch 裡 `parked after #<m>` 的成員，在 #m 以 done 留在 `closed` 的 batch 之後印 UNPARK <n>（state 是 `parked after #<m> fresh` 時印 UNPARK_FRESH <n>，#482）；
 //          current 是 merged／pushed 的 batch 在 git fetch 後比 origin/<主分支>，印 IN_MAIN <key>｜NOT_IN_MAIN <key>（no-sha：checkpoint 沒有 SHA）｜FETCH_FAILED <錯誤>；
 //          還沒進 origin/<主分支> 的 merged batch 改印 RESUME_PUSH <key>（整合分支的 tip 等於最後一次 regression SHA，且那一行是 exit 0），
@@ -1197,15 +1199,30 @@ export function regLogActive(pilot, key, now = Date.now()) {
  * SHA 兩邊都可能是縮寫，以前綴比對。
  * `liveLandSha` 是還活著的 pilot-land 留的 `regressing:` 標記 SHA（#361）：這個 staged SHA 還沒有 regression 行、標記是同一個 SHA 時
  * Regression 還在跑，改印 `REGRESSING <key> <staged sha>`（coordinator 等，不重 stage）。
+ * `killedLandSha` 是已不在的 pilot-land 留的標記 SHA、reg log 又沒有失敗行（#844）：同樣沒有 regression 行、標記是同一個 SHA 時
+ * land 是被中斷（session 收尾殺掉）而不是 Regression 沒過，改印 `RESTAGE <key> regression-killed`。
  */
-export function restageLines(key, current, regression, regressionExit, liveLandSha) {
+export function restageLines(key, current, regression, regressionExit, liveLandSha, killedLandSha) {
   const staged = current.match(/^staged ([0-9a-f]{7,40})\b/)?.[1];
   if (!staged) return [];
   const sameAsStaged = sha => sha && (sha.startsWith(staged) || staged.startsWith(sha));
   const same = sameAsStaged(regression);
   if (same && regressionExit === '0') return [];
   if (!same && sameAsStaged(liveLandSha)) return [`REGRESSING ${key} ${staged}`];
+  if (!same && sameAsStaged(killedLandSha)) return [`RESTAGE ${key} regression-killed`];
   return [`RESTAGE ${key} regression-failed ${(same && regressionExit) || 'none'}`];
+}
+
+/** reg log 的失敗行：bin/check 的 `CHECK_FAIL …`、ci-run 的 `CI_FAIL …`（行首）。 */
+const REG_LOG_FAILURE = /^(CHECK_FAIL|CI_FAIL)\b/m;
+
+/** `<pilot>/reg-<key>.log` 有失敗行；沒有這個檔時 false。 */
+export function regLogFailed(pilot, key) {
+  try {
+    return REG_LOG_FAILURE.test(readFileSync(join(pilot, `reg-${key}.log`), 'utf8'));
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1641,7 +1658,9 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
     const liveLandSha = /^staged\b/.test(current)
       ? (regressing && landAlive(regressing.pid) ? regressing.sha : regLogActive(pilot, key) ? current.split(' ')[1] : undefined)
       : undefined;
-    out.push(...restageLines(key, current, regression, regressionExit, liveLandSha));
+    // #844：標記的 land 已不在、reg log 不再寫也沒有失敗行：land 被中斷（session 收尾殺掉），不是 Regression 沒過。
+    const killedLandSha = /^staged\b/.test(current) && regressing && !liveLandSha && !regLogFailed(pilot, key) ? regressing.sha : undefined;
+    out.push(...restageLines(key, current, regression, regressionExit, liveLandSha, killedLandSha));
     if (/^(merged|pushed)\b/.test(current)) landing.push({ key, sha, regression, regressionExit, merged: /^merged\b/.test(current) });
   }
   out.push(...unparkLines(batches));
