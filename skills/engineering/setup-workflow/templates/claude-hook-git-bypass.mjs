@@ -810,7 +810,7 @@ const REDIRECT_WORD = /^(?:\d+|&)?(?:>>?|<)(?:&?\S*)$/;
  * （investing 的 collector-develop 以 `git checkout --detach develop` 刷新）。查詢以 cwd 為工作目錄、原樣帶指令的 `-C` 序列，路徑語意（符號連結、`..`）交給 git。
  * 只放行查得到的情形，其餘照擋：指令帶 `-C` 以外的 git 全域選項（`--git-dir`、`--work-tree`、`-c`…）或 `VAR=` 前綴、
  * 同一指令前段有安全前段以外的指令（`cd` 到別處、`git switch main` 等會改變目錄或 HEAD）、git 查不到狀態。
- * 安全前段（#848）：`git fetch`、接在 fetch 之後只帶選項與數字的 `tail`／`head`（`2>&1 | tail -2`）、路徑解析後就是 cwd 的 `cd <path>`。
+ * 安全前段（#848）：`git fetch`、接在 fetch 之後只帶選項與數字的 `tail`／`head`（`2>&1 | tail -2`）、路徑以 `/` 或 `.` 開頭、不帶展開字元且解析後就是 cwd 的 `cd <path>`。
  * @param {string} command Bash tool 的完整指令
  * @param {string} [cwd] 指令執行的目錄（hook 輸入的 cwd）
  * @returns {string|null} 命中的指令摘要；未命中為 null
@@ -846,8 +846,10 @@ function detachFinding(command, cwd) {
     priorSafe = false;
     afterFetch = false;
     const head = words.slice(at);
-    // 路徑帶展開字元（`` ` ``、`$`、glob）時 bash 先執行或展開，字面解析不代表實際目錄（#848 review r1）。
-    if (!assigns && head.length === 2 && head[0] === 'cd' && !/[`$*?[]/.test(head[1]) && resolve(cwd, head[1]) === resolve(cwd)) priorSafe = prior;
+    // 只認 `/` 或 `.` 開頭、不帶展開字元（`` ` ``、`$`、glob）的路徑：開頭的 `~` 由 bash 展開、其他相對路徑受 CDPATH 影響，
+    // 字面解析不代表實際目錄（#848 review）。
+    if (!assigns && head.length === 2 && head[0] === 'cd' && /^[/.]/.test(head[1]) && !/[`$*?[]/.test(head[1])
+      && resolve(cwd, head[1]) === resolve(cwd)) priorSafe = prior;
     if (!assigns && fetched && OUTPUT_FILTER(head)) priorSafe = afterFetch = prior;
     if (!/^(?:\S*\/)?git$/.test(words[at] ?? '')) continue;
     at++;
