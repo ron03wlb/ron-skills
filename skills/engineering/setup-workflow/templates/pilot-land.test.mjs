@@ -1000,8 +1000,9 @@ test('前景那支連同程序群組被 SIGTERM：工作行程不在它的程序
   const out = join(f.repo, `.scratch/pilot/landing-${f.key}.out`);
   const release = join(f.temp, 'release');
   // Regression 等 release 檔出現才通過：殺前景那支時它一定還在跑。暫存目錄被清掉（測試中途失敗）時也結束，不留孤兒迴圈。
-  const caller = spawn(process.execPath, [script, f.key, '--check-command', `while [ ! -e '${release}' ] && [ -d '${f.temp}' ]; do sleep 0.05; done; echo 'CHECK_PASS tests 1'`],
-    { cwd: f.repo, env: { ...env, FAKE_CHECK_LOG: join(f.temp, 'check.log') }, stdio: 'ignore', detached: true });
+  // 路徑經環境變數傳給 check 指令，不嵌進 shell 引號：暫存目錄含單引號或空白時照樣成立。
+  const caller = spawn(process.execPath, [script, f.key, '--check-command', 'while [ ! -e "$SURVIVE_RELEASE" ] && [ -d "$SURVIVE_TEMP" ]; do sleep 0.05; done; echo \'CHECK_PASS tests 1\''],
+    { cwd: f.repo, env: { ...env, FAKE_CHECK_LOG: join(f.temp, 'check.log'), SURVIVE_RELEASE: release, SURVIVE_TEMP: f.temp }, stdio: 'ignore', detached: true });
   t.after(() => caller.kill());
   const exited = new Promise(resolve => caller.on('exit', (code, signal) => resolve({ code, signal })));
   let holder;
@@ -1029,6 +1030,54 @@ test('前景那支連同程序群組被 SIGTERM：工作行程不在它的程序
   assert.match(readFileSync(out, 'utf8').trim().split('\n').at(-1), /^MERGED 447 [0-9a-f]{40}$/);
   assert.match(f.read(), /^regression: [0-9a-f]{40} exit 0 CHECK_PASS tests 1$/m);
   assert.match(f.read(), /^current: merged [0-9a-f]{40}$/m);
+});
+
+// #844 review P2：中介行程的 stdout 可能混進預載模組（NODE_OPTIONS --require）印的字；pid 不從那裡解析，
+// 工作行程起了之後前景那支絕不退回本行程再跑一次：Regression 只跑一次，前景那支轉印工作行程的結果行。
+test('NODE_OPTIONS 預載模組往 stdout 印字：子指令只跑一次，前景那支轉印工作行程的 MERGED', t => {
+  const preload = join(realTmpdir(), `pilot-land-preload-${process.pid}.cjs`);
+  writeFileSync(preload, "process.stdout.write('preload says hi\\n');\n");
+  const pgid = join(realTmpdir(), `pilot-land-pgid-${process.pid}`);
+  t.after(() => { for (const file of [preload, pgid]) rmSync(file, { force: true }); });
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { NODE_OPTIONS: `--require=${preload}`, SEEN_PGID: pgid } });
+  // Regression 記下自己的程序群組：要是工作行程（自己群組的 leader）跑的，就不是本測試行程的群組。
+  const result = f.land(f.key, '--check-command', `ps -o pgid= -p $$ > "$SEEN_PGID"; bin/check`);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.last, /^MERGED 1 [0-9a-f]{40}$/);
+  assert.doesNotMatch(result.stdout + result.stderr, /STOP busy/);
+  assert.equal(f.checks(), 'check \n');
+  const own = spawnSync('ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' }).stdout.trim();
+  assert.notEqual(readFileSync(pgid, 'utf8').trim(), own, '子指令在前景那支裡跑了（退回本行程）');
+});
+
+// 中介行程起了卻寫不出 pid 檔：工作行程可能已在跑，前景那支印 STOP detach（帶 pid 檔與輸出檔）、exit 1，不在本行程重跑。
+test('中介行程寫不出 pid 檔：前景那支印 STOP detach、exit 1，子指令只由工作行程跑一次', async t => {
+  const preload = join(realTmpdir(), `pilot-land-nopid-${process.pid}.cjs`);
+  // 只在中介行程（node -e）裡讓 land-relay-*.pid 寫不進去。
+  writeFileSync(preload, "if (process.execArgv.includes('-e')) { const fs = require('node:fs'); const write = fs.writeFileSync;\n"
+    + "  fs.writeFileSync = (file, ...rest) => /land-relay-\\d+\\.pid$/.test(String(file)) ? undefined : write(file, ...rest); }\n");
+  t.after(() => rmSync(preload, { force: true }));
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { NODE_OPTIONS: `--require=${preload}` } });
+  const result = f.land(f.key);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.last, /^STOP detach \S+\/land-relay-\d+\.pid \S+\/land-relay-\d+\.out$/);
+  const lock = join(f.repo, '.scratch/pilot/landing.pid');
+  for (let i = 0; i < 400 && !/^current: merged /m.test(f.read()); i++) await sleep(25);
+  for (let i = 0; i < 400 && existsSync(lock); i++) await sleep(25);
+  assert.match(f.read(), /^current: merged [0-9a-f]{40}$/m);
+  assert.equal(f.checks(), 'check \n');
+});
+
+// #844 review P3：PILOT_LAND_DETACHED 只給本檔與轉交的同名腳本；工作行程內 import 的專案 resolver（及它起的子行程）看不到它。
+test('工作行程 import 的 --resolver 模組看不到 PILOT_LAND_DETACHED', t => {
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }] });
+  const seen = join(f.temp, 'seen.txt');
+  const resolver = join(f.temp, 'resolver.mjs');
+  writeFileSync(resolver, `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(seen)}, String(process.env.PILOT_LAND_DETACHED ?? 'unset'));\n`
+    + 'export const KINDS = [];\nexport const STAMP_FILES = [];\nexport const isGenerated = () => false;\nexport const resolveFile = () => undefined;\nexport const conflictKind = () => undefined;\nexport const restamp = () => {};\n');
+  const result = f.land(f.key, '--resolver', resolver);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(readFileSync(seen, 'utf8'), 'unset');
 });
 
 test('STOP 結束（例如 STOP hold）也移除 landing.pid', t => {
