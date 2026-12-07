@@ -56,6 +56,9 @@ const needsOrigin = path => /\.(mjs|sh)$/.test(path) && !/(^|\/)fixtures\//.test
 const hasOrigin = text => text.split('\n', 3).some(line => line.includes(ORIGIN));
 
 const fail = message => { console.error(`copy-templates: ${message}`); process.exit(2); };
+/** 等 stdout 送完才結束：stdout 是管道時寫不進去的部分排在行程內的佇列，直接 process.exit 會丟掉；macOS 的管道緩衝小，
+ *  `--dry-run` 印完整份 diff 後的結果行因此遺失（#855）。 */
+const exit = code => new Promise(resolve => process.stdout.write('', resolve)).then(() => process.exit(code));
 const excludes = [];
 const args = process.argv.slice(2).filter((arg, i, all) => {
   if (all[i - 1] === '--exclude') return false;
@@ -108,8 +111,8 @@ function verify() {
 }
 
 if (flags.has('--verify')) {
-  if (!existsSync(manifestPath)) { console.log(`MISSING ${MANIFEST}`); process.exit(1); }
-  process.exit(verify() ? 1 : 0);
+  if (!existsSync(manifestPath)) { console.log(`MISSING ${MANIFEST}`); await exit(1); }
+  await exit(verify() ? 1 : 0);
 }
 if (flags.has('--all')) {
   if (!existsSync(manifestPath)) fail(`--all 要有 ${MANIFEST}`);
@@ -305,8 +308,8 @@ for (const { file, dest, target, state } of mirrors) {
   console.log(`${state} ${dest}`);
   if (state === 'UPDATE' && !flags.has('--staged')) process.stdout.write(spawnSync('git', ['diff', '--no-index', '--', target, join(TEMPLATES, file)], { encoding: 'utf8' }).stdout);
 }
-if (flags.has('--dry-run')) { console.log(`PLANNED ${plan.length + mirrors.length}`); process.exit(0); }
-if (diffs.length && !flags.has('--yes')) { console.log(`CONFIRM_OVERWRITE ${diffs.join(' ')}`); process.exit(3); }
+if (flags.has('--dry-run')) { console.log(`PLANNED ${plan.length + mirrors.length}`); await exit(0); }
+if (diffs.length && !flags.has('--yes')) { console.log(`CONFIRM_OVERWRITE ${diffs.join(' ')}`); await exit(3); }
 
 for (const { file, target } of [...plan, ...mirrors]) {
   mkdirSync(dirname(target), { recursive: true });
@@ -324,4 +327,4 @@ manifest.copies = Object.fromEntries(Object.entries(manifest.copies).sort(([a], 
 mkdirSync(dirname(manifestPath), { recursive: true });
 writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 console.log(`COPIED ${plan.length + mirrors.length}`);
-if (flags.has('--all') && verify()) process.exit(1);
+if (flags.has('--all') && verify()) await exit(1);
