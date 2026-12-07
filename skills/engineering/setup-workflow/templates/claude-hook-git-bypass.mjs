@@ -846,7 +846,8 @@ function detachFinding(command, cwd) {
     priorSafe = false;
     afterFetch = false;
     const head = words.slice(at);
-    if (!assigns && head.length === 2 && head[0] === 'cd' && resolve(cwd, head[1]) === resolve(cwd)) priorSafe = prior;
+    // 路徑帶展開字元（`` ` ``、`$`、glob）時 bash 先執行或展開，字面解析不代表實際目錄（#848 review r1）。
+    if (!assigns && head.length === 2 && head[0] === 'cd' && !/[`$*?[]/.test(head[1]) && resolve(cwd, head[1]) === resolve(cwd)) priorSafe = prior;
     if (!assigns && fetched && OUTPUT_FILTER(head)) priorSafe = afterFetch = prior;
     if (!/^(?:\S*\/)?git$/.test(words[at] ?? '')) continue;
     at++;

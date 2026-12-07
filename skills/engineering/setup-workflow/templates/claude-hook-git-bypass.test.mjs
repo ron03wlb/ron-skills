@@ -915,6 +915,8 @@ test('hook：前段無法判定為安全時 --detach 照擋，訊息說明只能
       'git update-ref refs/heads/develop HEAD && git checkout --detach develop', 'git pull && git checkout --detach develop',
       'tail -2 && git checkout --detach develop', 'git fetch | tail -2 a.log && git checkout --detach develop',
       'git status | head -1 && git checkout --detach develop', 'git fetch | sort && git checkout --detach develop',
+      // #848 review r1：cd 的路徑字面上解析回 cwd，但 bash 先執行其中的 command substitution（`${IFS}` 不被切字）。
+      'cd sub`git${IFS}switch${IFS}main`/.. && git checkout --detach develop', 'cd $PWD/x/.. && git checkout --detach develop', 'cd *?/.. && git checkout --detach develop',
     ]) {
       const denied = call(command, detached.dir);
       assert.equal(denied.status, 2, command);
