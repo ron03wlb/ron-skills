@@ -160,9 +160,52 @@ test('來源宣告成 remote 網址：fetch 它的 main 比對，結果相同', 
   assert.deepEqual(templatesBehind(consumer), [behindLine]);
 });
 
+test('copy-templates --all 不會更新的副本（測試、fixtures）不算落後', t => {
+  const { temp, consumer } = fixture();
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const manifestPath = join(consumer, 'docs/agents/workflow-templates.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  for (const extra of ['old.test.mjs', 'fixtures/old/data.txt']) {
+    write(consumer, `scripts/${extra}`, 'v1\n');
+    manifest.copies[`scripts/${extra}`] = { template: `${TEMPLATES}/${extra}`, commit: 'a'.repeat(40), sha256: sha256('v1\n') };
+  }
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+  commit(consumer, 'extra copies');
+  // 正本有新版，但 --all --no-tests 不會列這兩份。
+  const pusher = join(temp, 'pusher');
+  for (const extra of ['old.test.mjs', 'fixtures/old/data.txt']) write(pusher, `${TEMPLATES}/${extra}`, 'v2\n');
+  commit(pusher, 'v3');
+  sh(pusher, 'push', '-q', 'origin', 'main');
+  assert.deepEqual(templatesBehind(consumer), [behindLine]);
+});
+
+test('來源路徑含空白（包在 code span 裡）照樣比對', t => {
+  const { temp, consumer } = fixture({ declare: ({ source, temp }) => { const spaced = join(temp, 'source checkout'); sh(temp, 'clone', '-q', join(temp, 'ron-skills.git'), spaced); return spaced; } });
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  assert.deepEqual(templatesBehind(consumer), [behindLine]);
+});
+
+test('來源路徑是某個 repo 的子目錄、不是 checkout 根：TEMPLATES_SKIPPED no-checkout', t => {
+  const { temp, consumer } = fixture({ declare: ({ source }) => { mkdirSync(join(source, 'sub')); return join(source, 'sub'); } });
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const [line, ...rest] = templatesBehind(consumer);
+  assert.deepEqual(rest, []);
+  assert.match(line, /^TEMPLATES_SKIPPED no-checkout /);
+});
+
+test('fetch 失敗的細節取 fatal 那行；stamp 寫不進去時照樣回略過行', t => {
+  const { temp, consumer, pilot } = fixture({ declare: ({ temp }) => `file://${join(temp, 'gone.git')}` });
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  mkdirSync(join(pilot, TEMPLATES_STAMP), { recursive: true });
+  const [line, ...rest] = templatesBehind(consumer);
+  assert.deepEqual(rest, []);
+  assert.match(line, /^TEMPLATES_SKIPPED fetch-failed fatal: /);
+});
+
 test('templateSource：讀 adapter 的 `Template source:` 行（可包 code span、可是清單項目）', () => {
   assert.equal(templateSource('x\nTemplate source: `~/code/ron-skills`\n'), '~/code/ron-skills');
   assert.equal(templateSource('- Template source: https://github.com/ron03wlb/ron-skills.git\n'), 'https://github.com/ron03wlb/ron-skills.git');
   assert.equal(templateSource('說明裡提到 Template source: 不在行首\n'), undefined);
   assert.equal(templateSource(''), undefined);
+  assert.equal(templateSource('Template source: `/a b/ron-skills`\n'), '/a b/ron-skills');
 });
