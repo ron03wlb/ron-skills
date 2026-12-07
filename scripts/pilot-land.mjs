@@ -99,7 +99,8 @@
 // 脫離 session（#844：交接時 session 收尾殺掉 coordinator 的背景任務，exit 144，Regression 跟著死）：每個子命令都先經中介行程 double fork 出
 //   新 session、不在呼叫端程序樹裡的工作行程，由它做上面的全部工作（landing.pid、`regressing:` 標記的 pid 都是它）；前景那支只把它的 stdout／stderr
 //   從 `<主 checkout>/.scratch/pilot/land-relay-<前景 pid>.{out,err}` 轉印出來，以它的 exit code 結束（結果行與 exit 不變）。前景那支被殺時工作行程照樣跑完，
-//   輸出照舊寫進 landing-<key>.out；要中止時 kill landing.pid 裡的 pid。不在 git repo、起不了工作行程時照舊在本行程跑。
+//   輸出照舊寫進 landing-<key>.out；工作行程是自己程序群組的 leader，要中止時 `kill -- -<landing.pid 的 pid>` 停整個群組（只 kill 那個 pid，
+//   它起的 land.mjs、Regression 照跑）。不在 git repo、起不了工作行程時照舊在本行程跑。
 // resolver 模組的契約（都可省略；ron-skills 的 scripts/pilot-resolve.mjs 是一例）：
 //   resolveFile(tree, path, kinds)  合併中途、不是戳記檔的衝突檔：傳回合併後的全文（本檔寫回並 git add），解不了傳回 undefined；
 //                                   用到的解法名稱加進 Set kinds，依加入順序出現在 RESOLVED 行。
@@ -833,7 +834,7 @@ function holdLanding(key) {
 
 /** 已脫離的工作行程（與它經 runInStageWorktree 轉交的同名腳本）帶這個環境變數，不再脫離一次。 */
 const DETACHED_ENV = 'PILOT_LAND_DETACHED';
-/** 工作行程才有：`<轉印檔前綴> <前景那支的 pid>`，結束時寫 `<前綴>.exit`；啟動時就從 process.env 拿掉，轉交的腳本不會重寫。 */
+/** 工作行程才有：JSON `[<轉印檔前綴>, <前景那支的 pid>]`（前綴可能含空白），結束時寫 `<前綴>.exit`；啟動時就從 process.env 拿掉，轉交的腳本不會重寫。 */
 const RELAY_ENV = 'PILOT_LAND_RELAY';
 
 /** 中介行程：以 detached（新 session、新程序群組）起工作行程，stdout／stderr 接到轉印檔，印出 pid 就結束，工作行程因此不在前景那支的程序樹裡。 */
@@ -847,7 +848,8 @@ child.unref(); process.stdout.write(String(child.pid));`;
  * 所以本檔先把整份工作交給脫離的工作行程（經中介行程 double fork：新 session、父行程不是前景那支，殺程序群組或逐一殺子孫都殺不到），
  * 前景那支只把工作行程的 stdout／stderr 從 `<主 checkout>/.scratch/pilot/land-relay-<前景 pid>.{out,err}` 轉印出來，以它的 exit code 結束，
  * 呼叫端看到的輸出與 exit 和以前一樣。前景那支被殺時工作行程照樣跑完：landing.pid、`regressing:` 標記記的是工作行程的 pid，
- * 輸出照舊寫進 landing-<key>.out，繼任者的 Probe 照舊印 STAGE_WAIT／REGRESSING／PUSHING。要中止 land 時 kill landing.pid 裡的 pid。
+ * 輸出照舊寫進 landing-<key>.out，繼任者的 Probe 照舊印 STAGE_WAIT／REGRESSING／PUSHING。工作行程是自己程序群組的 leader：要中止 land 時 `kill -- -<landing.pid 的 pid>`
+ * 停整個群組（只 kill 那個 pid 時，它起的 land.mjs、Regression 等子行程照跑）。
  * 找不到主 checkout（不在 git repo）或起不了工作行程時傳回 undefined，照常在本行程跑；否則傳回工作行程的 exit code（沒留下 exit code 就結束時 1）。
  */
 async function detachAndRelay() {
@@ -864,7 +866,7 @@ async function detachAndRelay() {
   } catch { return undefined; }
   const cleanup = () => { for (const file of Object.values(files)) rmSync(file, { force: true }); };
   const started = spawnSync(process.execPath, ['-e', SPAWNER, JSON.stringify([process.execPath, [...process.execArgv, process.argv[1], ...process.argv.slice(2)], process.cwd(), files.out, files.err])],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, [DETACHED_ENV]: '1', [RELAY_ENV]: `${base} ${process.pid}` } });
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, [DETACHED_ENV]: '1', [RELAY_ENV]: JSON.stringify([base, process.pid]) } });
   const pid = Number(started.stdout?.trim());
   if (started.status !== 0 || !Number.isInteger(pid) || pid < 1) {
     cleanup();
@@ -904,8 +906,10 @@ async function detachAndRelay() {
 function reportToRelay() {
   const relay = process.env[RELAY_ENV];
   delete process.env[RELAY_ENV];
-  const [base, parent] = relay?.split(' ') ?? [];
-  if (!base) return;
+  let base;
+  let parent;
+  try { [base, parent] = JSON.parse(relay ?? 'null') ?? []; } catch { return; }
+  if (typeof base !== 'string' || !base) return;
   process.on('exit', code => {
     try {
       if (pidAlive(Number(parent))) {

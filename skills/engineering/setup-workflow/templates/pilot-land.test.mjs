@@ -1015,6 +1015,8 @@ test('前景那支連同程序群組被 SIGTERM：工作行程不在它的程序
   // 工作行程不在前景那支的程序樹裡（session 收尾逐一殺子孫也殺不到）。
   const ppid = spawnSync('ps', ['-o', 'ppid=', '-p', String(worker)], { encoding: 'utf8' }).stdout.trim();
   assert.notEqual(ppid, String(caller.pid));
+  // 工作行程是自己程序群組的 leader：中止 land 是 `kill -- -<pid>`，它起的子行程一起停。
+  assert.equal(spawnSync('ps', ['-o', 'pgid=', '-p', String(worker)], { encoding: 'utf8' }).stdout.trim(), String(worker));
 
   process.kill(-caller.pid, 'SIGTERM');
   assert.deepEqual(await exited, { code: null, signal: 'SIGTERM' });
