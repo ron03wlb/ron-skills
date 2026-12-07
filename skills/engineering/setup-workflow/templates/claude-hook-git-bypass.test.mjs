@@ -877,6 +877,63 @@ test('hook：已 detached 的工作樹上 checkout／switch --detach <本機分�
   }
 });
 
+// #848：investing 的刷新步驟前面常有 `cd <cwd 本身>`、fetch 後接 `| tail`，這兩種前段不改變目錄與 HEAD。
+test('hook：前段是 cd 到 cwd 本身或 fetch 接 tail／head 過濾時，--detach <本機分支> 照 #548 放行（#848）', () => {
+  const { dir } = detachFixture(true);
+  const elsewhere = mkdtempSync(join(realTmpdir(), 'git-bypass-cwd-'));
+  try {
+    const call = command => spawnHook('node', [script], { input: JSON.stringify({ cwd: dir, tool_input: { command } }), encoding: 'utf8', cwd: elsewhere });
+    for (const command of [
+      `cd ${dir} && git fetch origin develop:develop && git checkout --detach develop`,
+      'cd . && git checkout --detach develop', `cd ${dir}/ && git switch -d develop`,
+      'git fetch origin develop:develop 2>&1 | tail -2 && git checkout --detach develop',
+      'git fetch origin develop:develop 2>&1 | head -n 5 && git checkout --detach develop',
+      `cd ${dir} && git fetch origin develop:develop 2>&1 | tail -2 && git checkout --detach develop`,
+    ]) {
+      const allowed = call(command);
+      assert.equal(allowed.status, 0, `${command}\n${allowed.stderr}`);
+      assert.equal(detachReason(command, dir), null, command);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(elsewhere, { recursive: true, force: true });
+  }
+});
+
+test('hook：前段無法判定為安全時 --detach 照擋，訊息說明只能單獨或只接在 git fetch 之後（#848）', () => {
+  const attached = detachFixture(false);
+  const detached = detachFixture(true);
+  const plain = mkdtempSync(join(realTmpdir(), 'git-bypass-norepo-'));
+  try {
+    const call = (command, cwd) => spawnHook('node', [script], { input: JSON.stringify({ cwd, tool_input: { command } }), encoding: 'utf8', cwd: plain });
+    const PREFIX = '`git checkout --detach` 只能單獨一個呼叫或只接在 `git fetch` 之後';
+    // 前段造成的拒絕：訊息帶那一句。
+    for (const command of [
+      'node scripts/tab-state.mjs x ; git fetch origin develop:develop && git checkout --detach develop',
+      `cd ${plain} && git checkout --detach develop`, 'cd .. && git checkout --detach develop', 'cd ~ && git checkout --detach develop',
+      'cd -P . && git checkout --detach develop', 'git switch main && git checkout --detach develop', 'git checkout main; git switch -d develop',
+      'git update-ref refs/heads/develop HEAD && git checkout --detach develop', 'git pull && git checkout --detach develop',
+      'tail -2 && git checkout --detach develop', 'git fetch | tail -2 a.log && git checkout --detach develop',
+      'git status | head -1 && git checkout --detach develop', 'git fetch | sort && git checkout --detach develop',
+    ]) {
+      const denied = call(command, detached.dir);
+      assert.equal(denied.status, 2, command);
+      assert.match(denied.stderr, /^拒絕：`git (?:checkout|switch)[^`]*` 會讓 HEAD 離開分支（detached HEAD）/, command);
+      assert.ok(denied.stderr.includes(PREFIX), `${command}\n${denied.stderr}`);
+      assert.notEqual(detachReason(command, detached.dir), null, command);
+    }
+    // 非 detached 的工作樹：前段安全也照擋，沒有前段時不帶那一句。
+    for (const command of [`cd ${attached.dir} && git fetch origin develop:develop 2>&1 | tail -2 && git checkout --detach develop`, 'git checkout --detach develop']) {
+      const denied = call(command, attached.dir);
+      assert.equal(denied.status, 2, command);
+      assert.notEqual(detachReason(command, attached.dir), null, command);
+    }
+    assert.ok(!call('git checkout --detach develop', attached.dir).stderr.includes(PREFIX));
+  } finally {
+    for (const dir of [attached.dir, detached.dir, plain]) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('hook：attached HEAD、目標不是本機分支或取不到狀態時 --detach 照擋，訊息不變（#548）', () => {
   const attached = detachFixture(false);
   const detached = detachFixture(true);
