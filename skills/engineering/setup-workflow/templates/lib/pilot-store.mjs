@@ -139,6 +139,7 @@ export const dropRegressing = text => text.replace(/^regressing:.*\n?/gm, '');
 /**
  * 標記的 pid 還是一支 pilot-land：行程在（kill 0 成功或 EPERM），而且 `ps` 印的命令列含 `pilot-land`
  * （land 被 kill -9、重開機之後 pid 可能被別的行程重用，只看 pid 會一直印 REGRESSING）。ps 跑不起來時只看 kill 0。
+ * `-ww` 讓命令列不依 COLUMNS 或終端寬度截短：截短時 node 的長路徑就把 `pilot-land` 擠掉，活著的 land 被當成已死（#844）。
  */
 export function landAlive(pid) {
   try {
@@ -146,7 +147,7 @@ export function landAlive(pid) {
   } catch (error) {
     if (error.code !== 'EPERM') return false;
   }
-  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  const ps = spawnSync('ps', ['-ww', '-p', String(pid), '-o', 'command='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   if (ps.error) return true;
   return ps.status === 0 && ps.stdout.includes('pilot-land');
 }

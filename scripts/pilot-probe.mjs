@@ -129,9 +129,9 @@
 //          current 是 `staged <sha>` 的 batch，最後一行 regression 不是這個 staged SHA 的 exit 0 時印 RESTAGE <key> regression-failed <code 或 none>
 //          （#191：Regression 沒過、batch 停在 staged，probe 卻什麼都不印；none 是沒有 regression 行、SHA 是先前那次 stage 的，或 SHA 後面沒緊接 exit <code>）；
 //          其中這個 staged SHA 還沒有 regression 行、checkpoint 的 `regressing: <sha> pid <pid>` 是同一個 SHA、那個 pid 還是 pilot-land（ps 的命令列）時
-//          改印 REGRESSING <key> <staged sha>（#361：land 還在跑 Regression，coordinator 等它，不重 stage）；標記的 pid 判斷不出來，但這個 staged SHA 還沒有
+//          改印 REGRESSING <key> <staged sha>（#361：land 還在跑 Regression，coordinator 等它，不重 stage）；標記的 pid 還在（kill 0）卻認不出是 pilot-land，但這個 staged SHA 還沒有
 //          regression 行、`reg-<key>.log` 在 REG_LOG_ACTIVE_MS（10 分鐘）內還有寫入時也印 REGRESSING（#563：investing 670、637、672 回歸中印 RESTAGE … none）；
-//          這個 staged SHA 還沒有 regression 行、`regressing:` 標記是同一個 SHA，但那個 pid 已不是 pilot-land、reg log 也沒在寫，而且 reg log 沒有失敗行
+//          這個 staged SHA 還沒有 regression 行、`regressing:` 標記是同一個 SHA，但那個 pid 已不是 pilot-land、而且已不存在（這時不看 reg log 新不新）或 reg log 沒在寫，同時 reg log 沒有失敗行
 //          （行首 `CHECK_FAIL`、`CI_FAIL`；沒有 log 也算）時改印 RESTAGE <key> regression-killed（#844：land 被 session 收尾殺掉，不是 Regression 沒過）；
 //          沒關的 batch 裡 `parked after #<m>` 的成員，在 #m 以 done 留在 `closed` 的 batch 之後印 UNPARK <n>（state 是 `parked after #<m> fresh` 時印 UNPARK_FRESH <n>，#482）；
 //          current 是 merged／pushed 的 batch 在 git fetch 後比 origin/<主分支>，印 IN_MAIN <key>｜NOT_IN_MAIN <key>（no-sha：checkpoint 沒有 SHA）｜FETCH_FAILED <錯誤>；
