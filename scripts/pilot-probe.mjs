@@ -61,7 +61,7 @@
 //            HOOK_BEHIND <scripts/路徑>（主分支落後整合分支時，主分支 `.claude/settings.json` 的 hook 指令引用、整合分支內容不同而且不比主分支舊的檔；
 //            依指令順序，每個檔一次：hook 跑的是主 checkout 的舊版）
 //   範本落後（#845）：TEMPLATES_BEHIND <n> <副本路徑,…>（主分支的 adapter 有 `Template source: <正本 repo 的 checkout 路徑或 git remote>` 行時，主分支副本清單
-//            的程式副本與它們引用的 fixtures（測試、localExceptions 除外）有 n 份副本與清單記的 sha256 一致、和來源 main 的正本不同，即 copy-templates.mjs --dry-run 的 UPDATE；依路徑排序，全部一致時不印）｜
+//            中 `copy-templates.mjs --all --no-tests` 會處理的（照來源的正本走訪相依）有 n 份副本與清單記的 sha256 一致、和來源 main 的正本不同，即 copy-templates.mjs --dry-run 的 UPDATE；依路徑排序，全部一致時不印）｜
 //            TEMPLATES_SKIPPED <no-checkout｜fetch-failed｜no-manifest> <細節>（比不了：路徑不存在或不是 git checkout、fetch 失敗或逾時 30 秒、主分支讀不到清單）。
 //            fetch 每小時最多一次（stamp `.scratch/pilot/templates-source.json`，格式見 PILOT-STORE.md），一小時內照上次 fetch 的 ref 比、上次失敗就重印同一行；沒有宣告時不印、不連網
 //   開著的列：REQUEST <requests.md 原文>｜GATE <id> <Issue> <question 或段落標題>｜GATE_MALFORMED <id> <把 resolved 寫進別的欄位的那一行>｜
@@ -528,8 +528,65 @@ function blobs(repo, specs) {
   return map;
 }
 
-/** fixtures 下的副本路徑：[整段, `fixtures/` 之前的目錄（含結尾 `/`）, fixtures 下第一層名稱]。 */
-const FIXTURE = /^(.*?\/?)fixtures\/([^/]+)\//;
+/** setup-workflow 正本在正本 repo 裡的目錄（copy-templates.mjs 的 TEMPLATES）。 */
+const TEMPLATE_ROOT = 'skills/engineering/setup-workflow/templates';
+
+/** 一行裡 `index` 之前沒有未閉合的引號、也不是註解行（copy-templates.mjs 的 inCode）。 */
+function inCode(text, index) {
+  const start = text.lastIndexOf('\n', index - 1) + 1;
+  const before = text.slice(start, index);
+  if (/^\s*(?:\/\/|\/\*|\*)/.test(before)) return false;
+  let quote = null;
+  for (let i = 0; i < before.length; i++) {
+    const char = before[i];
+    if (char === '\\') i++;
+    else if (quote) { if (char === quote) quote = null; }
+    else if (char === "'" || char === '"' || char === '`') quote = char;
+  }
+  return quote === null;
+}
+
+/** 正本 `file`（templates/ 下的路徑）引用的同目錄檔與 fixtures 目錄（copy-templates.mjs 的 references，規則照抄）：{ files, dirs }。 */
+function templateRefs(file, text) {
+  const at = name => posix.join(posix.dirname(file), name);
+  const files = [...text.matchAll(/^(?:\/\/|#) copy-templates: requires (.+)$/gm)].flatMap(m => m[1].trim().split(/\s+/).map(at));
+  if (file.endsWith('.sh')) return { files: [...files, ...[...text.matchAll(/"\$\(dirname "\$0"\)\/([\w.-]+)"/g)].map(m => at(m[1]))], dirs: [] };
+  const patterns = [
+    [/^\s*(?:(?:import|export)\b[^'"`;]*?\bfrom|\}\s*from|import)\s*(['"])(\.\/(?:(?!\1).)+)\1/gm],
+    [/\bimport\(\s*(['"])(\.\/(?:(?!\1).)+)\1\s*\)/g, inCode],
+    [/new URL\(\s*(['"])(\.\/(?:(?!\1).)+)\1/g],
+  ];
+  files.push(...patterns.flatMap(([pattern, keep]) => [...text.matchAll(pattern)].filter(m => !keep || keep(text, m.index)).map(m => at(m[2]))));
+  const dirs = [...text.matchAll(/'(fixtures\/[^'/]+)'/g), ...text.matchAll(/new URL\(\s*`\.\/((?:[^`$/]+\/)*fixtures\/[^`$/]+)\//g)].map(m => at(m[1]));
+  return { files, dirs };
+}
+
+/**
+ * `copy-templates.mjs --all --no-tests` 會處理的檔（#845 review）：從 `named` 出發照正本走訪相依，正本讀 `repo` 的 `ref`（不是工作樹）。
+ * 回傳 Map templates/ 下的路徑 → 正本內容；被 `excluded` 的檔不走。正本缺檔或是目錄時 copy-templates 整個失敗，這裡只略過那一支。
+ */
+function templateClosure(repo, ref, named, excluded) {
+  const list = git(repo, 'ls-tree', '-r', '--name-only', ref, '--', `${TEMPLATE_ROOT}/`);
+  if (list.status !== 0) throw new Error(`git ls-tree exit ${list.status}：${list.stderr.trim()}`);
+  const all = list.stdout.split('\n').filter(Boolean).map(path => path.slice(TEMPLATE_ROOT.length + 1));
+  const known = new Set(all);
+  const reached = new Map();
+  let layer = named.filter(file => known.has(file));
+  while (layer.length) {
+    const fresh = [...new Set(layer)].filter(file => !reached.has(file) && !excluded(file) && known.has(file));
+    const texts = blobs(repo, fresh.map(file => `${ref}:${TEMPLATE_ROOT}/${file}`));
+    layer = [];
+    for (const file of fresh) {
+      const text = texts.get(`${ref}:${TEMPLATE_ROOT}/${file}`);
+      if (!text) continue;
+      reached.set(file, text);
+      if (!/\.(mjs|sh)$/.test(file)) continue;
+      const { files, dirs } = templateRefs(file, text.toString('utf8'));
+      layer.push(...files, ...dirs.flatMap(dir => all.filter(path => path.startsWith(`${dir}/`))));
+    }
+  }
+  return reached;
+}
 
 const sha256 = buffer => createHash('sha256').update(buffer).digest('hex');
 
@@ -547,7 +604,7 @@ const fetchError = stderr => {
  * - fetch 帶 30 秒逾時；一小時內（stamp 檔 `.scratch/pilot/templates-source.json` 記的同一個來源）不再 fetch，照上次 fetch 的 ref 在本機比對，
  *   上次失敗就重印同一行 `TEMPLATES_SKIPPED fetch-failed <錯誤>`。
  * - 主分支的副本清單（docs/agents/workflow-templates.json）讀不到印 `TEMPLATES_SKIPPED no-manifest <清單路徑>`。
- * - 比對同 `copy-templates.mjs <repo> --all --dry-run --no-tests` 的 UPDATE：清單的程式副本（.mjs／.sh，測試與 localExceptions 除外）與同目錄程式以 `fixtures/<名稱>` 引用的 fixtures 副本，在主分支的內容與清單記的 sha256 一致（沒手改）、
+ * - 比對同 `copy-templates.mjs <repo> --all --dry-run --no-tests` 的 UPDATE：從清單的程式副本（.mjs／.sh，測試、fixtures 與 localExceptions 除外）照來源 ref 的正本走訪相依（templateClosure）走到的副本，在主分支的內容與清單記的 sha256 一致（沒手改）、
  *   和正本不同時算落後；有 n > 0 份時印一行 `TEMPLATES_BEHIND <n> <副本路徑,…>`（依路徑排序），全部一致時不印。正本已刪的副本不算。
  * 每種情況最多一行，probe 照常完成。
  */
@@ -587,26 +644,18 @@ export function templatesBehind(checkout, { main = 'main', pilot = join(checkout
   // localExceptions 的路徑以 templates/ 為根（同 copy-templates.mjs 的 templatePath）。
   const exceptions = (Array.isArray(manifest.localExceptions) ? manifest.localExceptions : []).filter(item => typeof item === 'string' && item)
     .map(item => item.replace(/^(\.\/)?(scripts\/)?/, '').replace(/\/+$/, ''));
-  const entries = Object.entries(manifest.copies).filter(([dest, entry]) => {
-    const file = dest.replace(/^scripts\//, '');
-    // 只比 `copy-templates.mjs --all --no-tests` 會走到的副本：測試不算（列了同步單也消不掉）；fixtures 下面見後。
-    if (file.endsWith('.test.mjs') || !(/\.(mjs|sh)$/.test(file) || FIXTURE.test(file))) return false;
-    return typeof entry?.template === 'string' && typeof entry.sha256 === 'string' && !exceptions.some(item => file === item || file.startsWith(`${item}/`));
-  });
+  const excluded = file => exceptions.some(item => file === item || file.startsWith(`${item}/`));
+  // `--all` 明列的名稱：清單裡的程式副本（.mjs／.sh），測試、fixtures 與 localExceptions 除外；再照正本走訪相依（templateClosure）。
+  const named = Object.keys(manifest.copies).map(dest => dest.replace(/^scripts\//, ''))
+    .filter(file => /\.(mjs|sh)$/.test(file) && !file.endsWith('.test.mjs') && !/(^|\/)fixtures\//.test(file) && !excluded(file));
+  const reached = templateClosure(repo, ref, named, excluded);
+  const entries = [...reached.keys()].map(file => [`scripts/${file}`, file]).filter(([dest]) => typeof manifest.copies[dest]?.sha256 === 'string');
   const copies = blobs(checkout, entries.map(([dest]) => `${base}:${dest}`));
-  const templates = blobs(repo, entries.map(([, entry]) => `${ref}:${entry.template}`));
-  // fixtures 下的副本只在同目錄的程式副本以 `fixtures/<名稱>` 引用時算（copy-templates 照這個字樣帶入整個目錄；只有測試引用的，--no-tests 不帶）。
-  const programs = entries.filter(([dest]) => !FIXTURE.test(dest)).map(([dest]) => [dirname(dest), copies.get(`${base}:${dest}`)?.toString('utf8') ?? '']);
-  const reached = dest => {
-    const [, dir, name] = dest.match(FIXTURE);
-    return programs.some(([programDir, text]) => programDir === (dir.replace(/\/$/, '') || '.') && text.includes(`fixtures/${name}`));
-  };
-  const behind = entries.filter(([dest]) => !FIXTURE.test(dest) || reached(dest)).filter(([dest, entry]) => {
+  const behind = entries.filter(([dest, file]) => {
     const copy = copies.get(`${base}:${dest}`);
-    const template = templates.get(`${ref}:${entry.template}`);
-    if (!copy || !template) return false;
+    if (!copy) return false;
     const current = sha256(copy);
-    return current === entry.sha256 && current !== sha256(template);
+    return current === manifest.copies[dest].sha256 && current !== sha256(reached.get(file));
   }).map(([dest]) => dest).sort();
   return behind.length ? [`TEMPLATES_BEHIND ${behind.length} ${behind.join(',')}`] : [];
 }

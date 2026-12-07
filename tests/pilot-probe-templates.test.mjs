@@ -199,6 +199,65 @@ test('程式副本引用的 fixture 副本（--all 會走訪到）落後時要�
   assert.deepEqual(templatesBehind(consumer), ['TEMPLATES_BEHIND 1 scripts/fixtures/runtime/config.json']);
 });
 
+test('正本以 `copy-templates: requires` 帶入的檔、正本改換的 fixture 引用：照正本走訪', t => {
+  const { temp, consumer } = fixture({ update: [] });
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const manifestPath = join(consumer, 'docs/agents/workflow-templates.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const oldApp = "// copy-templates: requires data/config.json\nread('fixtures/old');\n";
+  const files = { 'app.mjs': oldApp, 'data/config.json': 'c1\n', 'fixtures/old/file.txt': 'o1\n', 'fixtures/new/file.txt': 'n1\n' };
+  const pusher = join(temp, 'pusher');
+  for (const [file, text] of Object.entries(files)) {
+    write(consumer, `scripts/${file}`, text);
+    manifest.copies[`scripts/${file}`] = { template: `${TEMPLATES}/${file}`, commit: 'a'.repeat(40), sha256: sha256(text) };
+  }
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+  commit(consumer, 'app copies');
+  // 正本：app.mjs 改引用 fixtures/new，data 與兩個 fixtures 都有新版。
+  write(pusher, `${TEMPLATES}/app.mjs`, "// copy-templates: requires data/config.json\nread('fixtures/new');\n");
+  for (const file of ['data/config.json', 'fixtures/old/file.txt', 'fixtures/new/file.txt']) write(pusher, `${TEMPLATES}/${file}`, 'v2\n');
+  commit(pusher, 'app v2');
+  sh(pusher, 'push', '-q', 'origin', 'main');
+  assert.deepEqual(templatesBehind(consumer), ['TEMPLATES_BEHIND 3 scripts/app.mjs,scripts/data/config.json,scripts/fixtures/new/file.txt']);
+});
+
+test('與真的 copy-templates.mjs --all --dry-run --no-tests 的 UPDATE 集合一致（本 repo 的正本與副本清單）', t => {
+  const temp = mkdtempSync(join(realTmpdir(), 'probe-templates-parity-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const root = new URL('..', import.meta.url).pathname;
+  const origin = join(temp, 'src.git');
+  const pusher = join(temp, 'pusher');
+  const source = join(temp, 'src');
+  const consumer = join(temp, 'consumer');
+  sh(temp, 'init', '-q', '--bare', '-b', 'main', origin);
+  sh(temp, 'init', '-q', '-b', 'main', pusher);
+  const archive = spawnSync('sh', ['-c', 'git -C "$1" archive HEAD -- skills/engineering/setup-workflow | tar -x -C "$2"', 'sh', root, pusher], { encoding: 'utf8', env });
+  assert.equal(archive.status, 0, archive.stderr);
+  commit(pusher, 'templates');
+  sh(pusher, 'push', '-q', origin, 'main');
+  sh(temp, 'clone', '-q', origin, source);
+
+  // consumer：本 repo 清單的每個副本放一份舊內容（清單 sha256 與它一致），每隔幾份放和正本相同的內容（SAME）。
+  const own = JSON.parse(readFileSync(join(root, 'docs/agents/workflow-templates.json'), 'utf8'));
+  const copies = {};
+  Object.keys(own.copies).forEach((dest, i) => {
+    const file = dest.replace(/^scripts\//, '');
+    const text = i % 5 === 0 ? readFileSync(join(source, TEMPLATES, file), 'utf8') : `old ${dest}\n`;
+    write(consumer, dest, text);
+    copies[dest] = { template: `${TEMPLATES}/${file}`, commit: 'a'.repeat(40), sha256: sha256(text) };
+  });
+  sh(temp, 'init', '-q', '-b', 'main', consumer);
+  write(consumer, 'docs/agents/workflow-templates.json', `${JSON.stringify({ source: 'acme/templates', localExceptions: ['test/fake-orca.mjs'], copies }, null, 2)}\n`);
+  write(consumer, 'docs/agents/issue-run.md', `# adapter\n\nTemplate source: \`${source}\`\n`);
+  commit(consumer, 'init');
+
+  const dry = spawnSync(process.execPath, [join(source, 'skills/engineering/setup-workflow/scripts/copy-templates.mjs'), consumer, '--all', '--dry-run', '--no-tests'], { encoding: 'utf8', env });
+  assert.equal(dry.status, 0, dry.stderr);
+  const expected = dry.stdout.split('\n').filter(line => line.startsWith('UPDATE ')).map(line => line.slice('UPDATE '.length)).sort();
+  assert.ok(expected.length > 10, `fixture 應有多份 UPDATE：${expected.length}`);
+  assert.deepEqual(templatesBehind(consumer), [`TEMPLATES_BEHIND ${expected.length} ${expected.join(',')}`]);
+});
+
 test('來源路徑含空白（包在 code span 裡）照樣比對', t => {
   const { temp, consumer } = fixture({ declare: ({ source, temp }) => { const spaced = join(temp, 'source checkout'); sh(temp, 'clone', '-q', join(temp, 'ron-skills.git'), spaced); return spaced; } });
   t.after(() => rmSync(temp, { recursive: true, force: true }));
