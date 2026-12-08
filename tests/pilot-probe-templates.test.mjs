@@ -498,8 +498,10 @@ test('與真的 copy-templates.mjs --all --dry-run --no-tests 的 UPDATE 集合�
   write(consumer, 'docs/agents/issue-run.md', `# adapter\n\nTemplate source: \`${source}\`\n`);
   commit(consumer, 'init');
 
-  const dry = spawnSync(process.execPath, [join(source, 'skills/engineering/setup-workflow/scripts/copy-templates.mjs'), consumer, '--all', '--dry-run', '--no-tests'], { encoding: 'utf8', env });
-  assert.equal(dry.status, 0, dry.stderr);
+  // maxBuffer：--dry-run 印每份副本的完整 diff，本 repo 的正本合計約 1 MB，貼著 spawnSync 預設的 1 MB 上限；暫存路徑較長的 macOS
+  // 會超過，子行程被終止、status 是 null（PR #858 的 checks-macos；Linux 只剩約 4 KB 餘裕）。
+  const dry = spawnSync(process.execPath, [join(source, 'skills/engineering/setup-workflow/scripts/copy-templates.mjs'), consumer, '--all', '--dry-run', '--no-tests'], { encoding: 'utf8', env, maxBuffer: 1 << 26 });
+  assert.equal(dry.status, 0, dry.error ? String(dry.error) : dry.stderr);
   const expected = dry.stdout.split('\n').filter(line => line.startsWith('UPDATE ')).map(line => line.slice('UPDATE '.length)).sort();
   assert.ok(expected.length > 10, `fixture 應有多份 UPDATE：${expected.length}`);
   assert.deepEqual(templatesBehind(consumer), [`TEMPLATES_BEHIND ${expected.length} ${expected.join(',')}`]);
