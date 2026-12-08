@@ -8,6 +8,8 @@
 //   --main <分支>           sync-main 要跟上的 origin/<分支>（預設 main）；
 //   --resolver <模組>       可選的專案衝突解法模組，相對本檔所在目錄的上一層（副本在 scripts/，就是 repo 根），或絕對路徑；不存在就是用法錯誤；
 //   --worker-state <路徑>   worker checkpoint 的路徑，與 pilot-probe.mjs 同義（`<worktree>`、`<n>` 換成成員列的 worktree 與號碼，預設 `<worktree>/.scratch/issue-run-<n>/state.md`，#743）。
+//   --macos-job <名稱>      交給 CI 的 Regression 在批次改到腳本時另外要求的 job（workflow 裡只在 PR、排程、workflow_dispatch 跑的 macOS job，#857；見下面 Regression）；
+//                           沒帶時行為不變。只用在 batch 的 Stage：sync-main 與 push 帶了也不用。
 // 全部在 stage worktree 做（分支是整合分支或 pilot/stage-* 的那個 worktree；沒有就用 Orca 建 pilot-stage，再跑旁邊的 pilot-unbare.sh 當 Bare guard）：
 //   running     成員列還有 running 時先用 Probe 的 workerState（pilot-probe.mjs）讀一次畫面（#361：pilot-watch 已印 DONE、checkpoint 還記 running）：
 //               每個 running 成員都讀到結果行時印 `WORKER <n> DONE <sha>`／`WORKER <n> STOP <cause>`，照 probe --apply 寫回成員列（done 與 candidate、stop）再繼續；
@@ -53,6 +55,16 @@
 //                 CI_PENDING     記 `<sha> exit 75 CI_PENDING <run url>`，印 `STOP load ci-pending <run url>`：負載關卡；重跑時 tip、stage 分支與成員都沒變就
 //                                不重新 stage，印 `RESUME <key> <sha> ci-pending`，接著等同一個 SHA 的 run；
 //                 CI_UNAVAILABLE 以 `heavy-slot.mjs run --fallback` 在本機排隊重跑（結果照上面的本機 Regression 判讀）。
+//               有 --macos-job <名稱>、而且批次相對整合分支 tip 的變更檔（`git diff --name-only <tip> <staged sha>`）有 `.mjs`、`.sh` 或任何一層 `bin/` 底下的檔時
+//               （needsMacos；全是文件的批次照舊），ci-run 多帶 `--job checks,<名稱> --dispatch`（#857：macOS 專屬的失敗在 Stage 就擋下，不等 Push gate 的 PR）：
+//               以 workflow_dispatch 在 pilot/stage-<key> 觸發，兩個 job 都 success 才是 CI_PASS；同一個 SHA 上 push 觸發的 run（那個 job 是 skipped）
+//               與別條分支上的 dispatch run 都不採用。
+//               regression 行與 STOP 行格式不變，只有 CI_FAIL 的 <step> 變成 `<job>:<step>`（例：`checks-macos:Checks_on_upstream_main`）；
+//               那個 job 是 skipped 或 run 結束時沒有它，記 `<job>:skipped`／`<job>:missing`、同樣 `STOP regression 1`，不退回本機。
+//               一個 job 失敗就停、不等另一個：ci-run 取消還在跑的 run、等它結束後讀 CI log，所以上游漂移行照舊在（`STOP upstream-drift …`）；
+//               CI_PENDING 的重跑以同一對 SHA 重算，接著等 pilot/stage-<key> 上同一個 dispatch 的 run。
+//               CI_UNAVAILABLE（含那個 job 被取消、排隊過久）照上面退回本機，本機驗不到它，所以先在 stderr 印 `pilot-land: <名稱> 未驗：CI 不可用（<CI_UNAVAILABLE 行>），退回本機 Regression`。
+//               本機跑的 Regression（名額大於 0）與 sync-main 的 Regression 不受 --macos-job 影響。
 //               名額大於 0 或沒設名額的 repo 行為不變。sync-main 的 Regression 也一樣（ref 是 pilot/stage-sync-main）；它 CI_PENDING 之後的重跑，
 //               本機 pilot/stage-sync-main 的 parent 還是同一對（整合分支 tip、origin/<主分支>）而且 reg-sync-main.log 最後一行是它的 CI_PENDING 時沿用那個合併 commit。
 //   hold        <主 checkout>/.scratch/pilot/hold 存在就停。
@@ -114,7 +126,7 @@
 //
 // 用法：node scripts/pilot-land.mjs <batch key> [--branch retro/<x>] [<選項>…] | sync-main [<選項>…]（在主 checkout 跑；沒有 stage worktree 時要 ORCA_CLI_COMMAND）
 //   | push --title <標題> [<選項>…]
-//   選項：--check-command <指令>、--integration <分支>、--main <分支>、--resolver <模組>、--load-max <n>
+//   選項：--check-command <指令>、--integration <分支>、--main <分支>、--resolver <模組>、--load-max <n>、--worker-state <路徑>、--macos-job <名稱>
 // stdout：最後一行是 `MERGED <key> <sha>`，或 `STOP regression <exit>`、`STOP upstream-drift <名稱>…`（Regression 沒過而 log 有上游漂移行，#810）、`STOP hold`、`STOP held <n> <gate id>`、`STOP operator-questions <n> <數量>`、`STOP drift`（tip 變了，下一輪重新 stage）、
 //   `STOP conflict <n> <檔>=<來源>:<種類> …`（已 abort，stage worktree 乾淨；每個衝突檔一項）：來源是 `member <m>`（本次 stage
 //     依號碼先合入、自己的分支改過這個檔的成員）、`integration`（成員開分支之後整合分支改過），或以 + 相連的多個來源（`member 79+integration`、`member 1+member 3`），
@@ -131,11 +143,11 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import { availableParallelism, loadavg } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { CI_PENDING_EXIT, CI_UNAVAILABLE_EXIT, upstreamDriftNames } from './ci-run.mjs';
+import { CI_PENDING_EXIT, CI_UNAVAILABLE_EXIT, DEFAULT_JOB, upstreamDriftNames } from './ci-run.mjs';
 import { slotCommand, slotDelegatedLine, slotTimeoutLine } from './heavy-slot.mjs';
 import { acquireLanding, batchMembers, CheckpointLocked, dropRegressing, exitIfLocked, gateIssues, heldIssues, openGates, pidAlive, postlandEntries, readWorkerCheckpoint, runInStageWorktree, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
 
-const USAGE = '用法：node scripts/pilot-land.mjs <batch key> [--branch retro/<x>] [--check-command <指令>] [--integration <分支>] [--main <分支>] [--resolver <模組>] [--load-max <n>] [--worker-state <路徑>] | sync-main [同上選項，不含 --branch] | push --title <標題> [同 sync-main 的選項]（--branch 時 key 是 req-<n>；門檻預設 $PILOT_LOAD_MAX，再來 3 × 核心數；在主 checkout 跑；沒有 stage worktree 時要 ORCA_CLI_COMMAND）';
+const USAGE = '用法：node scripts/pilot-land.mjs <batch key> [--branch retro/<x>] [--check-command <指令>] [--integration <分支>] [--main <分支>] [--resolver <模組>] [--load-max <n>] [--worker-state <路徑>] [--macos-job <名稱>] | sync-main [同上選項，不含 --branch] | push --title <標題> [同 sync-main 的選項]（--branch 時 key 是 req-<n>；門檻預設 $PILOT_LOAD_MAX，再來 3 × 核心數；在主 checkout 跑；沒有 stage worktree 時要 ORCA_CLI_COMMAND）';
 const LOAD = /^\d+(\.\d+)?$/;
 const MANIFEST = 'docs/agents/workflow-templates.json';
 const here = dirname(fileURLToPath(import.meta.url));
@@ -143,8 +155,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 // 脫離用的 PILOT_LAND_DETACHED、PILOT_LAND_RELAY 只給本檔與 runInStageWorktree 轉交的同名腳本：Regression 裡的測試起的 pilot-land 要照常脫離（#844）。
 const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE', 'PILOT_LAND_DETACHED', 'PILOT_LAND_RELAY'].includes(key)));
 
-/** 專案值：命令列解析完填入。resolver 是載入後的模組（沒有時是空物件）；workerState 是 worker checkpoint 的路徑樣式（--worker-state）；loadWait、loadPoll 是 load 關卡最多等幾秒、隔幾秒重讀（$PILOT_LOAD_WAIT_SECONDS、$PILOT_LOAD_POLL_SECONDS）。 */
-const config = { check: 'bin/check', integration: 'pilot/integration', main: 'main', resolver: {}, loadWait: 480, loadPoll: 15, ciTimeout: '1800', workerState: WORKER_STATE };
+/** 專案值：命令列解析完填入。resolver 是載入後的模組（沒有時是空物件）；workerState 是 worker checkpoint 的路徑樣式（--worker-state）；macosJob 是 --macos-job（沒帶時 undefined，#857）；loadWait、loadPoll 是 load 關卡最多等幾秒、隔幾秒重讀（$PILOT_LOAD_WAIT_SECONDS、$PILOT_LOAD_POLL_SECONDS）。 */
+const config = { check: 'bin/check', integration: 'pilot/integration', main: 'main', resolver: {}, loadWait: 480, loadPoll: 15, ciTimeout: '1800', workerState: WORKER_STATE, macosJob: undefined };
 
 /** 停下：訊息就是 `STOP ` 後面那段。 */
 class Stop extends Error {}
@@ -466,10 +478,19 @@ function loadGate(max) {
 }
 
 /**
+ * #857：這組變更檔（相對 repo 根的路徑）要不要在 Regression 加跑 macOS job：有 `.mjs`、`.sh` 或任何一層 `bin/` 目錄底下的檔才要
+ * （會因平台而異的是腳本；全是文件的批次照舊只跑 Linux，macOS runner 以 10 倍計費）。
+ */
+export function needsMacos(paths) {
+  return paths.some(path => /\.(mjs|sh)$/.test(path) || /(^|\/)bin\//.test(path));
+}
+
+/**
  * Regression：在 stage worktree 以 sh 跑 Regression 指令（--check-command），輸出寫到 reg-<key>.log；傳回 exit code、通過時的結果（`pass`）與 regression 行的值 `line`。
  * 指令經同目錄 heavy-slot.mjs 的全機 slot 執行（label `<主 checkout 目錄名>:regression`）；等 slot 逾時（exit 75 與 SLOT_TIMEOUT 行）時 `slotTimeout` 是那一行。
  * repo 名額 0（heavy-slot 印 SLOT_DELEGATED、exit 76，CoS item 67）時改交給同目錄的 ci-run.mjs（`<sha> --ref pilot/stage-<key>`），見 ciRegression。
  * ciOnly 是 CI_PENDING 之後的重跑：不經 slot，直接再呼叫 ci-run 接著等同一個 run。
+ * macosJob（#857）：交給 CI 時另外要求的 job 名稱（ci-run `--job <預設 job>,<macosJob> --dispatch`）；undefined 時照舊只等預設 job。本機跑的 Regression 用不到它。
  * 沒過（不是負載關卡）時 `drift` 是 log 裡的上游漂移名稱（#810，見 regressionStop）。
  */
 function regression(main, tree, key, sha, options = {}) {
@@ -484,7 +505,7 @@ function regressionStop({ code, drift = [] }, scope = '') {
   return new Stop(drift.length ? `upstream-drift ${at}${drift.join(' ')}` : `regression ${at}${code}`);
 }
 
-function runRegression(main, tree, key, sha, { ciOnly = false } = {}) {
+function runRegression(main, tree, key, sha, { ciOnly = false, macosJob } = {}) {
   const log = join(main, `.scratch/pilot/reg-${key}.log`);
   mkdirSync(dirname(log), { recursive: true });
   const label = `${basename(main)}:regression`;
@@ -505,9 +526,13 @@ function runRegression(main, tree, key, sha, { ciOnly = false } = {}) {
     const code = step(slotCommand(label, ['sh', '-c', config.check]), 'w');
     if (!slotDelegatedLine(code, readFileSync(log, 'utf8'))) return local(code);
   }
-  const ci = ciRegression(sha, () => step([process.execPath, [join(here, 'ci-run.mjs'), sha, '--ref', `pilot/stage-${key}`, '--timeout', config.ciTimeout]], 'a'), log);
+  const ciArgs = [join(here, 'ci-run.mjs'), sha, '--ref', `pilot/stage-${key}`, '--timeout', config.ciTimeout, ...(macosJob ? ['--job', `${DEFAULT_JOB},${macosJob}`, '--dispatch'] : [])];
+  const ci = ciRegression(sha, () => step([process.execPath, ciArgs], 'a'), log);
+  if (ci) return ci;
   // CI 不可用：以 --fallback 回到本機排隊（排在名額大於 0 的 repo 後面），結果照本機 Regression 判讀。
-  return ci ?? local(step(slotCommand(label, ['sh', '-c', config.check], { fallback: true }), 'a'));
+  // #857：本機跑不到 macosJob，退回時在 stderr 留一行，不無聲地只看本機的結果。
+  if (macosJob) process.stderr.write(`pilot-land: ${macosJob} 未驗：CI 不可用（${readFileSync(log, 'utf8').trimEnd().split('\n').pop()}），退回本機 Regression\n`);
+  return local(step(slotCommand(label, ['sh', '-c', config.check], { fallback: true }), 'a'));
 }
 
 /**
@@ -657,7 +682,9 @@ async function land(key, loadMax) {
       markStaged(file, sha, tip);
       console.log(`STAGED ${key} ${sha} onto ${tip}`);
     }
-    const result = regression(main, tree, key, sha, { ciOnly: ciResume });
+    // #857：批次相對整合分支 tip 的變更檔有腳本時，交給 CI 的 Regression 加跑 --macos-job；CI_PENDING 之後的重跑以同一對 SHA 重算，結論相同。
+    const changed = config.macosJob ? must(main, 'diff', '--name-only', '--no-renames', '-z', tip, sha).split('\0').filter(Boolean) : [];
+    const result = regression(main, tree, key, sha, { ciOnly: ciResume, macosJob: needsMacos(changed) ? config.macosJob : undefined });
     appendRegression(file, result.line);
     const load = regressionLoadStop(result);
     if (load) throw load;
@@ -979,11 +1006,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const options = {};
   let bad = false;
   for (let i = 0; i < rest.length; i += 2) {
-    const name = new Map(Object.entries({ '--branch': 'request', '--title': 'title', '--load-max': 'loadMax', '--check-command': 'check', '--integration': 'integration', '--main': 'main', '--resolver': 'resolver', '--worker-state': 'workerState' })).get(rest[i]);
+    const name = new Map(Object.entries({ '--branch': 'request', '--title': 'title', '--load-max': 'loadMax', '--check-command': 'check', '--integration': 'integration', '--main': 'main', '--resolver': 'resolver', '--worker-state': 'workerState', '--macos-job': 'macosJob' })).get(rest[i]);
     if (!name || name in options || rest[i + 1] === undefined) bad = true;
     else options[name] = rest[i + 1];
   }
-  const { request, title, check = config.check, integration = config.integration, main = config.main, resolver, workerState = config.workerState } = options;
+  const { request, title, check = config.check, integration = config.integration, main = config.main, resolver, workerState = config.workerState, macosJob } = options;
   // --title 只給 push，push 一定要有。
   if ((key === 'push') !== (title !== undefined) || (title !== undefined && !title.trim())) bad = true;
   if ((key === 'sync-main' || key === 'push') && !bad) runInStageWorktree(import.meta.url, process.argv.slice(2), { integration, env: detached ? { ...process.env, [DETACHED_ENV]: '1' } : undefined });
@@ -997,11 +1024,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (bad || !/^[a-z0-9][a-z0-9-]*$/.test(key ?? '') || !LOAD.test(loadMax) || !LOAD.test(loadWait) || !LOAD.test(loadPoll) || !LOAD.test(ciTimeout) || !check.trim()
     || !branchName.test(integration) || integration.startsWith('pilot/stage-') || !branchName.test(main) || !workerState.trim()
     || (resolverPath !== undefined && !existsSync(resolverPath))
+    || (macosJob !== undefined && !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(macosJob))
     || (request !== undefined && !(/^req-\d+$/.test(key) && /^retro\/[a-z0-9][a-z0-9-]*$/.test(request)))) {
     console.error(USAGE);
     process.exit(2);
   }
-  Object.assign(config, { check, integration, main, workerState, loadWait: Number(loadWait), loadPoll: Number(loadPoll), ciTimeout: ciTimeout });
+  Object.assign(config, { check, integration, main, workerState, macosJob, loadWait: Number(loadWait), loadPoll: Number(loadPoll), ciTimeout: ciTimeout });
   if (resolverPath) config.resolver = await import(pathToFileURL(resolverPath).href);
   try {
     holdLanding(key);
