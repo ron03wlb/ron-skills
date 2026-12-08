@@ -64,7 +64,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // 引號內會被執行的情形：shell 的 -c、eval、ssh、watch；另一支直譯器的 -c／-e；管線或 here-string 餵給 shell。
@@ -979,26 +979,34 @@ export function symlinkedSedReason(command, cwd = process.cwd()) {
   for (const raw of simpleCommands(command)) {
     const words = withoutRedirects(raw);
     let at = 0;
+    // 這段指令裡的指派由左到右生效；只有指派（含 export／local／readonly）的指令才留到後面的指令，
+    // `f=<路徑> true` 這種指令前綴的暫時指派只對該指令生效，不留（Codex 審查 1208c）。
+    const assigned = new Map(vars);
     for (; at < words.length; at++) {
       const assign = /^(\w+)=([\s\S]*)$/.exec(words[at]);
-      if (assign) vars.set(assign[1], expandVars(assign[2], vars));
+      if (assign) assigned.set(assign[1], expandVars(assign[2], assigned));
       else if (!LEADING_WORD.test(words[at]) && !DECLARES.test(words[at])) break;
     }
+    if (at === words.length) for (const [name, value] of assigned) vars.set(name, value);
     if (!/^(?:\S*\/)?sed$/.test(words[at] ?? '')) continue;
     const { files, linePrint } = sedOperands(words.slice(at + 1));
     if (linePrint) continue;
     for (const file of files) {
       const path = expandVars(file, vars);
-      if (TOOL_RESULT_PATH.test(path) && viaSymlink(resolve(cwd, path))) return path;
+      if (TOOL_RESULT_PATH.test(path) && viaSymlink(path, cwd)) return path;
     }
   }
   return null;
 }
 
-/** 絕對路徑存在，且其中有一層是 symlink（realpath 與字面不同）；不存在或讀不到算否。 */
-function viaSymlink(path) {
+/**
+ * 路徑存在，且其中有一層是 symlink（realpath 與去掉 `.`／`..` 後的字面不同）；不存在或讀不到算否。
+ * 用 realpathSync.native：JS 版會先以字面消去 `..`，`missing/../<存在的路徑>` 明明讀不到也會算成存在（Codex 審查 1208c）。
+ */
+function viaSymlink(path, cwd) {
+  const literal = isAbsolute(path) ? path : `${cwd}/${path}`;
   try {
-    return realpathSync(path) !== path;
+    return realpathSync.native(literal) !== resolve(literal);
   } catch {
     return false;
   }
