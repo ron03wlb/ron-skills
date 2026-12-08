@@ -53,13 +53,18 @@
 //   不帶 `--detach` 的 `git checkout <rev>` 不呼叫 git，`<rev>` 以字面判斷：7–40 位十六進位、含 `~`／`^`／`@{`（`@{-N}` 同 `-`，不算）、`HEAD` 開頭帶後綴，或 `origin/`、`refs/remotes/`、`refs/tags/` 開頭；
 //   分支名稱、`-`、建分支（`-b`／`-B`／`--orphan`）與帶路徑的 `git checkout <rev> -- <path>`、`git checkout <rev> <path>` 放行。
 // `--background-only` 另有內建項目 BUILTIN_BACKGROUND_ONLY（`orca-session-send.mjs --when-idle`，retro spay2 1a01bf03#8），訊息同 `--background-only`。
+// 另攔 `sed` 經 symlink 讀 Claude Code 的 tool-results 存檔（內建規則，見 symlinkedSedReason；retro spay2 a8ac7c86#1：Orca profile 的設定目錄
+//   `projects` 是 symlink，`f=<…/projects/<專案>/<session>/tool-results/x.txt>; sed -n '/### C2:/,/### C19:/p' $f | cut -c1-700` 停在權限提示 11.5 小時，auto 模式也沒有自動放行）：
+//   某個 sed 段落的檔案運算元是 tool-results 存檔路徑（字面，或同一指令內 `var=<路徑>` 之後的 `$var`／`${var}`／`"$var"`）、該路徑的 realpath 與字面不同、
+//   且 script 不是純行號列印（`-n` 加 `<N>p`／`<N>,<M>p`）才攔。訊息「sed 經 symlink 讀 tool-results 存檔」；actionable：改用 Read 工具帶 offset／limit、`grep -n`，或 `awk '/起/,/迄/'`。
+//   純行號列印的 sed、讀 stdin 的 sed（沒有檔案運算元）、其他指令讀該路徑、sed 讀其他路徑、路徑不存在或沒有經 symlink 都放行（實測 Claude Code 不會問）。
 // 用法：node scripts/claude-hook-git-bypass.mjs [--long-wait <spec>]… [--whole-output <spec>]… [--exit-gate <script 名稱>]… [--background-only <spec>]…
 //   spec 是「script 名稱[ 旗標]」，例如 `watch.mjs` 或 `queue.mjs --wait`：帶旗標時同段指令要有該旗標才算。不帶時只攔 git 繞過。
 // stdin 是 hook JSON（tool_input.command、tool_input.run_in_background）；命中時 exit 2，stderr 交回 agent；其他情況 exit 0 不輸出。
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // 引號內會被執行的情形：shell 的 -c、eval、ssh、watch；另一支直譯器的 -c／-e；管線或 here-string 餵給 shell。
@@ -802,6 +807,16 @@ const DETACHING_REV = /^(?:[0-9a-f]{7,40}|HEAD[~^@].*|origin\/.+|refs\/(?:remote
 // shell 重導的字（`2>/dev/null`、`>`、`&>`）：不是 git 的參數；只有運算子時下一個字是目標。
 const REDIRECT_WORD = /^(?:\d+|&)?(?:>>?|<)(?:&?\S*)$/;
 
+/** 一段簡單指令的字去掉重導（`2>/dev/null`、`> out`、`< in`）：只有運算子的字連同下一個字（目標）一起去掉。 */
+function withoutRedirects(raw) {
+  const words = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (!REDIRECT_WORD.test(raw[i])) words.push(raw[i]);
+    else if (/[<>]$/.test(raw[i])) i++;
+  }
+  return words;
+}
+
 /**
  * 讓 HEAD 離開分支的 git 指令（retro spay2 db00b6a5#1：worktree 內 `git checkout -q 7da0a2eae -- 2>/dev/null` 想讀舊檔，HEAD 離開任務分支）。
  * `git switch --detach`／`-d`、`git checkout --detach` 一律算；`git checkout` 不帶路徑（沒有 `--` 而只有一個位置參數，或 `--` 後面沒有東西）
@@ -833,11 +848,7 @@ function detachFinding(command, cwd) {
   let priorSafe = true;
   let afterFetch = false;
   for (const raw of simpleCommands(command)) {
-    const words = [];
-    for (let i = 0; i < raw.length; i++) {
-      if (!REDIRECT_WORD.test(raw[i])) words.push(raw[i]);
-      else if (/[<>]$/.test(raw[i])) i++;
-    }
+    const words = withoutRedirects(raw);
     let at = 0;
     let assigns = false;
     for (; at < words.length && (LEADING_WORD.test(words[at]) || /^\w+=/.test(words[at])); at++) if (/^\w+=/.test(words[at])) assigns = true;
@@ -898,6 +909,109 @@ function detachedOnBranch(cwd, chdirs, rest) {
   return git('symbolic-ref', '-q', 'HEAD') === 1 && git('show-ref', '--verify', '--quiet', `refs/heads/${revs[0]}`) === 0;
 }
 
+// Claude Code 存過長工具輸出的檔：`<設定目錄>/projects/<專案目錄>/<session id>/tool-results/<檔>`。
+const TOOL_RESULT_PATH = /(?:^|\/)projects\/[^/]+\/[^/]+\/tool-results\/[^/]+$/;
+// 純行號列印的 sed script：`<N>p` 或 `<N>,<M>p`。
+const LINE_PRINT = /^\d+(?:,\d+)?p$/;
+// 變數指派前可以有的宣告字。
+const DECLARES = /^(?:export|local|readonly)$/;
+/** 字裡的 `$var`／`${var}` 換成同一指令內先前指派的值；沒指派過的原樣留著。 */
+const expandVars = (word, vars) => word.replace(/\$(?:\{(\w+)\}|(\w+))/g, (text, braced, bare) => vars.get(braced ?? bare) ?? text);
+
+/**
+ * sed 的參數拆成 script 與檔案運算元。選項可以出現在任何位置（GNU sed），`--` 之後都是位置參數；
+ * 沒有 `-e`／`-f` 時第一個位置參數是 script，其餘是檔案。
+ * @param {string[]} args sed 之後的字（已去掉引號與重導）
+ * @returns {{ files: string[], linePrint: boolean }} linePrint：選項只有 `-n`／`--quiet`／`--silent`，且唯一的 script 是純行號列印
+ */
+function sedOperands(args) {
+  const scripts = [];
+  const positional = [];
+  let quiet = false;
+  let onlyQuiet = true;
+  let explicit = false;
+  let options = true;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (options && arg === '--') options = false;
+    else if (options && arg.startsWith('--')) {
+      if (arg === '--quiet' || arg === '--silent') { quiet = true; continue; }
+      onlyQuiet = false;
+      const equals = arg.indexOf('=');
+      const name = equals < 0 ? arg : arg.slice(0, equals);
+      // 接值的長選項：值沒有用 `=` 黏著時是下一個字。
+      if (!['--expression', '--file', '--line-length'].includes(name)) continue;
+      const value = equals < 0 ? args[++i] ?? '' : arg.slice(equals + 1);
+      if (name === '--expression') scripts.push(value);
+      if (name !== '--line-length') explicit = true;
+    } else if (options && /^-./.test(arg)) {
+      for (let k = 1; k < arg.length; k++) {
+        const letter = arg[k];
+        if (letter === 'n') { quiet = true; continue; }
+        onlyQuiet = false;
+        // `-i` 的備份後綴黏在同一個字；`-e`／`-f`／`-l` 的值是同一個字的其餘部分或下一個字。
+        if (letter === 'i') break;
+        if (!'efl'.includes(letter)) continue;
+        const value = arg.slice(k + 1) || (args[++i] ?? '');
+        if (letter === 'e') scripts.push(value);
+        if (letter !== 'l') explicit = true;
+        break;
+      }
+    } else positional.push(arg);
+  }
+  if (!explicit && positional.length) scripts.push(positional.shift());
+  return { files: positional, linePrint: quiet && onlyQuiet && !explicit && scripts.length === 1 && LINE_PRINT.test(scripts[0]) };
+}
+
+/**
+ * `sed` 經 symlink 讀 Claude Code 的 tool-results 存檔，且 script 不是純行號列印（retro spay2 a8ac7c86#1：設定目錄的 `projects` 是 symlink 時，
+ * `f=<tool-results 路徑>; sed -n '/### C2:/,/### C19:/p' $f | cut -c1-700` 停在權限提示 11.5 小時，auto 模式也沒有自動放行）。
+ * 三個條件都成立才算：sed 段落（simpleCommands：以 `|`、`;`、`&&`、`||`、換行分段）有檔案運算元是 tool-results 存檔路徑
+ * （字面，或同一指令內先前 `var=<路徑>` 指派後的 `$var`／`${var}`／`"$var"`）；該路徑存在且 realpath 與字面不同；script 不是 `-n` 加 `<N>p`／`<N>,<M>p`。
+ * 實測不會問的寫法不算：純行號列印、sed 讀 stdin（管線後段，沒有檔案運算元）、grep／awk／cat 讀同一路徑、sed 讀其他路徑、設定目錄沒有 symlink。
+ * 引號內的字樣（`echo '… sed …'`）與註解不算（simpleCommands）；單引號內的 `$var` 也會被展開，只會多攔一個名字帶 `$` 的檔。
+ * @param {string} command Bash tool 的完整指令
+ * @param {string} [cwd] 指令執行的目錄（相對路徑以它為準）
+ * @returns {string|null} 命中的 tool-results 路徑（指令裡的寫法展開變數後）；未命中為 null
+ */
+export function symlinkedSedReason(command, cwd = process.cwd()) {
+  const vars = new Map();
+  for (const raw of simpleCommands(command)) {
+    const words = withoutRedirects(raw);
+    let at = 0;
+    // 這段指令裡的指派由左到右生效；只有指派（含 export／local／readonly）的指令才留到後面的指令，
+    // `f=<路徑> true` 這種指令前綴的暫時指派只對該指令生效，不留（Codex 審查 1208c）。
+    const assigned = new Map(vars);
+    for (; at < words.length; at++) {
+      const assign = /^(\w+)=([\s\S]*)$/.exec(words[at]);
+      if (assign) assigned.set(assign[1], expandVars(assign[2], assigned));
+      else if (!LEADING_WORD.test(words[at]) && !DECLARES.test(words[at])) break;
+    }
+    if (at === words.length) for (const [name, value] of assigned) vars.set(name, value);
+    if (!/^(?:\S*\/)?sed$/.test(words[at] ?? '')) continue;
+    const { files, linePrint } = sedOperands(words.slice(at + 1));
+    if (linePrint) continue;
+    for (const file of files) {
+      const path = expandVars(file, vars);
+      if (TOOL_RESULT_PATH.test(path) && viaSymlink(path, cwd)) return path;
+    }
+  }
+  return null;
+}
+
+/**
+ * 路徑存在，且其中有一層是 symlink（realpath 與去掉 `.`／`..` 後的字面不同）；不存在或讀不到算否。
+ * 用 realpathSync.native：JS 版會先以字面消去 `..`，`missing/../<存在的路徑>` 明明讀不到也會算成存在（Codex 審查 1208c）。
+ */
+function viaSymlink(path, cwd) {
+  const literal = isAbsolute(path) ? path : `${cwd}/${path}`;
+  try {
+    return realpathSync.native(literal) !== resolve(literal);
+  } catch {
+    return false;
+  }
+}
+
 /** argv 中所有 `<flag> <value>` 的 value；緊接的是另一個旗標時不算值。 */
 const values = (args, flag) => args.flatMap((arg, i) => (arg === flag && args[i + 1] && !args[i + 1].startsWith('--') ? [args[i + 1]] : []));
 
@@ -937,6 +1051,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (selfMatchLoopReason(command)) {
     deny('拒絕：while／until 迴圈裡的 `pgrep -f` 會比對到執行這個迴圈的 shell 本身（它的命令列含同一段 pattern），迴圈永遠不會結束。'
       + '等自己啟動的長指令：改用 Bash tool 的 run_in_background: true，等完成通知；等既有程序：先取 pid，改用 `while kill -0 <pid> 2>/dev/null; do sleep 30; done`。\n');
+  }
+  if (symlinkedSedReason(command, hookInput?.cwd || process.cwd())) {
+    deny('拒絕：sed 經 symlink 讀 tool-results 存檔，script 又不是純行號列印（`sed -n \'<N>,<M>p\'`）時，Claude Code 會停在權限提示，auto 模式也不會自動放行，分頁卡到有人回答為止。'
+      + "改用 Read 工具帶 offset／limit；或先 `grep -n '<字樣>' <檔>` 找行號，再 `sed -n '<N>,<M>p' <檔>`；或 `awk '/起/,/迄/' <檔>`。\n");
   }
   const args = process.argv.slice(2);
   const job = backgroundJobReason(command, values(args, '--long-wait'));

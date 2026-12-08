@@ -7,7 +7,7 @@ import { spawnHook, unfinishedExports, unfinishedHookRuns } from './test/hook-ti
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BUILTIN_BACKGROUND_ONLY, backgroundJobReason, bypassReason, chainedHandoff, chainedLongWaitReason, chainedNote, detachReason, exitGateReason, exitGateRewrite, foregroundReason, pipeStatusReason, probeFilterReason, scratchpadDir, selfMatchLoopReason, wideGrepReason, writesFile } from './claude-hook-git-bypass.mjs';
+import { BUILTIN_BACKGROUND_ONLY, backgroundJobReason, bypassReason, chainedHandoff, chainedLongWaitReason, chainedNote, detachReason, exitGateReason, exitGateRewrite, foregroundReason, pipeStatusReason, probeFilterReason, scratchpadDir, selfMatchLoopReason, symlinkedSedReason, wideGrepReason, writesFile } from './claude-hook-git-bypass.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const script = fileURLToPath(new URL('./claude-hook-git-bypass.mjs', import.meta.url));
@@ -1117,13 +1117,100 @@ test('hook：兩條真實指令的拒絕訊息給出可直接重送的改寫，�
   }
 });
 
+// 真實指令：retro spay2 a8ac7c86#1（d2bba6cd 第 364 行：Orca profile 的設定目錄 `projects` 是 symlink，停在權限提示 11.5 小時；舊碼 rc=0）。
+// 路徑換成暫存目錄裡經 symlink 的 tool-results 檔。
+const sedIncident = path => `f=${path}; sed -n '/### C2:/,/### C19:/p' $f | cut -c1-700; grep -n "WARN" /tmp/claude-1001/s/522945370523/scratchpad/cand.log | cut -c1-400`;
+const SED_RANGE = "sed -n '/### C2:/,/### C19:/p'";
+const SED_DENIED = "拒絕：sed 經 symlink 讀 tool-results 存檔，script 又不是純行號列印（`sed -n '<N>,<M>p'`）時，Claude Code 會停在權限提示，auto 模式也不會自動放行，分頁卡到有人回答為止。"
+  + "改用 Read 工具帶 offset／limit；或先 `grep -n '<字樣>' <檔>` 找行號，再 `sed -n '<N>,<M>p' <檔>`；或 `awk '/起/,/迄/' <檔>`。\n";
+
+/** `<root>/real/projects/<專案>/<session>/tool-results/x.txt` 與 `<root>/link/projects -> <root>/real/projects`：link 那一側的路徑經 symlink。 */
+function toolResultsFixture() {
+  const root = mkdtempSync(join(realTmpdir(), 'git-bypass-sed-'));
+  const dir = join('projects', '-home-u-proj', 'd2bba6cd-c9fb-42e1-a85d-e4a4ec85358c', 'tool-results');
+  mkdirSync(join(root, 'real', dir), { recursive: true });
+  writeFileSync(join(root, 'real', dir, 'x.txt'), 'head\n### C2: a\nbody\n### C19: b\ntail\n');
+  writeFileSync(join(root, 'plain.txt'), '### C2: a\n### C19: b\n');
+  mkdirSync(join(root, 'link'));
+  symlinkSync(join(root, 'real', 'projects'), join(root, 'link', 'projects'));
+  return { root, dir, real: join(root, 'real', dir, 'x.txt'), link: join(root, 'link', dir, 'x.txt'), plain: join(root, 'plain.txt') };
+}
+
+test('symlinkedSedReason：sed 範圍式經 symlink 讀 tool-results 存檔時攔下，含變數、${var}、"$var" 與字面路徑', () => {
+  const { root, dir, link } = toolResultsFixture();
+  try {
+    for (const command of [sedIncident(link), `${SED_RANGE} ${link} | cut -c1-700`, `f=${link}; ${SED_RANGE} \${f} | cut -c1-700`,
+      `f="${link}"; ${SED_RANGE} "$f" | cut -c1-700`, `cd /x && export f=${link} && ${SED_RANGE} $f`, `d=${dirname(link)}; f=$d/x.txt; ${SED_RANGE} "\${f}"`,
+      `/usr/bin/sed -n "/a/,/b/p" ${link} 2>/dev/null`, `sed 's/a/b/' ${link}`, `sed -n -e '/a/,/b/p' -- ${link}`, `sed -n '/a/,/b/p' ${link} -E`,
+      `cat x | head -1; if true; then sed '/a/d' ${link}; fi`,
+    ]) assert.equal(symlinkedSedReason(command), link, command);
+    // 相對路徑以 cwd 為準。
+    assert.equal(symlinkedSedReason(`${SED_RANGE} ${join(dir, 'x.txt')}`, join(root, 'link')), join(dir, 'x.txt'));
+    // 同一個只有指派的指令裡由左到右生效；路徑含存在的 `..` 仍經 symlink。
+    assert.equal(symlinkedSedReason(`d=${dirname(link)} f=$d/x.txt; ${SED_RANGE} $f`), link);
+    assert.equal(symlinkedSedReason(`${SED_RANGE} ${root}/real/../link/${dir}/x.txt`), `${root}/real/../link/${dir}/x.txt`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('symlinkedSedReason：純行號列印、讀 stdin 的 sed、其他指令、沒有 symlink、不存在的路徑、一般檔案與字串裡的字樣不攔', () => {
+  const { root, dir, link, real, plain } = toolResultsFixture();
+  try {
+    const missing = join(root, 'link', dir, 'missing.txt');
+    for (const command of [`sed -n 1,3p ${link}`, `sed -n '2p' ${link}`, `f=${link}; sed -n 1,3p $f`, `sed --quiet "2,4p" "${link}"`,
+      `cat ${link} | sed 's/a/b/'`, `grep -n x ${link} | cut -c1-80`, `awk '/a/,/b/' ${link}`, `awk 'NR==7' ${link}`,
+      `grep -n x ${link} | sed -n '/a/,/b/p' | cut -c1-80`, `${SED_RANGE} < ${link}`,
+      `${SED_RANGE} ${real}`, `f=${real}; ${SED_RANGE} $f | cut -c1-700`, `${SED_RANGE} ${missing}`, `f=${missing}; ${SED_RANGE} $f`, `${SED_RANGE} ${plain}`,
+      // 變數沒有在同一指令內指派、或指派的是別的檔。
+      `${SED_RANGE} $f`, `f=${plain}; g=${link}; ${SED_RANGE} $f; wc -l $g`,
+      // 指令前綴的暫時指派只對該指令生效，不留到後面的 sed（Codex 審查 1208c P2）。
+      `f=${plain}; f=${link} true; ${SED_RANGE} "$f"`,
+      // 路徑中有不存在的一層（`missing/..`）時 sed 讀不到檔，不算（Codex 審查 1208c P3）。
+      `${SED_RANGE} ${join(root, 'missing')}/../link/${dir}/x.txt`,
+      // near-miss：tool-results 路徑只在字串或註解裡，另一段的 sed 讀別的檔。
+      `echo '${SED_RANGE} ${link}'; ${SED_RANGE} ${plain}`, `${SED_RANGE} ${plain} # 不是 ${link}`, `echo "f=${link}"; ${SED_RANGE} $f`,
+      `grep -n "sed -n '/a/,/b/p' ${link}" ${plain} | sed -n '/a/,/b/p'`,
+    ]) assert.equal(symlinkedSedReason(command), null, command);
+    // 相對路徑在沒有 symlink 的那一側不算。
+    assert.equal(symlinkedSedReason(`${SED_RANGE} ${join(dir, 'x.txt')}`, join(root, 'real')), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('hook：sed 經 symlink 讀 tool-results 存檔不需參數就 exit 2，訊息給 Read／grep -n／awk 三種改法；放行的寫法 exit 0 無輸出', () => {
+  const { root, link, real, plain } = toolResultsFixture();
+  try {
+    const call = command => hook(JSON.stringify({ tool_input: { command } }));
+    const literal = call(`${SED_RANGE} ${link} | cut -c1-700`);
+    assert.equal(literal.status, 2);
+    assert.equal(literal.stderr, SED_DENIED);
+    // 真實指令是串接（後面還有一段 grep），多一行說明整個呼叫都沒執行。
+    const incident = call(sedIncident(link));
+    assert.equal(incident.status, 2);
+    assert.equal(incident.stderr, `${SED_DENIED}被拒的整個 Bash 呼叫都沒有執行（含串在一起的其他指令與寫檔），改寫後全部重送。\n`);
+    for (const command of [`f=${link}; ${SED_RANGE} \${f}`, `f=${link}; ${SED_RANGE} "$f"`]) assert.equal(call(command).status, 2, command);
+    // 訊息給的三種改法與實測不會問的寫法都放行。
+    for (const command of [`sed -n 1,3p ${link}`, `sed -n '2p' ${link}`, `cat ${link} | sed 's/a/b/'`, `grep -n x ${link} | cut -c1-80`, `awk '/a/,/b/' ${link}`,
+      sedIncident(real), `${SED_RANGE} ${join(dirname(link), 'missing.txt')}`, `${SED_RANGE} ${plain}`, `echo '${SED_RANGE} ${link}'; ${SED_RANGE} ${plain}`,
+    ]) {
+      const allowed = call(command);
+      assert.equal(allowed.status, 0, command);
+      assert.equal(allowed.stderr, '', command);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // #687-1：3dae65e 的前綴掃描在兩個以上 `VAR=` 時不前進，hook 無窮迴圈，沒有逾時的測試照樣全綠。
 // 每個切字的 export 與整支 hook 都以 shell 形狀語料跑過，必須在 HOOK_TIMEOUT_MS 內結束。
 test('shell 形狀語料：每個切字的 export 都在逾時內結束', () => {
   const failures = unfinishedExports(new URL('./claude-hook-git-bypass.mjs', import.meta.url), {
     bypassReason: [], backgroundJobReason: [LONG_WAIT], probeFilterReason: [WHOLE_OUTPUT], exitGateReason: [['batch-merge.mjs']],
     exitGateRewrite: ['batch-merge.mjs', '/tmp/log'], pipeStatusReason: [], foregroundReason: [LONG_WAIT, false], chainedHandoff: [],
-    chainedLongWaitReason: [LONG_WAIT], writesFile: [], chainedNote: [], wideGrepReason: [], selfMatchLoopReason: [], detachReason: [],
+    chainedLongWaitReason: [LONG_WAIT], writesFile: [], chainedNote: [], wideGrepReason: [], selfMatchLoopReason: [], detachReason: [], symlinkedSedReason: [],
   }, { cwd: outsideRepo });
   assert.deepEqual(failures, []);
 });
