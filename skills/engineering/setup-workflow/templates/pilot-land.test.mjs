@@ -177,6 +177,127 @@ test('gateIssues：表格列的 Issue 欄與段落的 `- Issue：` 行，開著�
   assert.deepEqual([...gateIssues(text)].sort(), ['320', '321', '9']);
 });
 
+// #860（#857 review P2）：held 與 operator-questions 關卡在 Regression 之前讀 gates.md 與成員，Regression（交給 CI 時最長等 $PILOT_CI_TIMEOUT_S）之後
+// 只查 hold 檔與 tip 就合入，等待期間新開的 hold gate 擋不住。同 #588 的 load 等待：等完要重讀再合入。
+// 假 Regression 先跑 bin/check（記 log）、再等放行檔出現才結束：during() 一定在 Regression 執行中跑，不靠秒數；暫存目錄被清掉時也結束，不留孤兒迴圈。
+async function landDuringRegression(t, f, during) {
+  const release = join(f.temp, 'release');
+  const child = spawn(process.execPath, [script, f.key, '--check-command', 'bin/check; while [ ! -e "$DURING_RELEASE" ] && [ -d "$DURING_TEMP" ]; do sleep 0.05; done'],
+    { cwd: f.repo, env: { ...env, FAKE_CHECK_LOG: join(f.temp, 'check.log'), DURING_RELEASE: release, DURING_TEMP: f.temp } });
+  t.after(() => child.kill());
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', chunk => { stdout += chunk; });
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const exited = new Promise(resolve => child.on('close', resolve));
+  for (let i = 0; i < 2400 && !f.checks() && child.exitCode === null; i++) await sleep(25);
+  assert.equal(f.checks(), 'check \n', `Regression 沒開始：${stdout}${stderr}`);
+  during();
+  writeFileSync(release, '');
+  const status = await exited;
+  const lines = stdout.trim().split('\n');
+  return { status, stdout, stderr, lines, last: lines.at(-1) };
+}
+
+const storeScript = name => fileURLToPath(new URL(`./${name}`, import.meta.url));
+/** 跑一支 store 腳本（pilot-gate.mjs、pilot-batch.mjs），斷言 stdout。 */
+function store(name, args, expected) {
+  const result = spawnSync('node', [storeScript(name), ...args], { encoding: 'utf8', env: { ...env, ORCA_CLI_COMMAND: '' } });
+  assert.equal(result.stdout, expected, result.stderr);
+}
+/** 以 pilot-gate.mjs 開一個 hold 住 #n 的 gate（第一個 gate 是 G1）。 */
+const openHoldGate = (f, n) => store('pilot-gate.mjs', [f.repo, 'open', '--title', `#${n} 等人決定`, '--issue', `#${n}`, '--question', '要不要落地？',
+  '--options', '落地｜不落地', '--default', '不落地', '--parked', `batch ${n} 的 Stage`, '--hold', String(n)], 'GATE_OPENED G1\n');
+
+test('#860 Regression 期間開了 hold 住成員的 gate：通過後重讀 gates，STOP held <n> G<k>，整合分支不動；gate resolved 後 RESUME、MERGED，不重跑 Regression', async t => {
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }] });
+  const tip = git(f.repo, 'rev-parse', 'pilot/integration');
+  const held = await landDuringRegression(t, f, () => openHoldGate(f, 1));
+  assert.equal(held.last, 'STOP held 1 G1', held.stdout + held.stderr);
+  assert.equal(held.status, 4, held.stdout + held.stderr);
+  assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), tip, '整合分支不動');
+  // Regression 的結果照記：gate 解開後的重跑沿用它，不重新 stage。
+  const sha = f.read().match(/^current: staged ([0-9a-f]{40}) onto /m)?.[1];
+  assert.match(f.read(), new RegExp(`^regression: ${sha} exit 0 CHECK_PASS tests 1\\+2$`, 'm'));
+  assert.equal(held.lines[0], `STAGED 1 ${sha} onto ${tip}`);
+  store('pilot-gate.mjs', [f.repo, 'resolve', 'G1', '--how', '落地'], 'ISSUE_COMMENT_NEEDED #1 G1\nGATE_RESOLVED G1\n');
+  const landed = f.land(f.key);
+  assert.deepEqual(landed.lines, [`RESUME 1 ${sha}`, `MERGED 1 ${sha}`], landed.stdout + landed.stderr);
+  assert.equal(f.checks(), 'check \n', 'Regression 只跑一次');
+});
+
+// 近似案例：期間開的 gate hold 的不是成員，照常合入；輸出與沒有 gate 時相同（重讀不多印 RESUME）。
+test('#860 Regression 期間開的 gate hold 的不是 batch 成員：照常 MERGED', async t => {
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }] });
+  const tip = git(f.repo, 'rev-parse', 'pilot/integration');
+  const result = await landDuringRegression(t, f, () => openHoldGate(f, 2));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const sha = git(f.repo, 'rev-parse', 'pilot/integration');
+  assert.deepEqual(result.lines, [`STAGED 1 ${sha} onto ${tip}`, `MERGED 1 ${sha}`]);
+  assert.notEqual(sha, tip);
+  assert.match(f.read(), new RegExp(`^current: merged ${sha}$`, 'm'));
+  assert.equal(f.checks(), 'check \n');
+});
+
+// #860 列的另外三種（當時只從程式順序推論）：Regression 期間成員被 move --state stop、park，或成員 checkpoint 多了 [confirm] ruling。
+test('#860 Regression 期間成員被 pilot-batch move --state stop：不合入含它的 staged SHA，只帶剩下的 done 成員重新 stage、重跑 Regression 後 MERGED', async t => {
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }, { n: 2, files: { 'b.txt': 'b\n' } }] });
+  const tip = git(f.repo, 'rev-parse', 'pilot/integration');
+  const result = await landDuringRegression(t, f, () => store('pilot-batch.mjs', [f.repo, 'move', f.key, '2', '--state', 'stop'], 'MOVED 1-2 2 batch-2\n'));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const sha = git(f.repo, 'rev-parse', 'pilot/integration');
+  assert.equal(result.lines.length, 3, result.stdout);
+  assert.match(result.lines[0], new RegExp(`^STAGED 1-2 [0-9a-f]{40} onto ${tip}$`));
+  assert.deepEqual(result.lines.slice(1), [`STAGED 1-2 ${sha} onto ${tip}`, `MERGED 1-2 ${sha}`]);
+  assert.notEqual(result.lines[0], result.lines[1], '第二次 stage 是另一個 SHA');
+  assert.equal(git(f.repo, 'show', 'pilot/integration:a.txt'), 'a');
+  assert.notEqual(spawnSync('git', ['-C', f.repo, 'cat-file', '-e', 'pilot/integration:b.txt'], { env }).status, 0, '被搬走的 #2 不在整合分支裡');
+  assert.equal(f.checks(), 'check \ncheck \n', '新的組合有自己的 Regression');
+});
+
+test('#860 Regression 期間 done 成員的分支多了 commit：staged SHA 不含它，重新 stage、重跑 Regression 後 MERGED 含新 commit 的 SHA', async t => {
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }] });
+  const result = await landDuringRegression(t, f, () => {
+    write(join(f.temp, 'issue-1'), { 'late.txt': 'late\n' });
+    git(join(f.temp, 'issue-1'), 'add', '.');
+    git(join(f.temp, 'issue-1'), 'commit', '-qm', 'late');
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(result.lines.map(line => line.split(' ')[0]), ['STAGED', 'STAGED', 'MERGED']);
+  assert.equal(git(f.repo, 'show', 'pilot/integration:late.txt'), 'late');
+  assert.equal(f.checks(), 'check \ncheck \n');
+});
+
+// 合入前的重讀只在期間有人改了成員才重新 stage：moved 成員的分支疊在 done 成員底下（staged SHA 一定含它，sameMembers 對整份成員列一直是 false）時
+// 也只 stage 一次、跑一次 Regression，和 #860 之前相同，不會繞圈。
+test('#860 moved 成員的分支疊在 done 成員的分支底下、期間沒人改：照舊只 stage 一次、Regression 一次就 MERGED', t => {
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }, { n: 2, files: { 'b.txt': 'b\n' } }] });
+  git(join(f.temp, 'issue-2'), 'merge', '-q', '--no-edit', 'issue/1-x');
+  store('pilot-batch.mjs', [f.repo, 'move', f.key, '1', '--state', 'stop'], 'MOVED 1-2 1 batch-1\n');
+  const result = f.land(f.key);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(result.lines.map(line => line.split(' ')[0]), ['STAGED', 'MERGED']);
+  assert.equal(f.checks(), 'check \n');
+});
+
+test('#860 Regression 期間唯一的成員被 pilot-batch park（就地）：STOP member <n> parked after #<m>，整合分支不動', async t => {
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }] });
+  const tip = git(f.repo, 'rev-parse', 'pilot/integration');
+  const result = await landDuringRegression(t, f, () => store('pilot-batch.mjs', [f.repo, 'park', f.key, '1', '--after', '9', '--reason', '等 #9 先合入'], 'PARKED_MEMBER 1 after #9\n'));
+  assert.equal(result.last, 'STOP member 1 parked after #9', result.stdout + result.stderr);
+  assert.equal(result.status, 4);
+  assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), tip);
+});
+
+test('#860 Regression 期間成員的 checkpoint 多了 [confirm] ruling、沒有它的 gate：STOP operator-questions <n> <數量>，整合分支不動', async t => {
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }] });
+  const tip = git(f.repo, 'rev-parse', 'pilot/integration');
+  const result = await landDuringRegression(t, f, () => write(f.temp, { 'issue-1/.scratch/issue-run-1/state.md': '# issue-run 1\n\n## rulings\n- [confirm] 來源用 A；Issue 沒指定；source 驗收 2；rejected B\n' }));
+  assert.equal(result.last, 'STOP operator-questions 1 1', result.stdout + result.stderr);
+  assert.equal(result.status, 4);
+  assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), tip);
+});
+
 test('--integration：stage 從指定的整合分支開、MERGED 後快轉它', t => {
   const f = fixture(t, { members: [{ n: 3, files: { 'c.txt': 'c\n' } }], integration: 'trunk/integration' });
   const result = f.land(f.key, '--integration', 'trunk/integration');

@@ -127,8 +127,8 @@
     },
     "scripts/land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/land.mjs",
-      "commit": "4f520eddd7a3d462faf2bcf2ffbc7c5f3c7da4e0",
-      "sha256": "1ddf75d55b9a8bd0e4aedf481d66d6ae46ae101eddc85bc9449f80107577ba47"
+      "commit": "62f2505794f0b19fd9b8eb2062422cfe630fd1a0",
+      "sha256": "c90d55e310e619c3547e7350f8e4cbdae4f6f7f4163bc60df6b127e590dd0370"
     },
     "scripts/lib/changed-units.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/changed-units.mjs",
@@ -217,13 +217,13 @@
     },
     "scripts/pilot-decision.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-decision.mjs",
-      "commit": "3260cc30f94b9a83bbe320553609dcf322f392a5",
-      "sha256": "1b4a92f7c3fbbbb6a5c5b4b016008057bbe76f27d4e9e5de987e8bbdf1dac3a3"
+      "commit": "62f2505794f0b19fd9b8eb2062422cfe630fd1a0",
+      "sha256": "849583e00e92de0d64865c80a7d7fd13fb903cc30bbd90919c12e3018ccb4386"
     },
     "scripts/pilot-dispatch.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-dispatch.mjs",
-      "commit": "949c8dbf5557b06105c13aa36ae67f7859f19263",
-      "sha256": "e71337870c053b4957fef76bb471d6a63f8d38e370d0d4a1385b7adfe93fd655"
+      "commit": "62f2505794f0b19fd9b8eb2062422cfe630fd1a0",
+      "sha256": "0b8e8f71f85c10fce8fd44b3ac86516b1c8fd2f0e464bab63054dcb881fb232c"
     },
     "scripts/pilot-gate.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-gate.mjs",
@@ -247,8 +247,8 @@
     },
     "scripts/pilot-land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-land.mjs",
-      "commit": "3c72a47276793e8288d4979041c43cec5d32bbfc",
-      "sha256": "225c037ec8f3d4d9ec659891ba4819d6bd8faf7d210994b42a2f68d4bea3da0a"
+      "commit": "62f2505794f0b19fd9b8eb2062422cfe630fd1a0",
+      "sha256": "9eba9933787c07c052f74e121fb32b5501c3a285aba6d26d6ac0d93187445b58"
     },
     "scripts/pilot-pr-body.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-pr-body.mjs",

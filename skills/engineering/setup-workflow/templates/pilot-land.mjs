@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 // copy-templates: requires orca-worktree-create.mjs pilot-unbare.sh pilot-pr-body.mjs land.mjs
-// setup-workflow 正本：/issue-pilot coordinator 的 Stage → Regression → hold 檢查 → Integrate，一個指令完成（adapter Pilot 段的 Stage、Regression、Integrate；
+// setup-workflow 正本：/issue-pilot coordinator 的 Stage → Regression → hold 檢查 → 合入前重讀 → Integrate，一個指令完成（adapter Pilot 段的 Stage、Regression、Integrate；
 // 結果行與 checkpoint 格式見 skills/engineering/issue-pilot/PILOT-STORE.md 的 Canonical scripts）。專案值都從參數來：
 //   --check-command <指令>  Regression 指令，在 stage worktree 以 sh 執行（預設 bin/check）；
 //   --integration <分支>    整合分支（預設 pilot/integration）；stage 分支一律是 pilot/stage-<key>；
@@ -68,6 +68,12 @@
 //               名額大於 0 或沒設名額的 repo 行為不變。sync-main 的 Regression 也一樣（ref 是 pilot/stage-sync-main）；它 CI_PENDING 之後的重跑，
 //               本機 pilot/stage-sync-main 的 parent 還是同一對（整合分支 tip、origin/<主分支>）而且 reg-sync-main.log 最後一行是它的 CI_PENDING 時沿用那個合併 commit。
 //   hold        <主 checkout>/.scratch/pilot/hold 存在就停。
+//   合入前重讀  hold 檢查之後、Integrate 之前，再走一次上面的 running、held 關卡與 operator-questions 關卡：重讀 checkpoint 的成員列、gates.md 與成員的 issue-run checkpoint
+//               （#860：這些在 Regression 之前讀，Regression 交給 CI 時最長等 $PILOT_CI_TIMEOUT_S，期間開的 hold gate 擋不住合入；同 load 關卡等完的重讀，#588）。
+//               STOP 行與上面相同（`STOP held <n> <gate id>`、`STOP operator-questions <n> <數量>`、`STOP member <n> <state>`、`STOP checkpoint … 沒有 done 成員`），整合分支不動；
+//               這時 `current:` 已是 `staged <sha> onto <tip>`、regression 行已記下，stage 分支留著：gate resolve 後重跑同一行印 RESUME，不重跑 Regression。
+//               done 成員換了一組（期間被 pilot-batch move 走、多了一個），或有 done 成員的分支不在 staged SHA 裡（stage 之後多了 commit）時，staged SHA 驗的不是現在這組，不合入它：
+//               同一次執行從頭重來，照下面「重跑」的判斷重新 stage（再印一次 STAGED）、跑它自己的 Regression。期間沒人改成員就不重來。RESUME 也經過這一關。
 //   Integrate   整合分支的 tip 要還是 stage 時記下的那個（不數 parent：ron-skills batch-40-51 用 `$SHA^1` 誤判兩個成員的 batch）；
 //               `switch <整合分支>`、`merge --ff-only`、`branch -d` stage 分支，`current:` 寫成 `merged <sha>`。
 // 重跑：`current:` 是 `staged <sha> onto <tip>`、tip 沒變、stage 分支還在那個 SHA、成員組合與各分支都沒變、最後一個 regression 行是它的 exit 0 時，
@@ -615,19 +621,12 @@ function operatorQuestions(members, gated) {
   return undefined;
 }
 
-/** 整個流程；傳回 MERGED 的 SHA，其他結果丟 Stop。 */
-async function land(key, loadMax) {
-  const main = mainCheckout();
-  const file = join(main, `.scratch/pilot/batch-${key}.md`);
-  const first = readCheckpoint(file);
-  const branch = `pilot/stage-${key}`;
-  const merged = first.current.match(/^merged ([0-9a-f]{40})\b/)?.[1];
-  // #500：merged 之後有 done 成員重報 DONE 的新候選（不在 merged 裡）就重新 stage；candidate 不是 SHA 或讀不到時照舊。
-  const within = sha => gitIn(main, 'merge-base', '--is-ancestor', sha, merged).status === 0;
-  const restage = merged && first.members.some(m => m.state === 'done' && /^[0-9a-f]{7,40}$/.test(m.candidate ?? '')
-    && gitIn(main, 'cat-file', '-e', `${m.candidate}^{commit}`).status === 0 && !within(m.candidate));
-  if (merged && !restage && gitIn(main, 'merge-base', '--is-ancestor', merged, config.integration).status === 0) return merged;
-  if (!restage && !/^(dispatched|staged)\b/.test(first.current)) throw new Stop(`checkpoint current: ${first.current}`);
+/**
+ * 成員與 gates 的關卡，stage 前與合入前各走一次（#860）：running 成員先讀畫面（readRunning），再讀 checkpoint 與 gates.md。
+ * 有成員不是 done、也不是 moved 時丟 `member <n> <state>`，沒有 done 成員丟 `checkpoint … 沒有 done 成員`，再來是 held 關卡與 operator-questions 關卡。
+ * 都過了傳回這次讀到的 checkpoint 與 done 成員。
+ */
+async function readyMembers(main, file, key) {
   await readRunning(file, key);
   // readRunning 可能剛把 running 列寫回 done／stop：之後一律看重讀的這一份。
   const checkpoint = readCheckpoint(file);
@@ -643,6 +642,23 @@ async function land(key, loadMax) {
   if (blocked) throw new Stop(`held ${blocked.n} ${held.get(String(blocked.n))}`);
   const unasked = operatorQuestions(members, gateIssues(gatesText));
   if (unasked) throw new Stop(`operator-questions ${unasked.n} ${unasked.count}`);
+  return { checkpoint, members };
+}
+
+/** 整個流程；傳回 MERGED 的 SHA，其他結果丟 Stop。 */
+async function land(key, loadMax) {
+  const main = mainCheckout();
+  const file = join(main, `.scratch/pilot/batch-${key}.md`);
+  const first = readCheckpoint(file);
+  const branch = `pilot/stage-${key}`;
+  const merged = first.current.match(/^merged ([0-9a-f]{40})\b/)?.[1];
+  // #500：merged 之後有 done 成員重報 DONE 的新候選（不在 merged 裡）就重新 stage；candidate 不是 SHA 或讀不到時照舊。
+  const within = sha => gitIn(main, 'merge-base', '--is-ancestor', sha, merged).status === 0;
+  const restage = merged && first.members.some(m => m.state === 'done' && /^[0-9a-f]{7,40}$/.test(m.candidate ?? '')
+    && gitIn(main, 'cat-file', '-e', `${m.candidate}^{commit}`).status === 0 && !within(m.candidate));
+  if (merged && !restage && gitIn(main, 'merge-base', '--is-ancestor', merged, config.integration).status === 0) return merged;
+  if (!restage && !/^(dispatched|staged)\b/.test(first.current)) throw new Stop(`checkpoint current: ${first.current}`);
+  const { checkpoint, members } = await readyMembers(main, file, key);
 
   let tip = must(main, 'rev-parse', config.integration);
   const [, staged, onto] = checkpoint.current.match(/^staged ([0-9a-f]{40}) onto ([0-9a-f]{40})\b/) ?? [];
@@ -692,6 +708,14 @@ async function land(key, loadMax) {
   }
 
   if (existsSync(join(main, '.scratch/pilot/hold'))) throw new Stop('hold');
+  // #860（同 #588 的 load 等待）：Regression 交給 CI 時最長等 $PILOT_CI_TIMEOUT_S，等待前讀的成員、gates 與 worker checkpoint 都可能已變
+  // （期間開了 hold gate、成員被 move／park、多了 [confirm] ruling）。合入前再過一次同一組關卡，印的 STOP 行相同。
+  // done 成員換了一組（被 move 走、多了一個），或有成員分支不在 staged SHA 裡（stage 之後多了 commit）時，staged SHA 驗的不是現在這組：
+  // 從頭再走一次，照重跑的判斷重新 stage、跑它自己的 Regression。兩種情況都要期間有人改了成員列或成員分支才成立，沒人改就直接合入、不會繞圈
+  // （所以這裡只拿 done 成員問 sameMembers：moved 成員的分支疊在 done 成員底下時，整份成員列的 sameMembers 一直是 false）。
+  const now = (await readyMembers(main, file, key)).members;
+  const branches = list => list.map(m => m.branch).join('\n');
+  if (branches(now) !== branches(members) || !sameMembers(main, now, sha, tip)) return land(key, loadMax);
   if (must(main, 'rev-parse', config.integration) !== tip) throw new Stop('drift');
   must(tree, 'switch', '-q', config.integration);
   must(tree, 'merge', '--ff-only', '-q', branch);
