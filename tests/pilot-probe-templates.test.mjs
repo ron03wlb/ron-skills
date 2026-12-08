@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
@@ -477,8 +477,9 @@ test('與真的 copy-templates.mjs --all --dry-run --no-tests 的 UPDATE 集合�
   const consumer = join(temp, 'consumer');
   sh(temp, 'init', '-q', '--bare', '-b', 'main', origin);
   sh(temp, 'init', '-q', '-b', 'main', pusher);
-  const archive = spawnSync('sh', ['-c', 'git -C "$1" archive HEAD -- skills/engineering/setup-workflow | tar -x -C "$2"', 'sh', root, pusher], { encoding: 'utf8', env });
-  assert.equal(archive.status, 0, archive.stderr);
+  // 正本取工作樹、不取 `git archive HEAD`：清單讀的是工作樹，pre-commit 時 HEAD 還是上一個 commit，
+  // 新登記的範本（#851 的 lib/template-refs.mjs）只在工作樹，copy-templates 會印「正本不存在」；要驗的也是正要 commit 的這一版。
+  cpSync(join(root, 'skills/engineering/setup-workflow'), join(pusher, 'skills/engineering/setup-workflow'), { recursive: true });
   commit(pusher, 'templates');
   sh(pusher, 'push', '-q', origin, 'main');
   sh(temp, 'clone', '-q', origin, source);

@@ -81,6 +81,8 @@ function bringsFixture(t, row) {
   const skill = join(source, 'skills/engineering/setup-workflow');
   mkdirSync(join(skill, 'scripts'), { recursive: true });
   for (const name of ['copy-templates.mjs', 'skill-brings.mjs']) cpSync(fileURLToPath(new URL(name, SCRIPTS)), join(skill, 'scripts', name));
+  // copy-templates.mjs import 的引用解析（#851）。
+  cpSync(fileURLToPath(new URL('../templates/lib/template-refs.mjs', SCRIPTS)), join(skill, 'templates/lib/template-refs.mjs'));
   write(skill, {
     'SKILL.md': `# setup-workflow\n\n## Templates\n\n| Template | Level | Wiring |\n|---|---|---|\n${row}\n\n## Health\n`,
     'templates/pilot-land.mjs': "// copy-templates: requires orca-worktree-create.mjs pilot-unbare.sh land.mjs lib/protected-paths.mjs pilot-pr-body.mjs\nimport { slot } from './heavy-slot.mjs';\nimport { memberOverlaps } from './pilot-probe.mjs';\n",

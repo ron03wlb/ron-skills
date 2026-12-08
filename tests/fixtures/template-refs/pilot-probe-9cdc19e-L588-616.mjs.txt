@@ -1,0 +1,29 @@
+/** 一行裡 `index` 之前沒有未閉合的引號、也不是註解行（copy-templates.mjs 的 inCode）。 */
+function inCode(text, index) {
+  const start = text.lastIndexOf('\n', index - 1) + 1;
+  const before = text.slice(start, index);
+  if (/^\s*(?:\/\/|\/\*|\*)/.test(before)) return false;
+  let quote = null;
+  for (let i = 0; i < before.length; i++) {
+    const char = before[i];
+    if (char === '\\') i++;
+    else if (quote) { if (char === quote) quote = null; }
+    else if (char === "'" || char === '"' || char === '`') quote = char;
+  }
+  return quote === null;
+}
+
+/** 正本 `file`（templates/ 下的路徑）引用的同目錄檔與 fixtures 目錄（copy-templates.mjs 的 references，規則照抄）：{ files, dirs }。 */
+function templateRefs(file, text) {
+  const at = name => posix.join(posix.dirname(file), name);
+  const files = [...text.matchAll(/^(?:\/\/|#) copy-templates: requires (.+)$/gm)].flatMap(m => m[1].trim().split(/\s+/).map(at));
+  if (file.endsWith('.sh')) return { files: [...files, ...[...text.matchAll(/"\$\(dirname "\$0"\)\/([\w.-]+)"/g)].map(m => at(m[1]))], dirs: [] };
+  const patterns = [
+    [/^\s*(?:(?:import|export)\b[^'"`;]*?\bfrom|\}\s*from|import)\s*(['"])(\.\/(?:(?!\1).)+)\1/gm],
+    [/\bimport\(\s*(['"])(\.\/(?:(?!\1).)+)\1\s*\)/g, inCode],
+    [/new URL\(\s*(['"])(\.\/(?:(?!\1).)+)\1/g],
+  ];
+  files.push(...patterns.flatMap(([pattern, keep]) => [...text.matchAll(pattern)].filter(m => !keep || keep(text, m.index)).map(m => at(m[2]))));
+  const dirs = [...text.matchAll(/'(fixtures\/[^'/]+)'/g), ...text.matchAll(/new URL\(\s*`\.\/((?:[^`$/]+\/)*fixtures\/[^`$/]+)\//g)].map(m => at(m[1]));
+  return { files, dirs };
+}
