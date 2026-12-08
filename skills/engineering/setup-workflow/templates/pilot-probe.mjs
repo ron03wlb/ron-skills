@@ -187,6 +187,7 @@ import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:p
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { changedUnits } from './lib/changed-units.mjs';
 import { mergeConflicts } from './lib/merge-tree.mjs';
+import { hasRefs, templateRefs } from './lib/template-refs.mjs';
 import { batchMembers, CheckpointLocked, checkpointCandidate, gateLines, gateSections, heldIssues, heldLine, isResolvedSection, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, pidAlive, readWorkerCheckpoint, regressingMark, requestBatchKey, tableCells, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
 import { SPINNER, orca } from './orca-session-send.mjs';
 import { PENDING, check as capacityCheck, closeSession, envMissingLines, ledgerPath, machineCap, readLedger, report, sessionRows, touchSessions, validRepo } from './pilot-capacity.mjs';
@@ -585,42 +586,13 @@ function blobs(repo, specs, { filters = false } = {}) {
 /** setup-workflow 正本在正本 repo 裡的目錄（copy-templates.mjs 的 TEMPLATES）。 */
 const TEMPLATE_ROOT = 'skills/engineering/setup-workflow/templates';
 
-/** 一行裡 `index` 之前沒有未閉合的引號、也不是註解行（copy-templates.mjs 的 inCode）。 */
-function inCode(text, index) {
-  const start = text.lastIndexOf('\n', index - 1) + 1;
-  const before = text.slice(start, index);
-  if (/^\s*(?:\/\/|\/\*|\*)/.test(before)) return false;
-  let quote = null;
-  for (let i = 0; i < before.length; i++) {
-    const char = before[i];
-    if (char === '\\') i++;
-    else if (quote) { if (char === quote) quote = null; }
-    else if (char === "'" || char === '"' || char === '`') quote = char;
-  }
-  return quote === null;
-}
-
-/** 正本 `file`（templates/ 下的路徑）引用的同目錄檔與 fixtures 目錄（copy-templates.mjs 的 references，規則照抄）：{ files, dirs }。 */
-function templateRefs(file, text) {
-  const at = name => posix.join(posix.dirname(file), name);
-  const files = [...text.matchAll(/^(?:\/\/|#) copy-templates: requires (.+)$/gm)].flatMap(m => m[1].trim().split(/\s+/).map(at));
-  if (file.endsWith('.sh')) return { files: [...files, ...[...text.matchAll(/"\$\(dirname "\$0"\)\/([\w.-]+)"/g)].map(m => at(m[1]))], dirs: [] };
-  const patterns = [
-    [/^\s*(?:(?:import|export)\b[^'"`;]*?\bfrom|\}\s*from|import)\s*(['"])(\.\/(?:(?!\1).)+)\1/gm],
-    [/\bimport\(\s*(['"])(\.\/(?:(?!\1).)+)\1\s*\)/g, inCode],
-    [/new URL\(\s*(['"])(\.\/(?:(?!\1).)+)\1/g],
-  ];
-  files.push(...patterns.flatMap(([pattern, keep]) => [...text.matchAll(pattern)].filter(m => !keep || keep(text, m.index)).map(m => at(m[2]))));
-  const dirs = [...text.matchAll(/'(fixtures\/[^'/]+)'/g), ...text.matchAll(/new URL\(\s*`\.\/((?:[^`$/]+\/)*fixtures\/[^`$/]+)\//g)].map(m => at(m[1]));
-  return { files, dirs };
-}
-
 /**
  * `copy-templates.mjs --all --no-tests` 會處理的檔（#845 review）：從 `named` 出發照正本走訪相依，正本讀 `repo` 的 `ref`（不是工作樹）。
+ * 每個檔引用了什麼由 lib/template-refs.mjs 解析（和 copy-templates.mjs 的 references 同一份，#851）；這裡只負責讀 git tree 與走訪。
  * 回傳 { reached: Map templates/ 下的路徑 → 正本內容, missing: [`templates/<路徑>[（templates/<引用檔>）]`] }；被 `excluded` 的檔不走。
  * missing 是 copy-templates 會失敗的檔：明列或被引用的正本不存在、是目錄，或引用的 fixtures 目錄不存在（它 exit 2 或丟錯，同步不了）。
  */
-function templateClosure(repo, ref, named, excluded) {
+export function templateClosure(repo, ref, named, excluded) {
   // -z：非 ASCII 路徑不加引號跳脫（#845 review：`"…\347\271\201…"` 對不上清單就漏報）。
   const list = spawnSync('git', ['-C', repo, 'ls-tree', '-r', '-z', '--name-only', ref, '--', `${TEMPLATE_ROOT}/`], { encoding: 'utf8', env: gitEnv(), maxBuffer: 1 << 26 });
   if (list.status !== 0) throw new Error(`git ls-tree exit ${list.status}：${String(list.stderr).trim()}`);
@@ -643,10 +615,10 @@ function templateClosure(repo, ref, named, excluded) {
       const text = texts.get(`${ref}:${TEMPLATE_ROOT}/${file}`);
       if (!text) { lack(file, fresh.get(file)); continue; }
       reached.set(file, text);
-      if (!/\.(mjs|sh)$/.test(file)) continue;
+      if (!hasRefs(file)) continue;
       const { files, dirs } = templateRefs(file, text.toString('utf8'));
-      layer.push(...files.map(path => [path, file]));
-      for (const dir of dirs) {
+      layer.push(...files.map(({ path }) => [path, file]));
+      for (const { path: dir } of dirs) {
         const inside = all.filter(path => path.startsWith(`${dir}/`));
         if (inside.length) layer.push(...inside.map(path => [path, file]));
         else lack(dir, file);
