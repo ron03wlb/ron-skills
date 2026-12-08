@@ -29,7 +29,7 @@ Edit the "Label in our tracker" column to match whatever vocabulary you actually
 
 標 `ready-for-agent` 之前，先照 [issue-run.md](issue-run.md#readiness) 的 **Readiness** 檢查驗收與做法用到的輸入取得到；取不到的維持 `needs-info`。驗收引用串接指令或結果依 repo 狀態而定的指令（`git fetch … && git checkout …`）時，寫明 fixture 的前提狀態（哪些 ref、檔案已存在），否則 reviewer 以另一種前提驗證會回報成 P2，worker 只能自己裁定（#687：#548 驗收沒寫本機 `develop` 是否已存在）。
 
-把本文存檔後跑 `node scripts/brief-check.mjs --paths <本文檔>`：每行 `BRIEF_PATH_MISSING <path>` 都要處理，路徑寫錯就改本文，是要新增的檔或其他 repo 的路徑就在本文寫明（advisory，exit 0，不擋 label；#515：#381 寫了不存在的 `issue-pilot/ADAPTER.md`，worker 多花四次呼叫找真正的位置）。同一次呼叫多印 `BRIEF_SUBSET_MISSING <字眼,…>` 時，本文有啟發式判斷的字眼（`視為`、`放行`、`安全`、「結果…一致」等）而沒有任何一行提到「子集」：照下面「做法是啟發式的」那條，在本文加一行列出支援的輸入子集，重跑到這行消失；字眼只是描述現況、做法不是啟發式時不必加（advisory，exit 0；#853：#848 的 brief 沒列子集，review 兩輪各抓到一個繞過）。
+把本文存檔後跑 `node scripts/brief-check.mjs --paths <本文檔>`：每行 `BRIEF_PATH_MISSING <path>` 都要處理，路徑寫錯就改本文，是要新增的檔或其他 repo 的路徑就在本文寫明（advisory，exit 0，不擋 label；#515：#381 寫了不存在的 `issue-pilot/ADAPTER.md`，worker 多花四次呼叫找真正的位置）。同一次呼叫多印 `BRIEF_SUBSET_MISSING <字眼,…>` 時，本文有啟發式判斷的字眼（`視為`、`放行`、`安全`、「結果…一致」等）而沒有任何一行提到「子集」：照下面「做法是啟發式的」那條，在本文加一行列出支援的輸入子集，重跑到這行消失；字眼只是描述現況、做法不是啟發式，或「結果…一致」的驗收已寫明 import 同一段程式時不必加（advisory，exit 0；#853：#848 的 brief 沒列子集，review 兩輪各抓到一個繞過）。
 
 驗收裡的輸出範例寫成腳本實際會印的完整字串，和 Desired behavior 的格式行逐字對得上：格式行的參數是 repo 相對路徑，範例也寫 repo 相對路徑，不寫 basename（#620：#599 的格式行是 `PORTED <條目> <目標檔>`、`<目標檔>` 相對 repo 根，驗收卻寫 `PORTED Probe pilot-round.md`，worker 只能自己挑一個讀法記成 ruling）。
 
