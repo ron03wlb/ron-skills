@@ -174,9 +174,10 @@ test('--worker-state 與 --main 併用排在 --main 之後；重複給時後者�
   for (const argv of argvs()) assert.deepEqual(argv, [checkout, '--integration', 'pilot/integration', '--main', 'trunk', '--worker-state', 'notes/issue-<n>/state.md']);
 });
 
-test('--worker-state 缺值：exit 2、不跑 probe，用法字串列出這個選項（#871）', t => {
+// 空字串（路徑變數展開成空的）也算缺值：probe 自己對空值 exit 2，這裡若當成沒給就會靜默改讀預設 checkpoint。
+test('--worker-state 缺值或空字串：exit 2、不跑 probe，用法字串列出這個選項（#871）', t => {
   const { run, argvs } = fixture(t, [idle]);
-  for (const args of [['--worker-state'], ['--worker-state', '--main', 'trunk']]) {
+  for (const args of [['--worker-state'], ['--worker-state', '--main', 'trunk'], ['--worker-state', ''], ['--max-wait', '0.1', '--worker-state', '']]) {
     const result = run(args);
     assert.equal(result.status, 2);
     assert.match(result.stderr, /^--worker-state 要有值\n/);
