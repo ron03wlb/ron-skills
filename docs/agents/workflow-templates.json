@@ -167,8 +167,8 @@
     },
     "scripts/lib/template-refs.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/template-refs.mjs",
-      "commit": "9cdc19e1ecaf8535a363ce7d3739eb7385e42059",
-      "sha256": "7019ed0df114cb41ffe7cda91964b4d8c6f4c180c6b854dbfca97d5c9978a792"
+      "commit": "cc9b23a4a95d5ae30f8afb2943eefb7ebf612cc4",
+      "sha256": "3c8724e7fd49042269196a81e8b5ebc06bff53335db09e2fa8fddbc220be26a7"
     },
     "scripts/memory-audit.mjs": {
       "template": "skills/engineering/setup-workflow/templates/memory-audit.mjs",

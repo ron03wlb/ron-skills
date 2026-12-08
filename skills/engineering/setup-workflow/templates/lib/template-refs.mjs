@@ -18,7 +18,8 @@ import { posix } from 'node:path';
 /** copy-templates.mjs 與 pilot-probe.mjs 的範圍（預設）：複製到 consumer 時要帶的檔。 */
 export const COPY_SCOPE = Object.freeze({ parent: false, js: false, sh: true, urls: true, fixtures: true });
 /**
- * test/script-deps.mjs 的範圍，照它抽出共用模組之前的行為（#851 不改各消費端追的範圍）：測試 fixture 把腳本複製到暫存 repo 時
+ * test/script-deps.mjs 的範圍，照它抽出共用模組之前追的引用種類（#851 不改各消費端追的範圍）。唯一改變的行為是動態 import 現在也過 inCode
+ * （共用規則，不是選項）：先前它檔頭註解裡的動態 import 範例被當成引用，22 支範本的閉包會丟「不存在」。範圍：測試 fixture 把腳本複製到暫存 repo 時
  * 跟著 import 與 requires 宣告走，也跟 `../`、也解析 `.js`；fixtures 目錄、`.sh` 的內容與 `new URL` 的引數不追。
  * `new URL` 的引數有些是「旁邊有才用」的檔（pilot-probe.mjs 的 heavy-slot.mjs），測試靠「不帶它」固定行為，要用時由呼叫端放進 names。
  */
