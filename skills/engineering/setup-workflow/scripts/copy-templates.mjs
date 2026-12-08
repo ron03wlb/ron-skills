@@ -3,6 +3,10 @@
 // 並在 docs/agents/workflow-templates.json 記錄每個副本的正本路徑、ron-skills commit 與 sha256（體檢以此判斷分歧）。
 // 用法：node copy-templates.mjs <repo> [--dry-run] [--no-tests] [--yes] <template>...（template 為 templates/ 下的檔名，可省略 .mjs；
 //       .sh 正本保留執行權限，並帶上它以 "$(dirname "$0")/<檔名>" 呼叫的同目錄腳本；<名稱>.test.mjs 是它的測試）
+//       相依的測試：明列範本帶入的相依程式副本（.mjs／.sh，fixtures/ 下的不算）在目標 repo 不是 SAME（COPY／UPDATE／DIFF）、正本旁又有
+//       <相依>.test.mjs 時，那份測試照明列範本的測試同一套規則帶入（連它的相依與 fixtures；它帶入的相依同樣適用，走到不再增加）；
+//       相依是 SAME、被 --exclude／localExceptions 排除、或帶 --no-tests 時不帶（#870：investing 明列三支範本，UPDATE 的四支相依
+//       配著舊測試，node 測試紅了兩輪才補齊）。目標是 ron-skills 本身時只看清單已列的相依，帶入的測試照下面算進 SKIP_UNLISTED_DEPS。
 //       node copy-templates.mjs <repo> --verify
 //       node copy-templates.mjs <repo> --all [--dry-run] [--no-tests] [--yes] [--staged]：整批刷新（#549，investing #616 的同步每一步都靠臨時拼湊）：
 //       名稱取自清單 `copies` 裡的程式副本（.mjs／.sh，測試與 fixtures 由明列正本照常帶入），扣掉 `localExceptions` 與 --exclude，不能再明列名稱；
@@ -188,6 +192,28 @@ for (const name of names) {
   if (!flags.has('--no-tests') && existsSync(join(TEMPLATES, testFile))) visit(testFile, file);
 }
 
+const listed = file => Boolean(manifest.copies[join('scripts', file)]);
+/** 副本相對正本的狀態：COPY（還沒有）、SAME、UPDATE（sha256 與清單記錄一致、沒手改過的舊副本）、DIFF。 */
+const stateOf = file => {
+  const dest = join('scripts', file);
+  const current = existsSync(join(repo, dest)) && sha256(join(repo, dest));
+  return !current ? 'COPY' : current === sha256(join(TEMPLATES, file)) ? 'SAME' : current === manifest.copies[dest]?.sha256 ? 'UPDATE' : 'DIFF';
+};
+// 相依的測試（#870）：這次會改到的相依副本（不是 SAME）連正本旁的測試一起帶，否則目標 repo 是新相依配舊測試。
+// 測試自己帶入的相依同一套規則，走到不再增加為止；目標是 ron-skills 本身時，清單沒列的相依不複製，也就不帶它的測試。
+if (!flags.has('--no-tests')) {
+  const pairs = () => [...broughtBy.values()].reduce((sum, roots) => sum + roots.size, 0);
+  for (let before = -1; before !== pairs();) {
+    before = pairs();
+    for (const [file, roots] of [...broughtBy]) {
+      const testFile = file.replace(/\.(mjs|sh)$/, '.test.mjs');
+      if (named.has(file) || file.endsWith('.test.mjs') || !needsOrigin(file) || !existsSync(join(TEMPLATES, testFile))) continue;
+      if ((selfTarget && !listed(file)) || stateOf(file) === 'SAME') continue;
+      for (const root of [...roots]) visit(testFile, root);
+    }
+  }
+}
+
 // SKILL_BRINGS_MISSING（輸出契約見檔頭）只警告、不改 exit code：副本本身沒錯，缺的是 ron-skills 的文件，
 // consumer 的複製不該被它擋；ron-skills 的 commit 仍由那支測試擋。相依照 --no-tests 算、不看 --exclude／localExceptions，與那支測試一致。
 const SKILL_MD = join(TEMPLATES, '../SKILL.md');
@@ -216,8 +242,7 @@ if (existsSync(SKILL_MD) && existsSync(BRINGS)) {
 }
 const origin = file => (named.has(file) ? '' : `（${[...broughtBy.get(file)].map(root => root.replace(/\.mjs$/, '')).join('、')} 的相依）`);
 
-const listed = file => Boolean(manifest.copies[join('scripts', file)]);
-const registered = flags.has('--register') ? [...named].filter(file => !listed(file)).sort() : [];
+const registered =flags.has('--register') ? [...named].filter(file => !listed(file)).sort() : [];
 const unlisted = selfTarget ? [...broughtBy.keys()].filter(file => !listed(file) && !registered.includes(file)).sort() : [];
 /** 正本有沒提交（--staged：沒暫存）的改動就 exit 2。 */
 const checkClean = template => {
@@ -231,10 +256,7 @@ const plan = [...broughtBy.keys()].filter(file => !unlisted.includes(file)).sort
   const template = relative(sourceRoot, join(TEMPLATES, file));
   checkClean(template);
   const dest = join('scripts', file);
-  const target = join(repo, dest);
-  const current = existsSync(target) && sha256(target);
-  const state = !current ? 'COPY' : current === sha256(join(TEMPLATES, file)) ? 'SAME' : current === manifest.copies[dest]?.sha256 ? 'UPDATE' : 'DIFF';
-  return { file, template, dest, target, state };
+  return { file, template, dest, target: join(repo, dest), state: stateOf(file) };
 });
 /** 鏡像只列內容不同的檔（SAME 不印、不寫）；正本改動照樣要先提交或暫存。 */
 const mirrors = !selfTarget ? [] : MIRRORS.filter(([from]) => existsSync(join(TEMPLATES, from))).flatMap(([from, to]) => (isDir(from)
