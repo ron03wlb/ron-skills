@@ -1,7 +1,7 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ciRun, jobVerdict, parseArgs, upstreamDriftLines, upstreamDriftNames, CI_PENDING_EXIT, CI_UNAVAILABLE_EXIT } from './ci-run.mjs';
+import { ciRun, jobVerdict, parseArgs, runVerdict, upstreamDriftLines, upstreamDriftNames, CI_PENDING_EXIT, CI_UNAVAILABLE_EXIT } from './ci-run.mjs';
 
 const SHA = 'a'.repeat(40);
 const job = (status, conclusion, steps = [{ name: 'Checks on upstream main', conclusion }]) =>
@@ -9,18 +9,25 @@ const job = (status, conclusion, steps = [{ name: 'Checks on upstream main', con
 
 /**
  * 假的 gh／git 與時鐘：runs 是 `gh run list` 依序回的陣列（用完停在最後一個），views 是 `gh run view` 依序回的物件。
- * 每次 sleep 前進 pollMs；記下呼叫過的 git 參數。
+ * 每次 sleep 前進 pollMs；記下呼叫過的 git 參數。dispatch 是 `gh workflow run` 的結果；`gh run cancel` 一律成功（都不佔用 views）。
  */
-function fakes({ runs = [[]], views = [], push = { status: 0, stdout: '', stderr: '' }, remote = `${SHA}\trefs/heads/ci/x\n`, ghFail = false, failedLog } = {}) {
+function fakes({ runs = [[]], views = [], push = { status: 0, stdout: '', stderr: '' }, remote = `${SHA}\trefs/heads/ci/x\n`, ghFail = false, failedLog, logAfterDone = false, dispatch = { status: 0, stdout: '', stderr: '' } } = {}) {
   let clock = Date.parse('2026-11-26T00:00:00Z');
   const calls = { git: [], gh: [] };
-  let r = 0, v = 0;
+  let r = 0, v = 0, lastView;
   const gh = args => {
     calls.gh.push(args.join(' '));
     if (ghFail) return { status: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
-    if (args.includes('--log-failed')) return failedLog ?? { status: 1, stdout: '', stderr: 'log not found' };
+    // logAfterDone：照真的 gh，run 還沒結束（最後讀到的 view 不是 completed）時 --log-failed 只回「still in progress」。
+    if (args.includes('--log-failed')) {
+      if (logAfterDone && lastView?.status !== 'completed') return { status: 1, stdout: '', stderr: `run ${args[2]} is still in progress; logs will be available when it is complete` };
+      return failedLog ?? { status: 1, stdout: '', stderr: 'log not found' };
+    }
+    if (args[0] === 'workflow') return dispatch;
+    if (args[1] === 'cancel') return { status: 0, stdout: '', stderr: '' };
     if (args[1] === 'list') return { status: 0, stdout: JSON.stringify(runs[Math.min(r++, runs.length - 1)]), stderr: '' };
-    return { status: 0, stdout: JSON.stringify(views[Math.min(v++, views.length - 1)]), stderr: '' };
+    lastView = views[Math.min(v++, views.length - 1)];
+    return { status: 0, stdout: JSON.stringify(lastView), stderr: '' };
   };
   const git = args => {
     calls.git.push(args.join(' '));
@@ -53,6 +60,42 @@ test('parseArgs：預設值、選項、錯誤', () => {
   assert.match(parseArgs(['--timeout', '-1']).error, /--timeout/);
   assert.match(parseArgs(['--nope']).error, /--nope/);
   assert.match(parseArgs(['a', 'b']).error, /多出來/);
+});
+
+// #857：macOS job（checks-macos）只在 pull_request、schedule、workflow_dispatch 跑；要求多個 job 時每一個都 success 才算過。
+const macos = (status, conclusion, steps = [{ name: 'Checks on upstream main', conclusion }]) =>
+  ({ ...job(status, conclusion, steps), name: 'checks-macos', completedAt: '2026-11-26T00:10:00Z' });
+const BOTH = ['checks', 'checks-macos'];
+
+test('runVerdict（#857）：要求的 job 都 success 才 pass；一個失敗就 fail 並標出 job；skipped 或缺席不算通過；單一 job 與 jobVerdict 相同', () => {
+  const done = { status: 'completed', conclusion: 'success' };
+  const running = { status: 'in_progress', conclusion: null };
+  assert.deepEqual(runVerdict([job('completed', 'success'), macos('completed', 'success')], done, BOTH), { state: 'pass', detail: '600s' }, '秒數取最長的 job');
+  assert.deepEqual(runVerdict([job('completed', 'success'), macos('completed', 'failure')], { status: 'completed', conclusion: 'failure' }, BOTH),
+    { state: 'fail', detail: 'checks-macos:Checks_on_upstream_main' }, 'Linux 過、macOS 失敗');
+  assert.deepEqual(runVerdict([job('completed', 'failure'), macos('in_progress', null)], running, BOTH),
+    { state: 'fail', detail: 'checks:Checks_on_upstream_main' }, 'Linux 失敗時不等 macOS');
+  assert.deepEqual(runVerdict([job('completed', 'success'), macos('in_progress', null)], running, BOTH), { state: 'pending', detail: 'checks-macos:in_progress' });
+  assert.deepEqual(runVerdict([job('completed', 'success'), macos('completed', 'skipped', [])], done, BOTH),
+    { state: 'fail', detail: 'checks-macos:skipped' }, 'push 觸發的 run：macOS job 被 if 跳過，不能當成通過');
+  assert.deepEqual(runVerdict([job('in_progress', null), macos('completed', 'skipped', [])], running, BOTH).state, 'fail', 'skipped 不必等 Linux 跑完');
+  assert.deepEqual(runVerdict([job('completed', 'success')], done, BOTH), { state: 'fail', detail: 'checks-macos:missing' }, 'run 結束卻沒有這個 job');
+  assert.equal(runVerdict([job('completed', 'success')], running, BOTH).state, 'pending', 'run 還沒結束：job 可能還沒出現');
+  assert.deepEqual(runVerdict([job('completed', 'success'), macos('completed', 'cancelled')], { status: 'completed', conclusion: 'cancelled' }, BOTH),
+    { state: 'unavailable', detail: 'checks-macos:cancelled' });
+  assert.deepEqual(runVerdict([], { status: 'completed', conclusion: 'startup_failure' }, BOTH), { state: 'unavailable', detail: 'checks:startup_failure' }, '一個要求的 job 都沒有：照 jobVerdict');
+  // 單一 job：結果與 jobVerdict 一字不差（bin/check 的呼叫不受影響）。
+  assert.deepEqual(runVerdict([job('completed', 'success'), macos('completed', 'skipped', [])], done, ['checks']), { state: 'pass', detail: '270s' });
+  assert.deepEqual(runVerdict([], { status: 'completed', conclusion: 'failure' }, ['checks']), { state: 'unavailable', detail: 'no-job failure' });
+  assert.deepEqual(runVerdict([macos('completed', 'skipped', [])], done, ['checks-macos']), { state: 'unavailable', detail: 'no-steps skipped' });
+});
+
+test('parseArgs（#857）：--job 可列多個（逗號分隔），--dispatch 是沒有值的旗標', () => {
+  const o = parseArgs(['abc', '--job', 'checks,checks-macos', '--dispatch', '--ref', 'pilot/stage-9'], {});
+  assert.equal(o.job, 'checks,checks-macos'); assert.equal(o.dispatch, true); assert.equal(o.ref, 'pilot/stage-9'); assert.equal(o.rev, 'abc');
+  assert.equal(parseArgs([], {}).dispatch, undefined);
+  assert.match(parseArgs(['--job', 'checks,']).error, /--job/);
+  assert.match(parseArgs(['--job', ',checks']).error, /--job/);
 });
 
 test('沒有現成的 run：push 到 ci/<sha 前 12>，等 job 通過印 CI_PASS，之後刪掉 ci 分支', async () => {
@@ -101,6 +144,112 @@ test('時限內沒跑完：CI_PENDING exit 75、不刪 ci 分支；重跑時找�
   const result = await ciRun(parseArgs(['--timeout', '60'], {}), deps);
   assert.deepEqual(result, { line: `CI_PENDING ${SHA} https://x/runs/3`, code: CI_PENDING_EXIT });
   assert.ok(!calls.git.some(c => c.includes('--delete')), 'pending 時留著 ci 分支，重跑才找得到 run');
+});
+
+// #857：Stage 的 Regression 要加跑 macOS 時，pilot-land 以 `--job checks,checks-macos --dispatch` 呼叫。
+const DISPATCH = ['--ref', 'pilot/stage-9', '--job', 'checks,checks-macos', '--dispatch'];
+const dispatched = (id, extra = {}) => run(id, { event: 'workflow_dispatch', headBranch: 'pilot/stage-9', ...extra });
+const bothDone = (linux, mac, conclusion = 'success') => view([job('completed', linux), macos('completed', mac)], { status: 'completed', conclusion, url: 'https://x/runs/2' });
+
+test('--dispatch（#857）：SHA 上 push 觸發的 run（checks-macos skipped）不算現成的 run；push 後以 gh workflow run 觸發，兩個 job 都過才 CI_PASS', async () => {
+  // run 1 是同一個 SHA 的 push run（Linux 已過、macOS 被 if 跳過）；dispatch 之後才出現 run 2。
+  const { calls, deps } = fakes({
+    runs: [[run(1, { status: 'completed', conclusion: 'success' })], [run(1, { status: 'completed', conclusion: 'success' }), dispatched(2)]],
+    views: [view([job('completed', 'success'), macos('in_progress', null)], { url: 'https://x/runs/2' }), bothDone('success', 'success')],
+  });
+  const result = await ciRun(parseArgs(DISPATCH, {}), deps);
+  assert.deepEqual(result, { line: `CI_PASS ${SHA} https://x/runs/2 600s`, code: 0 });
+  assert.ok(!calls.gh.some(c => c.startsWith('run view 1 ')), `push 的 run 不讀也不採用：${calls.gh.join('｜')}`);
+  const order = [...calls.git.map(c => `git ${c}`), ...calls.gh.map(c => `gh ${c}`)];
+  assert.ok(order.includes(`git push -q origin ${SHA}:refs/heads/pilot/stage-9`), 'dispatch 的 ref 要先在遠端');
+  assert.equal(calls.gh.filter(c => c === 'workflow run checks.yml --ref pilot/stage-9').length, 1, calls.gh.join('｜'));
+  assert.ok(calls.git.includes('push -q origin --delete pilot/stage-9'), '有結論後照舊刪掉一次性分支');
+});
+
+test('--job 列了 checks-macos 卻沒有 --dispatch：push 的 run 裡它是 skipped，印 CI_FAIL，不是 CI_PASS', async () => {
+  const skipped = view([job('completed', 'success'), macos('completed', 'skipped', [])], { status: 'completed', conclusion: 'success' });
+  const { deps } = fakes({ runs: [[run(1, { status: 'completed', conclusion: 'success' })]], views: [skipped] });
+  assert.deepEqual(await ciRun(parseArgs(['--job', 'checks,checks-macos'], {}), deps), { line: `CI_FAIL ${SHA} https://x/runs/1 checks-macos:skipped`, code: 1 });
+});
+
+test('--dispatch：Linux 過、macOS 失敗印 CI_FAIL 並標出 job；dispatch 的 run 裡 macOS 仍 skipped 或缺席也是 CI_FAIL', async () => {
+  const failing = async v => (await ciRun(parseArgs(DISPATCH, {}), fakes({ runs: [[dispatched(2)]], views: [v] }).deps));
+  assert.deepEqual(await failing(bothDone('success', 'failure', 'failure')), { line: `CI_FAIL ${SHA} https://x/runs/2 checks-macos:Checks_on_upstream_main`, code: 1 });
+  const done = { status: 'completed', conclusion: 'success', url: 'https://x/runs/2' };
+  assert.deepEqual(await failing(view([job('completed', 'success'), macos('completed', 'skipped', [])], done)), { line: `CI_FAIL ${SHA} https://x/runs/2 checks-macos:skipped`, code: 1 });
+  assert.deepEqual(await failing(view([job('completed', 'success')], done)), { line: `CI_FAIL ${SHA} https://x/runs/2 checks-macos:missing`, code: 1 });
+});
+
+test('--dispatch：Linux 過、macOS 還在跑到時限印 CI_PENDING；重跑找到同一個 dispatch run，不再 push 也不再觸發', async () => {
+  const waiting = view([job('completed', 'success'), macos('in_progress', null)], { url: 'https://x/runs/2' });
+  const first = fakes({ runs: [[dispatched(2)]], views: [waiting] });
+  assert.deepEqual(await ciRun(parseArgs([...DISPATCH, '--timeout', '60'], {}), first.deps), { line: `CI_PENDING ${SHA} https://x/runs/2`, code: CI_PENDING_EXIT });
+  assert.ok(!first.calls.git.some(c => c.includes('--delete')), 'pending 時留著分支');
+  const again = fakes({ runs: [[run(1), dispatched(2)]], views: [bothDone('success', 'success')] });
+  assert.deepEqual(await ciRun(parseArgs(DISPATCH, {}), again.deps), { line: `CI_PASS ${SHA} https://x/runs/2 600s`, code: 0 });
+  assert.ok(!again.calls.git.some(c => c.startsWith('push -q origin a')), '已有 dispatch run：不 push');
+  assert.ok(!again.calls.gh.some(c => c.startsWith('workflow run')), '已有 dispatch run：不再觸發（macOS 10 倍計費）');
+});
+
+test('--dispatch：Linux 失敗時不等 macOS，印 CI_FAIL 並取消還在跑的 run；沒有 --dispatch 時不取消別人的 run', async () => {
+  const linuxFailed = view([job('completed', 'failure'), macos('in_progress', null)], { url: 'https://x/runs/2' });
+  const mine = fakes({ runs: [[dispatched(2)]], views: [linuxFailed] });
+  assert.deepEqual(await ciRun(parseArgs(DISPATCH, {}), mine.deps), { line: `CI_FAIL ${SHA} https://x/runs/2 checks:Checks_on_upstream_main`, code: 1 });
+  assert.ok(mine.calls.gh.includes('run cancel 2'), mine.calls.gh.join('｜'));
+  const shared = fakes({ runs: [[run(2, { event: 'pull_request' })]], views: [linuxFailed] });
+  assert.equal((await ciRun(parseArgs(['--job', 'checks,checks-macos'], {}), shared.deps)).code, 1);
+  assert.ok(!shared.calls.gh.some(c => c.startsWith('run cancel')), 'PR 的 run 不是 ci-run 觸發的');
+});
+
+test('--dispatch 的 CI 不可用：gh workflow run 失敗、macOS job 被取消、macOS 排隊過久都印 CI_UNAVAILABLE exit 76，不退回只看 Linux', async () => {
+  let r = await ciRun(parseArgs(DISPATCH, {}), fakes({ dispatch: { status: 1, stdout: '', stderr: 'could not create workflow dispatch event: HTTP 422: Workflow does not have workflow_dispatch trigger' } }).deps);
+  assert.equal(r.code, CI_UNAVAILABLE_EXIT); assert.match(r.line, new RegExp(`^CI_UNAVAILABLE ${SHA} dispatch could_not_create_workflow_dispatch_event`));
+  r = await ciRun(parseArgs(DISPATCH, {}), fakes({ runs: [[dispatched(2)]], views: [bothDone('success', 'cancelled', 'cancelled')] }).deps);
+  assert.deepEqual(r, { line: `CI_UNAVAILABLE ${SHA} checks-macos:cancelled https://x/runs/2`, code: CI_UNAVAILABLE_EXIT });
+  const queued = fakes({ runs: [[dispatched(2)]], views: [view([job('completed', 'success'), macos('queued', null, [])], { url: 'https://x/runs/2' })] });
+  r = await ciRun(parseArgs([...DISPATCH, '--timeout', '9999', '--queue-timeout', '60'], {}), queued.deps);
+  assert.deepEqual(r, { line: `CI_UNAVAILABLE ${SHA} checks-macos:queued https://x/runs/2`, code: CI_UNAVAILABLE_EXIT });
+  assert.ok(queued.calls.gh.includes('run cancel 2'), '放棄等待時取消，macOS job 之後才接單也不白跑');
+});
+
+// #857 review：同一個 SHA 上可以有別的 workflow_dispatch run（真實例子：每天從 main 觸發的那一個）。
+test('--dispatch：只認自己那條 --ref 上的 dispatch run，多個時取最早的（重跑接同一個）；別條分支的 dispatch run 不採用也不取消', async () => {
+  const foreign = dispatched(11, { headBranch: 'main', createdAt: '2026-11-26T00:05:00Z' });
+  const linuxFailed = view([job('completed', 'failure'), macos('in_progress', null)], { url: 'https://x/runs/10' });
+  const mine = fakes({ runs: [[foreign, dispatched(10)]], views: [linuxFailed, view([job('completed', 'failure'), macos('completed', 'cancelled')], { status: 'completed', conclusion: 'cancelled', url: 'https://x/runs/10' })] });
+  assert.equal((await ciRun(parseArgs(DISPATCH, {}), mine.deps)).line, `CI_FAIL ${SHA} https://x/runs/10 checks:Checks_on_upstream_main`);
+  assert.ok(!mine.calls.gh.some(c => / 11( |$)/.test(c)), `別條分支的 run 11 不讀、不取消：${mine.calls.gh.join('｜')}`);
+  assert.ok(mine.calls.gh.includes('run cancel 10'));
+  // 只有別條分支的 dispatch run：當成沒有，照常 push 並觸發自己的。
+  const none = fakes({ runs: [[foreign], [foreign, dispatched(10)]], views: [bothDone('success', 'success')] });
+  assert.equal((await ciRun(parseArgs(DISPATCH, {}), none.deps)).code, 0);
+  assert.ok(none.calls.gh.includes('workflow run checks.yml --ref pilot/stage-9'));
+  // 自己那條分支上有兩個（第一次回報 pending 的是 10，之後才多出 11）：仍接 10。
+  const later = dispatched(11, { createdAt: '2026-11-26T00:05:00Z' });
+  const two = fakes({ runs: [[later, dispatched(10)]], views: [view([job('completed', 'success'), macos('in_progress', null)], { url: 'https://x/runs/10' })] });
+  assert.deepEqual(await ciRun(parseArgs([...DISPATCH, '--timeout', '60'], {}), two.deps), { line: `CI_PENDING ${SHA} https://x/runs/10`, code: CI_PENDING_EXIT });
+  assert.ok(!two.calls.gh.some(c => c.startsWith('run view 11 ')), two.calls.gh.join('｜'));
+});
+
+test('--dispatch 的 --ref 不是一次性分支（ci/、pilot/stage-<key>）：run 不一定是 ci-run 觸發的，不取消', async () => {
+  const linuxFailed = view([job('completed', 'failure'), macos('in_progress', null)], { url: 'https://x/runs/2' });
+  const { calls, deps } = fakes({ runs: [[dispatched(2, { headBranch: 'feature/x' })]], views: [linuxFailed] });
+  assert.equal((await ciRun(parseArgs(['--ref', 'feature/x', '--job', 'checks,checks-macos', '--dispatch'], {}), deps)).code, 1);
+  assert.ok(!calls.gh.some(c => c.startsWith('run cancel')), calls.gh.join('｜'));
+});
+
+test('--dispatch：Linux 先失敗時取消 run、等它結束才讀 --log-failed（run 沒結束時 gh 不給 log），上游漂移行照樣放進 drift；等不到結束就照舊只有 CI_FAIL', async () => {
+  const linuxFailed = view([job('completed', 'failure'), macos('in_progress', null)], { url: 'https://x/runs/2' });
+  const settled = view([job('completed', 'failure'), macos('completed', 'cancelled')], { status: 'completed', conclusion: 'cancelled', url: 'https://x/runs/2' });
+  const log = { status: 0, stdout: UPSTREAM_DRIFT_LOG, stderr: '' };
+  const ok = fakes({ runs: [[dispatched(2)]], views: [linuxFailed, linuxFailed, settled], failedLog: log, logAfterDone: true });
+  assert.deepEqual(await ciRun(parseArgs(DISPATCH, {}), ok.deps), { line: `CI_FAIL ${SHA} https://x/runs/2 checks:Checks_on_upstream_main`, code: 1, drift: DRIFT_LINES });
+  assert.ok(ok.calls.gh.indexOf('run cancel 2') < ok.calls.gh.indexOf('run view 2 --log-failed'), ok.calls.gh.join('｜'));
+  assert.equal(ok.calls.gh.filter(c => c === 'run cancel 2').length, 1);
+  // 取消後一直沒結束：等到上限就照舊印 CI_FAIL（沒有 drift），不卡住。
+  const stuck = fakes({ runs: [[dispatched(2)]], views: [linuxFailed], failedLog: log, logAfterDone: true });
+  assert.deepEqual(await ciRun(parseArgs(DISPATCH, {}), stuck.deps), { line: `CI_FAIL ${SHA} https://x/runs/2 checks:Checks_on_upstream_main`, code: 1 });
+  assert.ok(stuck.calls.gh.filter(c => c.startsWith('run view 2 --json')).length <= 12, '等待有上限');
 });
 
 // #810：真實 run 47418604414 的 `gh run view --log-failed`（上游 Matt、pstack 漂移；job／step／時間戳前綴照原樣，第一行有 BOM）。

@@ -11,6 +11,7 @@ import { mergeSample, orcaReplySource } from './test/fake-orca.mjs';
 import { GH_SAMPLES } from './test/gh-samples.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { gateIssues } from './lib/pilot-store.mjs';
+import { needsMacos } from './pilot-land.mjs';
 
 // 正本的通用路徑：沒有專案 resolver 時只自己解 workflow-templates.json 的 restamp，其他衝突一律 STOP conflict；
 // 專案值（regression 指令、整合分支、主分支、resolver）都從參數來。ron-skills 的條目解法另在 tests/pilot-land.test.mjs 測。
@@ -799,6 +800,8 @@ test('push：沒有 --title 是用法錯誤 exit 2', t => {
 /**
  * CoS item 67：PATH 上的假 gh，給 ci-run.mjs 讀 run。狀態檔 `{ run, view }`：`gh run list` 回 [run]（run 是 null 時空陣列），`gh run view` 回 view；
  * set() 換狀態（重跑之間 CI 有了結論）；calls() 是 gh 的參數，一行一次。env 另帶 repo 名額 0（fixture 的主 checkout 目錄名是 repo）與 ci-run 時限 0（沒結論就 CI_PENDING）。
+ * #857：狀態另可帶 `runs`（`gh run list` 回整個陣列）、`views`（`gh run view <id>` 依 run id 回）、`afterDispatch`（`gh workflow run` 之後換成這個狀態：dispatch 的 run 才出現）
+ * 與 `afterCancel`（`gh run cancel` 之後換成這個狀態：run 結束，`--log-failed` 才讀得到）。
  */
 function fakeCi(t, quota = 'repo=0') {
   const dir = mkdtempSync(join(realTmpdir(), 'pilot-land-ci-'));
@@ -812,11 +815,13 @@ const fs = require('fs'); const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)}, args.join(' ') + '\\n');
 const s = JSON.parse(fs.readFileSync(${JSON.stringify(state)}, 'utf8'));
 if (args.includes('--log-failed')) { if (s.failedLog === undefined) process.exit(1); process.stdout.write(s.failedLog); }
-else if (args[1] === 'list') console.log(JSON.stringify(s.run ? [s.run] : []));
-else console.log(JSON.stringify(s.view));
+else if (args[0] === 'workflow') { if (s.afterDispatch) fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify(s.afterDispatch)); }
+else if (args[1] === 'cancel') { if (s.afterCancel) fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify(s.afterCancel)); }
+else if (args[1] === 'list') console.log(JSON.stringify(s.runs ?? (s.run ? [s.run] : [])));
+else console.log(JSON.stringify(s.views?.[args[2]] ?? s.view));
 `);
   chmodSync(join(dir, 'bin/gh'), 0o755);
-  const set = ({ run = null, view = {}, failedLog }) => writeFileSync(state, JSON.stringify({ run, view, failedLog }));
+  const set = ({ run = null, view = {}, failedLog, runs, views, afterDispatch, afterCancel }) => writeFileSync(state, JSON.stringify({ run, view, failedLog, runs, views, afterDispatch, afterCancel }));
   set({});
   return { set, calls: () => readFileSync(log, 'utf8'), env: { PATH: `${join(dir, 'bin')}:${process.env.PATH}`, HEAVY_CHECK_REPO_SLOTS: quota, PILOT_CI_TIMEOUT_S: '0' } };
 }
@@ -942,6 +947,158 @@ test('名額 0、sync-main 的 CI_PENDING：STOP load ci-pending，重跑沿用�
   assert.equal(synced.last, `SYNCED ${sha} CI_PASS ${RUN_URL}`);
   assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), sha);
   assert.equal(f.checks(), '');
+});
+
+// #857：macOS 專屬的失敗（#478、#840、#855、#858）要到 Push gate 的 PR 才看得到，那時批次已合進整合分支。
+// `--macos-job <名稱>`：批次改到 .mjs、.sh 或 bin/ 底下的檔時，交給 CI 的 Regression 另外要求這個 job（ci-run `--job checks,<名稱> --dispatch`）。
+test('needsMacos（#857）：變更檔有 .mjs、.sh 或 bin/ 底下的檔才要加跑 macOS；全是文件不用', () => {
+  assert.equal(needsMacos([]), false);
+  assert.equal(needsMacos(['docs/a.md', 'README.md', 'docs/agents/workflow-templates.json', '.github/workflows/checks.yml']), false);
+  assert.equal(needsMacos(['docs/a.md', 'scripts/x.mjs']), true);
+  assert.equal(needsMacos(['.githooks/run.sh']), true);
+  assert.equal(needsMacos(['bin/check']), true);
+  assert.equal(needsMacos(['skills/x/bin/tool']), true);
+  assert.equal(needsMacos(['docs/bin.md', 'cabin/readme.txt', 'x.mjs.md', 'a.sh.txt', 'binary']), false, '只看副檔名與 bin 目錄');
+});
+
+const MAC = ['--macos-job', 'checks-macos'];
+const MAC_URL = 'https://github.com/o/r/actions/runs/8';
+const macJob = (status, conclusion, steps) => ({ ...ciJob(status, conclusion, steps), name: 'checks-macos' });
+/** workflow_dispatch 觸發的 run 8：checks 與 checks-macos 各自的 job。 */
+const dispatchRun = (status, conclusion) => ({ ...ciRun(status, conclusion), databaseId: 8, event: 'workflow_dispatch', headBranch: 'pilot/stage-1', url: MAC_URL });
+const dispatchState = (jobs, status = 'completed', conclusion = 'success') => ({ runs: [dispatchRun(status, conclusion)], views: { 8: { jobs, status, conclusion, url: MAC_URL } } });
+/** 同一個 SHA 上 push 觸發的 run 7：checks 通過、checks-macos 被 workflow 的 if 跳過。 */
+const pushRunSkipsMac = { runs: [ciRun()], views: { 7: { jobs: [ciJob('completed', 'success'), macJob('completed', 'skipped', [])], status: 'completed', conclusion: 'success', url: RUN_URL } } };
+const script857 = { 'tool.mjs': 'export const a = 1;\n' };
+
+test('#857 名額 0、批次改到 .mjs：Regression 以 workflow_dispatch 觸發並等 checks 與 checks-macos，兩個都過才記 exit 0 CI_PASS、MERGED', t => {
+  const ci = fakeCi(t);
+  const both = dispatchState([ciJob('completed', 'success'), macJob('completed', 'success')]);
+  ci.set({ ...pushRunSkipsMac, afterDispatch: { runs: [...pushRunSkipsMac.runs, ...both.runs], views: { ...pushRunSkipsMac.views, ...both.views } } });
+  const f = fixture(t, { members: [{ n: 1, files: script857 }], extraEnv: ci.env });
+  withOrigin(f);
+  const result = f.land(f.key, ...MAC);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const sha = result.lines[0].match(/^STAGED 1 ([0-9a-f]{40}) onto /)?.[1];
+  assert.equal(result.last, `MERGED 1 ${sha}`);
+  assert.match(f.read(), new RegExp(`^regression: ${sha} exit 0 CI_PASS ${MAC_URL}$`, 'm'), 'regression 行格式不變，run 是 dispatch 的那一個');
+  assert.match(ci.calls(), /^workflow run checks\.yml --ref pilot\/stage-1$/m);
+  assert.doesNotMatch(ci.calls(), /^run view 7 /m, 'push 的 run（macOS skipped）不採用');
+  assert.equal(f.checks(), '', '本機不跑');
+  assert.equal(git(f.repo, 'ls-remote', 'origin', 'refs/heads/pilot/stage-1'), '', '有結論後刪掉遠端的 stage 分支');
+});
+
+test('#857 Linux 過、macOS 失敗：STOP regression 1，CI_FAIL 的細節標出 checks-macos，批次不合入；SHA 上 push 的 run 不被當成已含 macOS', t => {
+  const ci = fakeCi(t);
+  const macFailed = dispatchState([ciJob('completed', 'success'), macJob('completed', 'failure')], 'completed', 'failure');
+  ci.set({ ...pushRunSkipsMac, afterDispatch: { runs: [...pushRunSkipsMac.runs, ...macFailed.runs], views: { ...pushRunSkipsMac.views, ...macFailed.views } } });
+  const f = fixture(t, { members: [{ n: 1, files: script857 }], extraEnv: ci.env });
+  withOrigin(f);
+  const before = git(f.repo, 'rev-parse', 'pilot/integration');
+  const result = f.land(f.key, ...MAC);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(result.last, 'STOP regression 1');
+  assert.match(f.read(), new RegExp(`^regression: [0-9a-f]{40} exit 1 CI_FAIL ${MAC_URL} checks-macos:Checks_on_upstream_main$`, 'm'));
+  assert.doesNotMatch(f.read(), /CI_PASS/);
+  assert.match(ci.calls(), /^workflow run checks\.yml --ref pilot\/stage-1$/m, '只有 push 的 run 時仍要觸發 dispatch');
+  assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), before, '整合分支不動');
+  assert.equal(f.checks(), '', '不退回本機');
+});
+
+test('#857 要求加跑但 dispatch 的 run 裡 checks-macos 是 skipped 或缺席：不當成通過，STOP regression 1', t => {
+  for (const [jobs, detail] of [[[ciJob('completed', 'success'), macJob('completed', 'skipped', [])], 'checks-macos:skipped'], [[ciJob('completed', 'success')], 'checks-macos:missing']]) {
+    const ci = fakeCi(t);
+    ci.set(dispatchState(jobs));
+    const f = fixture(t, { members: [{ n: 1, files: script857 }], extraEnv: ci.env });
+    const before = git(f.repo, 'rev-parse', 'pilot/integration');
+    const result = f.land(f.key, ...MAC);
+    assert.equal(result.status, 4, result.stdout + result.stderr);
+    assert.equal(result.last, 'STOP regression 1');
+    assert.match(f.read(), new RegExp(`^regression: [0-9a-f]{40} exit 1 CI_FAIL ${MAC_URL} ${detail}$`, 'm'));
+    assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), before);
+    assert.equal(f.checks(), '', '不退回本機：本機通過會讓批次照樣合入');
+  }
+});
+
+test('#857 Linux 過、macOS 未結束：STOP load ci-pending；重跑 RESUME … ci-pending 接同一個 run，仍要求 checks-macos（它失敗就 STOP regression 1）', t => {
+  const ci = fakeCi(t);
+  ci.set(dispatchState([ciJob('completed', 'success'), macJob('in_progress', null)], 'in_progress', null));
+  const f = fixture(t, { members: [{ n: 1, files: script857 }], extraEnv: ci.env });
+  const pending = f.land(f.key, ...MAC);
+  assert.equal(pending.status, 4, pending.stdout + pending.stderr);
+  assert.equal(pending.last, `STOP load ci-pending ${MAC_URL}`);
+  const sha = pending.lines[0].match(/^STAGED 1 ([0-9a-f]{40}) onto /)?.[1];
+  assert.match(f.read(), new RegExp(`^regression: ${sha} exit 75 CI_PENDING ${MAC_URL}$`, 'm'));
+
+  ci.set(dispatchState([ciJob('completed', 'success'), macJob('completed', 'failure')], 'completed', 'failure'));
+  const resumed = f.land(f.key, ...MAC);
+  assert.equal(resumed.status, 4, resumed.stdout + resumed.stderr);
+  assert.deepEqual(resumed.lines, [`RESUME 1 ${sha} ci-pending`, 'STOP regression 1']);
+  assert.match(f.read(), new RegExp(`^regression: ${sha} exit 1 CI_FAIL ${MAC_URL} checks-macos:Checks_on_upstream_main$`, 'm'));
+  assert.doesNotMatch(ci.calls(), /^workflow run /m, '兩次都接現成的 dispatch run，不再觸發');
+});
+
+const linuxFailedJob = () => ciJob('completed', 'failure', [{ name: 'Checks on upstream main', conclusion: 'failure' }]);
+/** Linux 已失敗、macOS 還在跑；`gh run cancel` 之後 run 結束（macOS cancelled），這時才有 failedLog。 */
+const linuxFailedEarly = failedLog => ({
+  ...dispatchState([linuxFailedJob(), macJob('in_progress', null)], 'in_progress', null),
+  afterCancel: { ...dispatchState([linuxFailedJob(), macJob('completed', 'cancelled')], 'completed', 'cancelled'), failedLog },
+});
+
+test('#857 Linux 失敗、macOS 還在跑：不等 macOS，STOP regression 1，並取消那個 run', t => {
+  const ci = fakeCi(t);
+  ci.set(linuxFailedEarly());
+  const f = fixture(t, { members: [{ n: 1, files: script857 }], extraEnv: { ...ci.env, CI_RUN_POLL_S: '0.05' } });
+  const result = f.land(f.key, ...MAC);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(result.last, 'STOP regression 1');
+  assert.match(f.read(), new RegExp(`^regression: [0-9a-f]{40} exit 1 CI_FAIL ${MAC_URL} checks:Checks_on_upstream_main$`, 'm'));
+  assert.match(ci.calls(), /^run cancel 8$/m);
+});
+
+// #857 review：上游漂移讓 Linux 在第一分鐘就失敗，macOS 還在跑；run 沒結束時 gh 不給 --log-failed，漂移行讀不到就會印成一般的 STOP regression。
+test('#857 Linux 因上游漂移先失敗、macOS 還在跑：取消後等 run 結束再讀 log，照舊印 STOP upstream-drift', t => {
+  const ci = fakeCi(t);
+  ci.set(linuxFailedEarly(DRIFT_GH_LOG));
+  const f = fixture(t, { members: [{ n: 1, files: script857 }], extraEnv: { ...ci.env, CI_RUN_POLL_S: '0.05' } });
+  const result = f.land(f.key, ...MAC);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(result.last, 'STOP upstream-drift grilling.patch pstack:no-prose');
+  assert.match(f.read(), new RegExp(`^regression: [0-9a-f]{40} exit 1 CI_FAIL ${MAC_URL} checks:Checks_on_upstream_main$`, 'm'));
+});
+
+test('#857 純文件批次、或沒帶 --macos-job：照舊只等 checks（push 的 run），不觸發 dispatch', t => {
+  for (const [files, args] of [[{ 'docs/a.md': 'a\n' }, MAC], [script857, []], [{ 'docs/a.md': 'a\n' }, []]]) {
+    const ci = fakeCi(t);
+    ci.set(pushRunSkipsMac);
+    const f = fixture(t, { members: [{ n: 1, files }], extraEnv: ci.env });
+    const result = f.land(f.key, ...args);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.last, /^MERGED 1 [0-9a-f]{40}$/);
+    assert.match(f.read(), new RegExp(`^regression: [0-9a-f]{40} exit 0 CI_PASS ${RUN_URL}$`, 'm'));
+    assert.doesNotMatch(ci.calls(), /^workflow run /m);
+    assert.equal(f.checks(), '');
+  }
+});
+
+test('#857 要求加跑而 CI 不可用（checks-macos 被取消）：照舊以 --fallback 退回本機，stderr 說明 checks-macos 未驗', t => {
+  const ci = fakeCi(t);
+  ci.set(dispatchState([ciJob('completed', 'success'), macJob('completed', 'cancelled')], 'completed', 'cancelled'));
+  const slots = mkdtempSync(join(realTmpdir(), 'pilot-land-fallback-'));
+  t.after(() => rmSync(slots, { recursive: true, force: true }));
+  const f = fixture(t, { members: [{ n: 1, files: script857 }], extraEnv: { ...ci.env, HEAVY_CHECK_DIR: slots } });
+  const result = f.land(f.key, ...MAC);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.last, /^MERGED 1 [0-9a-f]{40}$/);
+  assert.equal(f.checks(), 'check \n');
+  assert.match(f.read(), /^regression: [0-9a-f]{40} exit 0 CHECK_PASS tests 1\+2$/m);
+  assert.match(readFileSync(join(f.repo, `.scratch/pilot/reg-${f.key}.log`), 'utf8'), new RegExp(`^CI_UNAVAILABLE [0-9a-f]{40} checks-macos:cancelled ${MAC_URL}$`, 'm'));
+  assert.match(result.stderr, /checks-macos 未驗/);
+});
+
+test('#857 --macos-job 的值要是 job 名稱：空白或含逗號是用法錯誤', t => {
+  const f = fixture(t, { members: [{ n: 1, files: script857 }] });
+  for (const bad of ['', 'a,b', 'a b', '--dispatch']) assert.equal(f.land(f.key, '--macos-job', bad).status, 2, bad);
 });
 
 // #693（#679、#685-2）：push、sync-main、Stage 執行期間在主 checkout 的 `.scratch/pilot/landing.pid` 持有一行鎖
