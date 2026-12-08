@@ -10,6 +10,8 @@ const schedule = step8.slice(step8.indexOf('Schedule the next wake'));
 const RULE = 'every `WORKER` line the probe prints is `WORKER <n> WAITING until <time>`';
 const RUNNING_BRANCH = 'workers running → the background watcher wakes you';
 const IDLE_BRANCH = 'nothing in flight → 1800 seconds';
+// WAITING 規則本身：從條件到 workers running 分支之前
+const rule = schedule.slice(schedule.indexOf(RULE), schedule.indexOf(RUNNING_BRANCH));
 
 test('Report and sleep：worker 全是 WAITING until 時算 nothing in flight，引用 #849 的 probe 行', () => {
   assert.ok(step8.includes('Schedule the next wake'), '缺少排程句');
@@ -19,7 +21,6 @@ test('Report and sleep：worker 全是 WAITING until 時算 nothing in flight，
 });
 
 test('Report and sleep：有 RUNNING／STUCK、待 Land 的 batch 或 regression 在跑時不適用', () => {
-  const rule = schedule.slice(schedule.indexOf(RULE), schedule.indexOf(RUNNING_BRANCH));
   assert.match(rule, /`RUNNING`/);
   assert.match(rule, /`STUCK`/);
   assert.match(rule, /no batch awaits Land/);
@@ -33,8 +34,17 @@ test('Report and sleep：照順序讀，WAITING 的判斷排在 workers running 
 });
 
 test('Report and sleep：watcher 照舊在背景，worker 回報仍會喚醒', () => {
-  const rule = schedule.slice(schedule.indexOf(RULE), schedule.indexOf(RUNNING_BRANCH));
   assert.match(rule, /watcher stays in the background and still wakes you/);
+});
+
+test('Report and sleep：probe 印 ORCA_UNAVAILABLE（有 worker 讀不到）時不算全在 WAITING', () => {
+  assert.match(rule, /no `ORCA_UNAVAILABLE` line/);
+});
+
+test('Report and sleep：等待時點在 1800 秒內不起 idle wait（它的第一輪 probe 是基準，到期後的 STUCK 行會被當成基準）', () => {
+  assert.match(rule, /start the idle wait only when every such `<time>` is more than 1800 seconds ahead/);
+  assert.match(rule, /schedule 1800 seconds otherwise/);
+  assert.match(rule, /its first probe is its baseline/);
 });
 
 test('Handoff 的 STOP 分支：nothing in flight 照 Report and sleep 的算法', () => {
