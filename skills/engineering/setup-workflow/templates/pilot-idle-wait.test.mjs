@@ -99,6 +99,25 @@ test('probe 行只差隨時間變動的欄位（oldest=、WORKER RUNNING 分鐘�
   assert.equal(wake.stdout, 'WAKE probe RETRO_DUE 5 oldest=1.6h → go\n');
 });
 
+// #864：唯一的 worker 依決策等排程時點時，probe 每輪印同一條 `WORKER <n> WAITING until <時間>`（#849，時間是 worker 寫下的固定值），
+// coordinator 視同閒置、起 idle wait；這一行重複出現不能喚醒，等待結束換成 RUNNING／STUCK 才喚醒。
+const waiting = { lines: ['WORKER 7 WAITING until 2026-12-09T09:00:00+08:00', 'POOL_EMPTY'] };
+
+test('基準與之後各輪都是同一條 WORKER WAITING until 行：不喚醒，印 IDLE_TIMEOUT（#864）', t => {
+  const { run, calls } = fixture(t, [waiting]);
+  const result = run(['--max-wait', '0.2']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'IDLE_TIMEOUT 0.2\n');
+  assert.ok(calls().length >= 2, `probe 只跑了 ${calls().length} 次`);
+});
+
+test('WAITING 的 worker 之後變成 RUNNING 或 STUCK：新行喚醒（#864）', t => {
+  const running = fixture(t, [waiting, waiting, { lines: ['WORKER 7 RUNNING 3', 'POOL_EMPTY'] }]);
+  assert.equal(running.run(['--max-wait', '30']).stdout, 'WAKE probe WORKER 7 RUNNING 3\n');
+  const stuck = fixture(t, [waiting, { lines: ['WORKER 7 STUCK stuck-after 95', 'POOL_EMPTY'] }]);
+  assert.equal(stuck.run(['--max-wait', '30']).stdout, 'WAKE probe WORKER 7 STUCK stuck-after 95\n');
+});
+
 test('gate 檔變了：結束並印 WAKE gates', t => {
   const { run } = fixture(t, [idle, { ...idle, act: 'gates' }]);
   const result = run(['--max-wait', '30']);
