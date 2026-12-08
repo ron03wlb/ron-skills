@@ -1146,6 +1146,9 @@ test('symlinkedSedReason：sed 範圍式經 symlink 讀 tool-results 存檔時�
     ]) assert.equal(symlinkedSedReason(command), link, command);
     // 相對路徑以 cwd 為準。
     assert.equal(symlinkedSedReason(`${SED_RANGE} ${join(dir, 'x.txt')}`, join(root, 'link')), join(dir, 'x.txt'));
+    // 同一個只有指派的指令裡由左到右生效；路徑含存在的 `..` 仍經 symlink。
+    assert.equal(symlinkedSedReason(`d=${dirname(link)} f=$d/x.txt; ${SED_RANGE} $f`), link);
+    assert.equal(symlinkedSedReason(`${SED_RANGE} ${root}/real/../link/${dir}/x.txt`), `${root}/real/../link/${dir}/x.txt`);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -1161,6 +1164,10 @@ test('symlinkedSedReason：純行號列印、讀 stdin 的 sed、其他指令、
       `${SED_RANGE} ${real}`, `f=${real}; ${SED_RANGE} $f | cut -c1-700`, `${SED_RANGE} ${missing}`, `f=${missing}; ${SED_RANGE} $f`, `${SED_RANGE} ${plain}`,
       // 變數沒有在同一指令內指派、或指派的是別的檔。
       `${SED_RANGE} $f`, `f=${plain}; g=${link}; ${SED_RANGE} $f; wc -l $g`,
+      // 指令前綴的暫時指派只對該指令生效，不留到後面的 sed（Codex 審查 1208c P2）。
+      `f=${plain}; f=${link} true; ${SED_RANGE} "$f"`,
+      // 路徑中有不存在的一層（`missing/..`）時 sed 讀不到檔，不算（Codex 審查 1208c P3）。
+      `${SED_RANGE} ${join(root, 'missing')}/../link/${dir}/x.txt`,
       // near-miss：tool-results 路徑只在字串或註解裡，另一段的 sed 讀別的檔。
       `echo '${SED_RANGE} ${link}'; ${SED_RANGE} ${plain}`, `${SED_RANGE} ${plain} # 不是 ${link}`, `echo "f=${link}"; ${SED_RANGE} $f`,
       `grep -n "sed -n '/a/,/b/p' ${link}" ${plain} | sed -n '/a/,/b/p'`,
