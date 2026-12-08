@@ -614,6 +614,29 @@ test('#870：真正的範本 pilot-probe 帶入的相依測試各自帶上它要
   }
 });
 
+// #870 review 第二輪：pilot-idle-wait 宣告的相依 pilot-probe 帶入 pilot-probe.test.mjs，它有一條測試要旁邊的 gh-tracker.mjs；
+// 那支只支援 GitHub、刻意不帶（#281），所以測試在沒有它時跳過，不在 consumer 紅。
+test('#870：只明列 pilot-idle-wait 時帶入 pilot-probe.test、不帶 gh-tracker；照帶入的檔組成的 scripts/ 跑那條 gh-tracker 測試不會失敗', () => {
+  const temp = mkdtempSync(join(realTmpdir(), 'setup-workflow-copy-real-'));
+  try {
+    git(temp, 'init', '-q', '-b', 'main');
+    const dry = run(script, temp, '--dry-run', 'pilot-idle-wait.mjs');
+    assert.equal(dry.status, 0, dry.stderr);
+    const brought = dry.stdout.trim().split('\n').filter(line => line.startsWith('COPY scripts/')).map(line => line.slice('COPY scripts/'.length));
+    assert.ok(brought.includes('pilot-probe.test.mjs'), dry.stdout);
+    assert.equal(brought.includes('gh-tracker.mjs'), false);
+    // --dry-run 不寫檔（正本有未提交改動時也能跑）：照它列的檔自己組 scripts/。
+    for (const file of brought) cpSync(new URL(`../skills/engineering/setup-workflow/templates/${file}`, import.meta.url).pathname, join(temp, 'scripts', file));
+    const { NODE_TEST_CONTEXT, ...childEnv } = env;
+    const tested = spawnSync('node', ['--test', '--test-name-pattern', '經同目錄的 gh-tracker', 'scripts/pilot-probe.test.mjs'], { cwd: temp, encoding: 'utf8', env: childEnv });
+    assert.equal(tested.status, 0, tested.stdout + tested.stderr);
+    assert.match(tested.stdout, /^ℹ fail 0$/m);
+    assert.match(tested.stdout, /^ℹ skipped 1$/m);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
 test('#870：--no-tests 不帶相依的測試；被排除的相依不帶測試，相依的測試本身也能排除', t => {
   const { source, target, copier } = fixture(t);
   const templates = join(source, TEMPLATES_DIR);
