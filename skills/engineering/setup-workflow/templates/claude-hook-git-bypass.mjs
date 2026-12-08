@@ -52,6 +52,9 @@
 //   前段只能是 `git fetch`（可接 `| tail`／`| head`）或 `cd` 到 cwd 本身（#848）；其他前段照擋，訊息說明只能單獨一個呼叫或只接在 `git fetch` 之後。
 //   不帶 `--detach` 的 `git checkout <rev>` 不呼叫 git，`<rev>` 以字面判斷：7–40 位十六進位、含 `~`／`^`／`@{`（`@{-N}` 同 `-`，不算）、`HEAD` 開頭帶後綴，或 `origin/`、`refs/remotes/`、`refs/tags/` 開頭；
 //   分支名稱、`-`、建分支（`-b`／`-B`／`--orphan`）與帶路徑的 `git checkout <rev> -- <path>`、`git checkout <rev> <path>` 放行。
+// 另攔分隔字沒加引號的 here-doc（`<<EOF`、`<<-EOF`）本文含沒跳脫的反引號（內建規則，見 heredocBacktickReason）：訊息「here-doc 分隔字沒加引號（<<EOF），本文的反引號會被 shell 當成命令替換執行：<該行>」；
+//   actionable：分隔字改加引號（<<'EOF'），變數改由環境變數或 argv 傳入；真的要命令替換改寫 `$(…)`（retro spay2 8fe6c812#1：`python3 - <<EOF` 貼的 note 66411 路徑與 hash 全空）。
+//   `<<'EOF'`／`<<"EOF"`／`<<\EOF`、本文只有 `$(…)` 或 `\``、引號與註解裡的 `<<EOF` 不攔。
 // `--background-only` 另有內建項目 BUILTIN_BACKGROUND_ONLY（`orca-session-send.mjs --when-idle`，retro spay2 1a01bf03#8），訊息同 `--background-only`。
 // 用法：node scripts/claude-hook-git-bypass.mjs [--long-wait <spec>]… [--whole-output <spec>]… [--exit-gate <script 名稱>]… [--background-only <spec>]…
 //   spec 是「script 名稱[ 旗標]」，例如 `watch.mjs` 或 `queue.mjs --wait`：帶旗標時同段指令要有該旗標才算。不帶時只攔 git 繞過。
@@ -898,6 +901,68 @@ function detachedOnBranch(cwd, chdirs, rest) {
   return git('symbolic-ref', '-q', 'HEAD') === 1 && git('show-ref', '--verify', '--quiet', `refs/heads/${revs[0]}`) === 0;
 }
 
+// here-doc 運算子與分隔字：`'EOF'`／`"EOF"`／`\EOF` 是加引號的（本文原樣），只有裸字 `EOF` 的本文會展開 `$`、反引號。
+const HEREDOC_WORD = /^<<(-?)[ \t]*(?:(['"])([\w.-]+)\2|\\([\w.-]+)|([\w.-]+))/;
+
+/** 未加引號 here-doc 本文中第一個沒跳脫的反引號所在行；沒有為 null（`\`` 在本文是字面反引號）。 */
+function bareBacktickLine(body) {
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === '\\') i++;
+    else if (body[i] === '`') {
+      const start = body.lastIndexOf('\n', i) + 1;
+      const end = body.indexOf('\n', i);
+      return body.slice(start, end < 0 ? body.length : end).trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * 分隔字沒加引號的 here-doc（`<<EOF`、`<<-EOF`）本文含沒跳脫的反引號（retro spay2 8fe6c812#1：`python3 - <<EOF` 為了代入 `$S` 不加引號，
+ * 本文 Markdown 的 `` `sql/V4/upgrade-agent-device.sql` `` 被 shell 當成命令替換執行，issue-note.mjs 貼出 hash 與路徑全空的 ARTIFACT_PREPARED note 66411）。
+ * 引號、註解內的 `<<` 與加引號的分隔字不算；雙引號內 `$(…)` 裡的 here-doc 也看（`git commit -m "$(cat <<EOF … EOF⏎)"`）。
+ * `$(…)` 不算：要命令替換的人寫 `$(…)`，反引號在本文幾乎都是 Markdown。
+ * @param {string} command Bash tool 的完整指令
+ * @returns {{delimiter: string, line: string}|null} 命中的分隔字與含反引號的那行；未命中為 null
+ */
+export function heredocBacktickReason(command) {
+  let pending = [];
+  for (let i = 0; i < command.length;) {
+    const c = command[i];
+    if (c === '\\') i += 2;
+    else if (c === "'" || c === '"') {
+      const quoted = (c === "'" ? singleQuoted : doubleQuoted)(command, i);
+      if (!quoted) return null;
+      for (const sub of quoted.subs) {
+        const found = heredocBacktickReason(sub);
+        if (found) return found;
+      }
+      i = quoted.end;
+    } else if (c === '#' && /[\s;&|(]/.test(command[i - 1] ?? ' ')) {
+      const newline = command.indexOf('\n', i);
+      i = newline < 0 ? command.length : newline;
+    } else if (command.startsWith('<<<', i)) i += 3;
+    else if (command.startsWith('<<', i)) {
+      const match = HEREDOC_WORD.exec(command.slice(i));
+      if (match) pending.push({ delimiter: match[3] ?? match[4] ?? match[5], bare: Boolean(match[5]) });
+      i += match ? match[0].length : 2;
+    } else if (c === '\n' && pending.length) {
+      let at = i + 1;
+      for (const { delimiter, bare } of pending) {
+        const end = heredocEnd(command, at, [delimiter]);
+        if (end < 0) return null;
+        const body = command.slice(at, end).replace(/[^\n]*\n?$/, '');
+        const line = bare ? bareBacktickLine(body) : null;
+        if (line !== null) return { delimiter, line };
+        at = end;
+      }
+      pending = [];
+      i = at;
+    } else i++;
+  }
+  return null;
+}
+
 /** argv 中所有 `<flag> <value>` 的 value；緊接的是另一個旗標時不算值。 */
 const values = (args, flag) => args.flatMap((arg, i) => (arg === flag && args[i + 1] && !args[i + 1].startsWith('--') ? [args[i + 1]] : []));
 
@@ -918,6 +983,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const reason = bypassReason(command);
   if (reason) {
     deny(`拒絕：指令以 ${reason} 繞過 git hook。整合分支 guard 與 push gate 都在 hook 內；照常執行 git，讓 hook 跑完。hook 失敗時修正原因或回報使用者。\n`);
+  }
+  const backtick = heredocBacktickReason(command);
+  if (backtick) {
+    deny(`拒絕：here-doc 分隔字沒加引號（<<${backtick.delimiter}），本文的反引號會被 shell 當成命令替換執行：${backtick.line}\n`
+      + `分隔字改加引號（<<'${backtick.delimiter}'），本文要用的 shell 變數改由環境變數或 argv 傳入（例：\`python3 - "$S" <<'${backtick.delimiter}'\` 讀 sys.argv[1]，或 \`export S\` 後讀 os.environ）；`
+      + '真的要命令替換時改寫成 `$(…)`，字面反引號寫成 `\\``。\n');
   }
   if (wideGrepReason(command)) {
     const excerpt = existsSync(join(process.env.CLAUDE_PROJECT_DIR || '.', 'scripts', 'doc-excerpt.mjs'));

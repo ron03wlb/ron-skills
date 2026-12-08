@@ -7,7 +7,7 @@ import { spawnHook, unfinishedExports, unfinishedHookRuns } from './test/hook-ti
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BUILTIN_BACKGROUND_ONLY, backgroundJobReason, bypassReason, chainedHandoff, chainedLongWaitReason, chainedNote, detachReason, exitGateReason, exitGateRewrite, foregroundReason, pipeStatusReason, probeFilterReason, scratchpadDir, selfMatchLoopReason, wideGrepReason, writesFile } from './claude-hook-git-bypass.mjs';
+import { BUILTIN_BACKGROUND_ONLY, backgroundJobReason, bypassReason, chainedHandoff, chainedLongWaitReason, chainedNote, detachReason, exitGateReason, exitGateRewrite, foregroundReason, pipeStatusReason, heredocBacktickReason, probeFilterReason, scratchpadDir, selfMatchLoopReason, wideGrepReason, writesFile } from './claude-hook-git-bypass.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const script = fileURLToPath(new URL('./claude-hook-git-bypass.mjs', import.meta.url));
@@ -1117,13 +1117,50 @@ test('hook：兩條真實指令的拒絕訊息給出可直接重送的改寫，�
   }
 });
 
+// 真實指令：retro spay2 8fe6c812#1（session 8fe6c812 jsonl 1275）。`python3 - <<EOF` 為了代入 `$S` 不加引號，本文 Markdown 的反引號被 shell 執行，
+// issue-note.mjs 貼出路徑與 SHA-256 全空的 ARTIFACT_PREPARED note 66411。舊碼放行（exit 0）。
+const NOTE_66411 = "cd /home/ron/orca/workspaces/spay2/feature-ron-issue-1275; S=.scratch/deliver-1275; node scripts/deliver-phase.mjs 1275 \"step 4\" report; node scripts/deliver-archive.mjs 1275 2>&1 | tail -2; SINCE=$(node scripts/issue-read.mjs 1275 --since-only); echo $SINCE; python3 - <<EOF\nimport json\ni=json.load(open('$S/inspect.json'))\nnote=f'''ARTIFACT_PREPARED #1275\n\n- Commit：b4e3318d7b733ca7944c17885d6c30be23d8dc5d（card 分支 ron.chang/feature-ron-issue-1275；artifact 最後修改於 896163cd8）\n- Artifact `sql/V4/upgrade-agent-device.sql` SHA-256 `254b273158d0da050c3af11eaaf03a6a888d7fba67d704bd3e0da70551275a8e`\n- Contract `sql/V4/contracts/agent-device.v1.json` SHA-256 `b596f7a2ddec96cb71f7e3572cf174c067cc7ac354ad7aed73a07c3e9343b2d5`（63 assertions）\n- 唯讀預覽 `sql/V4/preview-agent-device-bank-code-id.sql` SHA-256 `1821ab98e54b23fea46b1a0ff02487847f5a91e20b0b0199e3850bd617877cc7`\n- `node scripts/sql-issue.mjs check 1275` → PASS #1275 執行步驟與檔案一致（目標 spay4-dev／spay4）\n- `node scripts/v4-ddl-contract.mjs check` → rc=0，全部 contract PASS（含 agent-device.v1.json）\n- 本機 Docker MySQL 8.1.0：fresh ddl.sql 載入成功；baseline 9445bf57a 上首次執行成功、重跑 SIGNAL STOP 且 schema 不變、升級後與 fresh 全 schema metadata 相同；bank.code_id 重複 → STOP、四表與唯一鍵皆未建，預覽列出該組；同 token_hash 三列並存、idx_agent_device_token_hash Non_unique=1。\n- Operator 注意：`v4-readback.mjs` 的 verify 未升級時回 `BLOCKED`／`METADATA_MISMATCH`（不是 `REQUIRED`）；失敗項只有四表與 `bank.index.uk_bank_code_id` 且都是「缺少」才執行（sql/V4/README.md #1275 段）。\n\ninspect：\n\\`\\`\\`json\n{json.dumps(i,ensure_ascii=False)}\n\\`\\`\\`\n'''\nopen('$S/artifact-prepared.md','w',encoding='utf-8').write(note)\nEOF\nnode scripts/issue-note.mjs 1275 --message-file $S/artifact-prepared.md --since \"$SINCE\" 2>&1 | tail -2";
+
+test('heredocBacktickReason：未加引號的 here-doc 本文有反引號就攔（8fe6c812#1 原指令與同型寫法）', () => {
+  assert.deepEqual(heredocBacktickReason(NOTE_66411),
+    { delimiter: 'EOF', line: '- Artifact `sql/V4/upgrade-agent-device.sql` SHA-256 `254b273158d0da050c3af11eaaf03a6a888d7fba67d704bd3e0da70551275a8e`' });
+  for (const command of [
+    // retro c215a8fd#6：cat 寫 retro 檔，本文的 `spay4FastCheck` 等被執行。
+    'cat > .scratch/retro/c215a8fd.md <<EOF\n# retro ${HANDLE}\n\n1. 命令 `timeout 590 ./gradlew -q :x:fastCheck`\nEOF',
+    "\tcat <<-EOF\n\tsee `a.md`\n\tEOF",
+    // 雙引號內 `$(…)` 裡的 here-doc 也看。
+    'git commit -m "$(cat <<EOF\nfix: `x.mjs` 改名\nEOF\n)"',
+    // 同一行兩個 here-doc，第二個未加引號。
+    "cat <<'A' > a.md <<B\n`ok`\nA\n`bad`\nB",
+  ]) assert.ok(heredocBacktickReason(command), command);
+});
+
+test('heredocBacktickReason：加引號的分隔字、無反引號、$(…)、跳脫反引號、字串與註解裡的 <<EOF 都放行', () => {
+  const body = NOTE_66411.split('<<EOF')[1];
+  for (const command of [
+    `python3 - "$S" <<'EOF'${body}`, `python3 - <<"EOF"${body}`, `python3 - <<\\EOF${body}`,
+    'python3 - <<EOF\nprint("$S")\nEOF', 'cat > a.md <<EOF\nnow: $(date)\nEOF', 'cat > a.md <<EOF\n\\`code\\` 是字面\nEOF',
+    "echo 'python3 - <<EOF'\necho `date`", '# 別寫 <<EOF\necho `whoami`', 'grep -n "<<EOF" a.sh\nx=`pwd`',
+    "cat > retro.md <<'MD'\npython3 - <<EOF\n`a`\nEOF\nMD", 'cat <<< "`x`"', 'echo `date`',
+  ]) assert.equal(heredocBacktickReason(command), null, command);
+});
+
+test('hook：8fe6c812#1 原指令拒絕並印出改法，加引號版放行', () => {
+  const denied = hook(JSON.stringify({ tool_input: { command: NOTE_66411 } }), ARGS);
+  assert.equal(denied.status, 2);
+  assert.ok(denied.stderr.includes('拒絕：here-doc 分隔字沒加引號（<<EOF），本文的反引號會被 shell 當成命令替換執行：- Artifact `sql/V4/upgrade-agent-device.sql`'), denied.stderr);
+  assert.ok(denied.stderr.includes("分隔字改加引號（<<'EOF'）"), denied.stderr);
+  const quoted = NOTE_66411.replace('python3 - <<EOF', `python3 - "$S" <<'EOF'`);
+  assert.equal(hook(JSON.stringify({ tool_input: { command: quoted } }), ARGS).status, 0);
+});
+
 // #687-1：3dae65e 的前綴掃描在兩個以上 `VAR=` 時不前進，hook 無窮迴圈，沒有逾時的測試照樣全綠。
 // 每個切字的 export 與整支 hook 都以 shell 形狀語料跑過，必須在 HOOK_TIMEOUT_MS 內結束。
 test('shell 形狀語料：每個切字的 export 都在逾時內結束', () => {
   const failures = unfinishedExports(new URL('./claude-hook-git-bypass.mjs', import.meta.url), {
     bypassReason: [], backgroundJobReason: [LONG_WAIT], probeFilterReason: [WHOLE_OUTPUT], exitGateReason: [['batch-merge.mjs']],
     exitGateRewrite: ['batch-merge.mjs', '/tmp/log'], pipeStatusReason: [], foregroundReason: [LONG_WAIT, false], chainedHandoff: [],
-    chainedLongWaitReason: [LONG_WAIT], writesFile: [], chainedNote: [], wideGrepReason: [], selfMatchLoopReason: [], detachReason: [],
+    chainedLongWaitReason: [LONG_WAIT], writesFile: [], chainedNote: [], wideGrepReason: [], selfMatchLoopReason: [], detachReason: [], heredocBacktickReason: [],
   }, { cwd: outsideRepo });
   assert.deepEqual(failures, []);
 });
