@@ -10,7 +10,7 @@
 //
 // 用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--worker-state <路徑>] [--interval <秒>] [--max-wait <秒>]
 //   --integration、--main 原樣交給 probe，--integration 也是要讀 HEAD 的分支（預設 pilot/integration）；
-//   --worker-state <路徑>（#871）：給了就原樣交給每一次 probe（`<worktree>`、`<n>` 佔位由 probe 展開，這裡不動），沒給就不帶、probe 用它的預設；
+//   --worker-state <路徑>（#871）：給了就原樣交給每一次 probe（`<worktree>`、`<n>` 佔位由 probe 展開，這裡不動），沒給就不帶、probe 用它的預設，空字串是用法錯誤；
 //     Probe 指令帶了 --worker-state 的專案這裡要帶同一個值，否則這裡的 probe 讀不到 checkpoint，看不到 `WORKER <n> WAITING until <時間>`，
 //     等待中的 worker 會被當成 STUCK，等待結束也不會喚醒；
 //   --interval 輪詢間隔秒數（預設 300，可帶小數）；--max-wait 上限秒數（預設 3600，即原本閒置時的 ScheduleWakeup 間隔）。
@@ -65,7 +65,8 @@ export function parseArgs(argv) {
     const arg = argv[i];
     if (['--integration', '--main', '--worker-state', '--interval', '--max-wait'].includes(arg)) {
       const value = argv[++i];
-      if (value === undefined || value.startsWith('--')) return { error: `${arg} 要有值` };
+      // --worker-state 的空字串也算缺值（#871）：probe 對空值 exit 2，這裡當成沒給就會靜默改讀預設 checkpoint。
+      if (value === undefined || value.startsWith('--') || (arg === '--worker-state' && !value)) return { error: `${arg} 要有值` };
       if (arg === '--integration') options.integration = value;
       else if (arg === '--main') options.mainBranch = value;
       else if (arg === '--worker-state') options.workerState = value;
