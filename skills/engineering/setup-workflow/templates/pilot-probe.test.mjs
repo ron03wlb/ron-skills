@@ -4,7 +4,7 @@
 import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -1968,7 +1968,8 @@ test('--apply 補上 parent label、移除 triage label、重開母單，輸出�
   assert.equal(rest(probe()), '');
 });
 
-test('--apply 經同目錄的 gh-tracker.mjs 正本寫入：參數改寫成 --長名=值，寫到 adapter Tracker 段的專案', t => {
+// gh-tracker.mjs 是選用檔（只支援 GitHub，copy-templates 不帶，#281）：這份測試被當成相依的測試帶進沒有它的 repo 時跳過（#870）。
+test('--apply 經同目錄的 gh-tracker.mjs 正本寫入：參數改寫成 --長名=值，寫到 adapter Tracker 段的專案', { skip: !existsSync(join(import.meta.dirname, 'gh-tracker.mjs')) && '同目錄沒有 gh-tracker.mjs（選用檔）' }, t => {
   const { probe, ghLog } = fixture(t, { tracker: '# adapter\n\n## Tracker\n\nhttps://github.com/acme/app\n', world: [
     { number: 10, state: 'OPEN', labels: ['ready-for-agent'] },
     { number: 11, state: 'OPEN', labels: [], parent: 10 },
