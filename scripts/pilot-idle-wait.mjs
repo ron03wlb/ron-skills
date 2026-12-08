@@ -8,8 +8,11 @@
 // 整合分支的 HEAD。第一輪是基準，之後任一項變了就印這一輪的全部變化並結束：
 //   probe 只算基準沒有的行（比對前去掉隨時間變動的數字：oldest=、RUNNING／stuck-after 分鐘、SLOT_HELD／SLOT_WAIT 秒、HANDOFF_CONTEXT tokens，#673；少了行不算（#802 例外：候選行被全機上限擋住時，帳本名額空出算，見 WAKE capacity）：gate 被回答、請求處理完會反映在 gates.md 或下一個新行）；gate 檔比整份內容（人回答 gate 不一定改 probe 輸出）。
 //
-// 用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--interval <秒>] [--max-wait <秒>]
+// 用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--worker-state <路徑>] [--interval <秒>] [--max-wait <秒>]
 //   --integration、--main 原樣交給 probe，--integration 也是要讀 HEAD 的分支（預設 pilot/integration）；
+//   --worker-state <路徑>（#871）：給了就原樣交給每一次 probe（`<worktree>`、`<n>` 佔位由 probe 展開，這裡不動），沒給就不帶、probe 用它的預設，空字串是用法錯誤；
+//     Probe 指令帶了 --worker-state 的專案這裡要帶同一個值，否則這裡的 probe 讀不到 checkpoint，看不到 `WORKER <n> WAITING until <時間>`，
+//     等待中的 worker 會被當成 STUCK，等待結束也不會喚醒；
 //   --interval 輪詢間隔秒數（預設 300，可帶小數）；--max-wait 上限秒數（預設 3600，即原本閒置時的 ScheduleWakeup 間隔）。
 //   退避（#766）：連續 IDLE_TIMEOUT 讓實際上限加倍（max-wait × 2^min(n,2)，即 3600→7200→14400，封頂 4 倍），輪詢間隔不變，真有變化仍在一個 interval 內喚醒；
 //   連續次數記在 `<主 checkout>/.scratch/pilot/idle-wait.json`（`{"timeouts":n,"at":<ms>}`），任何 WAKE 或 ERROR 就刪掉歸零，檔案缺或壞掉當 0；
@@ -25,7 +28,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { check as capacityCheck, ledgerPath, machineCap } from './pilot-capacity.mjs';
 
-const USAGE = '用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--interval <秒>] [--max-wait <秒>]';
+const USAGE = '用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--worker-state <路徑>] [--interval <秒>] [--max-wait <秒>]';
 const PROBE = join(dirname(fileURLToPath(import.meta.url)), 'pilot-probe.mjs');
 const GATES = '.scratch/pilot/gates.md';
 const STATE = '.scratch/pilot/idle-wait.json';
@@ -54,17 +57,19 @@ function writeStreak(checkout, n) {
 
 const firstLine = text => String(text ?? '').trim().split('\n')[0] ?? '';
 
-/** 命令列 → { checkout, integration, mainBranch, intervalMs, maxWaitMs }；用法錯誤時 { error }。 */
+/** 命令列 → { checkout, integration, mainBranch, workerState, intervalMs, maxWaitMs }；用法錯誤時 { error }。 */
 export function parseArgs(argv) {
   const options = { integration: 'pilot/integration', intervalMs: 300_000, maxWaitMs: 3_600_000 };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (['--integration', '--main', '--interval', '--max-wait'].includes(arg)) {
+    if (['--integration', '--main', '--worker-state', '--interval', '--max-wait'].includes(arg)) {
       const value = argv[++i];
-      if (value === undefined || value.startsWith('--')) return { error: `${arg} 要有值` };
+      // --worker-state 的空字串也算缺值（#871）：probe 對空值 exit 2，這裡當成沒給就會靜默改讀預設 checkpoint。
+      if (value === undefined || value.startsWith('--') || (arg === '--worker-state' && !value)) return { error: `${arg} 要有值` };
       if (arg === '--integration') options.integration = value;
       else if (arg === '--main') options.mainBranch = value;
+      else if (arg === '--worker-state') options.workerState = value;
       else {
         const seconds = Number(value);
         if (!Number.isFinite(seconds) || seconds <= 0) return { error: `${arg} 要是正數：${value}` };
@@ -78,8 +83,8 @@ export function parseArgs(argv) {
 }
 
 /** 讀一輪快照：{ probe: string[], gates, integration } 或 { error: { code, detail } }（probe 失敗）。 */
-function snapshot({ checkout, integration, mainBranch }) {
-  const args = [PROBE, checkout, '--integration', integration, ...(mainBranch ? ['--main', mainBranch] : [])];
+function snapshot({ checkout, integration, mainBranch, workerState }) {
+  const args = [PROBE, checkout, '--integration', integration, ...(mainBranch ? ['--main', mainBranch] : []), ...(workerState ? ['--worker-state', workerState] : [])];
   const probe = spawnSync(process.execPath, args, { cwd: checkout, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
   if (probe.status !== 0) return { error: { code: probe.status ?? probe.signal, detail: firstLine(probe.stderr) } };
   let gates = '';
