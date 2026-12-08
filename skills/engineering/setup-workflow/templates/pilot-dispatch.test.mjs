@@ -1673,7 +1673,10 @@ test('--fresh 不帶 --note：印 NOTE_DRAFT，草稿有原 Issue、prior、merg
   assert.equal(common.match(/兩邊都改過的函式/g).length, 1);
   // #551：固定的整併注意段：只 merge prior、測試改到 prior 的新簽章、交會路徑補測試。
   const notice = draft.slice(draft.indexOf('## 整併注意'), draft.indexOf('## 怎麼整併'));
-  assert.ok(notice.includes(`只 \`git merge --no-ff ${fx.candidate}\`，不要再 merge pilot/integration`), notice);
+  // 帶入 prior 的路徑只有一條：整份草稿恰一行 `git diff <base> <prior> … | git apply -3`，沒有任何 `git merge` 指令點名 prior。
+  assert.equal([...draft.matchAll(/`git diff [^`]*\| git apply -3`/g)].length, 1, draft);
+  assert.doesNotMatch(draft, new RegExp(`git merge[^\\n]*(${fx.candidate}|issue/46-pilot-dispatch)`), draft);
+  assert.ok(notice.includes('已從 pilot/integration 的 tip 開出：用上面「沿用 prior 的 patch」那行指令帶入 prior 的改動，不要 merge prior 的 commit，也不要再 merge pilot/integration（'), notice);
   assert.match(notice, /改到符合 prior 的新簽章/);
   assert.match(notice, /交會的那條路徑補一個測試/);
   // #833：finding 寫要成立的性質，指定的做法標明未驗證。
