@@ -558,6 +558,162 @@ test('目標 repo 有 tests/<名稱>.test.mjs 時，複製（不是 SAME）的�
   assert.doesNotMatch(run(copier, target, '--no-tests', 'a').stdout, /ALSO_TESTED/);
 });
 
+const TEMPLATES_DIR = 'skills/engineering/setup-workflow/templates';
+/** 結果行（去掉 UPDATE／DIFF 後接的 unified diff）。 */
+const resultLines = stdout => stdout.trim().split('\n').filter(line => !/^[-+@ ]|^diff |^index /.test(line));
+
+// #870：investing 明列三支範本，UPDATE 了四支相依，它們的測試沒跟上，node 測試紅了兩輪（每輪約 10 分鐘）才補齊。
+test('#870：相依的副本不是 SAME 時連它正本旁的測試一起帶入；相依是 SAME 時不帶', t => {
+  const { source, target, copier } = fixture(t);
+  const templates = join(source, TEMPLATES_DIR);
+  write(templates, { 'b.test.mjs': "import { b } from './b.mjs';\n// v1\n" });
+  git(source, 'add', '.');
+  git(source, 'commit', '-qm', 'b.test v1');
+  assert.equal(run(copier, target, 'a', 'b').status, 0);
+  // 只有 b 的測試變新、b 本身沒變：b 是 SAME，不帶它的測試。
+  write(templates, { 'b.test.mjs': "import { b } from './b.mjs';\n// v2\n" });
+  git(source, 'commit', '-qam', 'b.test v2');
+  const same = run(copier, target, 'a');
+  assert.equal(same.status, 0, same.stderr);
+  assert.match(same.stdout, /^SAME scripts\/b\.mjs$/m);
+  assert.doesNotMatch(same.stdout, /b\.test\.mjs/);
+  assert.equal(readFileSync(join(target, 'scripts/b.test.mjs'), 'utf8'), "import { b } from './b.mjs';\n// v1\n");
+  // b 的正本與測試都比 consumer 新：帶入 b 的測試。
+  write(templates, { 'b.mjs': 'export const b = 3;\n' });
+  git(source, 'commit', '-qam', 'b 3');
+  const result = run(copier, target, 'a');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(resultLines(result.stdout), [
+    'SAME scripts/a.mjs',
+    'SAME scripts/a.test.mjs',
+    'UPDATE scripts/b.mjs',
+    'UPDATE scripts/b.test.mjs',
+    'SAME scripts/lib/pre.mjs',
+    'SAME scripts/test/fixtures/orca/send.json',
+    'SAME scripts/test/helper.mjs',
+    'COPIED 7',
+  ]);
+  assert.equal(readFileSync(join(target, 'scripts/b.test.mjs'), 'utf8'), "import { b } from './b.mjs';\n// v2\n");
+  const { copies } = JSON.parse(readFileSync(join(target, MANIFEST), 'utf8'));
+  assert.equal(copies['scripts/b.test.mjs'].sha256, sha256(join(target, 'scripts/b.test.mjs')));
+});
+
+// #870 review：相依的測試被帶入後，它要的選用檔沒宣告就會在 consumer 紅（pilot-batch.mjs、pilot-retro-due.mjs 都只把旁邊那支當選用檔）。
+test('#870：真正的範本 pilot-probe 帶入的相依測試各自帶上它要的選用檔：pilot-batch.test 帶 pilot-stop-retro、pilot-retro-due.test 帶 pilot-decision；--no-tests 不帶', () => {
+  const temp = mkdtempSync(join(realTmpdir(), 'setup-workflow-copy-real-'));
+  try {
+    git(temp, 'init', '-q', '-b', 'main');
+    const probe = run(script, temp, '--dry-run', 'pilot-probe.mjs');
+    assert.equal(probe.status, 0, probe.stderr);
+    for (const name of ['pilot-batch.test', 'pilot-stop-retro', 'pilot-retro-due.test', 'pilot-decision']) assert.match(probe.stdout, new RegExp(`^COPY scripts/${name}\\.mjs$`, 'm'));
+    const bare = run(script, temp, '--dry-run', '--no-tests', 'pilot-probe.mjs');
+    assert.equal(bare.status, 0, bare.stderr);
+    assert.doesNotMatch(bare.stdout, /pilot-stop-retro|pilot-decision|\.test\.mjs/);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+// #870 review 第二輪：pilot-idle-wait 宣告的相依 pilot-probe 帶入 pilot-probe.test.mjs，它有一條測試要旁邊的 gh-tracker.mjs；
+// 那支只支援 GitHub、刻意不帶（#281），所以測試在沒有它時跳過，不在 consumer 紅。
+test('#870：只明列 pilot-idle-wait 時帶入 pilot-probe.test、不帶 gh-tracker；照帶入的檔組成的 scripts/ 跑那條 gh-tracker 測試不會失敗', () => {
+  const temp = mkdtempSync(join(realTmpdir(), 'setup-workflow-copy-real-'));
+  try {
+    git(temp, 'init', '-q', '-b', 'main');
+    const dry = run(script, temp, '--dry-run', 'pilot-idle-wait.mjs');
+    assert.equal(dry.status, 0, dry.stderr);
+    const brought = dry.stdout.trim().split('\n').filter(line => line.startsWith('COPY scripts/')).map(line => line.slice('COPY scripts/'.length));
+    assert.ok(brought.includes('pilot-probe.test.mjs'), dry.stdout);
+    assert.equal(brought.includes('gh-tracker.mjs'), false);
+    // --dry-run 不寫檔（正本有未提交改動時也能跑）：照它列的檔自己組 scripts/。
+    for (const file of brought) cpSync(new URL(`../skills/engineering/setup-workflow/templates/${file}`, import.meta.url).pathname, join(temp, 'scripts', file));
+    const { NODE_TEST_CONTEXT, ...childEnv } = env;
+    const tested = spawnSync('node', ['--test', '--test-name-pattern', '經同目錄的 gh-tracker', 'scripts/pilot-probe.test.mjs'], { cwd: temp, encoding: 'utf8', env: childEnv });
+    assert.equal(tested.status, 0, tested.stdout + tested.stderr);
+    assert.match(tested.stdout, /^ℹ fail 0$/m);
+    assert.match(tested.stdout, /^ℹ skipped 1$/m);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('#870：--no-tests 不帶相依的測試；被排除的相依不帶測試，相依的測試本身也能排除', t => {
+  const { source, target, copier } = fixture(t);
+  const templates = join(source, TEMPLATES_DIR);
+  write(templates, { 'b.test.mjs': "import { b } from './b.mjs';\n// v1\n" });
+  git(source, 'add', '.');
+  git(source, 'commit', '-qm', 'b.test v1');
+  assert.equal(run(copier, target, 'a', 'b').status, 0);
+  write(templates, { 'b.mjs': 'export const b = 3;\n', 'b.test.mjs': "import { b } from './b.mjs';\n// v2\n" });
+  git(source, 'commit', '-qam', 'b 3');
+  const bare = run(copier, target, '--dry-run', '--no-tests', 'a');
+  assert.equal(bare.status, 0, bare.stderr);
+  assert.deepEqual(resultLines(bare.stdout), ['SAME scripts/a.mjs', 'UPDATE scripts/b.mjs', 'SAME scripts/lib/pre.mjs', 'PLANNED 3']);
+  const noDep = run(copier, target, '--dry-run', '--exclude', 'b.mjs', 'a');
+  assert.equal(noDep.status, 0, noDep.stderr);
+  assert.deepEqual(resultLines(noDep.stdout).filter(line => /b\./.test(line)), ['EXCLUDE scripts/b.mjs']);
+  const noTest = run(copier, target, '--dry-run', '--exclude', 'scripts/b.test.mjs', 'a');
+  assert.equal(noTest.status, 0, noTest.stderr);
+  assert.deepEqual(resultLines(noTest.stdout).filter(line => /b\./.test(line)), ['EXCLUDE scripts/b.test.mjs', 'UPDATE scripts/b.mjs']);
+});
+
+test('#870：新帶入（COPY）的相依也帶測試；相依的測試帶入的相依同一套規則，走到不再增加', t => {
+  const { source, target, copier } = fixture(t);
+  write(join(source, TEMPLATES_DIR), {
+    'b.test.mjs': "import { b } from './b.mjs';\nimport './test/b-helper.mjs';\n",
+    'test/b-helper.mjs': '// b 的測試 helper\n',
+    'test/b-helper.test.mjs': "import './b-helper.mjs';\n",
+  });
+  git(source, 'add', '.');
+  git(source, 'commit', '-qm', 'b.test 與 helper');
+  const result = run(copier, target, '--dry-run', 'a');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n'), [
+    'COPY scripts/a.mjs',
+    'COPY scripts/a.test.mjs',
+    'COPY scripts/b.mjs',
+    'COPY scripts/b.test.mjs',
+    'COPY scripts/lib/pre.mjs',
+    'COPY scripts/test/b-helper.mjs',
+    'COPY scripts/test/b-helper.test.mjs',
+    'COPY scripts/test/fixtures/orca/send.json',
+    'COPY scripts/test/helper.mjs',
+    'PLANNED 9',
+  ]);
+});
+
+test('#870：手改過（DIFF）的相依帶入的測試會覆蓋本地測試時，CONFIRM_OVERWRITE 一樣註明來源範本', t => {
+  const { source, target, copier } = fixture(t);
+  write(join(source, TEMPLATES_DIR), { 'b.test.mjs': "import { b } from './b.mjs';\n" });
+  git(source, 'add', '.');
+  git(source, 'commit', '-qm', 'b.test');
+  write(target, { 'scripts/b.mjs': 'export const b = 2;\n', 'scripts/b.test.mjs': '// 本地測試\n' });
+  const result = run(copier, target, 'a');
+  assert.equal(result.status, 3, result.stderr);
+  assert.equal(result.stdout.trim().split('\n').pop(), 'CONFIRM_OVERWRITE scripts/b.mjs（a 的相依） scripts/b.test.mjs（a 的相依）');
+  assert.equal(readFileSync(join(target, 'scripts/b.test.mjs'), 'utf8'), '// 本地測試\n');
+});
+
+test('#870：目標是 ron-skills 本身時，清單已列的相依的測試算進 SKIP_UNLISTED_DEPS，清單沒列的相依不帶測試', t => {
+  const { source, copier } = fixture(t);
+  write(join(source, TEMPLATES_DIR), { 'b.test.mjs': "import { b } from './b.mjs';\n", 'lib/pre.test.mjs': "import './pre.mjs';\n" });
+  git(source, 'add', '.');
+  git(source, 'commit', '-qm', '相依的測試');
+  write(source, { [MANIFEST]: `${JSON.stringify({ source: 'ron03wlb/ron-skills', copies: { 'scripts/b.mjs': { template: 'x', commit: 'y', sha256: 'z' } } }, null, 2)}\n` });
+  const result = run(copier, source, '--yes', 'a');
+  assert.equal(result.status, 0, result.stderr);
+  // 未登記相依：a.test.mjs、lib/pre.mjs、test/helper.mjs、test/fixtures/orca/send.json，加上 b（清單已列、COPY）的 b.test.mjs；lib/pre.test.mjs 不算。
+  assert.deepEqual(result.stdout.trim().split('\n'), [
+    'SKIP_UNLISTED a.mjs（新範本：明列它並加 --register 登記）',
+    'SKIP_UNLISTED_DEPS 5（帶入的未登記相依；要登記就明列它們並加 --register）',
+    'COPY scripts/b.mjs',
+    'COPY tests/helpers/fixtures/orca/send.json',
+    'COPIED 2',
+  ]);
+  assert.equal(existsSync(join(source, 'scripts/b.test.mjs')), false);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(source, MANIFEST), 'utf8')).copies), ['scripts/b.mjs']);
+});
+
 test('--exclude：列出的檔與目錄不複製、不記清單、不追它們的相依，本地版留著不動；接受 scripts/ 前綴', t => {
   const { target, copier } = fixture(t);
   write(target, { 'scripts/test/helper.mjs': '// 本地版\n', 'scripts/test/fixtures/orca/send.json': '{"local":true}\n' });
