@@ -1,4 +1,6 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
+// close-nochange 的 STOP retro 偵測（#824）要 pilot-stop-retro.mjs 在旁邊；pilot-batch.mjs 只把它當選用檔，所以宣告在測試檔（#870）。
+// copy-templates: requires pilot-stop-retro.mjs
 import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
