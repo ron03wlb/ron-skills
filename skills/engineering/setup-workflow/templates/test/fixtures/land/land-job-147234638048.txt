@@ -1,0 +1,45 @@
+﻿2026-12-08T05:28:42.9854870Z Current runner version: '2.338.2'
+2026-12-08T05:28:54.6858140Z [36;1mbin/check --upstream[0m
+2026-12-08T05:29:16.9181640Z ✔ 名額 0、工作樹乾淨：交給 ci-run.mjs HEAD，CI_PASS 時最後一行 CHECK_PASS ci、不拿 slot、不在本機跑 (514.347791ms)
+2026-12-08T05:29:16.9183350Z ✔ 名額 0：CI_FAIL 是檢查沒過（exit 1、CHECK_FAIL ci），CI_PENDING exit 75，都不退回本機 (769.255166ms)
+2026-12-08T05:29:16.9185170Z ✔ 名額 0：ci-run 在 CI_FAIL 之前印上游漂移行（#810）時照印在 CHECK_FAIL ci 之前，結果仍讀最後一行、不退回本機 (410.35925ms)
+2026-12-08T05:29:16.9186970Z ✔ 名額 0：CI 不可用、工作樹不乾淨、CHECK_FULL=1 時以 heavy-slot run --fallback 在本機排隊 (2309.161625ms)
+2026-12-08T05:29:16.9191570Z ✔ 卡住的測試：逾時後以 ✖ 與測試名稱失敗，bin/check 最後一行 CHECK_FAIL 帶出名稱 (7829.213083ms)
+2026-12-08T05:29:16.9260700Z ✔ 測試失敗：CHECK_FAIL 帶步驟與失敗的測試名稱，重複的 ✖ 只列一次 (63.557208ms)
+2026-12-08T05:29:16.9261820Z ✔ 測試之前的檢查失敗：沒有 log 時 CHECK_FAIL 帶失敗的指令 (69.264166ms)
+2026-12-08T05:31:53.9906800Z ✔ fetch 鎖只由持有者放掉：fetch 中途鎖被換成別的 probe 的，結束後不刪 (1319.121416ms)
+2026-12-08T05:31:53.9907450Z ✖ 與真的 copy-templates.mjs --all --dry-run --no-tests 的 UPDATE 集合一致（本 repo 的正本與副本清單） (6221.032ms)
+2026-12-08T05:31:53.9908070Z ✔ 來源路徑含空白（包在 code span 裡）照樣比對 (1348.32575ms)
+2026-12-08T05:31:54.0414630Z ℹ pass 980
+2026-12-08T05:31:54.0414770Z ℹ fail 1
+2026-12-08T05:31:54.0415440Z ℹ duration_ms 165398.686167
+2026-12-08T05:31:54.0415610Z 
+2026-12-08T05:31:54.0415690Z ✖ failing tests:
+2026-12-08T05:31:54.0415790Z 
+2026-12-08T05:31:54.0417080Z test at tests/pilot-probe-templates.test.mjs:470:1
+2026-12-08T05:31:54.0417850Z ✖ 與真的 copy-templates.mjs --all --dry-run --no-tests 的 UPDATE 集合一致（本 repo 的正本與副本清單） (6221.032ms)
+2026-12-08T05:31:54.0418360Z   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+2026-12-08T05:31:54.0418660Z   
+2026-12-08T05:31:54.0418790Z   null !== 0
+2026-12-08T05:31:54.0418930Z   
+2026-12-08T05:32:26.9240630Z ✔ fetch 鎖只由持有者放掉：fetch 中途鎖被換成別的 probe 的，結束後不刪 (1897.311125ms)
+2026-12-08T05:32:26.9242890Z ✖ 與真的 copy-templates.mjs --all --dry-run --no-tests 的 UPDATE 集合一致（本 repo 的正本與副本清單） (3382.548416ms)
+2026-12-08T05:32:26.9244750Z ✔ 來源路徑含空白（包在 code span 裡）照樣比對 (872.855292ms)
+2026-12-08T05:32:26.9295180Z ℹ pass 36
+2026-12-08T05:32:26.9295660Z ℹ fail 1
+2026-12-08T05:32:26.9297020Z ℹ duration_ms 32813.658708
+2026-12-08T05:32:26.9301840Z 
+2026-12-08T05:32:26.9302400Z ✖ failing tests:
+2026-12-08T05:32:26.9302690Z 
+2026-12-08T05:32:26.9303180Z test at tests/pilot-probe-templates.test.mjs:470:1
+2026-12-08T05:32:26.9304050Z ✖ 與真的 copy-templates.mjs --all --dry-run --no-tests 的 UPDATE 集合一致（本 repo 的正本與副本清單） (3382.548416ms)
+2026-12-08T05:32:26.9304770Z   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+2026-12-08T05:32:26.9306050Z   
+2026-12-08T05:32:26.9306320Z   null !== 0
+2026-12-08T05:32:26.9315750Z     operator: 'strictEqual',
+2026-12-08T05:32:26.9317290Z     diff: 'simple'
+2026-12-08T05:32:26.9317820Z   }
+2026-12-08T05:32:26.9386680Z NODE_TEST_RERUN tests/pilot-probe-templates.test.mjs FAIL
+2026-12-08T05:32:26.9819870Z CHECK_FAIL tests 與真的 copy-templates.mjs --all --dry-run --no-tests 的 UPDATE 集合一致（本 repo 的正本與副本清單）
+2026-12-08T05:32:27.1600580Z ##[error]Process completed with exit code 1.
+2026-12-08T05:32:27.1856100Z Post job cleanup.

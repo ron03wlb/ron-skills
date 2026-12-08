@@ -76,7 +76,7 @@
 //   `terminal read --screen --json` 的 `.result.terminal.tail`（整段，不只 Watch 看的最後 40 行），從最後一個以「Review」開頭的行到結果行，註明來源是分頁尾段；
 //   讀不到（沒有 handle、分頁已關、沒有 ORCA_CLI_COMMAND、找不到起訖行）時才寫明要補 worker 分頁尾段；
 //   「怎麼整併」之前是固定的「整併注意」段（#551，investing retro 1123c：note 寫「先 merge prior 再 merge 整合分支」，worktree 已在整合分支 tip，
-//   第二個 merge 只回 unmerged files；「兩邊測試都保留」讓整合分支新增的測試呼叫 prior 已改掉的舊簽章）：只 merge prior、
+//   第二個 merge 只回 unmerged files；「兩邊測試都保留」讓整合分支新增的測試呼叫 prior 已改掉的舊簽章）：只用「沿用 prior 的 patch」那行帶入 prior（不 merge prior 的 commit，#861）、
 //   兩邊測試都保留但改到 prior 的新簽章並以測試為準、兩邊都改過的函式要查交會路徑並補測試。
 //   「整併注意」另固定印 scripts/entry-survival.mjs（存在時，#618）、scripts/port-entries.mjs 與 scripts/merge-line-inserts.mjs（存在時，#557）的指令；
 //   草稿這一步若發現 prior 工作樹有未提交改動（#625），同樣備份並 stash（半途 merge 同樣先 abort，段裡另一行註明 prior 停在 merge 中，#633），並在「怎麼整併」前加「prior 未提交的改動」段：patch 路徑、改到的檔、
@@ -1080,7 +1080,7 @@ function freshDraft(main, key, integration, { n, branch }, allowOverlap) {
     '',
     '## 整併注意',
     '',
-    `- fresh worktree 的 ${branch} 已從 ${integration} 的 tip 開出：只 \`git merge --no-ff ${prior}\`，不要再 merge ${integration}（已經含著；衝突沒解完時第二個 merge 只回 \`Merging is not possible because you have unmerged files\`）。`,
+    `- fresh worktree 的 ${branch} 已從 ${integration} 的 tip 開出：用上面「沿用 prior 的 patch」那行指令帶入 prior 的改動，不要 merge prior 的 commit，也不要再 merge ${integration}（已經含著；merge prior 會在 patch 排除的產生檔上衝突）。`,
     '- 兩邊的測試都保留，但改到符合 prior 的新簽章與新行為；解完以測試結果為準，不以衝突標記清乾淨為準。',
     '- 列了「兩邊都改過的函式」的檔：檢查一邊的新路徑會不會餵給另一邊的新讀取，並為交會的那條路徑補一個測試；「怎麼整併」不要只寫兩邊沒有設計取捨。',
     '- 「怎麼整併」的每項 finding 寫修完要成立的性質（例如「兩個並行的 --start 不會開兩個分頁，也不刪別人的預留」）；要指定做法時只當建議，並標明「做法未驗證，以性質為準」，fresh worker 依性質做 ruling，不照抄做法（#833：重派留言指定的 rename 回收做法本身有競態，多一輪 fix → re-review）。',
