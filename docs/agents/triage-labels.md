@@ -29,11 +29,11 @@ Edit the "Label in our tracker" column to match whatever vocabulary you actually
 
 標 `ready-for-agent` 之前，先照 [issue-run.md](issue-run.md#readiness) 的 **Readiness** 檢查驗收與做法用到的輸入取得到；取不到的維持 `needs-info`。驗收引用串接指令或結果依 repo 狀態而定的指令（`git fetch … && git checkout …`）時，寫明 fixture 的前提狀態（哪些 ref、檔案已存在），否則 reviewer 以另一種前提驗證會回報成 P2，worker 只能自己裁定（#687：#548 驗收沒寫本機 `develop` 是否已存在）。
 
-把本文存檔後跑 `node scripts/brief-check.mjs --paths <本文檔>`：每行 `BRIEF_PATH_MISSING <path>` 都要處理，路徑寫錯就改本文，是要新增的檔或其他 repo 的路徑就在本文寫明（advisory，exit 0，不擋 label；#515：#381 寫了不存在的 `issue-pilot/ADAPTER.md`，worker 多花四次呼叫找真正的位置）。
+把本文存檔後跑 `node scripts/brief-check.mjs --paths <本文檔>`：每行 `BRIEF_PATH_MISSING <path>` 都要處理，路徑寫錯就改本文，是要新增的檔或其他 repo 的路徑就在本文寫明（advisory，exit 0，不擋 label；#515：#381 寫了不存在的 `issue-pilot/ADAPTER.md`，worker 多花四次呼叫找真正的位置）。同一次呼叫多印 `BRIEF_SUBSET_MISSING <字眼,…>` 時，本文有啟發式判斷的字眼（`視為`、`放行`、`安全`、「結果…一致」等）而沒有任何一行提到「子集」：照下面「做法是啟發式的」那條，在本文加一行列出支援的輸入子集，重跑到這行消失；字眼只是描述現況、做法不是啟發式，或「結果…一致」的驗收已寫明 import 同一段程式時不必加（advisory，exit 0；#853：#848 的 brief 沒列子集，review 兩輪各抓到一個繞過）。
 
 驗收裡的輸出範例寫成腳本實際會印的完整字串，和 Desired behavior 的格式行逐字對得上：格式行的參數是 repo 相對路徑，範例也寫 repo 相對路徑，不寫 basename（#620：#599 的格式行是 `PORTED <條目> <目標檔>`、`<目標檔>` 相對 repo 根，驗收卻寫 `PORTED Probe pilot-round.md`，worker 只能自己挑一個讀法記成 ruling）。
 
-做法是啟發式的（解析某種格式、判斷某物「安全」或「相同」）時，本文列出支援的輸入子集，子集以外一律往安全側處理（不標、照原樣列出），驗收寫「子集以外的情況回報成 P3，不在本單修」；要用另一支腳本的結果時，寫明取它 export 的結構化值，不解析它印給人看的行。只寫「不再加其他邊角情況」不夠，reviewer 仍會把新邊角評成 P2（#767：#763 前後八輪 review 抓 symlink、非 UTF-8 檔名等邊角，第一個 worker STOP；#764 解析 `SCRIPT_AHEAD` 行的空白路徑多跑兩輪；#666 同類）。
+做法是啟發式的（解析某種格式、判斷某物「安全」或「相同」）時，本文列出支援的輸入子集，子集以外一律往安全側處理（不標、照原樣列出），驗收寫「子集以外的情況回報成 P3，不在本單修」；要用另一支腳本的結果時，寫明取它 export 的結構化值，不解析它印給人看的行。驗收寫「結果與某支工具一致」時，寫明 import 那支工具的同一段程式（還不能 import 就把抽成共用模組列進本單範圍），不照抄它的規則：照抄版只要差一個邊角，每輪 review 都會再找到一個（#851：#845 照抄 copy-templates 的 `references()`，派工三次）。只寫「不再加其他邊角情況」不夠，reviewer 仍會把新邊角評成 P2（#767：#763 前後八輪 review 抓 symlink、非 UTF-8 檔名等邊角，第一個 worker STOP；#764 解析 `SCRIPT_AHEAD` 行的空白路徑多跑兩輪；#666 同類）。
 
 驗收裡「改 `skills/engineering/setup-workflow/templates/` 的正本與測試，`scripts/` 副本用 `skills/engineering/setup-workflow/scripts/copy-templates.mjs` 同步」這一項，只在 `node scripts/worktree-overlap.mjs <要改的檔>…` 印 `TEMPLATE_COPY` 時才寫；沒印就不是範本副本，寫了 worker 得先查清單、記一條 ruling 才知道不適用（#438：#380 的 `scripts/sync-skills.mjs` 不在 `docs/agents/workflow-templates.json`）。
 

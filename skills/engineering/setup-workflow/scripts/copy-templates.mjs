@@ -44,6 +44,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hasRefs, templateRefs } from '../templates/lib/template-refs.mjs';
 
 const TEMPLATES = fileURLToPath(new URL('../templates/', import.meta.url));
 const MANIFEST = 'docs/agents/workflow-templates.json';
@@ -151,56 +152,17 @@ const MIRRORS = [['test/fake-orca.mjs', 'tests/helpers/fake-orca.mjs'], ['test/r
 /** text 中 index 所在的行號（1 起）。 */
 const lineAt = (text, index) => text.slice(0, index).split('\n').length;
 /**
- * 動態 import 只認程式碼：註解行（`//`、`*`、`/*` 開頭）與同一行前面有未閉合 `'`／`"`／`` ` `` 字串的出現不算。
- * 由左往右追目前在哪種引號裡，別種引號在字串內不算（#746：引數也可用雙引號後，`'… import("./x") …'` 寫得出來，
- * 而逐種計數會讓 `"it's"` 後面同一行真正的 import 被當成在字串裡）。
- * （retro spay2 ff00a288#1(a)：claude-hook-git-bypass 的註解與測試 fixture 字串含 `import('./scripts/batch-watch.mjs')`，recopy 失敗兩次）。
- * 測試真的要動態載入的檔照常用 import，fixture 字串裡要帶的檔改寫 `// copy-templates: requires` 宣告。
- */
-const inCode = (text, index) => {
-  const start = text.lastIndexOf('\n', index - 1) + 1;
-  const before = text.slice(start, index);
-  if (/^\s*(?:\/\/|\/\*|\*)/.test(before)) return false;
-  let quote = null;
-  for (let i = 0; i < before.length; i++) {
-    const char = before[i];
-    if (char === '\\') i++;
-    else if (quote) { if (char === quote) quote = null; }
-    else if (char === "'" || char === '"' || char === '`') quote = char;
-  }
-  return quote === null;
-};
-
-/**
- * 檔案引用的同目錄相對檔，以及它讀取的整個 fixtures 目錄。
- * - shell：`"$(dirname "$0")/<檔名>"`。
- * - JS：行首的靜態 import／export（多行 import 的 `} from` 行與沒有 from 的副作用 import 也算）、動態 `import('./…')`、`new URL('./…')`。
- *   單引號與雙引號都算（#746：isolate-git-env.mjs 的 `import "./isolate-claude-env.mjs";` 曾漏帶），反引號不算。
- *   import 只認行首，字串或註解裡的 import 不算（#277：check-portability.test.mjs 的 fixture 字串）。
- * - fixtures：`'fixtures/<名稱>'`，以及 template literal 的 `` new URL(`./…/fixtures/<名稱>/${…}`) ``（#277：issue-pool.test.mjs）。
- * - 宣告：註解行 `// copy-templates: requires <檔名> ...`（shell 用 `#`），列出執行時一定要在旁邊的同目錄檔（#281）。
- *   `join(here, '<檔名>')` 這類呼叫不自動算：有些是「旁邊有才用」的選用檔（例如只支援 GitHub 的 gh-tracker.mjs），必要的才寫進宣告。
+ * 檔案引用的檔，以及它讀取的整個 fixtures 目錄裡的每個檔：[{ path, at }]，at 是 `<引用檔>:<行>`，正本不存在時印出。
+ * 「文字 → 引用」的規則在 ../templates/lib/template-refs.mjs（pilot-probe.mjs、test/script-deps.mjs 共用同一份，#851）；
+ * 和正本一樣讀這個 checkout 的工作樹（--staged 也是：先擋掉工作樹與 index 不同的正本）。這裡只讀檔、列 fixtures 目錄、換算行號。
  */
 function references(file) {
   const text = readFileSync(join(TEMPLATES, file), 'utf8');
-  /** 引用 → { path, at }：at 是 `<引用檔>:<行>`，正本不存在時印出。 */
-  const ref = (name, index) => ({ path: join(dirname(file), name), at: `${file}:${lineAt(text, index)}` });
-  const required = [...text.matchAll(/^(?:\/\/|#) copy-templates: requires (.+)$/gm)]
-    .flatMap(m => m[1].trim().split(/\s+/).map(name => ref(name, m.index)));
-  if (file.endsWith('.sh')) return [...required, ...[...text.matchAll(/"\$\(dirname "\$0"\)\/([\w.-]+)"/g)].map(m => ref(m[1], m.index))];
-  const patterns = [
-    [/^\s*(?:(?:import|export)\b[^'"`;]*?\bfrom|\}\s*from|import)\s*(['"])(\.\/(?:(?!\1).)+)\1/gm],
-    [/\bimport\(\s*(['"])(\.\/(?:(?!\1).)+)\1\s*\)/g, inCode],
-    [/new URL\(\s*(['"])(\.\/(?:(?!\1).)+)\1/g],
-  ];
-  const refs = [...required, ...patterns.flatMap(([pattern, keep]) => [...text.matchAll(pattern)].filter(m => !keep || keep(text, m.index)).map(m => ref(m[2], m.index)))];
-  const dirs = [
-    ...[...text.matchAll(/'(fixtures\/[^'/]+)'/g)].map(m => [m[1], m.index]),
-    ...[...text.matchAll(/new URL\(\s*`\.\/((?:[^`$/]+\/)*fixtures\/[^`$/]+)\//g)].map(m => [m[1], m.index]),
-  ];
-  for (const [dir, index] of new Map(dirs)) {
-    const base = join(dirname(file), dir);
-    refs.push(...readdirSync(join(TEMPLATES, base), { recursive: true }).map(name => join(base, String(name))).filter(path => !isDir(path)).map(path => ({ path, at: `${file}:${lineAt(text, index)}` })));
+  const at = index => `${file}:${lineAt(text, index)}`;
+  const { files, dirs } = templateRefs(file, text);
+  const refs = files.map(({ path, index }) => ({ path, at: at(index) }));
+  for (const [base, index] of new Map(dirs.map(({ path, index }) => [path, index]))) {
+    refs.push(...readdirSync(join(TEMPLATES, base), { recursive: true }).map(name => join(base, String(name))).filter(path => !isDir(path)).map(path => ({ path, at: at(index) })));
   }
   return refs;
 }
@@ -214,7 +176,7 @@ const visit = (file, root, at) => {
   if (!existsSync(join(TEMPLATES, file)) || isDir(file)) fail(`正本不存在：templates/${file}${at ? `（templates/${at}）` : ''}`);
   if (!broughtBy.has(file)) broughtBy.set(file, new Set());
   broughtBy.get(file).add(root);
-  if (file.endsWith('.mjs') || file.endsWith('.sh')) references(file).forEach(({ path, at: from }) => visit(path, root, from));
+  if (hasRefs(file)) references(file).forEach(({ path, at: from }) => visit(path, root, from));
 };
 const named = new Set();
 for (const name of names) {
@@ -235,13 +197,13 @@ if (existsSync(SKILL_MD) && existsSync(BRINGS)) {
   const closures = new Map();
   /** templates/ 下的檔 → 它不含測試的完整相依（含自己）；非腳本檔或不存在的檔只回傳自己。 */
   const closure = name => {
-    if (!/\.(mjs|sh)$/.test(name) || !existsSync(join(TEMPLATES, name))) return [name];
+    if (!hasRefs(name) || !existsSync(join(TEMPLATES, name))) return [name];
     if (!closures.has(name)) {
       const seen = new Set();
       const walk = file => {
         if (seen.has(file) || !existsSync(join(TEMPLATES, file)) || isDir(file)) return;
         seen.add(file);
-        if (/\.(mjs|sh)$/.test(file)) references(file).forEach(({ path }) => walk(path));
+        if (hasRefs(file)) references(file).forEach(({ path }) => walk(path));
       };
       walk(name);
       closures.set(name, [...seen]);

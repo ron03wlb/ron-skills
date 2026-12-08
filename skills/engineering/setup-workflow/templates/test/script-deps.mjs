@@ -2,15 +2,14 @@
 // 測試 fixture 把腳本複製到暫存 repo 的 scripts/ 時，依 import 相依閉包複製，不手列檔名（#473：pilot-land.mjs 頂層多 import
 // pilot-probe.mjs 後，只手列部分腳本的 tests/land-restamp.test.mjs 要到整條 bin/check 才報 `Cannot find module`；pilot-probe 加
 // lib/merge-tree.mjs 時 pilot-probe.test.mjs、pilot-dispatch.test.mjs 的手列清單也各要補；#454-3 pilot-close.test.mjs 同）。
-// 追的引用與 copy-templates.mjs 的 references() 同一套：行首的靜態 import／export、動態 `import('./…')`（單引號與雙引號都算）、
-// `// copy-templates: requires <檔名>` 宣告。`join(here, '<檔名>')` 這類「旁邊有才用」的選用檔不追，要用時由呼叫端放進 names。
+// 引用的解析不在這裡：和 copy-templates.mjs 的 references() 用同一份 lib/template-refs.mjs（#851），範圍是它的 SCRIPT_DEPS_SCOPE
+// （靜態與動態 import、requires 宣告；也跟 `../`、也解析 `.js`；不追 fixtures 目錄、`.sh` 的內容與 `new URL` 的引數）。
+// `join(here, '<檔名>')` 這類「旁邊有才用」的選用檔不追，要用時由呼叫端放進 names。
+// 下一行的宣告讓 copy-templates 帶上共用模組：它只認 `./` 開頭的 import，本檔在 test/ 下、import 的是上層的 lib/。
+// copy-templates: requires ../lib/template-refs.mjs
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, normalize } from 'node:path';
-
-const IMPORTS = [
-  /^\s*(?:(?:import|export)\b[^'"`;]*?\bfrom|\}\s*from|import)\s*(['"])(\.\.?\/(?:(?!\1).)+)\1/gm,
-  /\bimport\(\s*(['"])(\.\.?\/(?:(?!\1).)+)\1\s*\)/g,
-];
+import { SCRIPT_DEPS_SCOPE, hasRefs, templateRefs } from '../lib/template-refs.mjs';
 
 /** `names`（相對 `from` 的路徑）加上它們遞迴 import 的同目錄樹內檔案，依字母排序。 */
 export function scriptClosure(from, names) {
@@ -20,11 +19,8 @@ export function scriptClosure(from, names) {
     if (seen.has(file) || file.startsWith('..')) return;
     if (!existsSync(join(from, file))) throw new Error(`script-deps：${join(from, file)} 不存在`);
     seen.add(file);
-    if (!/\.(mjs|js)$/.test(file)) return;
-    const text = readFileSync(join(from, file), 'utf8');
-    const required = [...text.matchAll(/^(?:\/\/|#) copy-templates: requires (.+)$/gm)].flatMap(m => m[1].trim().split(/\s+/));
-    const imported = IMPORTS.flatMap(pattern => [...text.matchAll(pattern)].map(m => m[2]));
-    for (const ref of [...required, ...imported]) visit(join(dirname(file), ref));
+    if (!hasRefs(file, SCRIPT_DEPS_SCOPE)) return;
+    for (const { path } of templateRefs(file, readFileSync(join(from, file), 'utf8'), SCRIPT_DEPS_SCOPE).files) visit(path);
   };
   names.forEach(visit);
   return [...seen].sort();

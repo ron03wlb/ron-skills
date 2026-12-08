@@ -17,6 +17,11 @@
 //   算路徑的：含 `/`、無空白、最後一段有副檔名或以 `/` 結尾或第一段是 repo 頂層目錄；略過 URL、`<placeholder>`、glob、`~/`、絕對路徑、
 //   含 `{}[]$@#=|:'"()` 的字串、`.scratch/` 等執行時路徑和 fenced code block。部分路徑（`issue-pilot/SKILL.md`）只要 repo 裡有檔或目錄以
 //   這段路徑結尾就算存在；`./` 前綴與 `:<行號>` 後綴先去掉。
+//   路徑結果之後另查「啟發式做法沒列支援子集」（ron-skills retro #853-1：triage-labels 要求啟發式做法列出支援的輸入子集，#848 的 Agent Brief
+//   寫了「視為」「放行」「無法判定為安全」而沒列，review 兩輪各抓到一個 bash 展開的繞過）：fenced code block 以外的本文命中 HEURISTIC_TERMS
+//   的字眼，且全文沒有任何一行含「子集」或 `subset`（不分大小寫）時，多印一行 `BRIEF_SUBSET_MISSING <命中的字眼,…>`（advisory，exit code 不變）。
+//   只做字面比對、不做語意判斷：那份清單就是這項檢查支援的子集，清單以外的寫法不命中（#764 的 brief 沒有這些字眼，不印）；
+//   有一行含「子集」／`subset` 就不印，不判斷那一行是不是真的在列支援子集（`check-subset.json` 這類名稱也算）。
 import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
@@ -55,6 +60,9 @@ export const skeleton = (main = mainCheckout()) => ['# <brief 標題>', '',
   `Standing orders：${join(main, '.scratch/pilot/preferences.md')}`,
   '回報：<最後一行的格式>', ''].join('\n');
 
+/** 去掉 fenced code block（``` 或 ~~~，要有同樣的結尾行）後的本文。 */
+const withoutFences = text => text.replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, '');
+
 /** 執行時才產生、不在 repo 裡的路徑前綴。 */
 const RUNTIME_PREFIXES = ['.scratch/', '.git/', 'node_modules/', 'tmp/'];
 
@@ -63,7 +71,7 @@ const RUNTIME_PREFIXES = ['.scratch/', '.git/', 'node_modules/', 'tmp/'];
  * topDirs：repo 頂層目錄名，讓無副檔名的 `bin/check` 也算路徑，`issue/7-fix` 這類分支名不算。
  */
 export function pathCandidates(text, topDirs = new Set()) {
-  const prose = text.replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, '');
+  const prose = withoutFences(text);
   const found = [];
   for (const [, raw] of prose.matchAll(/(?<!`)`([^`\n]+)`(?!`)/g)) {
     let path = raw.trim().replace(/^\.\//, '').replace(/:\d+(?:-\d+)?$/, '');
@@ -99,6 +107,33 @@ export function missingPaths(candidates, entries) {
   });
 }
 
+/**
+ * 「做法是啟發式判斷」的字眼：[印出的名稱, 字面 pattern]，依印出順序。這份清單就是 subsetMissing 支援的輸入子集，
+ * 每個字眼都有一張真實 Issue 的原句當依據（測試的 TERM_BASIS）；`相同`、`解析` 在一般 brief 太常見，沒有收。
+ */
+export const HEURISTIC_TERMS = [
+  ['啟發式', /啟發式/], // #767
+  ['視為', /視為/], // #848
+  ['放行', /放行/], // #848
+  ['判定為', /判定為/], // #848
+  ['無法判定', /無法判定/], // #848
+  ['安全', /安全/], // #848、#763
+  ['結果…一致', /結果[^。；！？\n]*一致/], // #845；同一句內
+  ['等價', /等價/], // #845
+  ['內容相同', /內容相同/], // #763
+  ['不算', /不算/], // #666
+];
+
+/**
+ * 本文（fenced code block 以外）命中的啟發式字眼名稱；沒有命中、或全文有任何一行含「子集」／`subset`（不分大小寫）時為空陣列。
+ * 只做字面比對：不判斷命中的句子是不是真的在描述啟發式，也不判斷含「子集」的那一行是不是真的列了支援子集。
+ */
+export function subsetMissing(text) {
+  if (/子集|subset/i.test(text)) return [];
+  const prose = withoutFences(text);
+  return HEURISTIC_TERMS.filter(([, pattern]) => pattern.test(prose)).map(([name]) => name);
+}
+
 /** 拒絕派工的一行。 */
 export const briefRejectLine = ({ batch = '?', iid = '?', file, missing }) => `BRIEF_REJECTED ${batch} #${iid} ${file} class=missing-fields missing=${missing.join(',')}`;
 
@@ -124,6 +159,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     const missing = missingPaths(candidates, entries);
     for (const path of missing) console.log(`BRIEF_PATH_MISSING ${path}`);
     if (!missing.length) console.log(`BRIEF_PATHS_OK ${body} checked=${candidates.length}`);
+    const terms = subsetMissing(text);
+    if (terms.length) console.log(`BRIEF_SUBSET_MISSING ${terms.join(',')}`);
     process.exit(0);
   }
   const options = {};
