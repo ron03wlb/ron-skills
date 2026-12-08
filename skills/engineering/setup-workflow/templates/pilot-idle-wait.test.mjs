@@ -17,7 +17,7 @@ const git = (cwd, ...args) => {
 // 暫存的主 checkout（有 pilot/integration 分支）＋ 一份 scripts/：pilot-idle-wait.mjs 的副本與假 pilot-probe.mjs。
 // 假 probe 第 i 次被呼叫時印 rounds[i]（超過就印最後一個）的 lines，並先做它的 act：
 //   gates → 改寫 .scratch/pilot/gates.md；commit → 在整合分支加一個 commit；fail → stderr 印一行並 exit 3。
-// 每次呼叫的參數記進 probe.log。
+// 每次呼叫的參數記進 probe.log（空白相接的一行）與 probe.log.jsonl（JSON 陣列，保留每個參數的邊界，#871）。
 function fixture(t, rounds) {
   const temp = mkdtempSync(join(realTmpdir(), 'pilot-idle-wait-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
@@ -40,6 +40,7 @@ const counter = ${JSON.stringify(join(temp, 'count'))};
 const i = existsSync(counter) ? Number(readFileSync(counter, 'utf8')) : 0;
 writeFileSync(counter, String(i + 1));
 appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
+appendFileSync(${JSON.stringify(`${log}.jsonl`)}, JSON.stringify(process.argv.slice(2)) + '\\n');
 const round = rounds[Math.min(i, rounds.length - 1)];
 const checkout = process.argv[2];
 if (round.act === 'gates') writeFileSync(checkout + '/.scratch/pilot/gates.md', '# gates\\n| G1 | #9 | 問題 | resolved 選 A |\\n');
@@ -51,7 +52,8 @@ process.stdout.write(round.lines.map(line => line + '\\n').join(''));
 `);
   const run = (args = [], env = {}) => spawnSync('node', [join(scripts, 'pilot-idle-wait.mjs'), checkout, '--interval', '0.02', ...args], { encoding: 'utf8', timeout: 20000, env: { ...process.env, ...env } });
   const calls = () => readFileSync(log, 'utf8').trim().split('\n');
-  return { checkout, run, calls };
+  const argvs = () => readFileSync(`${log}.jsonl`, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  return { checkout, run, calls, argvs };
 }
 
 const idle = { lines: ['POOL_EMPTY'] };
@@ -141,6 +143,46 @@ test('--integration、--main 原樣交給 probe，整合分支照 --integration 
   const result = run(['--max-wait', '0.2', '--integration', 'int2', '--main', 'trunk']);
   assert.match(result.stdout, /^IDLE_TIMEOUT /);
   assert.equal(calls()[0], `${checkout} --integration int2 --main trunk`);
+});
+
+// #871：consumer 的 Probe 帶非預設的 --worker-state（checkpoint 不在 `<worktree>/.scratch/issue-run-<n>/state.md`）時，
+// idle wait 裡的 probe 也要帶同一個值，才讀得到 `WORKER <n> WAITING until`；佔位交給 probe 展開，這裡一個字都不改。
+test('--worker-state 原樣交給每一次 probe 呼叫：佔位不展開、含空白仍是一個參數（#871）', t => {
+  const { checkout, run, argvs } = fixture(t, [idle]);
+  const path = '/data root/agent-notes/issue-<n>/<worktree>/state.md';
+  const result = run(['--max-wait', '0.2', '--worker-state', path]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^IDLE_TIMEOUT /);
+  assert.ok(argvs().length >= 2, `probe 只跑了 ${argvs().length} 次`);
+  for (const argv of argvs()) assert.deepEqual(argv, [checkout, '--integration', 'pilot/integration', '--worker-state', path]);
+});
+
+test('不帶 --worker-state：每一次 probe 的參數與加這個選項之前相同（#871）', t => {
+  const plain = fixture(t, [idle]);
+  plain.run(['--max-wait', '0.2']);
+  assert.ok(plain.argvs().length >= 2, `probe 只跑了 ${plain.argvs().length} 次`);
+  for (const argv of plain.argvs()) assert.deepEqual(argv, [plain.checkout, '--integration', 'pilot/integration']);
+  const withMain = fixture(t, [idle]);
+  withMain.run(['--max-wait', '0.2', '--main', 'trunk']);
+  for (const argv of withMain.argvs()) assert.deepEqual(argv, [withMain.checkout, '--integration', 'pilot/integration', '--main', 'trunk']);
+});
+
+test('--worker-state 與 --main 併用排在 --main 之後；重複給時後者生效，和 --integration、--main 一樣（#871）', t => {
+  const { checkout, run, argvs } = fixture(t, [idle]);
+  run(['--max-wait', '0.2', '--worker-state', 'first/<n>.md', '--main', 'trunk', '--worker-state', 'notes/issue-<n>/state.md']);
+  assert.ok(argvs().length >= 2, `probe 只跑了 ${argvs().length} 次`);
+  for (const argv of argvs()) assert.deepEqual(argv, [checkout, '--integration', 'pilot/integration', '--main', 'trunk', '--worker-state', 'notes/issue-<n>/state.md']);
+});
+
+test('--worker-state 缺值：exit 2、不跑 probe，用法字串列出這個選項（#871）', t => {
+  const { run, argvs } = fixture(t, [idle]);
+  for (const args of [['--worker-state'], ['--worker-state', '--main', 'trunk']]) {
+    const result = run(args);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /^--worker-state 要有值\n/);
+    assert.match(result.stderr, /\[--main <分支>\] \[--worker-state <路徑>\] \[--interval <秒>\]/);
+  }
+  assert.throws(argvs, { code: 'ENOENT' });
 });
 
 test('probe 失敗一次只警告；連續 3 次失敗印 ERROR、exit 1', t => {
