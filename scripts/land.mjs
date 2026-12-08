@@ -19,6 +19,16 @@
 // 等那個 run 結束後以 `gh run rerun <run> --failed` 自動重跑一次（以 API 的 run_attempt 判斷，接續執行也不重複）、印 `CHECKS_RERUN <pr> runner-not-acquired <run>` 後接著等；再發生或重跑失敗印
 // `STOP ci-not-started <pr> runner-not-acquired（…）`。annotation 另含 `capacity constraints`（GitHub 容量不足，PR #761、#781）時上限提高到共 3 次 attempt（RERUN_MAX_ATTEMPTS_CAPACITY，重跑兩次、各印一行 CHECKS_RERUN），
 // 超過才 STOP，原因寫 `GitHub 容量不足 capacity constraints，已自動重跑 2 次`。手動取消照舊是 ci-failed（spay2 retro 33b7296d#1，PR #738、#761）。
+// ci-failed 時，STOP 行之前先印各個失敗 job 的 log 裡的失敗行（#859），呼叫端不必自己找是哪個測試：以 `gh api --allow-escape-sequences repos/{owner}/{repo}/actions/jobs/<job id>/logs` 讀
+// （job id 取自 job 網址。同一個 run 還有 job 在跑時 `gh run view <run> --log-failed` 不給 log，這支 API 在該 job 結束後就拿得到；回應含色碼，不帶這個旗標 gh 不輸出）。
+// 讀得到、而且有失敗行的 job 各印一行 `CI_FAILED_JOB <pr> <job 網址>`，接著照 log 的順序印去掉時間戳與色碼後、行首是下面三種的行（只認這三種；同一個 job 內容相同的只印一次）：
+//   `✖ <測試名>`：去掉結尾的耗時 ` (123.45ms)`，完整一輪與單獨重跑印的同一個測試合成一行；`✖ failing tests:` 是 node:test 的小節標題，不印；
+//     縮排的 ✖ 不算（巢狀測試在 failing tests 小節會從行首再印一次，其餘縮排的是 assertion 的內容）。
+//   `NODE_TEST_RERUN <檔> FAIL pr-diff=yes|no|unknown`：原行加上那個檔在不在 `gh pr diff <pr> --name-only` 裡（unknown：查不到 diff）。
+//   `CHECK_FAIL …`。
+// 每個 job 每種行首最多 20 行，超過的在該 job 最後印 `CI_FAILED_OMITTED <行首> <沒印的行數>`；每行最多 300 字，超過的行尾改成 `…（另有 <n> 字未印）`
+// （bin/check 的 CHECK_FAIL 把所有失敗的測試名接成一行）。log 讀不到（job 沒啟動、已過期、gh 失敗、超過 64 MiB）或沒有這三種行的 job 什麼都不印；
+// STOP 行仍是最後一行、exit 不變。ci-not-started 與 runner 未取得不讀 log。
 // Orca 從 WSL 移除 worktree 會把主 checkout 設成 bare，所以移除後一律還原：有 scripts/pilot-unbare.sh 就交給它，沒有就自己還原並印 UNBARE。
 // PR 和 main 衝突時（#173；等 CI 之前以 git merge-tree 判斷，等 CI 期間 main 又前進而合併被拒時也一樣）：fetch、把 origin/main 合入分支（在分支的 worktree，沒有就開暫時 worktree）。repo 有
 // scripts/restamp.mjs、衝突檔全在它 export 的 STAMP_FILES 裡時，呼叫它的 restamp(tree, files)（在合併中途：取目標分支版本、重算並 git add，
@@ -32,7 +42,7 @@
 // 主分支（下文的 main）：`--main <branch>`；沒帶時讀 origin/HEAD（clone 時設定，`git remote set-head origin --auto` 可重設），都沒有才用 main（#281）。
 // push 遇到伺服器端暫時失敗（commit_refs、`[remote rejected] … (failure)`）時間隔 2 分鐘（LAND_PUSH_RETRY_MS）重試 2 次，每次印 PUSH_RETRY <n>/2 <原因>；STOP push 帶出 `remote:` 行的內容。
 // PR 已開著又帶 `--title`、`--body-file` 時以 `gh pr edit` 更新，印 PR_UPDATED <pr>；更新失敗 STOP pr-edit <pr> <原因>，不合併（#300）。
-// stdout：每步一行進度（PUSHED、PR、CHECKS_RERUN <pr> runner-not-acquired <run>、CHECKS_PASSED、RESTAMPED <pr> <新 tip>（合入 main 沒有衝突時是 MAIN_MERGED；名額 0 時之前一行 RESTAMP_CHECKS_DELEGATED <pr> <新 tip>），`--local-checks` 時是 LOCAL_CHECKS <pr> <sha> <結果行>，收尾的 UNBARE、
+// stdout：每步一行進度（PUSHED、PR、CHECKS_RERUN <pr> runner-not-acquired <run>、CHECKS_PASSED、ci-failed 之前的 CI_FAILED_JOB <pr> <job 網址> 與它底下的 ✖／NODE_TEST_RERUN … FAIL pr-diff=…／CHECK_FAIL／CI_FAILED_OMITTED 行（#859，見上）、RESTAMPED <pr> <新 tip>（合入 main 沒有衝突時是 MAIN_MERGED；名額 0 時之前一行 RESTAMP_CHECKS_DELEGATED <pr> <新 tip>），`--local-checks` 時是 LOCAL_CHECKS <pr> <sha> <結果行>，收尾的 UNBARE、
 //   WORKTREE_RM_FALLBACK selector_not_found <路徑>（Orca 不認得的乾淨 worktree 改用 git worktree remove）、WORKTREE_REMOVED、
 //   CWD_REMOVED <路徑> → …（呼叫端 cwd 在被移除的 worktree 之內，realpath 比對；not actionable：LANDED 已完成，只是提醒該 shell 之後的 pwd／tail 會 getcwd 失敗、背景任務可能被報 failed；下次改從主 checkout 執行 node <worktree>/scripts/land.mjs …，retro spay2 4f50b4e0#1）、BRANCH_DELETED，最後 MAIN、SKILL_CHANGED <名稱>（sync-skills 換掉內容的全域 skill，每個一行）、SYNC_SKILLS）；最後一行 LANDED <pr> <merge sha>，或 STOP <原因>
 //   （checked-out-in-main、dirty-worktree、no-branch、no-commits、behind-main、push、no-body、pr-create、pr-edit、ci-failed、ci-not-started、checks-timeout、local-checks-sha、local-checks-failed、local-checks-timeout、restamp-checks-failed、restamp-checks-timeout、slot-timeout、merge、not-merged、worktree-rm）。
@@ -229,6 +239,67 @@ const notStarted = job => job?.steps?.length === 0;
 const jobInfo = (cwd, id) => ghJson(cwd, 'api', `repos/{owner}/{repo}/actions/jobs/${id}`);
 const annotationsOf = (cwd, id) => ghJson(cwd, 'api', `repos/{owner}/{repo}/check-runs/${id}/annotations`) ?? [];
 
+/** 讀 job log 與 PR diff 的輸出上限：spawnSync 預設 1 MiB，超過會 ENOBUFS（真實的 job log 158 KB，測試多的 repo 會超過）。 */
+const GH_OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
+/** `gh` 的 stdout；exit 不是 0、起不來或輸出超過上限時回 null、不丟錯（只用在讀不到就不印的查詢：失敗 job 的 log、PR 的 diff）。 */
+function ghOutput(cwd, ...args) {
+  const result = spawnSync('gh', args, { cwd, encoding: 'utf8', maxBuffer: GH_OUTPUT_MAX_BYTES });
+  return result.error || result.status !== 0 ? null : result.stdout;
+}
+
+/** `gh api …/actions/jobs/<id>/logs` 每行的前綴：ISO 時間戳（檔頭那行前面另有 BOM）。`gh run view --log-failed` 的前綴多了 job 與 step 兩欄，見 ci-run.mjs。 */
+const JOB_LOG_PREFIX = /^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z /;
+/** 失敗 job 的 log 只認這三種行首（#859）：[印在 CI_FAILED_OMITTED 的名稱, 比對]。NODE_TEST_RERUN 的第 1 組是測試檔。 */
+const FAILED_LOG_KINDS = [
+  ['✖', /^✖ (?!failing tests:$)/],
+  ['NODE_TEST_RERUN', /^NODE_TEST_RERUN (.+) FAIL$/],
+  ['CHECK_FAIL', /^CHECK_FAIL(?: |$)/],
+];
+/** 每個 job 每種行首最多印幾行、每行最多幾個字：幾百個測試失敗的 log 不能灌滿呼叫端。 */
+const FAILED_LOG_MAX_LINES = 20;
+const FAILED_LOG_MAX_CHARS = 300;
+
+/**
+ * 一個失敗 job 的 log 全文 → 要印的行（#859；格式見檔頭）。prDiff(檔) 回 yes、no 或 unknown，只在有 NODE_TEST_RERUN … FAIL 行要印時才被呼叫。
+ * 沒有三種行首的行（或 text 是 null）回空陣列。
+ */
+export function failedLogLines(text, prDiff = () => 'unknown') {
+  const seen = new Set();
+  const counts = new Map();
+  const lines = [];
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const stripped = raw.replace(JOB_LOG_PREFIX, '').replace(/\x1b\[[0-9;]*m/g, '').trimEnd();
+    const [kind, pattern] = FAILED_LOG_KINDS.find(([, candidate]) => candidate.test(stripped)) ?? [];
+    if (!kind) continue;
+    const line = kind === '✖' ? stripped.replace(/ \(\d+(?:\.\d+)?ms\)$/, '') : stripped;
+    if (seen.has(line)) continue;
+    seen.add(line);
+    counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    if (counts.get(kind) > FAILED_LOG_MAX_LINES) continue;
+    const chars = [...line];
+    const shown = chars.length > FAILED_LOG_MAX_CHARS ? `${chars.slice(0, FAILED_LOG_MAX_CHARS).join('')}…（另有 ${chars.length - FAILED_LOG_MAX_CHARS} 字未印）` : line;
+    lines.push(kind === 'NODE_TEST_RERUN' ? `${shown} pr-diff=${prDiff(pattern.exec(line)[1])}` : shown);
+  }
+  for (const [kind, count] of counts) if (count > FAILED_LOG_MAX_LINES) lines.push(`CI_FAILED_OMITTED ${kind} ${count - FAILED_LOG_MAX_LINES}`);
+  return lines;
+}
+
+/** ci-failed 的 STOP 行之前要印的行：每個讀得到 log、而且有失敗行的 job 一行 `CI_FAILED_JOB <pr> <job 網址>` 與它的失敗行。PR 的 diff 最多查一次。 */
+function failedJobLines(cwd, number, failed) {
+  let diff;
+  const prDiff = file => {
+    // undefined：還沒查；null：查不到。
+    if (diff === undefined) diff = ghOutput(cwd, 'pr', 'diff', String(number), '--name-only')?.split('\n') ?? null;
+    if (!diff) return 'unknown';
+    return diff.includes(file) ? 'yes' : 'no';
+  };
+  return failed.flatMap(check => {
+    const id = jobId(check.link);
+    const lines = id ? failedLogLines(ghOutput(cwd, 'api', '--allow-escape-sequences', `repos/{owner}/{repo}/actions/jobs/${id}/logs`), prDiff) : [];
+    return lines.length ? [`CI_FAILED_JOB ${number} ${check.link}`, ...lines] : [];
+  });
+}
+
 /**
  * 所有失敗的 check（fail 或 cancel）都是 0 個 step、failure annotation 寫 `not acquired by Runner` 的 Actions job 時，
  * 回傳 run id → { attempt: 這些 job 的最大 attempt, capacity: annotation 是否提到 capacity constraints }，否則 null。attempt 取自 API，所以 land 逾時後接續也知道已經重跑過。
@@ -297,7 +368,9 @@ async function waitChecks(cwd, number, head) {
       const unacquired = unacquiredRuns(cwd, failed);
       if (!unacquired) {
         const reason = notStartedReason(cwd, failed);
-        throw new Stop(reason ? `ci-not-started ${number} ${reason} ${links}` : `ci-failed ${number} ${links}`);
+        if (reason) throw new Stop(`ci-not-started ${number} ${reason} ${links}`);
+        for (const line of failedJobLines(cwd, number, failed)) console.log(line);
+        throw new Stop(`ci-failed ${number} ${links}`);
       }
       rerunUnacquired(cwd, number, unacquired, links, rerunDone);
     }

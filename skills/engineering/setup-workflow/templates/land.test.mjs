@@ -8,7 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { mergeSample } from './test/fake-orca.mjs';
 import { GH_SAMPLES } from './test/gh-samples.mjs';
-import { checksVerdict, firstSentence, pickMergedPr, pickPr, rollupBucket, rollupChecks } from './land.mjs';
+import { checksVerdict, failedLogLines, firstSentence, pickMergedPr, pickPr, rollupBucket, rollupChecks } from './land.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const script = new URL('./land.mjs', import.meta.url).pathname;
@@ -35,8 +35,9 @@ const CHECK_POLL = /^gh pr view \S+ --json headRefOid,statusCheckRollup/gm;
  * unstartedJobs：0 個 step 的 job id（帳務擋下，#132，樣本是 run 41164091250 的 job），missingJobs：jobs API 讀不到的 job id，
  * 其他 job 照有 step 的樣本；annotations 是那個 check run 的 annotations
  * （預設是 run 41164091250 的真實樣本，`'error'` 是讀不到）；visibility 是 `gh repo view --json visibility` 的值。
+ * jobLogs：job id → `gh api …/actions/jobs/<id>/logs` 的全文（#859），沒列的 job 讀不到 log；prDiff：`gh pr diff <pr> --name-only` 印的檔，`'error'` 是查不到。
  */
-function fixture(t, { seed = {}, mainMovesAtMerge = null, checks = [PASS], orcaFails = false, selfHosted = false, branchSelectorMissing = false, notOrcaWorktree = false, localCheckExit = 0, unstartedJobs = [], jobAttempts = {}, runStatuses = ['completed'], missingJobs = [], annotations = GH_SAMPLES['check-run-annotations'], visibility = 'PUBLIC', base = 'main' } = {}) {
+function fixture(t, { seed = {}, mainMovesAtMerge = null, checks = [PASS], orcaFails = false, selfHosted = false, branchSelectorMissing = false, notOrcaWorktree = false, localCheckExit = 0, unstartedJobs = [], jobAttempts = {}, runStatuses = ['completed'], missingJobs = [], annotations = GH_SAMPLES['check-run-annotations'], visibility = 'PUBLIC', base = 'main', jobLogs = {}, prDiff = [] } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'land-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const sh = (cwd, ...args) => {
@@ -88,6 +89,10 @@ exit ${localCheckExit}
   const state = join(temp, 'gh-state.json');
   writeFileSync(state, JSON.stringify({ prs: [], checks, comments: [], runStatuses, reran: 0, justReran: false }));
   writeFileSync(log, '');
+  const jobLogFiles = Object.fromEntries(Object.entries(jobLogs).map(([id, text]) => {
+    writeFileSync(join(temp, `job-${id}.log`), text);
+    return [id, join(temp, `job-${id}.log`)];
+  }));
   writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
 const fs = require('fs'); const { execFileSync } = require('child_process');
 const SAMPLES = ${JSON.stringify(GH_SAMPLES)};
@@ -105,8 +110,16 @@ const find = ref => {
   return pr;
 };
 const [cmd, sub] = args;
+// 失敗 job 的 log（#859）。gh 2.101.0 實測：回應含色碼而沒帶 --allow-escape-sequences 時不輸出、exit 1；沒啟動的 job（124427771624）回 BlobNotFound 的 XML 與 HTTP 404。
+if (cmd === 'api' && args.at(-1).endsWith('/logs')) {
+  const file = ${JSON.stringify(jobLogFiles)}[args.at(-1).split('/').at(-2)];
+  if (!file) { console.log('<?xml version="1.0" encoding="utf-8"?><Error><Code>BlobNotFound</Code><Message>The specified blob does not exist.</Message></Error>'); console.error('gh: HTTP 404'); process.exit(1); }
+  const text = fs.readFileSync(file, 'utf8');
+  if (text.includes('\\x1b') && !args.includes('--allow-escape-sequences')) { console.error('the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway'); process.exit(1); }
+  process.stdout.write(text);
+}
 // 失敗 job 的 step 與 annotations（#132）。
-if (cmd === 'api' && sub.includes('/actions/jobs/')) {
+else if (cmd === 'api' && sub.includes('/actions/jobs/')) {
   const id = Number(sub.split('/').pop());
   if (${JSON.stringify(missingJobs)}.includes(id)) { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
   console.log(JSON.stringify(mergeSample(SAMPLES[${JSON.stringify(unstartedJobs)}.includes(id) ? 'actions-job-not-started' : 'actions-job'], { run_attempt: ${JSON.stringify(jobAttempts)}[id] ?? 1 }, 'job')));
@@ -122,6 +135,12 @@ else if (cmd === 'api' && sub.endsWith('/annotations')) {
 }
 else if (cmd === 'run' && sub === 'rerun') { if (process.env.FAKE_GH_RERUN_FAILS) { console.error('run 2 cannot be rerun; its workflow file may be broken'); process.exit(1); } s.reran += 1; s.justReran = true; save(); }
 else if (cmd === 'repo' && sub === 'view') console.log(JSON.stringify(mergeSample(SAMPLES['repo-view'], { visibility: ${JSON.stringify(visibility)} }, 'repo')));
+// 真實 gh pr diff --name-only 每個檔一行；查不到 PR 時的訊息取自 gh 2.101.0 對不存在的 PR 編號的回應。
+else if (cmd === 'pr' && sub === 'diff') {
+  const files = ${JSON.stringify(prDiff)};
+  if (files === 'error') { console.error('GraphQL: Could not resolve to a PullRequest with the number of ' + args[2] + '. (repository.pullRequest)'); process.exit(1); }
+  process.stdout.write(files.map(file => file + '\\n').join(''));
+}
 else if (sub === 'list') console.log(JSON.stringify(s.prs.filter(pr => pr.head === arg('--head')).map(out)));
 else if (sub === 'create') {
   const head = arg('--head'); git('fetch', '-q', 'origin');
@@ -402,6 +421,8 @@ test('CI 沒啟動（0 個 step）：STOP ci-not-started 帶 annotation 第一�
   assert.equal(last(result), `STOP ci-not-started 40 ${BILLING} repo public ${FAIL[0].detailsUrl}`);
   assert.doesNotMatch(result.stdout, PRIVATE_HINT);
   assert.match(calls(), /^gh api repos\/\{owner\}\/\{repo\}\/check-runs\/2\/annotations/m);
+  // #859 的失敗行只在 ci-failed 印：沒啟動的 job 沒有 log，不去讀。
+  assert.doesNotMatch(calls(), /\/logs$/m);
   assert.doesNotMatch(calls(), /^gh pr merge /m);
   assert.equal(prs()[0].state, 'OPEN');
   assert.equal(existsSync(wt), true);
@@ -438,6 +459,141 @@ test('讀不到失敗 job 的 step：不能確認沒啟動，照 ci-failed', t =
   const result = land(['feature', '--body-file', body]);
   assert.equal(result.status, 4);
   assert.equal(last(result), `STOP ci-failed 40 ${FAIL[0].detailsUrl}`);
+});
+
+// #859：STOP ci-failed 之前印失敗 job 的 log 裡的失敗行。樣本是 PR #858 的 checks-macos（job 147234638048）用
+// `gh api --allow-escape-sequences …/actions/jobs/<id>/logs` 讀到的真實 log，1274 行裁成 45 行：留檔頭的 BOM、一行色碼、
+// 名稱裡有 ✖ 或 CHECK_FAIL 的通過測試（✔ 開頭，不能算）、完整一輪與單獨重跑各兩次的 ✖ 行（耗時不同）、`✖ failing tests:` 小節標題。
+const jobLog = name => readFileSync(new URL(`./test/fixtures/land/land-job-${name}.txt`, import.meta.url), 'utf8');
+const JOB_LOG = jobLog('147234638048');
+const FAILED_TEST = '與真的 copy-templates.mjs --all --dry-run --no-tests 的 UPDATE 集合一致（本 repo 的正本與副本清單）';
+const RERUN_FILE = 'tests/pilot-probe-templates.test.mjs';
+const STAMP = '2026-12-08T05:32:26.9386680Z ';
+/** PR 行（PR_CREATED）之後的 stdout 各行：等 CI 這一步印的全部。 */
+const afterPr = result => { const lines = result.stdout.trim().split('\n'); return lines.slice(lines.findIndex(line => line.startsWith('PR_CREATED ')) + 1); };
+
+test('CI 紅燈、讀得到失敗 job 的 log：STOP ci-failed 之前印 ✖（去重、去耗時）、NODE_TEST_RERUN FAIL（標出在不在 PR 的 diff）、CHECK_FAIL', t => {
+  const { body, land, calls } = fixture(t, { checks: [PENDING, FAIL], jobLogs: { 2: JOB_LOG }, prDiff: ['bin/check', RERUN_FILE] });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4);
+  assert.deepEqual(afterPr(result), [
+    `CI_FAILED_JOB 40 ${FAIL[0].detailsUrl}`,
+    `✖ ${FAILED_TEST}`,
+    `NODE_TEST_RERUN ${RERUN_FILE} FAIL pr-diff=yes`,
+    `CHECK_FAIL tests ${FAILED_TEST}`,
+    `STOP ci-failed 40 ${FAIL[0].detailsUrl}`,
+  ]);
+  assert.match(calls(), /^gh api --allow-escape-sequences repos\/\{owner\}\/\{repo\}\/actions\/jobs\/2\/logs$/m);
+  assert.equal(calls().match(/^gh pr diff 40 --name-only$/gm).length, 1);
+});
+
+test('讀不到失敗 job 的 log：只印 STOP ci-failed，不查 PR 的 diff', t => {
+  const { body, land, calls } = fixture(t, { checks: [FAIL], prDiff: [RERUN_FILE] });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4);
+  assert.deepEqual(afterPr(result), [`STOP ci-failed 40 ${FAIL[0].detailsUrl}`]);
+  assert.match(calls(), /^gh api --allow-escape-sequences \S+\/actions\/jobs\/2\/logs$/m);
+  assert.doesNotMatch(calls(), /^gh pr diff /m);
+});
+
+test('log 裡沒有三種行首：只印 STOP ci-failed', t => {
+  const quiet = JOB_LOG.split('\n').filter(line => !/Z (✖|NODE_TEST_RERUN|CHECK_FAIL)/.test(line)).join('\n');
+  const { body, land } = fixture(t, { checks: [FAIL], jobLogs: { 2: quiet } });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4);
+  assert.deepEqual(afterPr(result), [`STOP ci-failed 40 ${FAIL[0].detailsUrl}`]);
+});
+
+test('NODE_TEST_RERUN FAIL 的檔：在 PR 的 diff 裡標 pr-diff=yes，不在標 pr-diff=no', t => {
+  const log = `${JOB_LOG}${STAMP}NODE_TEST_RERUN tests/other.test.mjs FAIL\n${STAMP}NODE_TEST_RERUN tests/passes.test.mjs PASS\n`;
+  const { body, land, calls } = fixture(t, { checks: [FAIL], jobLogs: { 2: log }, prDiff: [RERUN_FILE, 'tests/other.test.mjs.bak'] });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4);
+  assert.deepEqual(afterPr(result).filter(line => line.startsWith('NODE_TEST_RERUN ')), [
+    `NODE_TEST_RERUN ${RERUN_FILE} FAIL pr-diff=yes`,
+    'NODE_TEST_RERUN tests/other.test.mjs FAIL pr-diff=no',
+  ]);
+  assert.equal(calls().match(/^gh pr diff 40 --name-only$/gm).length, 1);
+});
+
+test('查不到 PR 的 diff：NODE_TEST_RERUN FAIL 行標 pr-diff=unknown，其餘照印、exit 不變', t => {
+  const { body, land } = fixture(t, { checks: [FAIL], jobLogs: { 2: JOB_LOG }, prDiff: 'error' });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4);
+  assert.deepEqual(afterPr(result), [
+    `CI_FAILED_JOB 40 ${FAIL[0].detailsUrl}`,
+    `✖ ${FAILED_TEST}`,
+    `NODE_TEST_RERUN ${RERUN_FILE} FAIL pr-diff=unknown`,
+    `CHECK_FAIL tests ${FAILED_TEST}`,
+    `STOP ci-failed 40 ${FAIL[0].detailsUrl}`,
+  ]);
+});
+
+test('兩個失敗的 job、一個沒啟動讀不到 log：只印讀得到的那個 job，STOP 行照舊帶兩個網址', t => {
+  const started = { ...FAIL[0], detailsUrl: 'https://github.com/o/r/actions/runs/3/job/3' };
+  const { body, land } = fixture(t, { checks: [[FAIL[0], started]], unstartedJobs: [2], jobLogs: { 3: JOB_LOG } });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4);
+  assert.deepEqual(afterPr(result), [
+    `CI_FAILED_JOB 40 ${started.detailsUrl}`,
+    `✖ ${FAILED_TEST}`,
+    `NODE_TEST_RERUN ${RERUN_FILE} FAIL pr-diff=no`,
+    `CHECK_FAIL tests ${FAILED_TEST}`,
+    `STOP ci-failed 40 ${FAIL[0].detailsUrl} ${started.detailsUrl}`,
+  ]);
+});
+
+// spawnSync 的 maxBuffer 預設 1 MiB，超過會丟 ENOBUFS：真實 log 158 KB，測試多的 repo 會超過。
+test('失敗 job 的 log 超過 1 MiB：照樣讀得到', t => {
+  const filler = `${STAMP}✔ 通過的測試 (1.5ms)\n`.repeat(40000);
+  assert.ok(Buffer.byteLength(filler) > 1024 * 1024);
+  const { body, land } = fixture(t, { checks: [FAIL], jobLogs: { 2: filler + JOB_LOG } });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4);
+  assert.deepEqual(afterPr(result).slice(0, 2), [`CI_FAILED_JOB 40 ${FAIL[0].detailsUrl}`, `✖ ${FAILED_TEST}`]);
+  assert.equal(afterPr(result).at(-1), `STOP ci-failed 40 ${FAIL[0].detailsUrl}`);
+});
+
+test('failedLogLines：真實 log 只取行首是三種之一的行，✔ 開頭而名稱含 ✖／CHECK_FAIL 的不算，`✖ failing tests:` 不印', () => {
+  assert.deepEqual(failedLogLines(JOB_LOG, () => 'yes'), [
+    `✖ ${FAILED_TEST}`,
+    `NODE_TEST_RERUN ${RERUN_FILE} FAIL pr-diff=yes`,
+    `CHECK_FAIL tests ${FAILED_TEST}`,
+  ]);
+  // 縮排的 ✖ 是巢狀測試的進度行（結尾的 failing tests 小節會在行首再印一次）或 assertion 的內容，不算；色碼去掉後再比。
+  const nested = ['  ✖ 巢狀 (1.2ms)', '✖ 外層 (3ms)', '\x1b[31m✖ 上色的 \x1b[90m(2.5ms)\x1b[39m', "  + '✖ diff 裡的字'", 'CHECK_FAILED 不是結果行', 'NODE_TEST_RERUN_TIMEOUT a.test.mjs 900000']
+    .map(line => `${STAMP}${line}\r\n`).join('');
+  assert.deepEqual(failedLogLines(nested), ['✖ 外層', '✖ 上色的']);
+  assert.deepEqual(failedLogLines(''), []);
+  assert.deepEqual(failedLogLines(undefined), []);
+});
+
+test('failedLogLines：每種行首最多 20 行、每行最多 300 字，超過的只印數量，CHECK_FAIL 不被幾百個 ✖ 擠掉', () => {
+  const names = Array.from({ length: 300 }, (_, i) => `失敗的測試 ${i}`);
+  const log = [
+    ...names.map(name => `✖ ${name} (12.5ms)`),
+    '✖ failing tests:',
+    ...names.map(name => `✖ ${name} (12.5ms)`),
+    ...Array.from({ length: 25 }, (_, i) => `NODE_TEST_RERUN tests/f${i}.test.mjs FAIL`),
+    `CHECK_FAIL tests ${names.join('｜')}`,
+  ].map(line => `${STAMP}${line}\n`).join('');
+
+  const lines = failedLogLines(log, file => (file === 'tests/f0.test.mjs' ? 'yes' : 'no'));
+  assert.deepEqual(lines.filter(line => line.startsWith('✖ ')), names.slice(0, 20).map(name => `✖ ${name}`));
+  assert.equal(lines.filter(line => line.startsWith('NODE_TEST_RERUN ')).length, 20);
+  assert.equal(lines[20], 'NODE_TEST_RERUN tests/f0.test.mjs FAIL pr-diff=yes');
+  const checkFail = lines.find(line => line.startsWith('CHECK_FAIL '));
+  const total = `CHECK_FAIL tests ${names.join('｜')}`.length;
+  assert.equal(checkFail, `${`CHECK_FAIL tests ${names.join('｜')}`.slice(0, 300)}…（另有 ${total - 300} 字未印）`);
+  assert.deepEqual(lines.slice(-2), ['CI_FAILED_OMITTED ✖ 280', 'CI_FAILED_OMITTED NODE_TEST_RERUN 5']);
+  assert.equal(lines.length, 20 + 20 + 1 + 2);
 });
 
 // runner 未取得（PR #738、#761；run 46896815489 job 143515337120 的真實 annotations）：job 是 cancelled、0 個 step，annotation 是 failure 級。
