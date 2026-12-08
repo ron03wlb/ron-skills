@@ -12,8 +12,8 @@
     },
     "scripts/brief-check.mjs": {
       "template": "skills/engineering/setup-workflow/templates/brief-check.mjs",
-      "commit": "ca7adba1675c46fbfb602100f4a17076f46e04c1",
-      "sha256": "07e70434482d45b581ab5810aec3b9779061b30c49cdd96b15dca90fb363f25b"
+      "commit": "9cdc19e1ecaf8535a363ce7d3739eb7385e42059",
+      "sha256": "fea9f95189e7e26eac06a1ae573e5f9eb810d961596561ab66ae37dd00b1f100"
     },
     "scripts/check-adapter-size.mjs": {
       "template": "skills/engineering/setup-workflow/templates/check-adapter-size.mjs",
@@ -165,6 +165,11 @@
       "commit": "c8c1073789afc5bd32ea9ac7454e45f01ffbefa5",
       "sha256": "d5700b2ff787cc9f8a7e040da0835c574a4d8936eef4909673a31077501ca687"
     },
+    "scripts/lib/template-refs.mjs": {
+      "template": "skills/engineering/setup-workflow/templates/lib/template-refs.mjs",
+      "commit": "cc9b23a4a95d5ae30f8afb2943eefb7ebf612cc4",
+      "sha256": "3c8724e7fd49042269196a81e8b5ebc06bff53335db09e2fa8fddbc220be26a7"
+    },
     "scripts/memory-audit.mjs": {
       "template": "skills/engineering/setup-workflow/templates/memory-audit.mjs",
       "commit": "2fc8c7699d24e52656a872cf44dc764bda84ecb6",
@@ -252,8 +257,8 @@
     },
     "scripts/pilot-probe.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-probe.mjs",
-      "commit": "cc858a96453b54b3ae29bd53e2a95cf9fe064da8",
-      "sha256": "e2e48f33cdafdaa3c21f03c0238443ec99ac2df618d3836b14a881aa21d1f472"
+      "commit": "9cdc19e1ecaf8535a363ce7d3739eb7385e42059",
+      "sha256": "c4d4323b3d3e2cad6ea323e9edfaa94b90ab05de89f09c5dc2364ce655e994b0"
     },
     "scripts/pilot-register.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-register.mjs",

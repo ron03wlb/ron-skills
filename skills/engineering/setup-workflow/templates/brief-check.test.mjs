@@ -3,11 +3,11 @@ import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { realTmpdir } from './test/real-tmpdir.mjs';
-import { BRIEF_FIELDS, briefRejectLine, missingFields, missingPaths, pathCandidates, skeleton } from './brief-check.mjs';
+import { BRIEF_FIELDS, HEURISTIC_TERMS, briefRejectLine, missingFields, missingPaths, pathCandidates, skeleton, subsetMissing } from './brief-check.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./brief-check.mjs', import.meta.url));
 const HERE = dirname(SCRIPT);
@@ -136,4 +136,65 @@ test('--paths：#381 本文印 BRIEF_PATH_MISSING issue-pilot/ADAPTER.md，其�
   const outside = tempDir(t);
   const notRepo = spawnSync('node', [SCRIPT, '--paths', fixed], { encoding: 'utf8', cwd: outside, env: { ...process.env, GIT_CEILING_DIRECTORIES: dirname(outside) } });
   assert.equal(notRepo.status, 2, 'root 不是 git repo');
+});
+
+// ron-skills retro #853-1：triage-labels 的「啟發式做法要列支援子集」規則在，#848 的 Agent Brief 仍沒列，review 兩輪各抓到一個 bash 展開的繞過。
+// fixture 是 Issue 本文加 `## Agent Brief` 留言的原文（兩段以一個空行相接，只去掉各段結尾空白）：
+// #848、#845 是沒列子集的真實 brief；#782 是沒有判斷字眼的真實 brief。
+const issueText = n => readFileSync(new URL(`./test/fixtures/brief-check/issue-${n}.txt`, import.meta.url), 'utf8');
+const SUBSET_LINE = '支援子集：cd 路徑只認 `/`、`./`、`../` 開頭或 `.`／`..`，字元限 `[A-Za-z0-9._/-]`，其餘照擋。';
+
+/** 每個字眼依據的真實 Issue 原句；清單加字眼而這裡沒有對應原句，下面的測試會紅。 */
+const TERM_BASIS = {
+  啟發式: '#767：`/triage` 寫 brief 時，要求「解析格式」或「判斷安全／相同」這類啟發式的做法必須列出支援的輸入子集',
+  視為: '#848：前段的 `cd <path>` 在 path 解析後就是 hook 輸入的 cwd 時，視為不改變目錄，例外照放行。',
+  放行: '#848：`cd <hook 輸入的 cwd>`、`git fetch … 2>&1 | tail -N`／`| head -N` 作為前段時放行（上表後三列 exit 0），各有 fixture。',
+  判定為: '#848：前段無法判定為安全而拒絕時，訊息明說：`git checkout --detach` 只能單獨一個呼叫或只接在 `git fetch` 之後',
+  無法判定: '#848：其他前段（`node scripts/tab-state.mjs x ;` 這類無法判定、`git switch main` 等會動 HEAD／ref 的指令、`cd` 到別的目錄）維持不放行',
+  安全: '#763：上同一路徑內容相同的，檔名後標 `(same-as-<ref>)`（可安全還原）；內容不同或該 ref 沒有此檔的不標。',
+  '結果…一致': '#845：實作可用 sha256 比對，但結果必須和 `--dry-run` 的 UPDATE 集合一致。',
+  等價: '#845：對 ron-skills origin/main 跑 `copy-templates.mjs --dry-run --no-tests`（或等價的 sha256 比對）',
+  內容相同: '#763：工作樹內容（含暫存）與 close 這一步已使用的整合／主分支 ref 上同一路徑內容相同的，檔名後標 `(same-as-<ref>)`',
+  不算: '#666：只比對標題行；散文、行內文字、程式碼區塊裡提到「needs-triage」不算。',
+};
+
+test('HEURISTIC_TERMS：明列的字面清單，每個字眼都命中它依據的真實 Issue 原句（retro #853-1）', () => {
+  assert.deepEqual(HEURISTIC_TERMS.map(([name]) => name), Object.keys(TERM_BASIS));
+  for (const [name, pattern] of HEURISTIC_TERMS) assert.match(TERM_BASIS[name], pattern, name);
+});
+
+test('subsetMissing：#848、#845 的真實 brief 有判斷字眼而全文沒有「子集」，回傳命中的字眼', () => {
+  assert.deepEqual(subsetMissing(issueText(848)), ['視為', '放行', '判定為', '無法判定', '安全']);
+  assert.deepEqual(subsetMissing(issueText(845)), ['結果…一致', '等價']);
+});
+
+test('subsetMissing：有一行寫了子集（或 subset，不分大小寫）、沒有判斷字眼、字眼只在 fenced code block 裡，都回傳空陣列', () => {
+  assert.deepEqual(subsetMissing(`${issueText(848)}\n${SUBSET_LINE}\n`), [], '同一份 #848 brief 補上支援子集');
+  assert.deepEqual(subsetMissing(`${issueText(848)}\nSupported Subset: cd paths starting with / ./ ../ only.\n`), [], '英文 subset 不分大小寫');
+  assert.deepEqual(subsetMissing(issueText(782)), [], '#782：沒有判斷字眼的真實 brief');
+  const fenced = ['## 重現', '', '```sh', '# 前段視為安全就放行', 'git fetch && git checkout --detach develop', '```', '', '~~~', '無法判定為安全', '~~~', ''].join('\n');
+  assert.deepEqual(subsetMissing(fenced), [], '字眼只出現在 fenced code block');
+  assert.deepEqual(subsetMissing(`${fenced}\n前段視為安全。\n`), ['視為', '安全'], '同樣的字眼在 fenced block 外就算');
+});
+
+test('subsetMissing：只做字面比對，清單以外的寫法不命中；「結果…一致」要在同一句內', () => {
+  assert.deepEqual(subsetMissing('前段看起來沒問題就讓它過；其餘照擋。\n'), [], '同義但不在清單的寫法');
+  assert.deepEqual(subsetMissing('兩邊的結果必須一致。\n'), ['結果…一致']);
+  assert.deepEqual(subsetMissing('印出結果。格式與上表一致。\n'), [], '跨句不算');
+  assert.deepEqual(subsetMissing('印出結果\n格式與上表一致\n'), [], '跨行不算');
+});
+
+test('--paths：#848 的 brief 在路徑結果之後多印一行 BRIEF_SUBSET_MISSING <字眼,…>，exit 0；補上子集或沒有判斷字眼時不印', t => {
+  const repo = fixtureRepo(t);
+  const paths = file => { const out = cli('--paths', file, '--root', repo); return [out.status, out.stdout]; };
+  const dir = tempDir(t);
+  const brief = join(dir, '848.md'); writeFileSync(brief, issueText(848));
+  const pathLines = 'BRIEF_PATH_MISSING templates/claude-hook-git-bypass.mjs\nBRIEF_PATH_MISSING scripts/adapter-size-budget.json\n';
+  assert.deepEqual(paths(brief), [0, `${pathLines}BRIEF_SUBSET_MISSING 視為,放行,判定為,無法判定,安全\n`]);
+  const withSubset = join(dir, '848-subset.md'); writeFileSync(withSubset, `${issueText(848)}\n${SUBSET_LINE}\n`);
+  assert.deepEqual(paths(withSubset), [0, pathLines], '補上支援子集後只剩路徑結果');
+  const plain = join(dir, '782.md'); writeFileSync(plain, issueText(782));
+  assert.doesNotMatch(paths(plain)[1], /BRIEF_SUBSET_MISSING/, '#782 沒有判斷字眼');
+  const ok = join(dir, 'ok.md'); writeFileSync(ok, '改 `bin/check`：兩邊的結果必須一致。\n');
+  assert.deepEqual(paths(ok), [0, `BRIEF_PATHS_OK ${ok} checked=1\nBRIEF_SUBSET_MISSING 結果…一致\n`], '路徑都在時接在 BRIEF_PATHS_OK 之後');
 });

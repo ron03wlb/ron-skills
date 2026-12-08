@@ -211,6 +211,9 @@ if want adapter-size; then
 # `WARN <檔> 餘裕 <n> bytes` 印到 stderr（#470），失敗時印超過的檔與拆檔提示。
 size_out=$(node scripts/check-adapter-size.mjs) || { echo "$size_out"; false; }
 grep '^WARN' <<<"$size_out" >&2 || true
+# docs/agents/*.md 的指令把腳本寫成裸檔名（`copy-templates.mjs . --staged …`）而 scripts/ 下沒有這支時失敗：agent 會猜成 scripts/<檔名>，
+# 三個 session 得到 MODULE_NOT_FOUND 還寫進派工 brief（#854）。和大小預算同一個群組：docs/agents/** 與 scripts/**（腳本搬走或刪掉）變更時都跑。
+node scripts/check-adapter-script-paths.mjs
 fi
 # 只讀文件與清單的規則不到兩秒，在整條測試之前先跑：副本與 sha256（#267：第四次踩到）、pilot.md 大小、docs/agents 的裸 gh 寫入與 allow 規則清單（#274：改 adapter 文字等一分鐘才報，
 # 本機只跑 check-coordinator-permissions.mjs 看不到 allow 清單那條，開了 PR #280 才在 CI 失敗）、PILOT-TEMPLATE 本文預算（#567：在 setup-workflow-stations.test.mjs，原本要等整條 tests 才報）、
