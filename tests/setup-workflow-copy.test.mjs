@@ -598,6 +598,22 @@ test('#870：相依的副本不是 SAME 時連它正本旁的測試一起帶入�
   assert.equal(copies['scripts/b.test.mjs'].sha256, sha256(join(target, 'scripts/b.test.mjs')));
 });
 
+// #870 review：相依的測試被帶入後，它要的選用檔沒宣告就會在 consumer 紅（pilot-batch.mjs、pilot-retro-due.mjs 都只把旁邊那支當選用檔）。
+test('#870：真正的範本 pilot-probe 帶入的相依測試各自帶上它要的選用檔：pilot-batch.test 帶 pilot-stop-retro、pilot-retro-due.test 帶 pilot-decision；--no-tests 不帶', () => {
+  const temp = mkdtempSync(join(realTmpdir(), 'setup-workflow-copy-real-'));
+  try {
+    git(temp, 'init', '-q', '-b', 'main');
+    const probe = run(script, temp, '--dry-run', 'pilot-probe.mjs');
+    assert.equal(probe.status, 0, probe.stderr);
+    for (const name of ['pilot-batch.test', 'pilot-stop-retro', 'pilot-retro-due.test', 'pilot-decision']) assert.match(probe.stdout, new RegExp(`^COPY scripts/${name}\\.mjs$`, 'm'));
+    const bare = run(script, temp, '--dry-run', '--no-tests', 'pilot-probe.mjs');
+    assert.equal(bare.status, 0, bare.stderr);
+    assert.doesNotMatch(bare.stdout, /pilot-stop-retro|pilot-decision|\.test\.mjs/);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
 test('#870：--no-tests 不帶相依的測試；被排除的相依不帶測試，相依的測試本身也能排除', t => {
   const { source, target, copier } = fixture(t);
   const templates = join(source, TEMPLATES_DIR);
