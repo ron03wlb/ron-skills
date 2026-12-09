@@ -285,7 +285,7 @@ if (Object.hasOwn(ISSUE_COMMANDS, command)) {
   const { host, repo } = trackerTarget();
   const startedAt = Date.now();
   const status = spawnGh(['issue', command, ...args, '--repo', `${host}/${repo}`], 'inherit').status ?? 1;
-  const recovered = status !== 0 && command === 'create' ? recoverCreate({ host, repo }, args.find(arg => arg.startsWith('--title='))?.slice(8), startedAt, status) : null;
+  const recovered = status !== 0 && command === 'create' ? recoverCreate({ host, repo }, args.find(arg => arg.startsWith('--title='))?.slice('--title='.length), startedAt, status) : null;
   if (recovered) console.log(recovered.url);
   process.exit(recovered ? 0 : status);
 }
