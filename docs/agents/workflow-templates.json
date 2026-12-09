@@ -107,8 +107,8 @@
     },
     "scripts/gh-tracker.mjs": {
       "template": "skills/engineering/setup-workflow/templates/gh-tracker.mjs",
-      "commit": "30dacdb2b1126aa54c58546eda41375978ea7f1e",
-      "sha256": "dd0060e7607d3b402ccc24ef0b7025cd1c463dcc72d422f24fa55b6d95c2e792"
+      "commit": "b0aef82c3c8748bca540caf1d677b5152c1ee541",
+      "sha256": "154f66936f86f51cbfbf1240da33ff1966aab82e406c348c7d6695d01177ce20"
     },
     "scripts/heavy-slot.mjs": {
       "template": "skills/engineering/setup-workflow/templates/heavy-slot.mjs",
