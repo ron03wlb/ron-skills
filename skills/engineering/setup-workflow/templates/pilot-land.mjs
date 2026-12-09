@@ -151,7 +151,7 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CI_PENDING_EXIT, CI_UNAVAILABLE_EXIT, DEFAULT_JOB, upstreamDriftNames } from './ci-run.mjs';
 import { slotCommand, slotDelegatedLine, slotTimeoutLine } from './heavy-slot.mjs';
-import { acquireLanding, batchMembers, CheckpointLocked, dropRegressing, exitIfLocked, gateIssues, heldIssues, openGates, pidAlive, postlandEntries, readWorkerCheckpoint, runInStageWorktree, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
+import { acquireLanding, batchMembers, CheckpointLocked, dropRegressing, exitIfLocked, gateIssues, heldIssues, openGates, pidAlive, postlandEntries, runInStageWorktree, unaskedConfirms, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
 
 const USAGE = '用法：node scripts/pilot-land.mjs <batch key> [--branch retro/<x>] [--check-command <指令>] [--integration <分支>] [--main <分支>] [--resolver <模組>] [--load-max <n>] [--worker-state <路徑>] [--macos-job <名稱>] | sync-main [同上選項，不含 --branch] | push --title <標題> [同 sync-main 的選項]（--branch 時 key 是 req-<n>；門檻預設 $PILOT_LOAD_MAX，再來 3 × 核心數；在主 checkout 跑；沒有 stage worktree 時要 ORCA_CLI_COMMAND）';
 const LOAD = /^\d+(\.\d+)?$/;
@@ -604,22 +604,11 @@ async function readRunning(file, key) {
   if (misses.length) throw new Stop(`checkpoint ${misses.join(' ')}`);
 }
 
-/** issue-run checkpoint 裡 `[confirm]` ruling 的行數（行首，前面可有 `- `／`* `）；checkpoint 讀不到時 0。 */
-const confirmRulings = text => (text.match(/^[ \t]*(?:[-*][ \t]+)?\[confirm\]/gm) ?? []).length;
-
 /**
  * operator-questions 關卡（#406）：第一個有 `[confirm]` ruling、gates.md 卻沒有 gate 指向它的 done 成員 `{ n, count }`，沒有時 undefined。
- * 請求分支（n 不是號碼）沒有 issue-run checkpoint，不檢查。
+ * 判讀在 lib/pilot-store.mjs 的 unaskedConfirms，pilot-probe 的 CONFIRM_OPEN 讀同一份（#881）。
  */
-function operatorQuestions(members, gated) {
-  for (const m of members) {
-    if (!/^\d+$/.test(String(m.n)) || gated.has(String(m.n)) || !m.worktree) continue;
-    const text = readWorkerCheckpoint(m, config.workerState);
-    const count = text === undefined ? 0 : confirmRulings(text);
-    if (count) return { n: m.n, count };
-  }
-  return undefined;
-}
+const operatorQuestions = (members, gated) => unaskedConfirms(members, gated, config.workerState)[0];
 
 /**
  * 成員與 gates 的關卡，stage 前與合入前各走一次（#860）：running 成員先讀畫面（readRunning），再讀 checkpoint 與 gates.md。

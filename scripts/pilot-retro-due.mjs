@@ -46,6 +46,8 @@
 //     收集者啟動滿 2 小時、啟動後沒有 plan-*.md 寫入時行尾加 ` stuck=<小時>h → 讀該分頁畫面…`（spay2 followups 1157：分頁停在自動完成選單，印了約 14 小時）；
 //     啟動後寫過計畫檔、但最新的一份超過 4 小時沒動時也加（#784：寫了計畫就死掉的收集者）。
 //   RETRO_FAILED <原因>（tracker 或 Roster command 失敗、宣告格式錯；exit 1）
+//   `STOP retro-collect-in <path> missing`（#881：帶了 --collect-in 而它不是既有的目錄，`<path>` 是旗標原值；什麼都不讀、不開分頁，exit 4。
+//     investing 傳了打錯的路徑，照印 `RETRO_IDLE 0 oldest=-`、exit 0，和路徑正確時分不出來。沒帶旗標時不檢查）
 //   --start：重新判斷，到期時開分頁（orca-session-split.mjs 的 openSession，新分頁、標題 `處理中｜retro-collect`，第一個 prompt `/retro-collect`），
 //     寫 `.scratch/retro/collector`，印 RETRO_STARTED <handle>；沒到期時印上面那一行、不開；開分頁失敗印 RETRO_START_FAILED <原因>（exit 4）。
 //     分頁已開才失敗（tui-timeout、send、orca，帶 handle）時照樣寫 collector（#784：沒紀錄時下一輪照印 RETRO_DUE、重試再開一個分頁），
@@ -61,7 +63,7 @@
 //   --pause <key>（--reason 是一行，可含空白）：收集暫停時（pilot-hold pause 時有收集者在跑，或收集者自己停在安全點）寫 `.scratch/retro/<key>/paused`；印 `RETRO_PAUSE_SET <key>`。
 //   `<小時>` 取到小數一位。環境變數 RETRO_DUE_NOW（ISO 時刻）給測試固定現在時刻。
 //   pilot-probe.mjs 每個 tick 以 evaluate() 印同一行（帶它已抓的 Issue，不再多跑一次 gh），coordinator 不必記得另外跑這一支。
-// exit：0 印完；1 RETRO_FAILED；2 用法錯誤；4 RETRO_START_FAILED。
+// exit：0 印完；1 RETRO_FAILED；2 用法錯誤；4 RETRO_START_FAILED、STOP retro-collect-in。
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -85,6 +87,14 @@ const RETRO_KEY = /^[0-9A-Za-z][0-9A-Za-z_-]*$/;
 const ADAPTER = 'docs/agents/issue-run.md';
 const HOUR = 3_600_000;
 const USAGE = '用法：node scripts/pilot-retro-due.mjs <coordinator checkout> [--collect-in <checkout>] [--start]｜<checkout> --log-collect <key> [--item <ref>=<result>]...｜<checkout> --pause <key> [--reason <原因>]';
+
+/** #881：`--collect-in`（pilot-probe 的 `--retro-collect-in`）的值不是既有目錄時的 STOP 行，是的時候 null；`path` 照旗標原值印。 */
+export function collectInMissing(path) {
+  try {
+    if (statSync(path).isDirectory()) return null;
+  } catch { /* 不存在、路徑中段是檔案：都算 missing */ }
+  return `STOP retro-collect-in ${path} missing`;
+}
 
 /** adapter 檔：issue-run.md，加上它 Pilot 段連到的同目錄 .md，再加上那些檔連到的同目錄 .md（spay2 的 Retro collect 在第二層）。[{ file, content }] */
 export function adapterTexts(root) {
@@ -468,6 +478,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   const checkout = resolve(positional[0]);
   const collectIn = resolve(collectArg ?? positional[0]);
+  // #881：打錯的 --collect-in 讀不到任何紀錄，結果和「沒有未收集的 retro」一樣；先停，不判斷、不開分頁。
+  const missing = collectArg === undefined ? null : collectInMissing(collectArg);
+  if (missing) {
+    console.log(missing);
+    process.exit(4);
+  }
   const now = process.env.RETRO_DUE_NOW ? Date.parse(process.env.RETRO_DUE_NOW) : Date.now();
   const cli = process.env.ORCA_CLI_COMMAND;
   const startCommand = `node scripts/pilot-retro-due.mjs ${positional[0]}${collectArg ? ` --collect-in ${collectArg}` : ''} --start`;

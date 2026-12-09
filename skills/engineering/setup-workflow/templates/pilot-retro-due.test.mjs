@@ -122,6 +122,26 @@ test('CLI：沒有 Retro trigger 條目印 RETRO_OFF', t => {
   assert.equal(result.stdout, 'RETRO_OFF no-trigger-entry\n');
 });
 
+// #881（investing retro 1209b）：--collect-in 打錯成不存在的路徑時照印 `RETRO_IDLE 0 oldest=-`、exit 0，和路徑正確的 `RETRO_IDLE 1` 分不出來。
+test('CLI：--collect-in 的路徑不存在（或不是目錄）印 STOP retro-collect-in <path> missing、exit 4，不印 RETRO_ 行；路徑存在時照舊', t => {
+  const { root, run } = fixture(t, { issues: [issue(1, 1)] });
+  const missing = join(root, 'no-such-checkout');
+  for (const args of [['--collect-in', missing], ['--collect-in', missing, '--start']]) {
+    const result = run(...args);
+    assert.equal(result.stdout, `STOP retro-collect-in ${missing} missing\n`, result.stderr);
+    assert.equal(result.status, 4);
+  }
+  assert.equal(existsSync(missing), false, '--start 不替它建目錄');
+  writeFileSync(join(root, 'a-file'), '');
+  assert.equal(run('--collect-in', join(root, 'a-file')).stdout, `STOP retro-collect-in ${join(root, 'a-file')} missing\n`);
+  mkdirSync(missing);
+  const present = run('--collect-in', missing);
+  assert.equal(present.stdout, 'RETRO_IDLE 1 oldest=1.0h threshold count=5 age=8h\n', present.stderr);
+  assert.equal(present.status, 0);
+  const unflagged = run();
+  assert.equal(unflagged.stdout, 'RETRO_IDLE 1 oldest=1.0h threshold count=5 age=8h\n', '沒帶旗標：預設主 checkout，不變');
+});
+
 test('CLI：4 則（第 5 則是收集者自己的）RETRO_IDLE；5 則 RETRO_DUE 附 --start 指令', t => {
   const four = fixture(t, { issues: [issue(1, 1), issue(2, 1), issue(3, 1), issue(4, 1), issue(5, 1, 'From: retro-collect')] }).run();
   assert.equal(four.stdout, 'RETRO_IDLE 4 oldest=1.0h threshold count=5 age=8h\n', four.stderr);
