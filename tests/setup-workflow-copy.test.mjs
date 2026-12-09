@@ -376,7 +376,7 @@ test('#746：真正的範本 isolate-git-env 帶上它雙引號 import 的 isola
     git(temp, 'init', '-q', '-b', 'main');
     const isolate = run(script, temp, '--dry-run', 'test/isolate-git-env.mjs');
     assert.equal(isolate.status, 0, isolate.stderr);
-    for (const name of ['isolate-orca-env', 'isolate-heavy-slot-env', 'isolate-claude-env']) assert.match(isolate.stdout, new RegExp(`^COPY scripts/test/${name}\\.mjs$`, 'm'));
+    for (const name of ['isolate-orca-env', 'isolate-heavy-slot-env', 'isolate-claude-env', 'yield-between-tests']) assert.match(isolate.stdout, new RegExp(`^COPY scripts/test/${name}\\.mjs$`, 'm'));
     const probe = run(script, temp, '--dry-run', 'pilot-probe.mjs');
     assert.equal(probe.status, 0, probe.stderr);
     assert.match(probe.stdout, /^COPY scripts\/pilot-retro-due\.mjs$/m);

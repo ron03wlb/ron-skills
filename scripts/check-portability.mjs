@@ -27,6 +27,11 @@ const RULES = [
   { id: 'realtmpdir-dir', kinds: ['test'], pattern: /=\s*realTmpdir\(\s*\)\s*(?:;|$)/, hint: "realTmpdir() 是共用的系統暫存目錄，改用 mkdtempSync(join(realTmpdir(), '<前綴>-'))" },
   { id: 'proc', kinds: ['js', 'shell'], quoted: true, pattern: /\/proc\//, hint: 'macOS 沒有 /proc，改用 process 或 ps 的資訊' },
   { id: 'declare-A', kinds: ['bash'], pattern: new RegExp(`${cmd('declare|typeset|local')}${OPTS}\\s+-[A-Za-z]*A`), hint: 'macOS 的 bash 3.2 沒有關聯陣列，改寫成 node' },
+  // #899：bash 3.2 的 set -e 與 ERR trap 只管簡單指令，`cmd || { …; (exit "$rc"); }` 在 macOS 不停也不觸發 trap、後面的步驟照跑（PR #896 只有 checks-macos 失敗），Linux 的 bash 5.2 會停。macOS 的 sh 也是 bash 3.2，所以 kinds 是 bash。
+  // 只認整個 subshell 就是 exit 加至多一個狀態碼（引號內容已清空，可帶一層 $(…) 或 $((…))）；$(exit n) 是 command substitution、後面直接接指令的 (exit) 是 case 的樣式，都不算。
+  // 狀態碼另由 ||、&&、if 接手的寫法不靠 set -e，照樣比對得到：在那一行標 portability-ok。
+  { id: 'subshell-exit', kinds: ['bash'], pattern: /(?<!\$)\(\s*exit(?:\s+(?:\$\(\(?[^()]*\)\)?|[^\s;&|()])+)?\s*;?\s*\)(?=\s*(?:$|[;&|)]))/,
+    hint: 'macOS 的 bash 3.2 下 set -e 與 ERR trap 不管 subshell 的失敗：改成直接呼叫失敗處理再 exit <n>' },
   // sed 的 script 常帶空白與 -i 字樣，引號內整段當參數的一部分（--expression='…'）。
   { id: 'sed-i', kinds: ['shell'], pattern: new RegExp(`${cmd('sed')}(?:\\s+(?:'[^']*'|"[^"]*"|[^\\s'"|;&)])+)*?\\s+(?:-[A-Za-z]*i|--in-place)(?=[\\s;&|)]|''|""|$)`),
     hint: "GNU 的 sed -i 與 BSD 的 sed -i '' 互不相容，改用 sed -i.bak 再刪 .bak" },

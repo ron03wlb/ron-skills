@@ -23,6 +23,7 @@
 | --- | --- | --- |
 | 測試在 macOS 比對路徑失敗，期望 `/var/folders/…` 實際是 `/private/var/folders/…` | macOS 的 `os.tmpdir()` 在 `/var` 底下，而 `/var` 是 `/private/var` 的 symlink；`git` 與 `realpath` 回的是解開後的路徑 | 測試的暫存目錄先取 realpath 再比對（ron-skills 用 `realTmpdir()`） |
 | `bin/` 下的腳本在 macOS 報 `declare: -A: invalid option` | macOS 內建的 `/bin/bash` 是 3.2 | `bin/` 只用 bash 3.2 語法；複雜的邏輯改寫成 node |
+| `bin/` 下的腳本在 macOS 失敗後沒有停、也沒印失敗行，後面的步驟照跑，Linux 正常 | macOS 的 bash 3.2 下 `set -e` 與 ERR trap 只管簡單指令，`(exit <n>)` 這類 subshell 的失敗不算 | 直接呼叫失敗處理再 `exit <n>`；可攜性檢查會擋 `(exit <n>)`。`[[ … ]]`、`(( … ))` 單獨成句同樣不會停，檢查不擋，改完用 `docker run --rm bash:3.2` 跑一次失敗的那條路 |
 | `sed -i 's/…/…/' <檔>` 在 macOS 報 `invalid command code` 或把下一個參數當成備份後綴 | BSD 版 `sed -i` 一定要接備份後綴參數，GNU 版不接 | 兩邊都通的寫法是 `sed -i.bak '…' <檔>` 再刪掉 `.bak`，或改用 node；可攜性檢查兩邊專屬的寫法都擋，只放行 `-i.bak` |
 | 管線後面接 `paste -sd+`，在 macOS 只印出 usage | BSD `paste` 要明寫 `-` 才讀 stdin | 寫成 `paste -sd+ -`，兩邊都通 |
 | 讀 `/proc` 的腳本在 macOS 拿不到資料 | macOS 沒有 `/proc` | 不讀 `/proc`；改用環境變數標記或 `ps`，平台判斷用 `process.platform` |
