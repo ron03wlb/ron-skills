@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { dependencies, globRegExp, plan } from '../scripts/check-subset.mjs';
+import { dependencies, globRegExp, plan, standalone } from '../scripts/check-subset.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
 
 const root = new URL('..', import.meta.url).pathname;
@@ -342,4 +342,94 @@ test('bin/check --changed：base 不存在時退回完整套件', t => {
   const result = f.run(['--changed', 'no-such-ref']);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /^CHECK_SUBSET full no-merge-base no-such-ref$/m);
+});
+
+// #877：測試正本單獨帶入的檢查（scripts/check-template-standalone.mjs）要查哪些範本，由變更路徑決定。
+const T = 'skills/engineering/setup-workflow/templates';
+const STANDALONE_FILES = [`${T}/pilot-land.mjs`, `${T}/pilot-land.test.mjs`, `${T}/pilot-unbare.sh`, `${T}/pilot-unbare.test.mjs`, `${T}/no-test.mjs`, `${T}/lib/template-refs.mjs`, `${T}/test/helper.mjs`, 'scripts/pilot-land.mjs', 'tests/pilot-land.test.mjs'];
+const names = changed => standalone({ changed, files: STANDALONE_FILES, table: TABLE });
+
+test('standalone：改到 templates/<名>.test.mjs 或 templates/<名>.mjs（.sh）只查 <名>；沒有測試正本的、子目錄的、scripts/ 副本與 tests/ 的不算', () => {
+  assert.deepEqual(names([`${T}/pilot-land.test.mjs`]), ['pilot-land']);
+  assert.deepEqual(names([`${T}/pilot-land.mjs`, 'README.md']), ['pilot-land']);
+  assert.deepEqual(names([`${T}/pilot-unbare.sh`, `${T}/pilot-land.test.mjs`, `${T}/pilot-land.mjs`]), ['pilot-land', 'pilot-unbare']);
+  assert.deepEqual(names([`${T}/no-test.mjs`, `${T}/test/helper.mjs`, 'scripts/pilot-land.mjs', 'tests/pilot-land.test.mjs', 'docs/agents/pilot.md', 'bin/check']), []);
+  assert.deepEqual(names([]), []);
+});
+
+test('standalone：改到 copy-templates.mjs 或 template-refs.mjs（正本或 scripts/lib 的副本）時每份測試正本都查', () => {
+  for (const path of ['skills/engineering/setup-workflow/scripts/copy-templates.mjs', `${T}/lib/template-refs.mjs`, 'scripts/lib/template-refs.mjs']) {
+    assert.deepEqual(names([path, 'README.md']), ['pilot-land', 'pilot-unbare'], path);
+  }
+  // 真的 repo：每一份 templates/*.test.mjs 都在名單裡。
+  const files = spawnSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' }).stdout.split('\n').filter(Boolean);
+  const all = standalone({ changed: ['skills/engineering/setup-workflow/scripts/copy-templates.mjs'], files, table: TABLE });
+  assert.deepEqual(all, files.filter(file => new RegExp(`^${T}/[^/]+\\.test\\.mjs$`).test(file)).map(file => file.slice(T.length + 1, -'.test.mjs'.length)).sort());
+  assert.ok(all.length >= 68 && all.includes('pilot-land') && all.includes('pilot-unbare'), String(all.length));
+});
+
+/** fixture 再加兩份測試正本與 copy-templates.mjs（都在 main 的 base commit 裡），替身把收到的名稱記成 `standalone <名>…`。 */
+function standaloneFixture(t) {
+  const f = fixture(t);
+  f.git('checkout', '-q', 'main');
+  const pass = "import { test } from 'node:test';\ntest('ok', () => {});\n";
+  f.write(`${T}/pilot-land.mjs`, 'export const x = 1;\n');
+  f.write(`${T}/pilot-land.test.mjs`, pass);
+  f.write('skills/engineering/setup-workflow/scripts/copy-templates.mjs', '// copy\n');
+  f.write('scripts/check-template-standalone.mjs', "import { appendFileSync } from 'node:fs';\nappendFileSync(process.env.STEP_LOG, `standalone ${process.argv.slice(2).join(' ')}\\n`);\nconsole.log(process.argv.slice(2).filter((arg, i, all) => !arg.startsWith('--') && !all[i - 1].startsWith('--')).map(name => `STANDALONE_OK ${name}`).join('\\n'));\nprocess.exitCode = Number(process.env.STANDALONE_EXIT ?? 0);\n");
+  f.git('add', '-A');
+  assert.equal(f.git('commit', '-q', '-m', 'templates').status, 0);
+  f.git('checkout', '-q', '-B', 'work');
+  const checked = result => result.steps.filter(step => step.startsWith('standalone'));
+  return { ...f, checked };
+}
+
+test('bin/check --changed：只改 templates/pilot-land.test.mjs 時只查 pilot-land（#877）', t => {
+  const f = standaloneFixture(t);
+  f.write(`${T}/pilot-land.test.mjs`, "import { test } from 'node:test';\ntest('改了', () => {});\n");
+  const result = f.run(['--changed', 'main']);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(f.checked(result), ['standalone --concurrency 6 pilot-land']);
+  assert.match(result.stdout, /^TEMPLATE_STANDALONE 1: pilot-land$/m);
+  assert.match(result.stdout.trim().split('\n').at(-1), /^CHECK_PASS_SUBSET tests /);
+  // pre-commit 帶 CHECK_INDEX_TREE：挑名稱與建快照用同一棵樹（review 第一輪：只暫存一部分時，待 commit 的壞版配工作樹的好版會過關）。
+  f.git('add', '-A');
+  const tree = f.git('write-tree').stdout.trim();
+  assert.deepEqual(f.checked(f.run(['--changed', 'main'], { CHECK_INDEX_TREE: tree })), [`standalone --tree ${tree} --concurrency 6 pilot-land`]);
+  // review 第二輪：測試檔在不在也看那棵樹。暫存之後只從工作樹刪掉測試檔，照樣要查；那棵樹沒有、只在工作樹的測試正本不查。
+  rmSync(join(f.repo, `${T}/pilot-land.test.mjs`));
+  f.write(`${T}/fresh.mjs`, 'export const x = 1;\n');
+  f.write(`${T}/fresh.test.mjs`, "import { test } from 'node:test';\ntest('ok', () => {});\n");
+  assert.deepEqual(f.checked(f.run(['--changed', 'main'], { CHECK_INDEX_TREE: tree })), [`standalone --tree ${tree} --concurrency 6 pilot-land`]);
+  // 樹讀不到時不能當成沒有要查的：檢查失敗。
+  const bogus = f.run(['--changed', 'main'], { CHECK_INDEX_TREE: 'no-such-tree' });
+  assert.equal(bogus.status, 1, bogus.stdout + bogus.stderr);
+  assert.equal(bogus.stdout.trim().split('\n').at(-1), 'CHECK_FAIL template-standalone');
+});
+
+test('bin/check --changed：不碰 templates/、copy-templates.mjs、template-refs.mjs 的 diff 不跑單獨帶入的檢查（#877）', t => {
+  const f = standaloneFixture(t);
+  f.write('scripts/a.mjs', "import { x } from './lib/util.mjs';\nconsole.log(x + 1);\n");
+  f.write('docs/workflow/README.md', '# 首頁\n\n改了。\n');
+  const result = f.run(['--changed', 'main']);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(f.checked(result), []);
+  assert.match(result.stdout, /^TEMPLATE_STANDALONE 0: $/m);
+});
+
+test('bin/check：完整跑也照 diff 查（改 copy-templates.mjs 查全部）；--light 不查；檢查失敗時最後一行 CHECK_FAIL template-standalone <名>（#877）', t => {
+  const f = standaloneFixture(t);
+  f.write('skills/engineering/setup-workflow/scripts/copy-templates.mjs', '// copy 改了\n');
+  const full = f.run([]);
+  assert.equal(full.status, 0, full.stdout + full.stderr);
+  assert.deepEqual(f.checked(full), ['standalone --concurrency 6 pilot-land t']);
+  assert.deepEqual(f.checked(f.run([], { NODE_TEST_CONCURRENCY: '2' })), ['standalone --concurrency 2 pilot-land t']);
+  assert.match(full.stdout.trim().split('\n').at(-1), /^CHECK_PASS tests /);
+  const light = f.run(['--changed', 'main', '--light']);
+  assert.equal(light.status, 0, light.stdout + light.stderr);
+  assert.deepEqual(f.checked(light), []);
+  f.write('scripts/check-template-standalone.mjs', "console.log('STANDALONE_OK pilot-land\\nSTANDALONE_FAIL t pass=1 fail=2');\nprocess.exitCode = 1;\n");
+  const failed = f.run([]);
+  assert.equal(failed.status, 1, failed.stdout + failed.stderr);
+  assert.equal(failed.stdout.trim().split('\n').at(-1), 'CHECK_FAIL template-standalone t');
 });
