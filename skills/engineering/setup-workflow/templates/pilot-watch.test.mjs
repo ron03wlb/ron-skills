@@ -197,6 +197,35 @@ integration: pilot/integration @ 1234567
   assert.equal(readFileSync(join(pilot, 'results/term_u'), 'utf8').split(' ').slice(1).join(' '), `DONE req-12 ${SHA}\n`);
 });
 
+// #888：pilot-dispatch --unit 送進分頁的 prompt 自己帶結果行的範本，TUI 折行後 `STOP req-7 <原因>。` 單獨成一行；worker 才剛開始讀 brief，
+// watch 就印 `RESULT req-7 … STOP req-7 <原因>。` 並結束。第一個畫面閒置（連累積輸出一起讀）、第二個工作中，都只有 prompt；第三個才有 worker 的 DONE。
+test('請求 unit 的畫面只有 dispatch 送出的 prompt（範本 STOP req-<n> <原因>。）：不印 RESULT，worker 自己印的 DONE 才報（#888）', t => {
+  const prompt = [
+    '❯ .scratch/pilot/unit-req-7.md 是 pilot unit req-7（分支 retro/req-7-grilling-overlay）的 brief：讀完照做。',
+    '  做完時最後一行印 DONE req-7 <candidate 完整 SHA>，停下時最後一行印',
+    '  STOP req-7 <原因>。',
+  ];
+  const { pilot, run, reads } = fixture(t, { term_u: [
+    { status: 'running', tail: prompt },
+    { status: 'running', tail: [...prompt, '● Read(scripts/overlay-edit.mjs)', '✳ Reading… (3s · esc to interrupt)'] },
+    { status: 'running', tail: [...prompt, '● 報告', `  DONE req-7 ${SHA}`, '❯'] },
+  ] });
+  writeFileSync(join(pilot, 'batch-req-7.md'), `# batch req-7
+current: dispatched 2026-12-09T17:44:50+08:00
+integration: pilot/integration @ 1234567
+
+| Issue | branch | worktree | handle | started | stuck-after | state | candidate |
+|---|---|---|---|---|---|---|---|
+| - | retro/req-7-grilling-overlay | /w/req-7 | term_u | 2026-12-09T17:44:50+08:00 | 90m | running | |
+`);
+  const result = run(['--batch', 'req-7', '--checkout', 'checkout', ...fast]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, `RESULT req-7 term_u DONE req-7 ${SHA}\n`);
+  assert.equal(readFileSync(join(pilot, 'results/term_u'), 'utf8').split(' ').slice(1).join(' '), `DONE req-7 ${SHA}\n`);
+  // 三個畫面各讀一次，第一個（閒置、沒有結果行）多讀一次累積輸出。
+  assert.equal(reads('term_u'), 4);
+});
+
 // #590 review：`postland:` 行的讀取端（pilot-land 的 POSTLAND_PENDING）只認 Issue 號碼，unit 的 POSTLAND 記成 `postland: #req-12 …` 也讀不到，重跑還重複記。
 test('請求 unit 的 DONE 前有 POSTLAND：照樣 RESULT，checkpoint 不記 postland 行', t => {
   const { pilot, run } = fixture(t, { term_u: [{ status: 'running', tail: ['  POSTLAND req-12 node scripts/x.mjs', `  DONE req-12 ${SHA}`, '❯'] }] });

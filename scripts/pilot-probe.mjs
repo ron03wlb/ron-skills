@@ -119,6 +119,8 @@
 //                 也沒有時、畫面不是工作中（沒有 spinner、`esc to interrupt`），往回讀累積輸出（scrollbackMatch）的最後一個結果行，同樣印成 DONE／STOP（#537）
 //                 畫面與累積輸出的最後一個結果行就是成員最後一行 `resumed:` 記下的那一行（pilot-batch resume 時畫面或累積輸出的最後一個結果行）時不算；
 //                 比對前兩邊都經 resultText 去掉 `│` 之後的 Orca 側欄（#643 第 1 項：同一行在累積輸出裡帶側欄尾巴，被當成新的 STOP 寫回）
+//                 cause 整段只是角括號佔位符（`<原因>`，或折行切掉收尾 `>` 的殘片）的 STOP 是 pilot-dispatch --unit 送出的 prompt 範本，
+//                 不算結果行（resultMatch，pilot-watch.mjs 共用，#888：worker 還在讀 brief，就印 STOP 並由 --apply 寫回）
 //   batch：dispatched 的 batch 沒有 running 成員時（這一輪剛讀到 DONE／STOP 的照結果算；moved（含 `moved batch-<n>`）的成員已移到別的 batch，不算）：
 //          每個成員都 done 印 STAGEABLE <key>；有 done 也有 stop、parked 印 MOVE <key> <不是 done 的成員…>（先用 pilot-batch 移走）；
 //          pilot-land 的鎖（主 checkout 的 `.scratch/pilot/landing.pid`，Stage 與 push 共用）還活著（landAlive）時，STAGEABLE <key> 改印
@@ -1113,8 +1115,17 @@ export const screenLines = tail => (tail === undefined || tail === null ? [] : A
 export const resultText = raw => String(raw).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/^[\s│●⏺⎿]+/, '').replace(/\s*│.*$/, '').trimEnd();
 
 /**
+ * STOP 的 cause 整段只是一個角括號佔位符（`<原因>`，後面可接 `。` 或 `.`）：這是 pilot-dispatch --unit 送進分頁的 prompt 裡的範本
+ * （`…停下時最後一行印 STOP req-7 <原因>。`，TUI 折行後單獨成一行），不是 worker 印的結果（#888）。
+ * 以 `<` 開頭卻沒有收尾的 `>` 也是：折行把佔位符切成兩行（`<原`，下一行 `因>。`）。
+ * cause 另有文字（`claimed <coordinator>`、`需要人決定 <選項>`）時照常是結果。
+ */
+const PLACEHOLDER_CAUSE = /^<(?:[^<>]*>[。.]?|[^>]*)$/;
+
+/**
  * terminal 畫面裡最後一個結果行 `DONE <n> <sha>` 或 `STOP <n> <cause>`（Probe 的 WORKER 與 pilot-watch.mjs 共用這一份，#355）。
  * `n` 缺省時任何號碼都算。畫面行先經 resultText 去掉框線、bullet 與側欄；提示列略過，tail 先經 screenLines 攤平。
+ * cause 是佔位符（PLACEHOLDER_CAUSE）的 STOP 不算，繼續往上找前一個結果行。
  * 傳回 { line（resultText 後的整行）, kind（DONE｜STOP）, n, value（sha 或 cause） }，沒有時 null。
  */
 export function resultMatch(tail, n) {
@@ -1126,7 +1137,10 @@ export function resultMatch(tail, n) {
     if (PROMPT_CHROME.test(raw)) continue;
     const line = resultText(raw);
     const match = line.match(done) ?? line.match(stop);
-    if (match) return { line, kind: line.startsWith('DONE') ? 'DONE' : 'STOP', n: match[1], value: match[2] };
+    if (!match) continue;
+    const kind = line.startsWith('DONE') ? 'DONE' : 'STOP';
+    if (kind === 'STOP' && PLACEHOLDER_CAUSE.test(match[2])) continue;
+    return { line, kind, n: match[1], value: match[2] };
   }
   return null;
 }
