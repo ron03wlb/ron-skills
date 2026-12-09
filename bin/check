@@ -249,6 +249,18 @@ orca_tests=()
 [[ ${#test_files[@]} -eq 0 && ${#templates[@]} -eq 0 ]] || orca_tests=($(grep -l orcaReplySource ${test_files[@]+"${test_files[@]}"} ${templates[@]+"${templates[@]}"} || true))
 echo "FAKE_ORCA_PLATFORM=macos ${#orca_tests[@]}: ${orca_tests[@]+${orca_tests[*]##*/}}"
 [[ ${#orca_tests[@]} -eq 0 ]] || "${isolated[@]}" FAKE_ORCA_PLATFORM=macos node skills/engineering/setup-workflow/templates/node-test-guarded.mjs --test-force-exit "${test_timeout[@]}" "${orca_tests[@]}" | tee -a "$tmp/tests.log"
+# 測試正本單獨帶入後要自足（#877）：變更路徑碰到的範本各以 copy-templates.mjs 單獨帶進空 repo、跑它的測試（scripts/check-template-standalone.mjs）。
+# 要查哪些由 scripts/check-subset.mjs --standalone 依 diff 決定（對應表的 standalone；完整跑與 --changed 同一套，base 沒給時 origin/main，沒有時 main）：
+# 改到 templates/<名>.test.mjs 或 templates/<名>.mjs 查 <名>，改到 copy-templates.mjs 或 template-refs.mjs 全部都查，其他不查。--light 在上面就結束，不查。
+# pre-commit 帶入要 commit 的樹時，挑名稱與檢查的快照都取自那棵樹（--tree），不是工作區：只暫存一部分時兩邊才是同一份內容。
+# 同時查幾個照 NODE_TEST_CONCURRENCY（預設 6，不是正整數時也用 6），和上面各組測試一樣。
+# 失敗時最後一行是 `CHECK_FAIL template-standalone <名>,…`，各測試的名稱與第一行錯誤在它前面的 stderr。
+step=template-standalone
+standalone=($(node scripts/check-subset.mjs --standalone ${base:+--base "$base"} ${index_tree:+--tree "$index_tree"} | sed -n 's/^SUBSET_STANDALONE *//p'))
+echo "TEMPLATE_STANDALONE ${#standalone[@]}: ${standalone[@]+${standalone[*]}}"
+standalone_jobs=${NODE_TEST_CONCURRENCY:-6}; [[ $standalone_jobs =~ ^[1-9][0-9]*$ ]] || standalone_jobs=6
+[[ ${#standalone[@]} -eq 0 ]] || "${isolated[@]}" node scripts/check-template-standalone.mjs ${index_tree:+--tree "$index_tree"} --concurrency "$standalone_jobs" "${standalone[@]}" | tee "$tmp/standalone.out" \
+  || { step="template-standalone $(sed -n 's/^STANDALONE_FAIL \([^ ]*\) .*/\1/p' "$tmp/standalone.out" | paste -sd, -)"; false; }
 [[ -n $subset || -z $stamp_tree ]] || node scripts/check-stamp.mjs record "$stamp_tree" 2>/dev/null || true
 # paste 要帶 `-`：macOS 的 BSD paste 沒有檔案參數時不讀 stdin，只印 usage，數字整段消失（#98）。
 # --changed 挑不到任何測試時 tests.log 是空的，印 0。
