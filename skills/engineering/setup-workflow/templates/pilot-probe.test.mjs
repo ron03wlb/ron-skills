@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { FAST, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { copyScripts } from './test/script-deps.mjs';
-import { ALWAYS_LINES, applyResults, changedUnits, externalFixLines, parseBatch, savedResult, stageLines, stateResult, workerState } from './pilot-probe.mjs';
+import { ALWAYS_LINES, applyResults, changedUnits, externalFixLines, parseBatch, resultMatch, savedResult, stageLines, stateResult, workerState } from './pilot-probe.mjs';
 
 const script = new URL('./pilot-probe.mjs', import.meta.url).pathname;
 // pre-commit hook 匯出的 GIT_DIR 等會讓暫存 repo 的 git 指令寫到本 repo。
@@ -2478,6 +2478,63 @@ test('workerState／savedResult：handle 空的 running 列（--unit 正在派�
   const member = { n: 'req-12', handle: '', state: 'running', started: '2026-11-26T10:00:00+08:00' };
   assert.equal(savedResult(pilot, member), null);
   assert.equal(await workerState({ cli: '/nonexistent/orca' }, member), 'dispatching');
+});
+
+// #888：pilot-dispatch --unit 送進分頁的 prompt 自己帶結果行的範本（`…停下時最後一行印 STOP req-7 <原因>。`），TUI 折行後 `STOP req-7 <原因>。`
+// 單獨成一行：worker 還在讀 brief，watch 就印 RESULT、Probe 印 WORKER req-7 STOP，--apply 把假 STOP 寫回成員列。
+const UNIT_PROMPT = [
+  '❯ .scratch/pilot/unit-req-7.md 是 pilot unit req-7（分支 retro/req-7-grilling-overlay）的 brief：讀完照做。',
+  '  做完時最後一行印 DONE req-7 <candidate 完整 SHA>，停下時最後一行印',
+  '  STOP req-7 <原因>。',
+];
+
+test('resultMatch：cause 整段只是角括號佔位符的 STOP（unit prompt 的範本）不是結果，往上找前一個結果行（#888）', () => {
+  const real = 'STOP req-7 findings after two review cycles';
+  for (const n of ['req-7', undefined]) {
+    assert.equal(resultMatch(UNIT_PROMPT, n), null, `n=${n}`);
+    for (const placeholder of ['STOP req-7 <原因>', 'STOP req-7 <原因>.', '│ STOP req-7 <原因>。      │']) assert.equal(resultMatch([placeholder], n), null, placeholder);
+    assert.deepEqual(resultMatch([`● ${real}`, ...UNIT_PROMPT], n), { line: real, kind: 'STOP', n: 'req-7', value: 'findings after two review cycles' });
+    assert.deepEqual(resultMatch([`  DONE req-7 ${SHA}`, ...UNIT_PROMPT], n), { line: `DONE req-7 ${SHA}`, kind: 'DONE', n: 'req-7', value: SHA });
+  }
+});
+
+test('resultMatch：折行把佔位符切成兩行（`<原`／`因>。`）時 cause 以 `<` 開頭卻沒有收尾的 `>`，同樣不是結果（#888）', () => {
+  const real = 'STOP req-7 prerequisite missing ~/code/skills';
+  for (const n of ['req-7', undefined]) {
+    for (const [head, rest] of [['<原', '因>。'], ['<', '原因>。'], ['<原因', '>。']]) {
+      const wrapped = [...UNIT_PROMPT.slice(0, 2), `  STOP req-7 ${head}`, `  ${rest}`];
+      assert.equal(resultMatch(wrapped, n), null, `${head}｜${rest} n=${n}`);
+      assert.equal(resultMatch([`  ${real}`, ...wrapped], n)?.line, real, `${head}｜${rest} n=${n}`);
+    }
+  }
+});
+
+// #888 的判斷只擋「整段是佔位符」：DONE 本來就只認 7 到 40 位十六進位 SHA，cause 另有文字的 STOP（含中間帶角括號的）照常是結果。
+test('resultMatch：DONE 的佔位符範本不算、真的 SHA 照認；cause 帶角括號但另有文字的 STOP 照認（#888）', () => {
+  assert.equal(resultMatch(['DONE req-7 <candidate 完整 SHA>'], 'req-7'), null);
+  assert.equal(resultMatch(['  DONE req-7 <candidate 完整 SHA>，停下時最後一行印'], undefined), null);
+  assert.deepEqual(resultMatch([`DONE req-7 ${SHA}`], 'req-7'), { line: `DONE req-7 ${SHA}`, kind: 'DONE', n: 'req-7', value: SHA });
+  assert.deepEqual(resultMatch(['STOP 5 claimed <coordinator>'], '5'), { line: 'STOP 5 claimed <coordinator>', kind: 'STOP', n: '5', value: 'claimed <coordinator>' });
+  assert.deepEqual(resultMatch(['STOP 5 claimed <coordinator>']), { line: 'STOP 5 claimed <coordinator>', kind: 'STOP', n: '5', value: 'claimed <coordinator>' });
+  for (const cause of ['需要人決定 <選項>', '<coordinator> 已認領', '<a> 或 <b>', 'a < b']) {
+    assert.deepEqual(resultMatch([`STOP req-7 ${cause}`], 'req-7'), { line: `STOP req-7 ${cause}`, kind: 'STOP', n: 'req-7', value: cause }, cause);
+  }
+});
+
+// 畫面閒置、只有 prompt：畫面與累積輸出（scrollbackMatch）兩條路都只讀到範本，Probe 照工作中算，--apply 不把假 STOP 寫回成員列。
+test('請求 unit 的畫面只有 dispatch 送出的 prompt：印 WORKER req-<n> RUNNING，不印 STOP 與 PARKED，--apply 不改成員列（#888）', t => {
+  const { pilot, probe, log } = fixture(t, { screens: { term_u: { status: 'running', tail: UNIT_PROMPT } } });
+  const file = join(pilot, 'batch-req-7.md');
+  writeFileSync(file, `# batch req-7\ncurrent: dispatched ${ago(2)}\nintegration: pilot/integration @ 1234567\n\n`
+    + '| Issue | branch | worktree | handle | started | stuck-after | state | candidate |\n|---|---|---|---|---|---|---|---|\n'
+    + `| - | retro/req-7-grilling-overlay | /w/req-7 | term_u | ${ago(2)} | 90m | running | |\n`);
+  const before = readFileSync(file, 'utf8');
+  const result = probe({ args: ['--apply'] });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(lines(result).some(line => /^WORKER req-7 RUNNING [23]$/.test(line)), result.stdout);
+  assert.deepEqual(lines(result).filter(line => /^(WORKER req-7 STOP|PARKED req-7)\b/.test(line)), [], result.stdout);
+  assert.equal(readFileSync(file, 'utf8'), before);
+  assert.match(readFileSync(log, 'utf8'), /^terminal read --terminal term_u --limit \d+ --json$/m);
 });
 
 // #398：adapter 檔的大小預算由同時進行的成員共用，每個成員在自己的 base 上都通過，合計超過要到 stage 的 pre-commit 才發現（#353、#394）。
