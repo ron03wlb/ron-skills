@@ -109,11 +109,27 @@ test('CLI：terminal list 讀不到時什麼都不關、不刪，有記錄的 ha
     const result = run('term_a\nterm_b\n', { ORCA_CLI_COMMAND: orca.cli }, '--handles', '-');
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(result.stdout.trim().split('\n'), [
+      'TAB_LIST_FAILED internal_error',
       'TAB_CLOSE_FAILED term_a terminal-list internal_error',
       'SUMMARY closed=0 gone=0 open=0 failed=1 untracked=1',
     ]);
     assert.ok(hasRecord('term_a'));
     assert.doesNotMatch(orca.calls(), /close/);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('CLI：terminal list 讀不到而且 handle 都沒有記錄時仍印 TAB_LIST_FAILED（untracked 不是已不存在）', () => {
+  const { temp, run } = setup();
+  try {
+    const orca = fakeOrca(temp, { listed: [], titles: {}, listFails: true });
+    const result = run('term_a\nterm_b\n', { ORCA_CLI_COMMAND: orca.cli }, '--handles', '-');
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stdout.trim().split('\n'), [
+      'TAB_LIST_FAILED internal_error',
+      'SUMMARY closed=0 gone=0 open=0 failed=0 untracked=2',
+    ]);
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

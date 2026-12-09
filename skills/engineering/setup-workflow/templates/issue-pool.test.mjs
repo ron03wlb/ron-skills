@@ -1393,3 +1393,28 @@ test('open-work：沒有進行中的工作時印 NO_OPEN_WORK，沒有 origin �
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, 'NO_OPEN_WORK 286\n');
 });
+
+// gh 回 503 時 stderr 是整頁 HTML 錯誤頁（實測 54 KB）：失敗訊息只留狀態碼那一行，結果行不能被淹沒。
+for (const [name, html] of [
+  ['HTML 全在同一行', `<!DOCTYPE html><html><body>${'x'.repeat(54_000)}</body></html>`],
+  ['HTML 含換行', `<!DOCTYPE html>\n<html>\n${`<p>${'y'.repeat(70)}</p>\n`.repeat(700)}</html>`],
+]) {
+  test(`gh 回 503 加整頁 HTML（${name}）：失敗訊息不超過 1 KB，仍留狀態碼`, () => {
+    const dir = mkdtempSync(join(realTmpdir(), 'issue-pool-'));
+    const repo = join(dir, 'repo');
+    mkdirSync(repo);
+    git(repo, 'init', '-q', '--initial-branch=main');
+    writeFileSync(join(dir, 'body.txt'), html);
+    writeFileSync(join(dir, 'gh'), `#!/usr/bin/env node
+const { readFileSync } = require('node:fs');
+process.stderr.write('non-200 OK status code: 503 Service Unavailable body: "' + readFileSync(${JSON.stringify(join(dir, 'body.txt'))}, 'utf8') + '"\\n');
+process.exit(1);
+`);
+    chmodSync(join(dir, 'gh'), 0o755);
+    const result = spawnSync('node', [SCRIPT, '--repo', 'acme/app', 'claim', '999'], { cwd: repo, encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: join(dir, 'claude'), PATH: `${dir}:${process.env.PATH}`, ISSUE_POOL_HOSTNAME: HOST } });
+    assert.notEqual(result.status, 0);
+    assert.ok(result.stdout.length + result.stderr.length < 1024, `輸出 ${result.stdout.length + result.stderr.length} bytes`);
+    assert.match(result.stderr, /gh issue .*失敗/);
+    assert.match(result.stderr, /503/);
+  });
+}
