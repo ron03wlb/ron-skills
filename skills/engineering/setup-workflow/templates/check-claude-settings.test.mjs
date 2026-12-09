@@ -3,7 +3,7 @@ import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { invalidRules } from './check-claude-settings.mjs';
@@ -31,7 +31,8 @@ test('沒有 permissions 時不報錯', () => {
   assert.deepEqual(invalidRules({}), []);
 });
 // repo 根由 git 找：本檔不論放在 scripts/ 或更深的目錄都檢查所在 repo 的設定。
-test('repo 的 .claude/settings.json 規則格式皆合法', () => {
-  const top = execFileSync('git', ['-C', fileURLToPath(new URL('.', import.meta.url)), 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
-  assert.deepEqual(invalidRules(JSON.parse(readFileSync(join(top, '.claude/settings.json'), 'utf8'))), []);
+// 還沒有設定檔的 repo（剛把這支範本單獨帶進來）沒有規則可查，跳過而不是失敗（#877）。
+const settings = join(execFileSync('git', ['-C', fileURLToPath(new URL('.', import.meta.url)), 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim(), '.claude/settings.json');
+test('repo 的 .claude/settings.json 規則格式皆合法', { skip: !existsSync(settings) && 'repo 還沒有 .claude/settings.json' }, () => {
+  assert.deepEqual(invalidRules(JSON.parse(readFileSync(settings, 'utf8'))), []);
 });
