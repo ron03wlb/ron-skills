@@ -16,9 +16,10 @@
 //   TAB_CLOSED <handle>             標題是 `待關閉｜…`，`terminal close --terminal <handle> --tab` 成功；刪標題記錄。
 //   TAB_GONE <handle>               不在 terminal list（已被關掉、記錄沒清），或 close 回 `terminal_handle_stale`；刪標題記錄。
 //   TAB_OPEN <handle> <標題>        還在、標題不是 `待關閉｜`（那個 session 還在做事）；標題空的時候是 terminals[] 的程式標題或空字串。不動。
-//   TAB_CLOSE_FAILED <handle> <原因> close 失敗（原因是 Orca 的錯誤碼），或 terminal list 讀不到（`terminal-list <錯誤>`，有記錄的 handle 各一行）；不中斷，留著下次再跑。
+//   TAB_CLOSE_FAILED <handle> <原因> close 失敗（原因是 Orca 的錯誤碼），或 terminal list 讀不到（`terminal-list <錯誤>`，有記錄的 handle 各一行，前面先印一行 TAB_LIST_FAILED）；不中斷，留著下次再跑。
+//   TAB_LIST_FAILED <錯誤第一行>   terminal list 讀不到；只印一次，在各 handle 的行之前，其餘照舊（exit 0）。
 //   TAB_HANDLES_FAILED <原因>      gh 或 --handles 的檔讀不到；exit 1，不呼叫 Orca。
-//   SUMMARY closed=<n> gone=<n> open=<n> failed=<n> untracked=<n>（untracked：沒記錄也不在 list、不處理的 handle 數）
+//   SUMMARY closed=<n> gone=<n> open=<n> failed=<n> untracked=<n>（untracked：沒記錄也不在 list、不處理的 handle 數；印了 TAB_LIST_FAILED 時 untracked 的 handle 狀態不明，不是已不存在）
 // 標題記錄刪不掉時 stderr 印 `TAB_RECORD_KEPT <handle> <錯誤>`，結果行照印。
 // exit：0 跑完（含 TAB_CLOSE_FAILED）；1 TAB_HANDLES_FAILED；2 用法錯誤。
 import { spawnSync } from 'node:child_process';
@@ -59,7 +60,8 @@ export async function closeTabs({ handles, orca, recorded = recordedTitle, forge
   try {
     list = await orca(LIST_MS, 'terminal', 'list', '--include-visual-layouts');
   } catch (error) {
-    // 讀不到 list：分不出已關與還在，什麼都不關、不刪；有記錄的 handle 各記一行失敗。
+    // 讀不到 list：分不出已關與還在，什麼都不關、不刪；先印一行 TAB_LIST_FAILED，有記錄的 handle 各記一行失敗。
+    emit(`TAB_LIST_FAILED ${firstLine(error)}`);
     for (const handle of wanted) {
       if (recorded(handle) === null) { counts.untracked++; continue; }
       counts.failed++;

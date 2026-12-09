@@ -94,7 +94,7 @@ const GITLAB_QUERY = `query($fullPath:ID!,$cursor:String){project(fullPath:$full
 
 class CliError extends Error {}
 class UsageError extends Error {}
-/** 失敗原因只留 stderr 第一個非空行、最多 200 字；行內有 HTML body（`<!DOCTYPE`、`<html`）時整段 body 換成 `(HTML body omitted)`，gh 遇到 503 會把整頁錯誤頁印出來。 */
+/** 失敗原因只留 stderr 第一個非空行、最多 200 字；行內有 HTML body（`<!DOCTYPE`、`<html`）時整段 body 換成 `(HTML body omitted)`，gh 遇到 503 會把整頁錯誤頁印出來；gh 的 503 訊息是 `non-200 OK status code: 503 Service Unavailable body: "<!DOCTYPE html>…`，砍掉 HTML 後把殘留的 `body: "` 一起拿掉。 */
 function failureReason(text) {
   const line = (text || '').split('\n').map(part => part.trim()).find(Boolean) || '';
   const html = line.search(/<!DOCTYPE|<html/i);
