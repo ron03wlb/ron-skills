@@ -1,6 +1,6 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 import './test/isolate-git-env.mjs';
-import { test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -10,6 +10,13 @@ import { realTmpdir } from './test/real-tmpdir.mjs';
 import { copyScripts } from './test/script-deps.mjs';
 
 const script = new URL('./pilot-dispatch.mjs', import.meta.url).pathname;
+// 每個測試結束後讓出一次 event loop（#894）。`node --test` 底下，測試檔行程要回到 event loop 才把結果寫給 runner；
+// 同步的測試（spawnSync）一個接一個只走 microtask，結果全扣在這個行程裡，到下一個真的等 I/O 的測試或檔案跑完才一起送出。
+// 本檔「兩個 unit 並行」之後的八十幾個測試都不等 I/O，單獨跑約 220 秒沒有任何輸出，高負載下超過 check-template-standalone.mjs 的無輸出時限
+// （單一測試逾時加 60 秒），被當成卡住：`STANDALONE_FAIL pilot-dispatch hung idle=360s`，最後的輸出停在它前一個測試的 ✔。
+// 那時單一測試逾時（--test-timeout）不會印失敗：沒有哪個測試真的超時。同步測試也不受它管，spawnSync 期間 timer 不會觸發，
+// 靠的是 dispatchScriptArgs 給 spawnSync 的 timeout。
+afterEach(() => new Promise(resolve => setImmediate(resolve)));
 const SESSION = 'sess-me';
 // 子行程（issue-pool.mjs 的認領判斷）與測試行程用同一個主機名：不讀 os.hostname()，主機名在測試期間變動（macOS 沒設 HostName 時隨 DHCP／mDNS）就會整組 not-claimed（#818）。
 const HOST = 'test-box';
@@ -225,6 +232,55 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 }
 
 const lines = result => result.stdout.trim().split('\n');
+
+/** 輸出的結尾（最多 2000 字元），空的寫成（空）。 */
+const outputTail = text => text.trim().slice(-2000) || '（空）';
+
+/**
+ * 非同步開一個子行程並收它的輸出（#894）：`{ key, child, stdout, stderr, exited, done, closed }`。第二個參數是 `[argv, options]`（dispatchScriptArgs 的形狀；
+ * 給 spawnSync 的 input、encoding、timeout 不帶：時限由 settle 管，到時才留得下是誰沒結束）。
+ * exited 是 exit code（被訊號結束時是訊號名），還沒結束時 null；stdout、stderr 都關掉後 done 為 true、closed resolve 成同一個值。
+ */
+function startChild(key, [argv, options], command = 'node') {
+  const { input, encoding, timeout, ...spawnOptions } = options;
+  const child = spawn(command, argv, { ...spawnOptions, stdio: ['ignore', 'pipe', 'pipe'] });
+  const run = { key, child, stdout: '', stderr: '', exited: null, done: false };
+  child.stdout.setEncoding('utf8').on('data', chunk => { run.stdout += chunk; });
+  child.stderr.setEncoding('utf8').on('data', chunk => { run.stderr += chunk; });
+  child.on('error', error => { run.stderr += `${error}\n`; });
+  child.on('exit', (code, signal) => { run.exited = signal ?? code; });
+  run.closed = new Promise(resolve => child.on('close', (code, signal) => { run.done = true; resolve(signal ?? code); }));
+  return run;
+}
+
+/** 一個子行程的現況，給失敗訊息用：是誰（key、pid）、還在跑、已結束但管線還開著、或已結束，以及它 stdout、stderr 的結尾。 */
+function childReport({ key, child, stdout, stderr, exited, done }) {
+  const state = exited === null ? '還在跑' : done ? `已結束（exit ${exited}）` : `已結束（exit ${exited}），但 stdout 或 stderr 還被它開出的行程握著`;
+  return `${key}（pid ${child.pid}）${state}\n  stdout 結尾：${outputTail(stdout)}\n  stderr 結尾：${outputTail(stderr)}`;
+}
+
+/** 放棄等待：SIGKILL 還在跑的子行程、放掉沒關的管線（握著它的後代不歸這裡收），丟出帶每個子行程現況的錯誤。 */
+function abandonChildren(runs, message) {
+  const report = runs.map(childReport).join('\n');
+  for (const { child, exited, done } of runs) {
+    if (exited === null) child.kill('SIGKILL');
+    if (!done) for (const stream of [child.stdout, child.stderr]) stream.destroy();
+  }
+  assert.fail(`${message}\n${report}`);
+}
+
+/**
+ * 等 `runs` 全部結束，最多 `ms` 毫秒，傳回各自的 exit code（照 runs 的順序）。到時限還有沒結束的就 abandonChildren：
+ * 失敗訊息看得出是哪個子行程沒結束、它最後印了什麼，不必等單一測試逾時，那時只有測試名稱（#894）。
+ */
+async function settle(runs, ms, what) {
+  let timer;
+  const late = Symbol('late');
+  const result = await Promise.race([Promise.all(runs.map(run => run.closed)), new Promise(resolve => { timer = setTimeout(resolve, ms, late); })]);
+  clearTimeout(timer);
+  if (result === late) abandonChildren(runs, `${what}：等了 ${ms} 毫秒還有子行程沒結束`);
+  return result;
+}
 
 /** 把 batch checkpoint 裡成員 `n` 的 state 從 running 改成 `state`（重跑的是 STOP 的成員）。 */
 const markRow = (repo, key, n, state) => {
@@ -528,61 +584,83 @@ test('--unit：派工途中 batch 檔的 - 列被改寫（probe --apply 寫 DONE
   const file = join(repo, '.scratch/pilot/batch-req-12.md');
   writeFileSync(`${file}.lock`, `pid=${process.pid} at=${new Date().toISOString()} test\n`);
   const logged = calls().length;
-  const [command, options] = dispatchScriptArgs(['req-12', '--unit', 'brief.md', '--branch', 'retro/fix-ci', '--no-capacity'], { PILOT_STORE_LOCK_TIMEOUT_MS: '30000' });
-  const { input, encoding, ...spawnOptions } = options;
-  const child = spawn('node', command, { ...spawnOptions, stdio: ['ignore', 'pipe', 'pipe'] });
-  let stdout = '';
-  let stderr = '';
-  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
-  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
-  const exited = new Promise(resolve => child.on('close', resolve));
+  const run = startChild('req-12', dispatchScriptArgs(['req-12', '--unit', 'brief.md', '--branch', 'retro/fix-ci', '--no-capacity'], { PILOT_STORE_LOCK_TIMEOUT_MS: '30000' }));
   // 等 dispatch 讀過列、確認過分頁（最多 10 秒；讀列之前就去搶鎖的實作在這裡等不到，照樣往下改列）。
   for (let i = 0; i < 500 && !/^terminal list /m.test(calls().slice(logged)); i++) await new Promise(resolve => setTimeout(resolve, 20));
   await new Promise(resolve => setTimeout(resolve, 300));
   writeFileSync(file, readFileSync(file, 'utf8').replace(/ running \| \|$/m, ' done | abc1234 |'));
   const done = readFileSync(file, 'utf8');
   rmSync(`${file}.lock`);
-  const status = await exited;
-  assert.equal(status, 4, stdout + stderr);
-  assert.match(stdout, /^STOP req-12 checkpoint \S+ .*row=kept$/m);
+  const [status] = await settle([run], 150000, '放鎖後');
+  assert.equal(status, 4, childReport(run));
+  assert.match(run.stdout, /^STOP req-12 checkpoint \S+ .*row=kept$/m);
   assert.equal(readFileSync(file, 'utf8'), done);
   assert.doesNotMatch(calls().slice(logged), /^terminal (close|create|send) /m);
   assert.deepEqual(open(), []);
 });
 
 // #590 review（fresh 第 2 輪）：重疊檢查在鎖外時，兩個 unit 同時派到彼此重疊的分支，各自都還看不到對方的預留列，兩個都派出。
-// 測試先持有 units 鎖，讓兩個派工都等在鎖前，再放鎖：重疊檢查在鎖內時，後拿到鎖的那個看得到先寫的預留列，STOP overlap。
+// 測試先持有 units 鎖，等兩個派工都停在鎖前才放鎖：重疊檢查在鎖內時，後拿到鎖的那個看得到先寫的預留列，STOP overlap。
+// 兩個分支各自已有 worktree（假 Orca 的 `worktree create` 建不出已存在的分支；沒有 worktree 時先拿到鎖的那個會 STOP create、成員列改成 stop，
+// 後到的要趕在那之前檢查才看得到 running 列，結果就看兩個行程誰快，#894），先拿到鎖的那個照常派出，成員列一路是 running。
 test('--unit：兩個 unit 並行派到彼此重疊的分支：後拿到鎖的 STOP overlap，什麼都不動', async t => {
-  const { repo, dispatchScriptArgs } = fixture(t);
+  const { repo, root, dispatchScriptArgs } = fixture(t);
   writeFileSync(join(repo, 'brief.md'), 'x\n');
   writeFileSync(join(repo, '.gitignore'), '.scratch/\nbrief.md\n');
   git(repo, 'add', '.gitignore');
   git(repo, 'commit', '-qm', 'ignore');
   git(repo, 'branch', '-f', 'pilot/integration', 'main');
-  for (const x of ['a', 'b']) {
-    git(repo, 'checkout', '-qb', `retro/${x}`, 'pilot/integration');
-    writeFileSync(join(repo, 'overlap.txt'), `${x}\n`);
-    git(repo, 'add', 'overlap.txt');
-    git(repo, 'commit', '-qm', x);
+  mkdirSync(root, { recursive: true });
+  const units = [['req-12', 'a'], ['req-13', 'b']];
+  for (const [key, x] of units) {
+    const tree = join(root, key);
+    git(repo, 'worktree', 'add', '-q', '-b', `retro/${x}`, tree, 'pilot/integration');
+    writeFileSync(join(tree, 'overlap.txt'), `${x}\n`);
+    git(tree, 'add', 'overlap.txt');
+    git(tree, 'commit', '-qm', x);
   }
-  git(repo, 'checkout', '-q', 'main');
-  mkdirSync(join(repo, '.scratch/pilot'), { recursive: true });
-  const units = join(repo, '.scratch/pilot/units.lock');
-  writeFileSync(units, `pid=${process.pid} at=${new Date().toISOString()} test\n`);
-  const run = (key, x) => {
-    const [command, options] = dispatchScriptArgs([key, '--unit', 'brief.md', '--branch', `retro/${x}`, '--no-capacity'], { PILOT_STORE_LOCK_TIMEOUT_MS: '30000' });
-    const { input, encoding, ...spawnOptions } = options;
-    const child = spawn('node', command, { ...spawnOptions, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    child.stdout.setEncoding('utf8').on('data', chunk => { out += chunk; });
-    child.stderr.resume();
-    return new Promise(resolve => child.on('close', () => resolve(out)));
-  };
-  const both = Promise.all([run('req-12', 'a'), run('req-13', 'b')]);
-  await new Promise(resolve => setTimeout(resolve, 2000));
-  rmSync(units);
-  const outs = (await both).join('');
-  assert.match(outs, /^STOP req-1[23] overlap req-1[23] overlap\.txt row=kept$/m, outs);
+  const pilot = join(repo, '.scratch/pilot');
+  mkdirSync(pilot, { recursive: true });
+  const lock = join(pilot, 'units.lock');
+  writeFileSync(lock, `pid=${process.pid} at=${new Date().toISOString()} test\n`);
+  // 等鎖的上限比下面等記號的時間長：先到的那個不會在另一個到之前就 CHECKPOINT_LOCKED。
+  const runs = units.map(([key, x]) => startChild(key, dispatchScriptArgs([key, '--unit', 'brief.md', '--branch', `retro/${x}`, '--no-capacity'], { PILOT_STORE_LOCK_TIMEOUT_MS: '120000' })));
+  // 「到鎖前」的記號是子行程自己的 batch 鎖檔：withCheckpointLock 照路徑順序拿鎖，batch-req-<n>.md.lock 排在 units.lock 之前，
+  // 它出現就表示鎖外的檢查都跑完、正等著測試握住的 units 鎖。不靠固定的等待時間：慢的機器上那段時間過了子行程還沒到鎖前（#894）。
+  const waiting = ({ key }) => existsSync(join(pilot, `batch-${key}.md.lock`));
+  for (const until = Date.now() + 60000; !runs.every(waiting) && !runs.some(run => run.done) && Date.now() < until;) await new Promise(resolve => setTimeout(resolve, 20));
+  if (!runs.every(waiting)) abandonChildren(runs, `放鎖前兩個派工沒有都停在 units 鎖前（還沒到的：${runs.filter(run => !waiting(run)).map(({ key }) => key).join('、')}）`);
+  rmSync(lock);
+  const codes = await settle(runs, 150000, '放鎖後');
+  const report = runs.map(childReport).join('\n');
+  const outs = runs.map(run => run.stdout).join('');
+  const [, later, first] = outs.match(/^STOP (req-1[23]) overlap (req-1[23]) overlap\.txt row=kept$/m) ?? [];
+  assert.ok(later && first && later !== first, report);
+  assert.match(outs, new RegExp(`^DISPATCHED ${first} term_${first}$`, 'm'), report);
+  assert.deepEqual([...codes].sort(), [0, 4], report);
+  assert.match(readFileSync(join(pilot, `batch-${first}.md`), 'utf8'), new RegExp(`^\\| - \\| retro/[ab] \\| \\S+ \\| term_${first} \\| .* \\| running \\| \\|$`, 'm'));
+  assert.equal(existsSync(join(pilot, `batch-${later}.md`)), false, '後到的不留 batch 檔');
+});
+
+// #894：並行的子行程沒結束時，失敗訊息要看得出是哪一個、它最後印了什麼；管線被它開出的行程握著（自己已結束）的也要分得出來。
+test('settle：到時限還沒結束的子行程被 SIGKILL，錯誤寫明是誰、現況與 stdout／stderr 的結尾', async t => {
+  const shell = (key, text) => startChild(key, [['-c', text], {}], 'sh');
+  // leaks 留下一個握著管線的背景行程，把它的 pid 印出來，測試結束時收掉。
+  const [ends, stuck, leaks] = [shell('ends', 'echo fine'), shell('stuck', 'echo before-hang; echo why >&2; exec sleep 30'), shell('leaks', 'sleep 30 & echo $!; exit 7')];
+  // pid 沒印出來時不送訊號：kill(0) 會打到測試自己的行程群組。
+  t.after(() => { const pid = Number(leaks.stdout.trim()); if (pid > 1) try { process.kill(pid, 'SIGKILL'); } catch { /* 已結束 */ } });
+  // 三個都到了要示範的狀態才給時限：訊息內容不看機器快慢。
+  await ends.closed;
+  for (const until = Date.now() + 60000; !(stuck.stdout && stuck.stderr && leaks.stdout && leaks.exited !== null) && Date.now() < until;) await new Promise(resolve => setTimeout(resolve, 20));
+  await assert.rejects(settle([ends, stuck, leaks], 50, '示範'), error => {
+    assert.match(error.message, /^示範：等了 50 毫秒還有子行程沒結束$/m);
+    assert.match(error.message, /^ends（pid \d+）已結束（exit 0）\n  stdout 結尾：fine\n  stderr 結尾：（空）$/m);
+    assert.match(error.message, /^stuck（pid \d+）還在跑\n  stdout 結尾：before-hang\n  stderr 結尾：why$/m);
+    assert.match(error.message, /^leaks（pid \d+）已結束（exit 7），但 stdout 或 stderr 還被它開出的行程握著\n  stdout 結尾：\d+$/m);
+    return true;
+  });
+  assert.equal(await stuck.closed, 'SIGKILL');
+  assert.deepEqual(await settle([shell('quick', 'exit 3'), shell('ok', 'true')], 30000, '示範'), [3, 0]);
 });
 
 test('--unit 用法錯誤 exit 2，什麼都不動：key 不是 req-<n>、分支不是 retro/<x>、brief 不在、併用成員或 --fresh、缺 --branch', t => {
