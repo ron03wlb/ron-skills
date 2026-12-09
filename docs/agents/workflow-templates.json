@@ -207,8 +207,8 @@
     },
     "scripts/pilot-close.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-close.mjs",
-      "commit": "d76d01de985039b1cded70472f1a7081691426d2",
-      "sha256": "5798a905aeb1f2487f2bc29663459405e388398f196e5f0bee9be9df78d297a4"
+      "commit": "d777db22311ea0d4f978be5e3056b14810442170",
+      "sha256": "8606a14317d4da2248986549e8776648560fd3545dcd9eb6334d1961fd3a5923"
     },
     "scripts/pilot-counterpart.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-counterpart.mjs",

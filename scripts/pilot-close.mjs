@@ -10,6 +10,11 @@
 // 先跑 Bare guard（旁邊的 pilot-unbare.sh；上一輪可能中斷在 Orca 設成 bare 之後），確認 merge SHA 已在 origin/<主分支>、主 checkout 的主分支跟上它（落後就 --ff-only），再對每個成員依序做
 // evidence（證據留言）→ counterpart（對應單交接）→ close（關 Issue）→ terminal → worktree（rm 後跑 Bare guard）→ branch（`branch -d`）
 // → remote（刪遠端分支）→ parent（子單全部結束就留言關母單）。每一步先看做過沒有，做過就 SKIP，所以中斷後可以重跑。
+// 成員都做完之後讓整合分支跟上主分支（#882：合入後它只差主分支的 merge commit，不必等下一輪 Probe 印 BEHIND_MAIN 再跑一次 pilot-land sync-main）：
+// 整合分支是 batch checkpoint `integration: <分支> @ <sha>` 行的分支（沒有這行時 pilot/integration）；它是 origin/<主分支> 的祖先而且落後時快轉
+// （有 worktree checkout 它就在那裡 `merge --ff-only`，沒有就 `update-ref`），印 `SYNCED <sha> ff`。其他情況都不動、不印、不改 exit code，留給 Probe 的 BEHIND_MAIN：
+// 整合分支或 origin/<主分支> 不存在、已包含、有分歧、它的 worktree 有未提交變更（含未追蹤檔）、git 拒絕，
+// 或 pilot-land 執行鎖（.scratch/pilot/landing.pid）有活著的持有者或讀不懂（進行中的 Stage、sync-main、push 以整合分支的 tip 為準，移動它會讓那一次 STOP drift）。
 // 本機分支一律 `branch -d`，沒合進主分支就讓 git 拒絕（ron-skills batch-40-51 手寫的 `-D` 會刪掉沒合入的分支）；設了 upstream 的分支 `-d` 只比 upstream，先自己比主分支。
 // Orca 一律用 `path:` 選擇器：Orca 開的 worktree 用 `branch:` 找不到（selector_not_found，#49）。
 // worktree 有未提交變更（`git status --porcelain`，含未追蹤檔）時不呼叫 rm（重試前也檢查），印 `STOP <n> dirty <檔案>...`：內容已等同 origin/<主分支> 同一路徑的檔名後標
@@ -33,13 +38,14 @@
 //   （<step> 是上面各步的名稱，worktree 步驟另有 dirty；
 //   開頭 main 那步的 <n> 是 batch key；checkpoint 讀不到或沒有 done 成員只印 STOP <key> checkpoint；
 //   done 成員的 branch 不是 `issue/<n>-<slug>`（請求分支成員是 `retro/<x>`）時，在任何寫入之前只印 STOP branch-malformed <n> <JSON 字串的 branch>）。Bare guard 還原主 checkout 時另有一行 UNBARE <主 checkout>。
-//   全部成員做完，checkpoint 的 `current:` 寫成 `closed`，最後一行 `CLOSED <key>`。
+//   全部成員做完，整合分支只落後 origin/<主分支> 而快轉了就印 `SYNCED <sha> ff`（<sha> 是 origin/<主分支> 的完整 SHA；沒快轉不印），
+//   再把 checkpoint 的 `current:` 寫成 `closed`，最後一行 `CLOSED <key>`。
 // exit：0 CLOSED；4 STOP；3 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，#345）；2 用法錯誤（含沒有 --repo）或沒有 ORCA_CLI_COMMAND。
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { exitIfLocked, updateCheckpoint } from './lib/pilot-store.mjs';
+import { exitIfLocked, landAlive, landingHolder, updateCheckpoint } from './lib/pilot-store.mjs';
 import { protectedReason, readDeclaredPaths, vanishingFiles } from './lib/protected-paths.mjs';
 
 const USAGE = '用法：node scripts/pilot-close.mjs <batch key> <pr> <merge sha> --repo [<host>/]<owner>/<repo> [--main <分支>] [--protect-path <路徑>]...（需要 ORCA_CLI_COMMAND）';
@@ -169,6 +175,30 @@ function syncMain(main, sha) {
   if (reason) throw new Stop('main', reason);
   must('main', 'git', ['-C', main, 'merge', '--ff-only', upstream]);
   return 'DONE';
+}
+
+/**
+ * 整合分支只落後 origin/<主分支>（是它的祖先）時快轉，傳回新的 SHA（#882）；其他情況都不動、不報錯，傳回 undefined（條件見檔頭），留給 Probe 的 BEHIND_MAIN。
+ * `integration` 取自 batch checkpoint：只當成 ref 的名稱查（`show-ref --verify` 不解析 `~1`、`^{…}`、`@{…}` 這類寫法），不是現有的本機分支就不動。
+ */
+function syncIntegration(main, integration) {
+  const quiet = (cwd, ...args) => run('git', ['-C', cwd, ...args], undefined, { echo: false });
+  const rev = ref => {
+    const found = quiet(main, 'show-ref', '--verify', '--hash', ref);
+    return found.status === 0 ? found.stdout.trim() : '';
+  };
+  const ref = `refs/heads/${integration}`;
+  const [tip, upstream] = [rev(ref), rev(`refs/remotes/origin/${config.main}`)];
+  if (!tip || !upstream || tip === upstream || quiet(main, 'merge-base', '--is-ancestor', tip, upstream).status !== 0) return undefined;
+  const holder = landingHolder(main);
+  if (holder && (!holder.pid || landAlive(holder.pid))) return undefined;
+  const tree = quiet(main, 'worktree', 'list', '--porcelain').stdout.split(/\n\n+/)
+    .find(block => block.split('\n').includes(`branch ${ref}`))?.match(/^worktree (.*)$/m)?.[1];
+  // 沒有 worktree checkout 它：直接移 ref，帶舊值，期間被別人動過就不寫。
+  if (!tree) return quiet(main, 'update-ref', ref, upstream, tip).status === 0 ? upstream : undefined;
+  const status = quiet(tree, 'status', '--porcelain');
+  if (status.status !== 0 || status.stdout.trim()) return undefined;
+  return quiet(tree, 'merge', '--ff-only', '-q', upstream).status === 0 ? upstream : undefined;
 }
 
 const issueView = (step, n, repo, fields) => JSON.parse(must(step, 'gh', ['issue', 'view', String(n), '--repo', repo, '--json', fields]));
@@ -389,6 +419,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       for (const outcome of closeMember({ cli, main, key, pr, sha, regression }, member, at)) console.log(`${outcome} ${member.id} ${at.step}`);
     }
     Object.assign(at, { n: key, step: 'checkpoint' });
+    const synced = syncIntegration(main, text.match(/^integration:[ \t]*(\S+) @ /m)?.[1] ?? 'pilot/integration');
+    if (synced) console.log(`SYNCED ${synced} ff`);
     updateCheckpoint(checkpoint, text => text.replace(/^current: .*$/m, 'current: closed'));
     console.log(`CLOSED ${key}`);
   } catch (error) {
