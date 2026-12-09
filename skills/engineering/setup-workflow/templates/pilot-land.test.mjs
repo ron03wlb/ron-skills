@@ -165,7 +165,17 @@ test('done 成員的 checkpoint 有 [confirm] ruling、gates.md 沒有它的 gat
   assert.equal(f.checks(), '');
   assert.match(f.read(), /^current: dispatched /m);
   assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), tip);
+  // #881：同一份 fixture，Probe 在 Stage 之前就印 CONFIRM_OPEN，筆數和上面的 STOP operator-questions 相同（兩邊都讀 lib/pilot-store.mjs 的 unaskedConfirms）。
+  // PATH 最前面放一支一律失敗的 gh：probe 的 tracker 查詢不碰網路（印 POOL_FAILED，不影響 batch 的行）。
+  write(f.temp, { 'bin/gh': '#!/bin/sh\nexit 1\n' });
+  chmodSync(join(f.temp, 'bin/gh'), 0o755);
+  const probeLines = () => spawnSync('node', [fileURLToPath(new URL('./pilot-probe.mjs', import.meta.url)), f.repo],
+    { cwd: f.repo, encoding: 'utf8', env: { ...env, PATH: `${join(f.temp, 'bin')}:${env.PATH}`, ORCA_CLI_COMMAND: '' } }).stdout.split('\n');
+  const hinted = probeLines();
+  assert.deepEqual(hinted.filter(line => line.startsWith('CONFIRM_OPEN ')), [stopped.last.replace('STOP operator-questions', 'CONFIRM_OPEN')], hinted.join('\n'));
+  assert.ok(hinted.includes('STAGEABLE 432'), hinted.join('\n'));
   write(f.repo, { '.scratch/pilot/gates.md': '# Gates\n\n## G29 #432 來源與額度\n- Issue：#432\n- opened：2026-11-19T11:00:00+08:00\n- resolved 2026-11-19T12:00:00+08:00 照 ruling\n' });
+  assert.deepEqual(probeLines().filter(line => line.startsWith('CONFIRM_OPEN ')), [], '有 gate 指向：Probe 不印，land 放行');
   const landed = f.land(f.key);
   assert.equal(landed.status, 0, landed.stdout + landed.stderr);
   assert.match(landed.last, /^MERGED 432 [0-9a-f]{40}$/);
