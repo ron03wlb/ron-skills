@@ -18,6 +18,15 @@
     "skills/engineering/setup-workflow/templates/test/**",
     "skills/engineering/setup-workflow/templates/node-test-guarded.mjs"
   ],
+  "standalone": {
+    "comment": "#877：測試正本單獨帶入的檢查（scripts/check-template-standalone.mjs）。變更路徑是 templates 目錄第一層的 <名>.test.mjs、<名>.mjs 或 <名>.sh 時查 <名>；符合 all 任一條時每份測試正本都查（copy-templates.mjs 與它 import 的 template-refs.mjs 正本，以及那份正本在 scripts/lib 的副本）。bin/check 完整跑與 --changed 都照它查，--light 不查。",
+    "templates": "skills/engineering/setup-workflow/templates",
+    "all": [
+      "skills/engineering/setup-workflow/scripts/copy-templates.mjs",
+      "skills/engineering/setup-workflow/templates/lib/template-refs.mjs",
+      "scripts/lib/template-refs.mjs"
+    ]
+  },
   "rules": [
     {
       "match": ["docs/workflow/**"],

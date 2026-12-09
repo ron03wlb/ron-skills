@@ -12,11 +12,17 @@
 //   `new URL(`../${FILE}`, import.meta.url)`）。很多測試在暫存 repo 裡用同名路徑當 fixture，照完整路徑或檔名算，改一行 pilot.md 就挑出 24 支、
 //   要排 heavy-slot（#628）。照 Pilot 段連結或 adapter-line.mjs 讀條目、不寫出路徑的測試，釘在 check-subset.json 的 tests。
 //   漏選的測試（例如腳本以 spawn 呼叫另一支腳本）仍由 Regression 與 CI 的完整套件攔下，只是晚一點發現。
-// 用法：node scripts/check-subset.mjs [--base <ref>] [--tree <tree>]
+// standalone（#877）：測試正本單獨帶入的檢查（scripts/check-template-standalone.mjs）要查哪些範本，同樣由變更路徑決定，和上面的子集各算各的
+//   （bin/check 完整跑時也照它查）：改到對應表 standalone.templates 目錄下的 `<名>.test.mjs`、`<名>.mjs` 或 `<名>.sh` 查 <名>；
+//   改到 standalone.all 的路徑（copy-templates.mjs、template-refs.mjs）每份測試正本都查；其他不查。取不到 base 或變更清單時也全部查。
+//   有哪些測試正本和變更清單看同一處：--tree 時是那棵樹，否則是工作區。
+// 用法：node scripts/check-subset.mjs [--standalone] [--base <ref>] [--tree <tree>]
 //   --base <ref>   比對基準，取 merge-base(<ref>, HEAD)；預設 origin/main，沒有時 main
 //   --tree <tree>  要檢查的樹（pre-commit 傳要 commit 的 index tree）；沒給時是工作區（含沒暫存的修改與沒被忽略的新檔）
+//   --standalone   只印要單獨帶入檢查的範本名稱
 // stdout：退回完整套件時一行 `SUBSET_FULL <原因>`；否則兩行 `SUBSET_STEPS <群組>…`、`SUBSET_TESTS <測試檔>…`（沒有測試時只有前綴）。
-// exit：0；用法錯誤 2。
+//   --standalone 時只有一行 `SUBSET_STANDALONE <名>…`（沒有要查的只有前綴）；因為取不到 base 或變更清單而全部查時，stderr 多一行 `SUBSET_STANDALONE_ALL <原因>`。
+// exit：0；用法錯誤 2；--standalone 讀不到檔案清單（例如 --tree 不是一棵樹）1。
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, posix } from 'node:path';
@@ -133,6 +139,20 @@ export function plan({ changed, files, read, table }) {
   return { steps: table.steps.filter(step => steps.has(step)), tests: [...tests].sort() };
 }
 
+/**
+ * 要單獨帶入檢查的範本名稱（#877），照字母排序。changed、files 同 plan；table.standalone 是 { templates, all }。
+ * 只算 templates 目錄第一層、有 `<名>.test.mjs` 的範本；changed 為 null（取不到變更清單）時全部都查。
+ */
+export function standalone({ changed, files, table }) {
+  const { templates, all = [] } = table.standalone ?? {};
+  if (!templates) return [];
+  const nameOf = (path, suffix) => path.match(new RegExp(`^${escape(templates)}/([^/]+)${suffix}$`))?.[1];
+  const tested = new Set(files.map(file => nameOf(file, '\\.test\\.mjs')).filter(Boolean));
+  if (!changed || changed.some(path => matchesAny(path, all))) return [...tested].sort();
+  const touched = changed.map(path => nameOf(path, '\\.test\\.mjs') ?? nameOf(path, '\\.(?:mjs|sh)'));
+  return [...new Set(touched.filter(name => tested.has(name)))].sort();
+}
+
 function git(args) {
   const result = spawnSync('git', args, { encoding: 'utf8' });
   return result.status === 0 ? result.stdout : null;
@@ -143,15 +163,30 @@ const lines = text => text.split('\n').filter(Boolean);
 function main(argv) {
   let base = null;
   let tree = null;
+  let onlyStandalone = false;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--base' && argv[i + 1]) base = argv[++i];
     else if (argv[i] === '--tree' && argv[i + 1]) tree = argv[++i];
+    else if (argv[i] === '--standalone') onlyStandalone = true;
     else {
-      console.error('用法：node scripts/check-subset.mjs [--base <ref>] [--tree <tree>]');
+      console.error('用法：node scripts/check-subset.mjs [--standalone] [--base <ref>] [--tree <tree>]');
       return 2;
     }
   }
-  const full = reason => { console.log(`SUBSET_FULL ${reason}`); return 0; };
+  const table = JSON.parse(readFileSync(TABLE, 'utf8'));
+  // 檔案清單和變更清單取自同一處：--tree 時是那棵樹（檢查腳本的快照也取自它），否則是工作區。讀不到時不當成沒有要查的。
+  const printStandalone = changed => {
+    const listing = tree ? git(['ls-tree', '-r', '--name-only', tree]) : git(['ls-files', '--cached', '--others', '--exclude-standard']);
+    if (listing === null) { console.error(`check-subset: 讀不到${tree ? ` ${tree} 的` : ''}檔案清單`); return 1; }
+    const files = tree ? lines(listing) : lines(listing).filter(file => existsSync(file));
+    console.log(`SUBSET_STANDALONE ${standalone({ changed, files, table }).join(' ')}`.trimEnd());
+    return 0;
+  };
+  const full = reason => {
+    if (!onlyStandalone) { console.log(`SUBSET_FULL ${reason}`); return 0; }
+    console.error(`SUBSET_STANDALONE_ALL ${reason}`);
+    return printStandalone(null);
+  };
   base ??= ['origin/main', 'main'].find(ref => git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]) !== null);
   if (!base) return full('no-base');
   const mergeBase = git(['merge-base', base, 'HEAD'])?.trim();
@@ -163,9 +198,10 @@ function main(argv) {
   const tracked = git(['ls-files']);
   if (diff === null || others === null || tracked === null) return full('git-error');
   const changed = [...new Set([...lines(diff), ...(tree ? [] : lines(others))])];
+  if (onlyStandalone) return printStandalone(changed);
   const files = [...new Set([...lines(tracked), ...lines(others)])].filter(file => existsSync(file));
   const read = file => { try { return readFileSync(file, 'utf8'); } catch { return ''; } };
-  const result = plan({ changed, files, read, table: JSON.parse(readFileSync(TABLE, 'utf8')) });
+  const result = plan({ changed, files, read, table });
   if (result.full) return full(result.full);
   console.log(`SUBSET_STEPS ${result.steps.join(' ')}`.trimEnd());
   console.log(`SUBSET_TESTS ${result.tests.join(' ')}`.trimEnd());

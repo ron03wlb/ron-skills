@@ -40,7 +40,7 @@ Counterpart projects: `spay/spay2`
 
 ## Checks
 
-只有一條：`bin/check`。開發中和寫 brief、驗收條件時都只引用這條，不要自己拼 `node --test …`。單一測試檔可以用 `node --test tests/<name>.test.mjs`：整份輸出導到 `.scratch/` 下的新檔，只讀最後的 `ℹ pass <n>`／`ℹ fail <n>`，失敗再讀那個檔；預設 reporter 沒有 TAP 的 `# pass` 行，`grep '^# (pass|fail)'` 一定撲空（#418）。開假 Orca 與暫存 git repo 的範本測試（`pilot-probe.test.mjs`、`pilot-dispatch.test.mjs` 等）單檔就要數分鐘，整檔用 `run_in_background`，只驗一兩個測試時加 `--test-name-pattern`（#474）。`bin/check` 成功時最後一行是 `CHECK_PASS tests <a>+<b>+…`，失敗時是 `CHECK_FAIL <步驟> [<失敗的測試>｜…]`（步驟是 `docs-rules`（只讀文件與清單的規則，不到兩秒，排在整條測試之前）、`tests`、`template-tests`、`fake-orca-macos`，或測試之前失敗的那條指令）：只讀最後一行就知道哪裡壞，不要為了找測試名稱整條重跑存 log（#267）。行為不變的重構，以同一條 `bin/check` 在 base 上為綠當作 baseline。
+只有一條：`bin/check`。開發中和寫 brief、驗收條件時都只引用這條，不要自己拼 `node --test …`。單一測試檔可以用 `node --test tests/<name>.test.mjs`：整份輸出導到 `.scratch/` 下的新檔，只讀最後的 `ℹ pass <n>`／`ℹ fail <n>`，失敗再讀那個檔；預設 reporter 沒有 TAP 的 `# pass` 行，`grep '^# (pass|fail)'` 一定撲空（#418）。開假 Orca 與暫存 git repo 的範本測試（`pilot-probe.test.mjs`、`pilot-dispatch.test.mjs` 等）單檔就要數分鐘，整檔用 `run_in_background`，只驗一兩個測試時加 `--test-name-pattern`（#474）。`bin/check` 成功時最後一行是 `CHECK_PASS tests <a>+<b>+…`，失敗時是 `CHECK_FAIL <步驟> [<失敗的測試>｜…]`（步驟是 `docs-rules`（只讀文件與清單的規則，不到兩秒，排在整條測試之前）、`tests`、`template-tests`、`fake-orca-macos`、`template-standalone`（後面接沒過的範本名稱，#877），或測試之前失敗的那條指令）：只讀最後一行就知道哪裡壞，不要為了找測試名稱整條重跑存 log（#267）。行為不變的重構，以同一條 `bin/check` 在 base 上為綠當作 baseline。
 
 - **Background checks.** `bin/check`、`git commit`、`land.mjs` 一律背景跑；heavy-slot、log 寫法、stamp 與完成判斷在 [issue-run-checks.md](issue-run-checks.md)，跑之前用 `node scripts/adapter-line.mjs 'Background checks'` 取整條。
 
