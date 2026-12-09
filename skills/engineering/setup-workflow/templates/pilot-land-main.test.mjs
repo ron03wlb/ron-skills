@@ -5,7 +5,7 @@ import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -77,6 +77,8 @@ function fixture(t, { land, close } = {}) {
     out: join(pilot, 'land-main.out'),
     env: { ...process.env, STUB_DIR: stub, ORCA_CLI_COMMAND: 'orca-stub' },
     plan: plan => writeFileSync(join(stub, 'plan.json'), JSON.stringify(plan)),
+    /** 存檔目錄裡本檔留下的檔（執行鎖、輸出檔、轉印檔）。 */
+    left: () => readdirSync(pilot).filter(name => name.startsWith('land-main')).sort(),
     calls: () => (existsSync(join(stub, 'calls.log')) ? readFileSync(join(stub, 'calls.log'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []),
     run: (...args) => {
       const result = spawnSync(process.execPath, [f.script, ...args], { cwd: repo, encoding: 'utf8', env: f.env });
@@ -103,7 +105,7 @@ test('一次呼叫跑完 push 與每個 merged batch 的 Close：只有這一個
   // 輸出檔是同一份；結束時不留執行鎖與轉印檔。
   assert.equal(readFileSync(f.out, 'utf8'), result.stdout);
   assert.ok(!existsSync(f.lock), '結束時移除 land-main.pid');
-  assert.deepEqual(spawnSync('ls', [f.pilot], { encoding: 'utf8' }).stdout.split('\n').filter(name => name.startsWith('land-main')), ['land-main.out']);
+  assert.deepEqual(f.left(), ['land-main.out']);
   // 脫離用的環境變數只給本檔，不傳給鏈上的腳本；ORCA_CLI_COMMAND 照傳（pilot-close 要用）。
   for (const call of f.calls()) assert.deepEqual([call.detached, call.relay, call.orca], [null, null, 'orca-stub']);
 });
@@ -215,7 +217,7 @@ test('用法錯誤與沒有 ORCA_CLI_COMMAND：exit 2 印用法，落地之前�
   assert.equal(result.status, 2, result.stdout + result.stderr);
   assert.match(result.stderr, /需要 ORCA_CLI_COMMAND/);
   assert.deepEqual(f.calls(), []);
-  assert.deepEqual(spawnSync('ls', [f.pilot], { encoding: 'utf8' }).stdout.split('\n').filter(name => name.startsWith('land-main')), []);
+  assert.deepEqual(f.left(), []);
 });
 
 /** 起一條停在 push（等 release 檔）的鏈，傳回前景那支與工作行程的 pid。 */
@@ -257,7 +259,7 @@ test('前景那支連同程序群組被 SIGTERM：工作行程不在它的程序
   assert.equal(readFileSync(f.out, 'utf8').trim().split('\n').at(-1), `LANDED_MAIN 12 ${f.merge} closed 7-42,req-12`);
   assert.deepEqual(f.calls().map(({ script, args }) => [script, args[0]]), [['pilot-land', 'push'], ['pilot-close', '7-42'], ['pilot-close', 'req-12']]);
   // 沒人轉印了：轉印檔不留。
-  assert.deepEqual(spawnSync('ls', [f.pilot], { encoding: 'utf8' }).stdout.split('\n').filter(name => name.startsWith('land-main')), ['land-main.out']);
+  assert.deepEqual(f.left(), ['land-main.out']);
 });
 
 test('另一條鏈還在跑：STOP busy land-main <整合分支> pid=<pid> out=<輸出檔>、exit 4，不跑任何一步、不動它的輸出檔', async t => {
