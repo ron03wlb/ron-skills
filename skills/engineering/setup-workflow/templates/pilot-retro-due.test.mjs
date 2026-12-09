@@ -419,6 +419,19 @@ test('CLI：一年前的 retro 1208c commit（key 每年重複）不算落地，
   assert.equal(run().stdout, 'RETRO_RUNNING plan-1208c 1 oldest=9.0h\n');
 });
 
+test('CLI：retro commit 已落地但有暫停標記、沒有報告與 collect 行時仍印 RETRO_RESUME（已落地只看計畫檔，不看暫停標記）', t => {
+  const { root, run } = landedPlan(t, '1208c', git => {
+    git('commit', '-q', '--allow-empty', '-m', 'chore: retro 1208c hook 攔 sed');
+    git('commit', '-q', '--allow-empty', '-m', 'Merge pull request #867 from someone/retro/1208c');
+  });
+  mkdirSync(join(root, '.scratch/retro/1208c'), { recursive: true });
+  const marker = join(root, '.scratch/retro/1208c/paused');
+  writeFileSync(marker, `${new Date(NOW - HOUR).toISOString()} owner-pause\n`);
+  utimesSync(marker, (NOW - HOUR) / 1000, (NOW - HOUR) / 1000);
+  utimesSync(join(root, '.scratch/retro/plan-1208c.md'), (NOW - 2 * HOUR) / 1000, (NOW - 2 * HOUR) / 1000);
+  assert.match(run().stdout, /^RETRO_RESUME 1208c /);
+});
+
 // #622：收集者跑完整檢查，算進全機帳本。
 test('CLI --start：全機上限已滿時不開分頁，印 RETRO_START_FAILED capacity、exit 4、不寫 collector', t => {
   const { root, run, log, ledger } = fixture(t, { orca: true, issues: [issue(1, 9)] });
