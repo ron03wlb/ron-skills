@@ -35,9 +35,10 @@ const CHECK_POLL = /^gh pr view \S+ --json headRefOid,statusCheckRollup/gm;
  * unstartedJobs：0 個 step 的 job id（帳務擋下，#132，樣本是 run 41164091250 的 job），missingJobs：jobs API 讀不到的 job id，
  * 其他 job 照有 step 的樣本；annotations 是那個 check run 的 annotations
  * （預設是 run 41164091250 的真實樣本，`'error'` 是讀不到）；visibility 是 `gh repo view --json visibility` 的值。
+ * conflictStderr：合併因衝突被拒時假 gh 印的 stderr（預設是 PR #168 的舊訊息；gh 2.101.0 改了字樣，#899）；mergeRefusal：`pr merge` 一律先印這段 stderr 並 exit 1，不合併（非衝突的拒絕：分支保護、必要檢查沒過）。
  * jobLogs：job id → `gh api …/actions/jobs/<id>/logs` 的全文（#859），沒列的 job 讀不到 log；prDiff：`gh pr diff <pr> --name-only` 印的檔，`'error'` 是查不到。
  */
-function fixture(t, { seed = {}, mainMovesAtMerge = null, checks = [PASS], orcaFails = false, selfHosted = false, branchSelectorMissing = false, notOrcaWorktree = false, localCheckExit = 0, unstartedJobs = [], jobAttempts = {}, runStatuses = ['completed'], missingJobs = [], annotations = GH_SAMPLES['check-run-annotations'], visibility = 'PUBLIC', base = 'main', jobLogs = {}, prDiff = [] } = {}) {
+function fixture(t, { seed = {}, mainMovesAtMerge = null, checks = [PASS], orcaFails = false, selfHosted = false, branchSelectorMissing = false, notOrcaWorktree = false, localCheckExit = 0, unstartedJobs = [], jobAttempts = {}, runStatuses = ['completed'], missingJobs = [], annotations = GH_SAMPLES['check-run-annotations'], visibility = 'PUBLIC', base = 'main', jobLogs = {}, prDiff = [], conflictStderr = 'GraphQL: Pull Request has merge conflicts', mergeRefusal = null } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'land-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const sh = (cwd, ...args) => {
@@ -163,6 +164,8 @@ else if (sub === 'view') console.log(JSON.stringify(out(find(args[2]))));
 else if (sub === 'comment') { s.comments.push({ number: Number(args[2]), body: arg('--body') }); save(); console.log(find(args[2]).url + '#issuecomment-1'); }
 else if (sub === 'merge') {
   const pr = find(args[2]);
+  const refusal = ${JSON.stringify(mergeRefusal)};
+  if (refusal) { console.error(refusal); process.exit(1); }
   git('fetch', '-q', 'origin'); git('checkout', '-q', '-B', ${JSON.stringify(base)}, 'origin/' + ${JSON.stringify(base)});
   // mainMovesAtMerge：等 CI 的期間別的 PR 先合入 main（只發生一次）。
   const moves = ${JSON.stringify(mainMovesAtMerge)};
@@ -174,7 +177,7 @@ else if (sub === 'merge') {
   }
   // 和 main 衝突時 GitHub 拒絕合併（retro 1031b，PR #168 的真實訊息）。
   try { git('-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', '--no-ff', '-m', 'Merge pull request #' + pr.number, 'origin/' + pr.head); }
-  catch { git('merge', '--abort'); console.error('GraphQL: Pull Request has merge conflicts'); process.exit(1); }
+  catch { git('merge', '--abort'); console.error(${JSON.stringify(conflictStderr)}); process.exit(1); }
   git('push', '-q', 'origin', ${JSON.stringify(base)});
   Object.assign(pr, { state: 'MERGED', mergeCommit: { oid: git('rev-parse', 'HEAD') } }); save();
 }
@@ -1167,6 +1170,46 @@ test('等 CI 期間 main 前進而合併被拒（--local-checks）：合入、re
   const [pr] = prs();
   assert.equal(last(result), `LANDED ${pr.number} ${pr.mergeCommit.oid}`);
   assert.equal(sh(origin, 'show', 'main:stamp.json') + '\n', stamp({ 'a.txt': 'a1\n', 'b.txt': 'b1\n' }));
+});
+
+// #899：gh 2.101.0 對衝突的 PR 不再印 `Pull Request has merge conflicts`，最後一行是 `gh pr checkout … && git merge origin/main`；不能靠 gh 的字樣判斷衝突。
+const GH_2101_CONFLICT = [
+  'X Pull request o/r#1 is not mergeable: the merge commit cannot be cleanly created.',
+  'To have the pull request merged after all the requirements have been met, add the `--auto` flag.',
+  'Run the following to resolve the merge conflicts locally:',
+  '  gh pr checkout 1 && git fetch origin main && git merge origin/main',
+].join('\n');
+
+test('等 CI 期間 main 前進、gh 2.101.0 的新拒絕訊息（沒有 merge conflicts 字樣）：改問 git，仍合入、restamp 後合併（#899）', t => {
+  const { origin, body, sh, land, prs, last, commitFeature } = fixture(t, {
+    seed: STAMP_SEED, conflictStderr: GH_2101_CONFLICT,
+    mainMovesAtMerge: { 'src/b.txt': 'b1\n', 'stamp.json': stamp({ 'a.txt': 'a0\n', 'b.txt': 'b1\n' }) },
+  });
+  commitFeature({ 'src/a.txt': 'a1\n', 'stamp.json': stamp({ 'a.txt': 'a1\n', 'b.txt': 'b0\n' }) });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /^RESTAMPED \d+ [0-9a-f]{40}$/m);
+  const [pr] = prs();
+  assert.equal(last(result), `LANDED ${pr.number} ${pr.mergeCommit.oid}`);
+  assert.equal(sh(origin, 'show', 'main:stamp.json') + '\n', stamp({ 'a.txt': 'a1\n', 'b.txt': 'b1\n' }));
+});
+
+test('合併被拒但不是衝突（分支保護、必要檢查沒過）：STOP merge 帶 gh 的最後一行，不合入 main、不重試', t => {
+  const { wt, body, sh, land, calls, prs, last, commitFeature } = fixture(t, {
+    seed: STAMP_SEED, mergeRefusal: 'X Pull request o/r#1 is not mergeable: required status check "ci" is expected.\nRun with --admin to bypass.',
+  });
+  commitFeature({ 'src/a.txt': 'a1\n', 'stamp.json': stamp({ 'a.txt': 'a1\n', 'b.txt': 'b0\n' }) });
+  const tip = sh(wt, 'rev-parse', 'HEAD');
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  const [pr] = prs();
+  assert.equal(last(result), `STOP merge ${pr.number} Run with --admin to bypass.`);
+  assert.equal((calls().match(/^gh pr merge /gm) || []).length, 1);
+  assert.doesNotMatch(result.stdout, /^RESTAMPED |^MAIN_MERGED /m);
+  assert.equal(sh(wt, 'rev-parse', 'HEAD'), tip);
+  assert.equal(pr.state, 'OPEN');
 });
 
 test('戳記檔和其他檔一起衝突：merge --abort，STOP merge 列出衝突檔，分支不留合併中途狀態、不 push', t => {

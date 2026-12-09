@@ -237,6 +237,26 @@ test('測試行程太久沒有輸出：整組中止，印 STANDALONE_FAIL <名> 
   await assertNoneLeft(t, trace);
 });
 
+// #897：「最後的輸出」那行讀成「下一個測試卡住」是誤判（同步測試串不送結果），中止時另列 runner 還活著的後代，看得出實際在跑什麼。
+test('hung 中止時 stderr 另列測試 runner 還活著的後代（pid、已跑秒數、指令列）；STANDALONE_FAIL 行與原本那行不變', async t => {
+  const dir = templates(t, {
+    'hang.mjs': 'export const hang = 1;\n',
+    'hang.test.mjs': stuck('setInterval(() => {}, 1000);'),
+  });
+  const trace = mkdtempSync(join(realTmpdir(), 'standalone-trace-'));
+  t.after(() => rmSync(trace, { recursive: true, force: true }));
+  const result = spawnSync('node', [script, '--templates', dir, 'hang'], { cwd: root, encoding: 'utf8', env: { ...env, STANDALONE_TRACE: trace, STANDALONE_IDLE_MS: '2000' }, timeout: 60_000 });
+  assert.deepEqual(lines(result.stdout), ['STANDALONE_FAIL hang hung idle=2s'], `${result.error ?? ''}${result.stderr}`);
+  const [first, ...rest] = lines(result.stderr);
+  assert.match(first, /^hang: 測試行程 2 秒沒有輸出，已中止；最後的輸出：/);
+  // 測試另開行程群組的 `sleep 300`：不在 runner 的群組裡，只有照 ppid 找得到。
+  // runner 的子行程（測試檔行程）先、它另開的 sleep 在後；每行都是「後代 pid 已跑 秒數 指令列」，指令列不超過 120 字元。
+  assert.equal(rest.length, 2, result.stderr);
+  for (const row of rest) assert.match(row, /^hang: {3}後代 pid=\d+ 已跑 \d+ 秒：.{1,120}$/);
+  assert.match(rest[1], /^hang: {3}後代 pid=\d+ 已跑 \d+ 秒：sleep 300$/);
+  await assertNoneLeft(t, trace);
+});
+
 // 最後一輪 review-only：留著的 handle 持續有輸出時（每 100ms 印一行的 interval），無輸出計時器一直被重設，檢查不會中止、一行結果都沒有。
 test('測試行程持續有輸出卻不結束：到總時限整組中止，印 STANDALONE_FAIL <名> hung total=<秒>s，其他名稱照常查完，不留行程（測試另開行程群組的子行程也是）', async t => {
   const dir = templates(t, {

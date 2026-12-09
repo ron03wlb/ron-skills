@@ -42,8 +42,8 @@
     },
     "scripts/check-portability.mjs": {
       "template": "skills/engineering/setup-workflow/templates/check-portability.mjs",
-      "commit": "3260cc30f94b9a83bbe320553609dcf322f392a5",
-      "sha256": "4fe12bba94da110dd99b1af1a2c0081fd71c84d8b13319a77b7535bdcec876a2"
+      "commit": "284b5e260f222178e5b826ab38b6f338683d186d",
+      "sha256": "40a4a68b31d38ad56f08c65aac3a97e464ef89ee5d9487e3d6250bb11af243bb"
     },
     "scripts/check-shadowed-imports.mjs": {
       "template": "skills/engineering/setup-workflow/templates/check-shadowed-imports.mjs",
@@ -127,8 +127,8 @@
     },
     "scripts/land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/land.mjs",
-      "commit": "62f2505794f0b19fd9b8eb2062422cfe630fd1a0",
-      "sha256": "c90d55e310e619c3547e7350f8e4cbdae4f6f7f4163bc60df6b127e590dd0370"
+      "commit": "284b5e260f222178e5b826ab38b6f338683d186d",
+      "sha256": "65c61d8bffe73cc7ea440d0edab78527512d87f63498ce4ed41b56ee25041bb2"
     },
     "scripts/lib/changed-units.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/changed-units.mjs",

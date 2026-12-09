@@ -1,6 +1,6 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 import './test/isolate-git-env.mjs';
-import { afterEach, test } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -10,13 +10,6 @@ import { realTmpdir } from './test/real-tmpdir.mjs';
 import { copyScripts } from './test/script-deps.mjs';
 
 const script = new URL('./pilot-dispatch.mjs', import.meta.url).pathname;
-// 每個測試結束後讓出一次 event loop（#894）。`node --test` 底下，測試檔行程要回到 event loop 才把結果寫給 runner；
-// 同步的測試（spawnSync）一個接一個只走 microtask，結果全扣在這個行程裡，到下一個真的等 I/O 的測試或檔案跑完才一起送出。
-// 本檔「兩個 unit 並行」之後的八十幾個測試都不等 I/O，單獨跑約 220 秒沒有任何輸出，高負載下超過 check-template-standalone.mjs 的無輸出時限
-// （單一測試逾時加 60 秒），被當成卡住：`STANDALONE_FAIL pilot-dispatch hung idle=360s`，最後的輸出停在它前一個測試的 ✔。
-// 那時單一測試逾時（--test-timeout）不會印失敗：沒有哪個測試真的超時。同步測試也不受它管，spawnSync 期間 timer 不會觸發，
-// 靠的是 dispatchScriptArgs 給 spawnSync 的 timeout。
-afterEach(() => new Promise(resolve => setImmediate(resolve)));
 const SESSION = 'sess-me';
 // 子行程（issue-pool.mjs 的認領判斷）與測試行程用同一個主機名：不讀 os.hostname()，主機名在測試期間變動（macOS 沒設 HostName 時隨 DHCP／mDNS）就會整組 not-claimed（#818）。
 const HOST = 'test-box';
