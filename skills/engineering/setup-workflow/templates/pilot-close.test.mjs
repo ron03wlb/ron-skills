@@ -2,9 +2,10 @@
 import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { copyScripts } from './test/script-deps.mjs';
 
@@ -12,6 +13,8 @@ import { copyScripts } from './test/script-deps.mjs';
 // 經 gh-tracker、Orca 的 terminal／worktree 步驟、對應單與母單另在 ron-skills 的 tests/pilot-close.test.mjs 測。
 const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
   GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+// Probe 對 pilot-close 是選用檔：單獨帶入 pilot-close 時旁邊沒有它，「接著跑 Probe」的測試就 skip（#877 的做法）。
+const PROBE = existsSync(new URL('./pilot-probe.mjs', import.meta.url));
 
 function git(cwd, ...args) {
   const result = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8', env });
@@ -24,8 +27,10 @@ function git(cwd, ...args) {
  * 成員 worktree 已經移除（terminal、worktree 步驟 SKIP），成員分支也 push 過。假 gh 以號碼記 Issue 狀態，每次呼叫記一行參數。
  * `protectedFile`：base 多一個 private/a.txt，成員把它刪掉；傳函式時改由它在成員分支上改動（會接著 commit）。
  * `adapter`：base 帶的 docs/agents/issue-run.md 內容（#303：保護路徑由 adapter 宣告）。
+ * `header`：batch checkpoint 在 `current:` 之後多寫的表頭行（例如 `integration: <分支> @ <sha>`）。
+ * 旁邊有 pilot-probe.mjs 時也複製它，傳回的 `probe()` 在同一個主 checkout 跑 Probe（假 gh 回空的池子）；沒有時 `probe` 是 undefined。
  */
-function fixture(t, { main = 'main', tracker = false, protectedFile = false, adapter = null, extraEnv = {} } = {}) {
+function fixture(t, { main = 'main', tracker = false, protectedFile = false, adapter = null, header = '', extraEnv = {} } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'pilot-close-template-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const origin = join(temp, 'origin.git');
@@ -62,7 +67,7 @@ function fixture(t, { main = 'main', tracker = false, protectedFile = false, ada
 
   const scripts = join(repo, 'scripts');
   // 依 import 相依閉包複製（#473、#454-3）；pilot-unbare.sh 由下面換成替身。
-  copyScripts(new URL('.', import.meta.url).pathname, scripts, ['pilot-close.mjs']);
+  copyScripts(new URL('.', import.meta.url).pathname, scripts, ['pilot-close.mjs', ...(PROBE ? ['pilot-probe.mjs'] : [])]);
   writeFileSync(join(scripts, 'pilot-unbare.sh'), '#!/bin/sh\nexit 0\n');
   chmodSync(join(scripts, 'pilot-unbare.sh'), 0o755);
   const log = join(temp, 'calls.log');
@@ -72,7 +77,7 @@ function fixture(t, { main = 'main', tracker = false, protectedFile = false, ada
   mkdirSync(join(repo, '.scratch/pilot'), { recursive: true });
   writeFileSync(join(repo, '.scratch/pilot/batch-12.md'), `# batch 12
 current: pushed ${sha.slice(0, 7)}
-
+${header}
 | Issue | branch | worktree | handle | started | stuck-after | state | candidate |
 |---|---|---|---|---|---|---|---|
 | 12 | issue/12-x | ${temp}/gone | term_12 | 2026-11-01T07:00:00+08:00 | 90m | done | abc1234 |
@@ -91,6 +96,8 @@ const arg = k => args[args.indexOf(k) + 1];
 if (args[0] === 'issue' && args[1] === 'view') console.log(JSON.stringify({ state: issue.state, body: '', comments: issue.comments.map(body => ({ body })) }));
 else if (args[0] === 'issue' && args[1] === 'comment') { issue.comments.push(arg('--body')); save(); }
 else if (args[0] === 'issue' && args[1] === 'close') { issue.state = 'CLOSED'; save(); }
+else if (args[0] === 'repo' && args[1] === 'view') process.stdout.write('acme/app\\n');
+else if (args[0] === 'api' && args[1] === 'graphql') console.log(JSON.stringify({ data: { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } }));
 else if (args[0] === 'api' && args.at(-1).endsWith('/parent')) { console.error('gh: No parent issue found (HTTP 404)'); process.exit(1); }
 else { console.error('fake gh: unknown ' + args.join(' ')); process.exit(1); }
 `);
@@ -98,8 +105,12 @@ else { console.error('fake gh: unknown ' + args.join(' ')); process.exit(1); }
   const close = (...extra) => spawnSync('node', [join(scripts, 'pilot-close.mjs'), '12', '5', sha, ...extra], {
     cwd: repo, encoding: 'utf8', timeout: 60000, env: { ...env, PATH: `${join(temp, 'bin')}:${env.PATH}`, ORCA_CLI_COMMAND: 'false', ...extraEnv },
   });
+  // Probe 讀到的環境：不帶這個 session 的 transcript 與這台機器真的 heavy-slot。
+  const probeEnv = { ...Object.fromEntries(Object.entries(env).filter(([key]) => !['CLAUDE_CODE_SESSION_ID', 'CLAUDE_CONFIG_DIR', 'PILOT_TRANSCRIPT'].includes(key))),
+    PATH: `${join(temp, 'bin')}:${env.PATH}`, ORCA_CLI_COMMAND: 'false', HEAVY_CHECK_DIR: join(temp, 'heavy-slot') };
+  const probe = PROBE ? () => spawnSync('node', [join(scripts, 'pilot-probe.mjs'), repo, '--main', main], { encoding: 'utf8', timeout: 60000, env: probeEnv }) : undefined;
   return {
-    repo, origin, sha, close,
+    repo, origin, sha, close, probe, temp,
     calls: () => readFileSync(log, 'utf8').split('\n').filter(Boolean),
     issue: () => JSON.parse(readFileSync(state, 'utf8')),
     checkpoint: () => readFileSync(join(repo, '.scratch/pilot/batch-12.md'), 'utf8'),
@@ -270,4 +281,149 @@ test('checkpoint 被活著的 pid 鎖住到逾時：最後一行 CHECKPOINT_LOCK
   assert.equal(result.status, 3, result.stdout + result.stderr);
   assert.equal(lines(result).at(-1), `CHECKPOINT_LOCKED ${file}.lock ${holder}`);
   assert.doesNotMatch(f.checkpoint(), /^current: closed$/m);
+});
+
+// #882：main-pr merge 之後整合分支只差主分支的 merge commit，下一輪 Probe 印 BEHIND_MAIN、coordinator 再跑一次 sync-main（結果都是 `SYNCED <sha> ff`）。
+// Close 自己快轉：整合分支（成員分支已合入）是 origin/main 的祖先時跟上它，在 CLOSED 之前印 `SYNCED <sha> ff`。
+test('整合分支只落後 origin/main 一個 merge commit：快轉並印 SYNCED <sha> ff，接著跑 Probe 不印 BEHIND_MAIN（#882）', async t => {
+  const f = fixture(t);
+  git(f.repo, 'branch', 'pilot/integration', `${f.sha}^2`);
+  const result = f.close('--repo', 'acme/app');
+  await t.test('SYNCED 行在所有步驟行之後、CLOSED 之前，整合分支指向 origin/main', () => {
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.deepEqual(lines(result), ['DONE 12 main', 'DONE 12 evidence', 'SKIP 12 counterpart', 'DONE 12 close', 'SKIP 12 terminal',
+      'SKIP 12 worktree', 'DONE 12 branch', 'DONE 12 remote', 'SKIP 12 parent', `SYNCED ${f.sha} ff`, 'CLOSED 12']);
+    assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), git(f.repo, 'rev-parse', 'origin/main'));
+  });
+  await t.test('接著跑 Probe 不印 BEHIND_MAIN', { skip: !f.probe && '旁邊沒有 pilot-probe.mjs（選用檔）' }, () => {
+    const probed = f.probe();
+    assert.equal(probed.status, 0, probed.stdout + probed.stderr);
+    assert.deepEqual(probed.stdout.split('\n').filter(line => line.startsWith('BEHIND_MAIN')), []);
+  });
+  await t.test('重跑：整合分支已跟上，不再印 SYNCED', () => {
+    const again = f.close('--repo', 'acme/app');
+    assert.equal(again.status, 0, again.stdout + again.stderr);
+    assert.deepEqual(lines(again).filter(line => !line.startsWith('SKIP ')), ['CLOSED 12']);
+  });
+});
+
+// 沒有快轉時的輸出：和修改前（fixture 沒有整合分支時）完全相同。
+const UNSYNCED = ['DONE 12 main', 'DONE 12 evidence', 'SKIP 12 counterpart', 'DONE 12 close', 'SKIP 12 terminal',
+  'SKIP 12 worktree', 'DONE 12 branch', 'DONE 12 remote', 'SKIP 12 parent', 'CLOSED 12'];
+
+/** stderr 去掉暫存目錄：不同 fixture 之間可以逐字比對。 */
+const stderrOf = (f, result) => result.stderr.replaceAll(f.temp, '<temp>');
+/** 沒有整合分支的 fixture（等於修改前）跑完 Close 的 stderr：git push --delete 自己印的那幾行。「不報錯」的測試拿它逐字比對。 */
+function plainStderr(t) {
+  const f = fixture(t);
+  const result = f.close('--repo', 'acme/app');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  return stderrOf(f, result);
+}
+
+/** 在整合分支上多一個 origin/main 沒有的 commit（另一個還沒推的 batch），傳回它的 SHA。 */
+function diverge(f, branch = 'pilot/integration') {
+  const tree = join(f.temp, 'diverge');
+  git(f.repo, 'worktree', 'add', '-q', tree, branch);
+  writeFileSync(join(tree, 'other.txt'), 'other batch\n');
+  git(tree, 'add', 'other.txt');
+  git(tree, 'commit', '-qm', 'other batch');
+  const tip = git(tree, 'rev-parse', 'HEAD');
+  git(f.repo, 'worktree', 'remove', '--force', tree);
+  return tip;
+}
+
+test('整合分支與 origin/main 有分歧：不動整合分支、不印 SYNCED，輸出與 exit code 同修改前（#882）', t => {
+  const f = fixture(t);
+  git(f.repo, 'branch', 'pilot/integration', `${f.sha}^2`);
+  const tip = diverge(f);
+  const result = f.close('--repo', 'acme/app');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(lines(result), UNSYNCED);
+  assert.equal(stderrOf(f, result), plainStderr(t));
+  assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), tip);
+});
+
+test('整合分支有 worktree checkout（stage worktree）：在那裡 --ff-only，工作樹跟著更新且乾淨（#882）', t => {
+  const f = fixture(t);
+  const stage = join(f.temp, 'stage');
+  // 整合分支停在 base：落後成員 commit 與 merge commit，快轉會帶進 x.txt。
+  git(f.repo, 'branch', 'pilot/integration', `${f.sha}^1`);
+  git(f.repo, 'worktree', 'add', '-q', stage, 'pilot/integration');
+  const result = f.close('--repo', 'acme/app');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(lines(result).slice(-2), [`SYNCED ${f.sha} ff`, 'CLOSED 12']);
+  assert.equal(git(stage, 'rev-parse', 'HEAD'), f.sha);
+  assert.equal(readFileSync(join(stage, 'x.txt'), 'utf8'), 'x\n');
+  assert.equal(git(stage, 'status', '--porcelain'), '');
+});
+
+// 兩種都不會和快轉進來的檔衝突（git 自己不會拒絕），要靠 Close 先看 `git status --porcelain`。
+test('整合分支的 worktree 有未提交變更（改過的追蹤檔、未追蹤檔）：不動、不印 SYNCED、不報錯（#882）', t => {
+  const plain = plainStderr(t);
+  for (const [file, content] of [['notes.txt', 'untracked work\n'], ['.gitignore', 'edited\n']]) {
+    const f = fixture(t);
+    const stage = join(f.temp, 'stage');
+    git(f.repo, 'branch', 'pilot/integration', `${f.sha}^1`);
+    git(f.repo, 'worktree', 'add', '-q', stage, 'pilot/integration');
+    writeFileSync(join(stage, file), content);
+    const result = f.close('--repo', 'acme/app');
+    assert.equal(result.status, 0, `${file}\n${result.stdout}${result.stderr}`);
+    assert.deepEqual(lines(result), UNSYNCED, file);
+    assert.equal(stderrOf(f, result), plain, file);
+    assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), git(f.repo, 'rev-parse', `${f.sha}^1`), file);
+    assert.equal(readFileSync(join(stage, file), 'utf8'), content);
+  }
+});
+
+// 進行中的 Stage、sync-main、push 以整合分支的 tip 為準（pilot-land 的 STOP drift）：執行鎖有人持有時 Close 不移動它。
+test('pilot-land 執行鎖讀不懂或持有者還活著：不快轉；持有者結束後重跑才快轉（#882）', async t => {
+  const f = fixture(t);
+  git(f.repo, 'branch', 'pilot/integration', `${f.sha}^2`);
+  const before = git(f.repo, 'rev-parse', 'pilot/integration');
+  const lock = join(f.repo, '.scratch/pilot/landing.pid');
+  const unsynced = () => {
+    const result = f.close('--repo', 'acme/app');
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.deepEqual(lines(result).filter(line => line.startsWith('SYNCED')), []);
+    assert.equal(lines(result).at(-1), 'CLOSED 12');
+    assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), before);
+  };
+  writeFileSync(lock, 'not a landing line\n');
+  unsynced();
+  // 命令列含 pilot-land 的活行程（lib/pilot-store.mjs 的 landAlive 這樣認持有者）。
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'pilot-land'], { stdio: 'ignore' });
+  t.after(() => holder.kill('SIGKILL'));
+  writeFileSync(lock, `pid=${holder.pid} command=stage key=99 out=${join(f.temp, 'landing-99.out')}\n`);
+  unsynced();
+  holder.kill('SIGKILL');
+  await once(holder, 'exit');
+  const result = f.close('--repo', 'acme/app');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(lines(result).slice(-2), [`SYNCED ${f.sha} ff`, 'CLOSED 12']);
+  assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), f.sha);
+});
+
+test('整合分支取自 checkpoint 的 integration: 行：快轉那個分支，不碰 pilot/integration（#882）', t => {
+  const f = fixture(t, { header: 'integration: pilot/custom @ abc1234\n' });
+  git(f.repo, 'branch', 'pilot/custom', `${f.sha}^2`);
+  git(f.repo, 'branch', 'pilot/integration', `${f.sha}^2`);
+  const result = f.close('--repo', 'acme/app');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(lines(result).slice(-2), [`SYNCED ${f.sha} ff`, 'CLOSED 12']);
+  assert.equal(git(f.repo, 'rev-parse', 'pilot/custom'), f.sha);
+  assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), git(f.repo, 'rev-parse', `${f.sha}^2`));
+});
+
+test('checkpoint 的 integration: 行不是現有的本機分支（選項、路徑、revision 寫法）：不快轉任何分支，輸出同修改前（#882）', t => {
+  const plain = plainStderr(t);
+  for (const name of ['--upload-pack=x', '-d', '../heads/pilot/integration', 'pilot/integration..main', 'pilot/integration~0', 'pilot/integration^{commit}', 'pilot/missing']) {
+    const f = fixture(t, { header: `integration: ${name} @ abc1234\n` });
+    git(f.repo, 'branch', 'pilot/integration', `${f.sha}^2`);
+    const result = f.close('--repo', 'acme/app');
+    assert.equal(result.status, 0, `${name}\n${result.stdout}${result.stderr}`);
+    assert.deepEqual(lines(result), UNSYNCED, name);
+    assert.equal(stderrOf(f, result), plain, name);
+    assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), git(f.repo, 'rev-parse', `${f.sha}^2`), name);
+  }
 });
