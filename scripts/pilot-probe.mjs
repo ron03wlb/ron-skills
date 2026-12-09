@@ -33,6 +33,8 @@
 //   --worker-state <路徑>（#466）：worker checkpoint 的路徑，`<worktree>`、`<n>` 換成成員列的 worktree 與號碼，預設 `<worktree>/.scratch/issue-run-<n>/state.md`；
 //            terminal 已結束卻沒有結果行時讀它，見下面的 WORKER … from-state。
 //   --retro-collect-in <checkout>（CoS item 89）：Retro trigger 的 --collect-in（`/retro-collect` 在別的 checkout 跑時才帶），預設主 checkout。
+//            帶了而它不是既有的目錄時（同目錄有 pilot-retro-due.mjs 才檢查），整支只印 STOP retro-collect-in <path> missing（`<path>` 是旗標原值）、exit 4：
+//            什麼都不讀、`--apply`／`--status` 不寫（#881：investing 傳了打錯的路徑，照印 `RETRO_IDLE 0 oldest=-`、exit 0，和路徑正確時分不出來）。
 //   --tail <handle> [--lines <n>]（取代主 checkout 引數，只做這件事）：印那個 worker 分頁畫面的最後 n 行（預設 40），給 Watch 用，不必手拼 JSON 或依賴 jq（#295）；
 //            沒有 ORCA_CLI_COMMAND 或讀不到時 stderr 說明、exit 1。
 //   --apply、--status 都不改其他輸出行，stdout 與不帶旗標時相同（APPLY_MISS、PARENT_APPLY_FAILED 除外）。
@@ -128,6 +130,10 @@
 //          done 的成員被 gates.md 開著的 gate 以 `- hold：#<n>` hold 住（pilot-gate open --hold）時，每個先印 HELD <n> <gate id>（依成員列順序），
 //          這時不印 STAGEABLE（pilot-land 會 STOP held）；MOVE 照印、排在 HELD 之後（PARKED 沒有 done 成員，不會有 HELD）；gate resolved 後恢復（#367）；
 //          不是 done 的成員裡有 batch key 那張時（pilot-batch move 會 STOP same-batch，#357）改印 MOVE <key> <done 的成員…>；
+//          dispatched 的 batch 裡 done 的成員（這一輪剛讀到 DONE 的也算，其他成員還在跑也印）的 issue-run checkpoint（`--worker-state` 的路徑）有 `[confirm]` ruling、
+//          gates.md 卻沒有 gate 指向 #n（開著或已 resolved 都算）時印 CONFIRM_OPEN <n> <筆數>，依成員列順序、在這個 batch 的 HELD／STAGEABLE／MOVE 之前
+//          （#881：pilot-land 對它會 `STOP operator-questions <n> <筆數>`，判讀是同一份 lib/pilot-store.mjs 的 unaskedConfirms、筆數相同；先照它開 gate 再 Stage，
+//          不必等 land 跑起來才擋。只是提示：STAGEABLE 等其他行照印；有 gate 指向、沒有 `[confirm]`、checkpoint 讀不到、請求分支的成員不印）；
 //          開著的 batch 裡 stop 的成員（這一輪剛讀到 STOP 的也算）的 Issue 有 blocked_by、而且每張都已關閉時印 UNBLOCKED <key> <n>
 //          （#357；gh 失敗、成員的 Issue 已關閉、成員有 pilot-batch hold 記下的 `held:` 行、或 Issue 欄是 #n 的 gate 還開著時不印，#765）；
 //          開著、還沒合入（current 不是 merged／pushed，#563：已合入等 main 的舊批次每輪各印一行）的 batch 裡 done 的成員（這一輪剛讀到 DONE 的也算）的
@@ -178,7 +184,7 @@
 //          門檻取主分支的 adapter 與它 Pilot 段連到的檔裡的 `Handoff context: <n>`，沒宣告時 200000），達門檻時 HANDOFF_DUE 帶 ` context=<tokens>`
 //          （批數也到期時合成同一行）；讀不到 transcript 或沒有 usage 時印 HANDOFF_CONTEXT ?/<門檻> WARN <原因>，不觸發
 //   全機上限：CAPACITY_ENV_MISSING PILOT_MACHINE_WORKER_CAP、OVER_CAP <合計> <上限>｜CAPACITY_FULL <合計>/<上限> [<repo>=<n>...]（帶 --capacity 時，見上）
-// exit：0 印完；2 用法錯誤；3 `--apply` 的 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，該 batch 沒寫、其他行照印，#345）；1 其他失敗（Bare guard 或 git status 失敗、APPLY_MISS、PARENT_APPLY_FAILED 等）。
+// exit：0 印完；2 用法錯誤；4 `STOP retro-collect-in <path> missing`（只印這一行）；3 `--apply` 的 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，該 batch 沒寫、其他行照印，#345）；1 其他失敗（Bare guard 或 git status 失敗、APPLY_MISS、PARENT_APPLY_FAILED 等）。
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -188,7 +194,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { changedUnits } from './lib/changed-units.mjs';
 import { mergeConflicts } from './lib/merge-tree.mjs';
 import { hasRefs, templateRefs } from './lib/template-refs.mjs';
-import { batchMembers, CheckpointLocked, checkpointCandidate, gateLines, gateSections, heldIssues, heldLine, isResolvedSection, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, pidAlive, readWorkerCheckpoint, regressingMark, requestBatchKey, tableCells, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
+import { batchMembers, CheckpointLocked, checkpointCandidate, gateIssues, gateLines, gateSections, heldIssues, heldLine, isResolvedSection, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, pidAlive, readWorkerCheckpoint, regressingMark, requestBatchKey, tableCells, unaskedConfirms, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
 import { SPINNER, orca } from './orca-session-send.mjs';
 import { PENDING, check as capacityCheck, closeSession, envMissingLines, ledgerPath, machineCap, readLedger, report, sessionRows, touchSessions, validRepo } from './pilot-capacity.mjs';
 import { POOL_FIELDS, blockerOpenScope, landedOn, mainPause, pool, prerequisiteOf } from './issue-pool.mjs';
@@ -1428,6 +1434,15 @@ export function stageLines(key, active, results, held = new Map()) {
 }
 
 /**
+ * `CONFIRM_OPEN <n> <筆數>`（#881）：done 的成員（`results` 裡這一輪剛讀到 DONE 的也算）的 issue-run checkpoint 有 `[confirm]` ruling、
+ * `gated`（gateIssues 的結果）卻沒有 gate 指向它時各一行，依成員列順序；判讀是 lib/pilot-store.mjs 的 unaskedConfirms，
+ * 和 pilot-land 的 `STOP operator-questions <n> <筆數>` 同一份、同一個筆數。只提示，不改 STAGEABLE 等其他行。
+ */
+export function confirmOpenLines(active, results, gated, pattern = WORKER_STATE) {
+  return unaskedConfirms(active.filter(m => stateNow(m, results) === 'done'), gated, pattern).map(({ n, count }) => `CONFIRM_OPEN ${n} ${count}`);
+}
+
+/**
  * stop 成員的 blocker 全關了（#357）：開著的 batch 裡 stop 的成員（這一輪剛讀到 STOP 的也算），它的 Issue 有 blocked_by、而且每張（不分 repo）都已關閉時
  * 印 `UNBLOCKED <key> <n>`，依成員列的順序；停的原因另有其他的不印（#765）：成員有 `held:` 行（parseBatch 的 held），或 `gates`（openGates 的結果）
  * 有開著的 gate 的 Issue 欄是 `#<n>`（與 humanNoGateLines 同一個 refs 解析）。`issues` 是 tracker 上開著的 Issue（GraphQL 節點）；gh 失敗時是空的，不印。
@@ -1835,6 +1850,17 @@ export async function retroLines(ctx, checkout, { collectIn, issues } = {}) {
   return result || failed ? [line] : [];
 }
 
+/**
+ * #881：`--retro-collect-in` 的值不是既有目錄時的 `STOP retro-collect-in <path> missing`（同目錄 pilot-retro-due.mjs 的 collectInMissing，兩支印同一行）；
+ * 沒帶旗標、目錄在、或沒有那支（旗標沒有作用）時 null。
+ */
+export async function retroCollectInMissing(path) {
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'pilot-retro-due.mjs');
+  if (path === undefined || !existsSync(script)) return null;
+  const { collectInMissing } = await import(pathToFileURL(script).href);
+  return collectInMissing?.(path) ?? null;
+}
+
 /** #736：同目錄 pilot-retro-due.mjs 的收集者紀錄判斷 `handle => 已收完`；沒有那支或沒有紀錄時 undefined。 */
 async function collectedRetro(collectIn) {
   const script = join(dirname(fileURLToPath(import.meta.url)), 'pilot-retro-due.mjs');
@@ -1919,6 +1945,9 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
     }
     if (apply && results.length) out.push(...applyResults(join(pilot, file), key, results));
     if (/^dispatched\b/.test(current)) {
+      // #881：done 成員（這一輪剛讀到 DONE 的也算）的 `[confirm]` ruling 還沒有 gate 指向時先提示，排在 STAGEABLE 之前：pilot-land 會 STOP operator-questions。
+      // gates.md 在這裡重讀：上面讀 terminal 可能等了一陣子（Wait then act）。
+      out.push(...confirmOpenLines(active, results, gateIssues(readStore(pilot, 'gates.md')), ctx.workerState));
       const stage = stageLines(key, active, results, held);
       // #837：Stage 與 push 共用 landing.pid；pilot-land 還活著持鎖時，印 STAGEABLE 會讓 coordinator 跑 Stage 撞 STOP busy，改印 STAGE_WAIT、不試合併。
       const stageable = stage.includes(`STAGEABLE ${key}`);
@@ -2044,6 +2073,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (bad || positional.length !== 1 || ('capacity' in options && (!validRepo(options.capacity) || machineCap() === undefined))) {
     console.error(USAGE);
     process.exit(2);
+  }
+  // #881：打錯的 --retro-collect-in 讀不到收集紀錄，RETRO 行會和「沒有未收集的 retro」一樣；讀任何狀態、寫任何檔之前就停。
+  const collectInStop = await retroCollectInMissing(options.retroCollectIn);
+  if (collectInStop) {
+    console.log(collectInStop);
+    process.exit(4);
   }
   try {
     const out = await probe({ cli, workerState: options.workerState }, checkout, options);

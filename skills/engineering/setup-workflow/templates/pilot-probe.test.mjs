@@ -505,6 +505,47 @@ test('done 成員被開著的 gate hold 住時印 HELD <n> G<k>、不印 STAGEAB
   assert.ok(!out.some(line => line.startsWith('HELD ')), out.join('\n'));
 });
 
+// #881（investing #892、#827、#875、#882）：worker 回報 DONE 時 checkpoint 已有 `[confirm]` ruling，probe 只印 WORKER <n> DONE、STAGEABLE，
+// 要等 pilot-land 才 `STOP operator-questions <n> <count>`（exit 4），coordinator 開 gate 後再重跑一次 land。
+test('done 成員的 checkpoint 有 [confirm] ruling、gates.md 沒有它的 gate：印 CONFIRM_OPEN <n> <筆數>，排在 STAGEABLE 之前；有 gate、沒有 [confirm]、讀不到 checkpoint 時不印', t => {
+  const { batch, probe, pilot, temp } = fixture(t, { screens: {
+    term_434: { status: 'running', tail: [`DONE 434 ${SHA}`, '❯'] },
+    term_435: { status: 'running', tail: ['✳ Fiddle-faddling… (1m 32s · ↓ 1.2k tokens)'] },
+  } });
+  const worktree = (n, rulings) => {
+    const dir = join(temp, `issue-${n}`);
+    mkdirSync(join(dir, `.scratch/issue-run-${n}`), { recursive: true });
+    writeFileSync(join(dir, `.scratch/issue-run-${n}/state.md`), `# issue-run ${n}\n\n## rulings\n${rulings}`);
+    return dir;
+  };
+  // 432 的 rulings 與 pilot-land.test.mjs 的 operator-questions 測試同一份（那邊是 `STOP operator-questions 432 2`）。
+  const two = '- [confirm] 來源用 A；Issue 沒指定；source 驗收 2；rejected B\n[confirm] budgets.yaml 額度 300；沿用舊值；source ADR 0002；rejected 500\n'
+    + '- [reversible] 測試放 tests/；慣例；source 驗收 1；rejected 無\n';
+  batch('432-433', 'dispatched 2026-11-18T10:00:00+08:00', [
+    { n: 432, state: 'done', candidate: 'abc1234', worktree: worktree(432, two) },
+    { n: 433, state: 'done', candidate: 'abc1234', worktree: worktree(433, '- [reversible] 只有可逆的；慣例；source 驗收 1；rejected 無\n') },
+  ]);
+  // 434 這一輪才讀到 DONE（列還是 running）、435 還在跑：不等整批 done 就印。436 的 worktree 不在（checkpoint 讀不到）。
+  batch('434-435', 'dispatched 2026-11-18T10:00:00+08:00', [{ n: 434, worktree: worktree(434, '* [confirm] 對外欄位改名；沿用既有；source 驗收 3；rejected 不改\n') }, { n: 435 }]);
+  batch('436', 'dispatched 2026-11-18T10:00:00+08:00', [{ n: 436, state: 'done', candidate: 'abc1234' }]);
+  // stop 的成員、不是 dispatched 的 batch 不印。
+  batch('437', 'dispatched 2026-11-18T10:00:00+08:00', [{ n: 437, state: 'stop', worktree: worktree(437, '- [confirm] x；y；source z；rejected w\n') }]);
+  batch('438', 'merged ' + SHA, [{ n: 438, state: 'done', candidate: 'abc1234', worktree: worktree(438, '- [confirm] x；y；source z；rejected w\n') }]);
+  writeFileSync(join(pilot, 'gates.md'), '# Gates\n\n## G7 #77 別張單\n- Issue：#77\n- opened：2026-11-18T11:00:00+08:00\n');
+  const confirms = out => out.filter(line => line.startsWith('CONFIRM_OPEN '));
+  let out = lines(probe());
+  assert.deepEqual(confirms(out), ['CONFIRM_OPEN 432 2', 'CONFIRM_OPEN 434 1'], out.join('\n'));
+  assert.ok(out.includes('STAGEABLE 432-433'), '只多印提示行，STAGEABLE 照印');
+  assert.ok(out.indexOf('CONFIRM_OPEN 432 2') < out.indexOf('STAGEABLE 432-433'), out.join('\n'));
+  assert.ok(out.indexOf(`WORKER 434 DONE ${SHA}`) < out.indexOf('CONFIRM_OPEN 434 1'), out.join('\n'));
+  // 有 gate 指向（開著或已 resolved 都算，同 pilot-land 的關卡）就不印。
+  writeFileSync(join(pilot, 'gates.md'), '# Gates\n\n## G29 #432 來源與額度\n- Issue：#432\n- opened：2026-11-19T11:00:00+08:00\n- resolved 2026-11-19T12:00:00+08:00 照 ruling\n'
+    + '\n## G30 #434 欄位改名\n- Issue：#434\n- opened：2026-11-19T11:00:00+08:00\n');
+  out = lines(probe());
+  assert.deepEqual(confirms(out), [], out.join('\n'));
+  assert.ok(out.includes('STAGEABLE 432-433'), out.join('\n'));
+});
+
 // #191：batch 94 停在 `current: staged`，兩次 Regression 都 exit 1（計時測試在高負載下 flake），成員 done；
 // probe 對 staged 的 batch 什麼都不印，接手的 coordinator 照 probe 行動就漏掉它。最後一行 regression 不是 staged SHA 的 exit 0
 // （exit 不是 0、沒寫 exit、SHA 是先前那次 stage 的，或根本沒有這行）時印 RESTAGE <key> regression-failed <code 或 none>。
@@ -2926,7 +2967,7 @@ test('watch 的記錄早於成員的 started 或最後一次 resumed、號碼不
 test('adapter 有 Retro trigger 條目時印 RETRO_ 行（重用 tracker 查詢，不再跑 gh issue list）；沒有條目不印（CoS item 89）', t => {
   const created = hours => new Date(Date.now() - hours * 3_600_000).toISOString();
   const retro = (number, hours, body = '1. x') => ({ number, body, createdAt: created(hours), labels: { nodes: [{ name: 'retro-candidates' }] }, blockedBy: { nodes: [] }, parent: null });
-  const { probe, repo, ghLog } = fixture(t, { issues: [retro(1, 75), retro(2, 1), retro(3, 1, 'From: retro-collect\n1. y'), { ...retro(4, 99), labels: { nodes: [{ name: 'ready-for-agent' }] } }] });
+  const { probe, repo, temp, ghLog } = fixture(t, { issues: [retro(1, 75), retro(2, 1), retro(3, 1, 'From: retro-collect\n1. y'), { ...retro(4, 99), labels: { nodes: [{ name: 'ready-for-agent' }] } }] });
   const retroLine = result => result.stdout.split('\n').filter(line => line.startsWith('RETRO_'));
   assert.deepEqual(retroLine(probe()), [], '沒有 adapter：不印');
   mkdirSync(join(repo, 'docs/agents'), { recursive: true });
@@ -2939,10 +2980,34 @@ test('adapter 有 Retro trigger 條目時印 RETRO_ 行（重用 tracker 查詢�
   const order = due.stdout.trim().split('\n');
   assert.ok(order.indexOf(retroLine(due)[0]) < order.findIndex(line => line.startsWith('HANDOFF_COUNT ')), '在 HANDOFF_COUNT 之前');
   assert.doesNotMatch(readFileSync(ghLog, 'utf8'), /"issue","list"/, '用 probe 已抓的 Issue');
-  const collectIn = probe({ args: ['--retro-collect-in', '/elsewhere'] });
-  assert.deepEqual(retroLine(collectIn), [`RETRO_DUE 2 oldest=75.0h → node scripts/pilot-retro-due.mjs ${repo} --collect-in /elsewhere --start`]);
+  const elsewhere = join(temp, 'elsewhere');
+  mkdirSync(elsewhere);
+  const collectIn = probe({ args: ['--retro-collect-in', elsewhere] });
+  assert.deepEqual(retroLine(collectIn), [`RETRO_DUE 2 oldest=75.0h → node scripts/pilot-retro-due.mjs ${repo} --collect-in ${elsewhere} --start`]);
   writeFileSync(join(repo, '.scratch/pilot/batch-523.md'), '# batch 523\ncurrent: staged abc1234\n');
   assert.deepEqual(retroLine(probe()), ['RETRO_WAIT staged 523 2 oldest=75.0h']);
+});
+
+// #881（investing retro 1209b）：--retro-collect-in 打錯成不存在的路徑，照印 `RETRO_IDLE 0 oldest=-`、exit 0；改對路徑後同一時段是 `RETRO_IDLE 1 oldest=0.0h`。
+test('--retro-collect-in 的路徑不存在：只印 STOP retro-collect-in <path> missing、exit 4，--apply 什麼都不寫；路徑存在時照舊印 RETRO_ 行', t => {
+  const created = hours => new Date(Date.now() - hours * 3_600_000).toISOString();
+  const { probe, repo, temp, pilot, batch } = fixture(t, {
+    issues: [{ number: 1, body: '1. x', createdAt: created(1), labels: { nodes: [{ name: 'retro-candidates' }] }, blockedBy: { nodes: [] }, parent: null }],
+    screens: { term_7: { status: 'running', tail: [`DONE 7 ${SHA}`, '❯'] } },
+  });
+  mkdirSync(join(repo, 'docs/agents'), { recursive: true });
+  writeFileSync(join(repo, 'docs/agents/issue-run.md'), '# adapter\n\n## Pilot\n\n- **Retro trigger.** `Retro trigger: count=5 age=8h`。\n');
+  batch('7', 'dispatched 2026-12-09T10:00:00+08:00', [{ n: 7 }]);
+  const missing = join(temp, 'no-such-checkout');
+  const stopped = probe({ args: ['--apply', '--retro-collect-in', missing] });
+  assert.equal(stopped.stdout, `STOP retro-collect-in ${missing} missing\n`, stopped.stderr);
+  assert.equal(stopped.status, 4);
+  assert.match(readFileSync(join(pilot, 'batch-7.md'), 'utf8'), /\| running \|/, '--apply 沒寫回 DONE');
+  mkdirSync(missing);
+  const present = probe({ args: ['--retro-collect-in', missing] });
+  assert.equal(present.status, 0, present.stderr);
+  assert.deepEqual(present.stdout.split('\n').filter(line => /^(RETRO_|STOP )/.test(line)), ['RETRO_IDLE 1 oldest=1.0h threshold count=5 age=8h']);
+  assert.deepEqual(probe().stdout.split('\n').filter(line => /^(RETRO_|STOP )/.test(line)), ['RETRO_IDLE 1 oldest=1.0h threshold count=5 age=8h'], '沒帶旗標：不變');
 });
 
 test('tracker 查詢失敗時 Retro trigger 由 pilot-retro-due 自己查（gh 也失敗時 RETRO_FAILED，不中斷其他行）', t => {
