@@ -267,6 +267,19 @@ test('測試自己印出 `ℹ fail <n>`、`✖ failing tests:` 這類行：計�
   assert.deepEqual(lines(result.stderr).filter(line => /^loudbad: /.test(line)).map(line => line.replace(/ENOENT.*/, 'ENOENT')), ['loudbad: 要旁邊的 opt.mjs: Error: ENOENT']);
 });
 
+// fresh 最後一輪 review-only：--test-isolation=none 時測試就跑在 runner 裡，它的 exit 回呼印的東西排在正式摘要之後，計數取到假的 `ℹ fail 7`，通過的範本被判 FAIL。
+test('通過與否以 node --test 的 exit code 為準：測試在正式摘要之後印出 `ℹ fail <n>`，通過的範本仍是 STANDALONE_OK，沒過的仍是 STANDALONE_FAIL', t => {
+  const late = "process.on('exit', () => { console.log('ℹ tests 9'); console.log('ℹ pass 2'); console.log('ℹ fail 7'); });\n";
+  const dir = templates(t, {
+    'late.mjs': 'export const late = 1;\n', 'late.test.mjs': `${PASS}${late}`,
+    'latebad.mjs': 'export const latebad = 1;\n', 'latebad.test.mjs': `${NEEDS_OPT}${late}`,
+  });
+  const result = check('--templates', dir, 'late', 'latebad', { NODE_OPTIONS: '--test-isolation=none' });
+  // 計數只是顯示用：這裡取到的是測試自己印的那一組。
+  assert.deepEqual(lines(result.stdout), ['STANDALONE_OK late', 'STANDALONE_FAIL latebad pass=2 fail=7'], result.stderr);
+  assert.equal(result.status, 1);
+});
+
 test('STANDALONE_TOTAL_MS、STANDALONE_IDLE_MS 大過計時器上限（2^31-1 毫秒）：照上限算，不會一開跑就中止', t => {
   const dir = templates(t, { 'a.mjs': 'export const a = 1;\n', 'a.test.mjs': PASS });
   for (const key of ['STANDALONE_TOTAL_MS', 'STANDALONE_IDLE_MS']) {
@@ -328,19 +341,59 @@ test('中止途中測試又另開子行程：先停住整棵樹再找，找到�
   await assertNoneLeft(t, trace);
 });
 
-// fresh review 第三輪：runner 自己先結束、測試另開的子行程還握著輸出管線時，時限到了只殺行程（已經沒有可殺的），沒有人關管線，檢查器一直等。
-test('測試行程結束了、另開的子行程還握著輸出管線：時限到就放掉管線，印 STANDALONE_FAIL <名> hung idle=<秒>s，其他名稱照常查完', t => {
+/**
+ * 測試行程（runner）先結束、它另開的子行程還握著輸出管線的現場：回 { trace, args, options, sent }。
+ * 範本 pipe 的測試本身通過、不留 handle；另開的 sleep 繼承 stdout、stderr。--test-isolation=none 時測試就跑在 runner 裡（pid 寫進 $STANDALONE_TRACE/pid），
+ * sleep（pid 寫進 child）握著的正是檢查器在讀的管線。以 `node ...args`、options(要加的環境變數) 開檢查器查 pipe 與 ok。
+ * 檢查器帶一份 preload，process.kill 每呼叫一次就記一行 `<訊號> <對象>`；PATH 最前面的 ps 每被叫一次也記一行。sent() 回 { signals, ps }：兩份紀錄的內容，沒有就是空字串。
+ */
+function heldPipe(t) {
   const dir = templates(t, {
     'pipe.mjs': 'export const pipe = 1;\n',
-    // 測試本身通過、不留 handle；另開的 sleep 繼承 stdout、stderr。--test-isolation=none 時測試就跑在 runner 裡，sleep 握著的正是檢查器在讀的管線。
-    'pipe.test.mjs': "import { test } from 'node:test';\nimport { spawn } from 'node:child_process';\nimport { writeFileSync } from 'node:fs';\nimport { join } from 'node:path';\ntest('另開的子行程握著管線', () => {\n  const child = spawn('sleep', ['300'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });\n  child.unref();\n  writeFileSync(join(process.env.STANDALONE_TRACE, 'child'), String(child.pid));\n});\n",
+    'pipe.test.mjs': "import { test } from 'node:test';\nimport { spawn } from 'node:child_process';\nimport { writeFileSync } from 'node:fs';\nimport { join } from 'node:path';\ntest('另開的子行程握著管線', () => {\n  writeFileSync(join(process.env.STANDALONE_TRACE, 'pid'), String(process.pid));\n  const child = spawn('sleep', ['300'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });\n  child.unref();\n  writeFileSync(join(process.env.STANDALONE_TRACE, 'child'), String(child.pid));\n});\n",
     'ok.mjs': 'export const ok = 1;\n', 'ok.test.mjs': PASS,
   });
   const trace = mkdtempSync(join(realTmpdir(), 'standalone-trace-'));
-  t.after(() => rmSync(trace, { recursive: true, force: true }));
-  // 那個 sleep 的父行程已經結束、被 init 收養，檢查找不到它（檔頭寫明不在範圍），這裡自己收。
-  t.after(() => { try { process.kill(Number(readFileSync(join(trace, 'child'), 'utf8')), 'SIGKILL'); } catch { /* 已結束或沒開起來 */ } });
-  const result = spawnSync('node', [script, '--templates', dir, 'pipe', 'ok'], { cwd: root, encoding: 'utf8', env: { ...env, NODE_OPTIONS: '--test-isolation=none', STANDALONE_TRACE: trace, STANDALONE_IDLE_MS: '2000' }, timeout: 30_000, killSignal: 'SIGTERM' });
+  // 那個 sleep 的父行程已經結束、被 init 收養，檢查找不到它（檔頭寫明不在範圍），這裡自己收。它的 pid 記在 trace 裡：先收它，再刪目錄。
+  t.after(() => {
+    try { process.kill(Number(readFileSync(join(trace, 'child'), 'utf8')), 'SIGKILL'); } catch { /* 已結束或沒開起來 */ }
+    rmSync(trace, { recursive: true, force: true });
+  });
+  const preload = join(trace, 'log-signals.cjs');
+  writeFileSync(preload, "const { appendFileSync } = require('node:fs');\nconst { join } = require('node:path');\nconst kill = process.kill;\nprocess.kill = function (pid, signal) { appendFileSync(join(process.env.STANDALONE_TRACE, 'signals'), `${signal} ${pid}\\n`); return kill.apply(this, arguments); };\n");
+  const bin = join(trace, 'bin');
+  mkdirSync(bin);
+  const realPs = spawnSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim();
+  writeFileSync(join(bin, 'ps'), `#!/bin/sh\necho "$*" >> "$STANDALONE_TRACE/ps-calls"\nexec "${realPs}" "$@"\n`);
+  chmodSync(join(bin, 'ps'), 0o755);
+  const args = ['--require', preload, script, '--templates', dir, 'pipe', 'ok'];
+  const options = extra => ({ cwd: root, encoding: 'utf8', env: { ...env, PATH: `${bin}:${env.PATH}`, NODE_OPTIONS: '--test-isolation=none', STANDALONE_TRACE: trace, ...extra } });
+  const read = file => (existsSync(join(trace, file)) ? readFileSync(join(trace, file), 'utf8') : '');
+  return { trace, args, options, sent: () => ({ signals: read('signals'), ps: read('ps-calls') }) };
+}
+
+// fresh review 第三輪：runner 自己先結束、測試另開的子行程還握著輸出管線時，時限到了只殺行程（已經沒有可殺的），沒有人關管線，檢查器一直等。
+// fresh 最後一輪 review-only：那時 runner 的 pid 已被回收，再對它、它的行程群組或照它找到的後代送訊號，pid 被重用時會打到無關的行程。
+test('測試行程結束了、另開的子行程還握著輸出管線：時限到就放掉管線，印 STANDALONE_FAIL <名> hung idle=<秒>s，其他名稱照常查完；不再送任何訊號、不找後代', t => {
+  const { args, options, sent } = heldPipe(t);
+  const result = spawnSync('node', args, { ...options({ STANDALONE_IDLE_MS: '2000' }), timeout: 30_000, killSignal: 'SIGTERM' });
   assert.deepEqual(lines(result.stdout), ['STANDALONE_FAIL pipe hung idle=2s', 'STANDALONE_OK ok'], `${result.error ?? ''}${result.stderr}`);
   assert.equal(result.status, 1);
+  assert.deepEqual(sent(), { signals: '', ps: '' }, '測試行程結束之後還在送訊號或找後代');
+});
+
+test('檢查自己收到 SIGTERM 時，已經結束的測試行程也不再送訊號、不找後代：exit 143', async t => {
+  const { trace, args, options, sent } = heldPipe(t);
+  // 無輸出逾時拉長到這個測試用不到：只走「檢查被中止」那條路。
+  const checker = spawn('node', args, { ...options({ STANDALONE_IDLE_MS: '120000' }), stdio: 'ignore' });
+  t.after(() => checker.kill('SIGKILL'));
+  const exited = once(checker, 'exit');
+  // 等 runner 寫下 pid，再等到檢查器回收它（kill 0 拿到 ESRCH；還是殭屍時檢查器還沒看到它結束）。
+  const reaped = () => { try { process.kill(Number(readFileSync(join(trace, 'pid'), 'utf8')), 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
+  for (const deadline = Date.now() + 30_000; !reaped() && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(reaped(), '測試行程沒有結束');
+  checker.kill('SIGTERM');
+  const [code] = await exited;
+  assert.equal(code, 143);
+  assert.deepEqual(sent(), { signals: '', ps: '' }, '測試行程結束之後還在送訊號或找後代');
 });
