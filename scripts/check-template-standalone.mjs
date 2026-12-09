@@ -13,13 +13,14 @@
 //   copy-templates.mjs 與範本目錄先照工作樹現況（--tree 時照那棵樹）複製到暫存的來源 repo 並 commit，跑的是那份快照：真的那支遇到正本有未提交改動就 exit 2、
 //   來源分支落後 upstream 就 exit 1，而 pre-commit 與開發中的工作樹正是這兩種狀態。快照與工作樹的內容一字不差。
 // stdout 每個名稱一行，照參數順序：
-//   STANDALONE_OK <名>
+//   STANDALONE_OK <名>                       node --test exit 0（通過與否只看它的 exit code，下面的計數是給人看的）
 //   STANDALONE_FAIL <名> pass=<n> fail=<n>   測試沒過（fail 含 cancelled）；stderr 每個失敗的測試一行 `<名>: <測試名稱>: <第一行錯誤>`，不印整份輸出
 //   STANDALONE_FAIL <名> copy exit=<code>     copy-templates.mjs 自己失敗（宣告的相依不存在、正本不在只剩測試）；stderr 一行 `<名>: <它 stderr 的最後一行>`
 //   STANDALONE_FAIL <名> hung idle=<秒>s      測試行程這麼久沒有任何輸出（測試跑完還留著 handle 時 node --test 不會結束，--test-timeout 只管單一測試）：
 //                                           整組行程連同測試另開行程群組的後代一起中止；stderr 一行 `<名>: 測試行程 <秒> 秒沒有輸出，已中止；最後的輸出：<最後一行>`
 //   STANDALONE_FAIL <名> hung total=<秒>s     測試行程跑了這麼久還沒結束（留著的 handle 一直在印東西時，無輸出那一條永遠等不到）：
 //                                           同樣中止；stderr 一行 `<名>: 測試行程跑了 <秒> 秒還沒結束，已中止；最後的輸出：<最後一行>`
+//                                           兩種 hung 到時限時測試行程已經自己結束（只剩它留下的行程握著輸出管線）的話，不送任何訊號，只放掉管線
 //   STANDALONE_SKIP <名> no-test             沒有 <名>.test.mjs
 // 修法：測試一定要那個檔，就在測試正本宣告 `// copy-templates: requires <檔名>`（空白分隔）；那個檔對該範本是選用檔，就讓測試在缺檔時 skip
 //   （`{ skip: !existsSync(join(import.meta.dirname, '<檔名>')) && '…' }`，#870 pilot-probe.test.mjs 的做法）。
@@ -119,8 +120,11 @@ const signal = (target, name) => { try { process.kill(target, name); } catch { /
  * SIGKILL child 的行程群組與它所有的後代。先找後代再殺：群組一死，另開群組的後代就被 init 收養，找不到了。
  * 找之前先 SIGSTOP：還在跑的行程可以在 ps 快照之後再開出新的子行程，停住的開不了。每找到新的後代就停住它、再找一輪，
  * 到沒有新的為止（那時整棵樹都停著，不會再長），最後一起 SIGKILL。
+ * child 已經結束（node 看到它的 exit，pid 已被回收）時什麼都不送、也不找後代：那個 pid 可能已經是別的行程，照它送訊號會停住或殺掉無關的行程。
+ * 還沒看到 exit 的 child 不是還在跑就是還沒被回收的殭屍，pid 不會被重用；這個函式是同步的，中途 node 也收不到 exit。
  */
 const killTree = child => {
+  if (child.exitCode !== null || child.signalCode !== null) return;
   signal(-child.pid, 'SIGSTOP');
   const found = new Set();
   for (let round = 0; round < 50; round++) {
@@ -136,7 +140,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { groups.fo
 
 /**
  * 跑一條指令到結束：{ status, hung, stdout, stderr }；開不起來時 status 是 null、stderr 是錯誤訊息。stdout、stderr 各只有結尾 KEEP_CHARS 個字元。
- * 給時限（idleMs、totalMs 都要）時子行程自成一個行程群組，到時 SIGKILL 整組與它的後代（killTree）並把 hung 設成原因：
+ * 給時限（idleMs、totalMs 都要）時子行程自成一個行程群組，到時 SIGKILL 整組與它的後代（killTree；子行程已經結束時不送訊號，只放掉管線）並把 hung 設成原因：
  * stdout 與 stderr 連續 idleMs 都沒有輸出是 'idle'，開跑後過了 totalMs 還沒結束是 'total'（不管有沒有輸出）。不給時 hung 是 null。
  */
 function run(command, args, options, { idleMs, totalMs } = {}) {
@@ -185,7 +189,8 @@ async function checkOne(name, { templates, copier, work, env }) {
       return { line: `STANDALONE_FAIL ${name} hung ${tested.hung}=${seconds}s`, errors: [`${name}: ${what}，已中止；最後的輸出：${lastLine(tested.stdout) || lastLine(tested.stderr)}`] };
     }
     const { pass, fail, failures } = parseSpec(tested.stdout);
-    if (tested.status === 0 && fail === 0) return { line: `STANDALONE_OK ${name}`, errors: [] };
+    // 通過與否只看 node --test 的 exit code；計數與失敗清單是給人看的，測試印得出同樣格式的行（--test-isolation=none 時還能排在正式摘要之後）。
+    if (tested.status === 0) return { line: `STANDALONE_OK ${name}`, errors: [] };
     const errors = failures.map(({ name: title, error }) => `${name}: ${title}: ${error}`);
     return { line: `STANDALONE_FAIL ${name} pass=${pass} fail=${fail}`, errors: errors.length ? errors : [`${name}: ${lastLine(tested.stderr) || lastLine(tested.stdout)}`] };
   } finally {
