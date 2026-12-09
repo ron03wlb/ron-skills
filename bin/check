@@ -196,7 +196,8 @@ if want sync-skills; then
 sync_status=0
 bin/sync-skills --check 2> "$tmp/sync-skills.err" || sync_status=$?
 cat "$tmp/sync-skills.err" >&2
-[[ $sync_status -eq 0 ]] || { step='bin/sync-skills --check'; (exit "$sync_status"); }
+# 不靠 ERR trap、直接印結果行再結束：bash 3.2（macOS）對 `|| { …; (exit n); }` 既不觸發 ERR trap 也不照 set -e 結束，CHECK_FAIL 漏印、後面的步驟照跑（PR 896 的 checks-macos）。
+if [[ $sync_status -ne 0 ]]; then step='bin/sync-skills --check'; check_fail "$step"; exit "$sync_status"; fi
 fi
 if want links; then
 node scripts/check-links.mjs
