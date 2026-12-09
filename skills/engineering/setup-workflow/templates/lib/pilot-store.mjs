@@ -159,9 +159,10 @@ const LANDING_LINE = /^pid=(\d+) command=(\S+) key=(\S+) out=(.+)$/;
 /**
  * 讀 pilot-land 執行鎖 `<checkout>/.scratch/pilot/landing.pid`（一行 `pid=<pid> command=<push|sync-main|stage> key=<key> out=<輸出檔>`）：
  * 傳回 `{ raw, mtime, pid, command, key, out }`（讀不懂時只有 raw、mtime，pid 是 null），沒有鎖時 undefined。不判斷存活，存活用 landAlive(pid)。
+ * `name` 是鎖的檔名：pilot-land-main.mjs 的整條落地鏈用同一種格式、另一個檔 `land-main.pid`（#891），省略時是 landing.pid。
  */
-export function landingHolder(checkout) {
-  const lock = join(storeDir(checkout), LANDING_LOCK);
+export function landingHolder(checkout, name = LANDING_LOCK) {
+  const lock = join(storeDir(checkout), name);
   let raw;
   let mtime;
   try {
@@ -176,9 +177,10 @@ export function landingHolder(checkout) {
  * 取得 pilot-land 執行鎖（#693：push、sync-main、Stage 互斥，Probe 據此印 PUSHING）：以 O_EXCL 建立，內容是本行程的 pid、command、key 與 out。
  * 鎖已在而持有者還是活著的 pilot-land（landAlive）時不動任何東西，傳回那份鎖（`{ pid, command, key, out }`）；pid 已死、或讀不懂且超過 2 秒時搬開重搶。
  * 拿到時傳回 undefined，行程結束（含 process.exit、未捕捉的例外）時由 exit hook 移除；只移除內容仍是自己寫的那份。
+ * `name` 同 landingHolder（省略時是 landing.pid）。
  */
-export function acquireLanding(checkout, { command, key, out }) {
-  const lock = join(storeDir(checkout), LANDING_LOCK);
+export function acquireLanding(checkout, { command, key, out }, name = LANDING_LOCK) {
+  const lock = join(storeDir(checkout), name);
   const line = `pid=${process.pid} command=${command} key=${key} out=${out}\n`;
   mkdirSync(dirname(lock), { recursive: true });
   for (;;) {
@@ -189,7 +191,7 @@ export function acquireLanding(checkout, { command, key, out }) {
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
     }
-    const holder = landingHolder(checkout);
+    const holder = landingHolder(checkout, name);
     if (!holder) continue;
     if (holder.pid ? landAlive(holder.pid) : Date.now() - holder.mtime <= EMPTY_LOCK_MS) {
       if (holder.pid) return holder;
