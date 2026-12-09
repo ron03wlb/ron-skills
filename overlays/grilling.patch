@@ -1,5 +1,5 @@
 diff --git a/SKILL.md b/SKILL.md
-index 692b321..0fe4c15 100644
+index bfbc297..09efdb8 100644
 --- a/SKILL.md
 +++ b/SKILL.md
 @@ -1,22 +1,23 @@
@@ -50,4 +50,4 @@ index 692b321..0fe4c15 100644
 +
 +When the session ends by writing a spec outside `to-spec` (which runs it itself), run the `spec-review` skill on the draft before showing the user the final version.
  
- The session is done when the frontier is empty: every branch of the design tree visited, nothing left silently assumed. Do not act on it until the user confirms you have reached a shared understanding.
+ The session is done when the frontier is empty: every branch of the design tree visited, every fact looked up, nothing left silently assumed. Do not act on it until the user confirms you have reached a shared understanding.
