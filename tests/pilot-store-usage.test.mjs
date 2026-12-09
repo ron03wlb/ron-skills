@@ -17,7 +17,7 @@ const FIXTURES = 'tests/fixtures/pilot-store-usage';
 
 export const RESULT_LINE_SCRIPTS = [
   'pilot-register.mjs', 'pilot-decision.mjs', 'pilot-request.mjs', 'pilot-gate.mjs', 'pilot-hold.mjs', 'pilot-batch.mjs',
-  'pilot-capacity.mjs', 'pilot-pr-body.mjs', 'pilot-sources.mjs', 'pilot-land.mjs', 'pilot-close.mjs',
+  'pilot-capacity.mjs', 'pilot-pr-body.mjs', 'pilot-sources.mjs', 'pilot-land.mjs', 'pilot-close.mjs', 'pilot-land-main.mjs',
 ];
 
 // 表列：`| \`<script>\` | <command> | <stdout> | <exit> |`，`\|` 是儲存格內的 |。
