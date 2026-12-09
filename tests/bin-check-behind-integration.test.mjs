@@ -176,6 +176,16 @@ test('本機跑：bin/sync-skills --check 只提示 NEW（exit 0）、後面的�
   assert.match(result.stderr, new RegExp(`^${NEW}$`, 'm'));
 });
 
+// review 1209c：`MISSING <上游> checkout：…`、`MISSING windows …` 也以 MISSING 開頭，但不是上游漂移（scripts/ci-run.mjs 的 DRIFT_PATTERNS 只認「（上游已移除」）。
+test('本機跑：sync-skills 印的是 MISSING <上游> checkout 或 MISSING windows（不是上游漂移）→ 不印；exit code 照 sync-skills 的', t => {
+  const fx = fixture(t);
+  for (const line of ['MISSING Matt checkout：/nowhere（git clone 後再同步）', 'MISSING windows overlay/grilling（本 repo 沒有 overlays/grilling.patch，或上游清單沒有啟用 grilling，請更新 windows-skills.txt）']) {
+    const result = fx.local({ SYNC_ERR: line, SYNC_EXIT: '3' });
+    assert.equal(result.status, 3, result.lines.join('\n') + result.stderr);
+    assert.deepEqual(result.lines, ['CHECK_FAIL bin/sync-skills --check']);
+  }
+});
+
 test('本機跑：失敗但 bin/sync-skills 的 stderr 沒有漂移行（DUPLICATE、SKIP）→ 不印、不多跑 git，stderr 與 exit code 照舊', t => {
   const fx = fixture(t);
   let result = fx.local({ SYNC_ERR: 'DUPLICATE grilling', SYNC_EXIT: '1' });
