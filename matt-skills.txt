@@ -1,4 +1,4 @@
-# pin: 72188b29f453b07d5759c56e303e1542cb1cea92
+# pin: 1fffdf0c54d934d4cde43044cdf7477ec5284dfd
 engineering/ask-matt
 in-progress/chief-of-staff
 in-progress/claude-handoff
