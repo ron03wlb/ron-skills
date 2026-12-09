@@ -257,7 +257,7 @@ export const tableCells = line => line.split('|').slice(1, -1).map(cell => cell.
 export const WORKER_STATE = '<worktree>/.scratch/issue-run-<n>/state.md';
 
 /**
- * 成員的 worker checkpoint 內容（pilot-probe 的 stateResult 與 pilot-land 的 operator-questions 關卡共用，#743）：路徑是 pattern
+ * 成員的 worker checkpoint 內容（pilot-probe 的 stateResult 與下面的 unaskedConfirms 共用，#743）：路徑是 pattern
  * 的 `<worktree>`、`<n>` 換成成員列的 worktree 與號碼；成員沒有 worktree 或檔案讀不到時 undefined。
  */
 export function readWorkerCheckpoint(member, pattern = WORKER_STATE) {
@@ -267,6 +267,25 @@ export function readWorkerCheckpoint(member, pattern = WORKER_STATE) {
   } catch {
     return undefined;
   }
+}
+
+/** issue-run checkpoint 裡 `[confirm]` ruling 的行數（行首，前面可有 `- `／`* `）。 */
+export const confirmRulings = text => (text.match(/^[ \t]*(?:[-*][ \t]+)?\[confirm\]/gm) ?? []).length;
+
+/**
+ * checkpoint 有 `[confirm]` ruling、gates.md 卻沒有 gate 指向它的成員 `[{ n, count }]`，依 `members` 的順序。pilot-land 的 operator-questions 關卡（#406，
+ * 取第一個）與 pilot-probe 的 CONFIRM_OPEN（#881）共用這一份，兩邊的筆數才會相同。`gated` 是 gateIssues 的結果（開著或已 resolved 都算）；
+ * 請求分支（n 不是號碼）沒有 issue-run checkpoint，不檢查；成員沒有 worktree 或 checkpoint（`pattern`，同 readWorkerCheckpoint）讀不到時算 0 筆。
+ */
+export function unaskedConfirms(members, gated, pattern = WORKER_STATE) {
+  const found = [];
+  for (const m of members) {
+    if (!/^\d+$/.test(String(m.n)) || gated.has(String(m.n)) || !m.worktree) continue;
+    const text = readWorkerCheckpoint(m, pattern);
+    const count = text === undefined ? 0 : confirmRulings(text);
+    if (count) found.push({ n: m.n, count });
+  }
+  return found;
 }
 
 /**
@@ -371,7 +390,7 @@ export const parksAllPush = gate => /^all-push(?![\w-])/.test(gate.parked);
 
 /**
  * gates.md 裡有 gate 指向的 Issue 號碼字串（不分開著或已 resolved；#406）：表格列的 Issue 欄、`## G<n>` 段落的 `- Issue：` 那一行裡的每個 `#<n>`。
- * pilot-land 的 operator-questions 關卡用它判斷成員的 `[confirm]` ruling 有沒有開過 gate。
+ * pilot-land 的 operator-questions 關卡與 pilot-probe 的 CONFIRM_OPEN（unaskedConfirms）用它判斷成員的 `[confirm]` ruling 有沒有開過 gate。
  */
 export function gateIssues(text) {
   const issues = new Set();
