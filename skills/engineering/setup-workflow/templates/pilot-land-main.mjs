@@ -26,9 +26,11 @@
 // stdout：每一步的輸出照印（pilot-land.mjs push 與 pilot-close.mjs 的結果行，含它們自己的 STOP 行）。最後一行是
 //   `LANDED_MAIN <pr> <merge sha> closed <key>[,<key>…]`（整條鏈跑完），或
 //   `STOP push <原因>`（<原因> 是 pilot-land.mjs push 最後一行去掉開頭的 STOP，例如 `STOP push checks-timeout 12 → …`；它沒印 STOP 行時是 `exit <code> <最後一行>`，
-//     exit 0 卻沒有 LANDED 行是 `no-landed-line <最後一行>`；沒有 merged batch 時是 `STOP push no-merged-batch`，沒跑 push）。push 的 STOP 之後什麼都沒 Close；
+//     exit 0 卻沒有 LANDED 行是 `no-landed-line <最後一行>`；沒有 merged batch 時是 `STOP push no-merged-batch`，沒跑 push；
+//     本檔自己在 push 結束之前出錯（存檔讀寫不了等）是 `error <訊息第一行>`，細節在 stderr）。push 的 STOP 之後什麼都沒 Close；
 //   `STOP close <key> <pr> <merge sha> <原因>`（主分支已合入；<原因> 同上取自 pilot-close.mjs，exit 0 卻沒有 CLOSED 行是 `no-closed-line <最後一行>`，
-//     staged SHA 不在 merge SHA 裡是 `not-in-merge <staged sha>`）。這個 batch 與排在它後面的都還沒 Close 完：照 adapter 的 Close 用同一組 <key> <pr> <merge sha> 重跑 pilot-close.mjs，
+//     staged SHA 不在 merge SHA 裡是 `not-in-merge <staged sha>`，git 判斷不了（SHA 不在本機等）是 `git merge-base exit <code>`，這兩種都不對它跑 pilot-close.mjs；
+//     本檔自己出錯是 `error <訊息第一行>`）。這個 batch 與排在它後面的都還沒 Close 完：照 adapter 的 Close 用同一組 <key> <pr> <merge sha> 重跑 pilot-close.mjs，
 //     其餘的由 Probe 的 IN_MAIN 帶出；
 //   `STOP busy land-main <整合分支> pid=<pid> out=<輸出檔>`（另一條鏈還在跑，exit 4）；`STOP checkout <原因>`（找不到主 checkout）；`STOP detach <pid 檔> <輸出檔>`（見上，exit 1）。
 // exit：0 LANDED_MAIN；4 STOP；2 用法錯誤或沒有 ORCA_CLI_COMMAND（都在脫離與任何寫入之前）；1 其他失敗（含 STOP detach）。
@@ -130,29 +132,36 @@ const cause = ({ code, last }, missing) => (code !== 0 && last.startsWith('STOP 
  */
 async function chain(main, { integration, pushArgs, closeArgs }) {
   const stop = text => { console.log(`STOP ${text}`); return 4; };
-  const out = join(storeDir(main), 'land-main.out');
-  const busy = acquireLanding(main, { command: 'land-main', key: integration, out }, LOCK);
-  if (busy) return stop(`busy ${busy.command} ${busy.key} pid=${busy.pid} out=${busy.out}`);
-  writeFileSync(out, '');
-  const write = process.stdout.write.bind(process.stdout);
-  process.stdout.write = (chunk, ...rest) => {
-    try { appendFileSync(out, chunk); } catch { /* 輸出檔寫不進去不影響本次執行 */ }
-    return write(chunk, ...rest);
-  };
-  const batches = mergedBatches(main);
-  if (!batches.length) return stop('push no-merged-batch');
-  const pushed = await runStep(main, 'pilot-land.mjs', pushArgs);
-  const [, pr, sha] = (pushed.code === 0 && /^LANDED (\d+) ([0-9a-f]{7,40})$/.exec(pushed.last)) || [];
-  if (!sha) return stop(`push ${cause(pushed, 'no-landed-line')}`);
-  for (const { key, sha: staged } of batches) {
-    const at = `close ${key} ${pr} ${sha}`;
-    const contained = spawnSync('git', ['-C', main, 'merge-base', '--is-ancestor', staged, sha], { env: gitEnv, stdio: 'ignore' }).status;
-    if (contained !== 0) return stop(`${at} ${contained === 1 ? `not-in-merge ${staged}` : `git merge-base exit ${contained}`}`);
-    const closed = await runStep(main, 'pilot-close.mjs', [key, pr, sha, ...closeArgs]);
-    if (closed.code !== 0 || closed.last !== `CLOSED ${key}`) return stop(`${at} ${cause(closed, 'no-closed-line')}`);
+  // 正在做的那一步：本檔自己出錯（存檔讀寫不了等）時也照這個印 STOP，不以沒有結果行的 exit 1 結束。
+  let at = 'push';
+  try {
+    const out = join(storeDir(main), 'land-main.out');
+    const busy = acquireLanding(main, { command: 'land-main', key: integration, out }, LOCK);
+    if (busy) return stop(`busy ${busy.command} ${busy.key} pid=${busy.pid} out=${busy.out}`);
+    writeFileSync(out, '');
+    const write = process.stdout.write.bind(process.stdout);
+    process.stdout.write = (chunk, ...rest) => {
+      try { appendFileSync(out, chunk); } catch { /* 輸出檔寫不進去不影響本次執行 */ }
+      return write(chunk, ...rest);
+    };
+    const batches = mergedBatches(main);
+    if (!batches.length) return stop('push no-merged-batch');
+    const pushed = await runStep(main, 'pilot-land.mjs', pushArgs);
+    const [, pr, sha] = (pushed.code === 0 && /^LANDED (\d+) ([0-9a-f]{7,40})$/.exec(pushed.last)) || [];
+    if (!sha) return stop(`push ${cause(pushed, 'no-landed-line')}`);
+    for (const { key, sha: staged } of batches) {
+      at = `close ${key} ${pr} ${sha}`;
+      const contained = spawnSync('git', ['-C', main, 'merge-base', '--is-ancestor', staged, sha], { env: gitEnv, stdio: 'ignore' }).status;
+      if (contained !== 0) return stop(`${at} ${contained === 1 ? `not-in-merge ${staged}` : `git merge-base exit ${contained}`}`);
+      const closed = await runStep(main, 'pilot-close.mjs', [key, pr, sha, ...closeArgs]);
+      if (closed.code !== 0 || closed.last !== `CLOSED ${key}`) return stop(`${at} ${cause(closed, 'no-closed-line')}`);
+    }
+    console.log(`LANDED_MAIN ${pr} ${sha} closed ${batches.map(({ key }) => key).join(',')}`);
+    return 0;
+  } catch (error) {
+    process.stderr.write(`${error?.stack ?? error}\n`);
+    return stop(`${at} error ${String(error?.message ?? error).split('\n')[0]}`);
   }
-  console.log(`LANDED_MAIN ${pr} ${sha} closed ${batches.map(({ key }) => key).join(',')}`);
-  return 0;
 }
 
 /** 中介行程：以 detached（新 session、新程序群組）起工作行程，stdout／stderr 接到轉印檔，pid 寫進 pid 檔就結束，工作行程因此不在前景那支的程序樹裡。 */

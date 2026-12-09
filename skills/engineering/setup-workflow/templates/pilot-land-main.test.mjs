@@ -277,3 +277,14 @@ test('另一條鏈還在跑：STOP busy land-main <整合分支> pid=<pid> out=<
   assert.deepEqual(await exited, { code: 0, signal: null });
   assert.equal(readFileSync(f.out, 'utf8').trim().split('\n').at(-1), `LANDED_MAIN 12 ${f.merge} closed 7-42,req-12`);
 });
+
+test('鏈自己出錯（batch checkpoint 讀不了）：照樣印 STOP push error <訊息>、exit 4，不跑 push，錯誤細節在 stderr', t => {
+  const f = fixture(t);
+  mkdirSync(join(f.pilot, 'batch-2.md'));
+  const result = f.run('--title', 'x', ...REPO);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.match(result.last, /^STOP push error EISDIR\b/);
+  assert.match(result.stderr, /EISDIR/);
+  assert.deepEqual(f.calls(), []);
+  assert.ok(!existsSync(f.lock), '結束時移除 land-main.pid');
+});
