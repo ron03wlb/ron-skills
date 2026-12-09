@@ -23,6 +23,10 @@
 // <ref> 是 "#<n>"，或同批前面某個 create 的 code（字母開頭）；bodyFile 相對於批次檔所在目錄，開跑前要存在。整份先驗過才呼叫 gh，不合規則 exit 2、不呼叫 gh。
 // 每完成一步（開單、comment、close、edit，以及每個 parent、blocked-by 關係）就寫進旁邊的 <file.json>.state.json，含建立的單號；
 // 重跑同一份檔時跳過已完成的步驟，只做剩下的（狀態檔記的步驟和檔案對不上時 exit 2）。某步失敗就停，以 gh 的 exit code 結束。
+// create 的 gh 回報失敗時（建單後才失敗的 GraphQL 錯誤，#883）先不要重跑（會開出重複單）：用 `gh issue list --state all --limit 30 --json …`（不走搜尋索引，剛建好的單搜尋查不到）
+// 在同一個 host/repo 找標題完全相同、createdAt 不早於本次呼叫開始前 60 秒的 Issue。恰好一張就當作建成：單一 create 在 stdout 印它的網址、exit 0，
+// batch 照常印 `CREATED <code> <n>` 並繼續；兩者都在 stderr 留一行「create 回報失敗（exit N），但 #n 已存在」。沒找到、list 本身失敗（stderr 說明）時照舊（單一 create 以 gh 的 exit code 結束，
+// batch 停在該步）；找到兩張以上時不猜，列出候選單號、要人去 tracker 確認並以 gh 的 exit code 結束。
 // stdout 每步一行：`CREATED <code|-> <n>`、`COMMENTED <n>`、`CLOSED <n>`、`EDITED <n>`、`SUB_ISSUE add <parent> <child>`、`BLOCKED_BY add <n> <blocker>`，
 // 全部做完時最後一行 `BATCH_DONE <步驟數>`；重跑時已完成的步驟不印。
 // 沒有子命令或子命令不認得時，把上面的用法印到 stderr、exit 2（#219）。第一個字是 issue 或 pr（照 gh 習慣多打）而下一個字是已知子命令時，stderr 只印一行
@@ -69,6 +73,32 @@ const spawnGh = (args, stdio) => {
   return result;
 };
 const gh = args => process.exit(spawnGh(args, 'inherit').status ?? 1);
+
+// 時鐘誤差餘裕：本機時鐘可能比 GitHub 慢，createdAt 以 GitHub 為準，所以往前放寬 60 秒；更早的同標題舊單不算。
+const CLOCK_SKEW_MS = 60_000;
+
+/**
+ * gh issue create 回報失敗（status）後查一次：目標 repo 裡標題完全相同、createdAt 不早於 startedAt - 餘裕的 Issue。
+ * 回傳 { number, url }（恰好一張，已在 stderr 說明）或 null（沒找到、list 失敗：照舊失敗）；兩張以上時印出候選單號、exit（gh 的 status）。
+ * 用 issue list 而不是 --search：搜尋索引在剛建好的幾秒到幾分鐘內查不到；title 只在這裡比對，不會成為 gh 的旗標。
+ */
+function recoverCreate(target, title, startedAt, status) {
+  if (typeof title !== 'string') return null;
+  const listed = spawnGh(['issue', 'list', '--repo', `${target.host}/${target.repo}`, '--state', 'all', '--limit', '30', '--json', 'number,title,createdAt,url'], ['ignore', 'pipe', 'inherit']);
+  let issues;
+  try { if (listed.status !== 0) throw new Error(`exit ${listed.status ?? 1}`); issues = JSON.parse(listed.stdout); if (!Array.isArray(issues)) throw new Error('輸出不是陣列'); } catch (error) {
+    console.error(`gh-tracker: create 回報失敗（exit ${status}），查有沒有建出來的 issue list 失敗（${error.message}）；當作沒建成，重跑前先到 tracker 確認`);
+    return null;
+  }
+  const found = issues.filter(issue => issue?.title === title && Date.parse(issue.createdAt) >= startedAt - CLOCK_SKEW_MS);
+  if (found.length > 1) {
+    console.error(`gh-tracker: create 回報失敗（exit ${status}），而同標題的新單不只一張：${found.map(issue => `#${issue.number}`).join('、')}；不猜，到 tracker 確認後再處理`);
+    process.exit(status);
+  }
+  if (!found.length) return null;
+  console.error(`gh-tracker: create 回報失敗（exit ${status}），但 #${found[0].number} 已存在（標題相同、剛建立），當作建成`);
+  return found[0];
+}
 
 // GitHub 主機上不是專案的網址：文件站、API、gist、raw 等子網域，以及 orgs、users 這類保留的第一段路徑（審查 #244）。
 const NON_PROJECT_HOST = /^(?:docs|api|gist|raw|uploads|objects|codeload|status)\.|githubusercontent\.com$/;
@@ -156,7 +186,7 @@ function loadBatch(file) {
       if (ISSUE_REF.test(value) || codes.has(value)) return value;
       where(i, `引用要是 "#<n>" 或同批前面的 code，收到：${value}`);
     };
-    const out = { op: step.op, flags: [], parent: undefined, blockedBy: [] };
+    const out = { op: step.op, flags: [], parent: undefined, blockedBy: [], title: step.title };
     if (subject === 'code') {
       if (step.code !== undefined) {
         if (!isText(step.code) || !CODE.test(step.code)) where(i, `code 要字母開頭（英數、_、.、-），收到：${JSON.stringify(step.code)}`);
@@ -218,10 +248,12 @@ function runBatch(args) {
   steps.forEach((step, i) => {
     if (!done.has(step.sig) && (step.op !== 'edit' || step.flags.length)) {
       const subject = step.op === 'create' ? [] : [number(step.issue)];
+      const startedAt = Date.now();
       const result = spawnGh(['issue', step.op, ...subject, ...step.flags, '--repo', `${target.host}/${target.repo}`], ['ignore', 'pipe', 'inherit']);
-      if (result.status !== 0) { console.error(`gh-tracker: ${step.sig} 失敗（exit ${result.status ?? 1}）`); stop(step.sig, result.status ?? 1); }
+      const recovered = result.status !== 0 && step.op === 'create' ? recoverCreate(target, step.title, startedAt, result.status ?? 1) : null;
+      if (result.status !== 0 && !recovered) { console.error(`gh-tracker: ${step.sig} 失敗（exit ${result.status ?? 1}）`); stop(step.sig, result.status ?? 1); }
       if (step.op === 'create') {
-        const created = [...(result.stdout ?? '').matchAll(/\/issues\/([1-9]\d*)/g)].at(-1)?.[1];
+        const created = recovered ? String(recovered.number) : [...(result.stdout ?? '').matchAll(/\/issues\/([1-9]\d*)/g)].at(-1)?.[1];
         if (!created) { console.error(`gh-tracker: ${step.sig} 已執行，但讀不到新單號（gh 輸出：${result.stdout?.trim()}）；先到 tracker 確認有沒有建出來`); process.exit(2); }
         state.created[i] = Number(created);
         console.log(`CREATED ${step.code ?? '-'} ${created}`);
@@ -251,7 +283,11 @@ if (command === 'batch') runBatch(rest);
 if (Object.hasOwn(ISSUE_COMMANDS, command)) {
   const args = parse(rest, ISSUE_COMMANDS[command]);
   const { host, repo } = trackerTarget();
-  gh(['issue', command, ...args, '--repo', `${host}/${repo}`]);
+  const startedAt = Date.now();
+  const status = spawnGh(['issue', command, ...args, '--repo', `${host}/${repo}`], 'inherit').status ?? 1;
+  const recovered = status !== 0 && command === 'create' ? recoverCreate({ host, repo }, args.find(arg => arg.startsWith('--title='))?.slice(8), startedAt, status) : null;
+  if (recovered) console.log(recovered.url);
+  process.exit(recovered ? 0 : status);
 }
 if ((command === 'issue' || command === 'pr') && (Object.hasOwn(ISSUE_COMMANDS, rest[0]) || Object.hasOwn(RELATION_COMMANDS, rest[0]) || rest[0] === 'batch')) {
   console.error(`GH_TRACKER_DROP_PREFIX 改用：node scripts/gh-tracker.mjs ${rest.join(' ')}`);

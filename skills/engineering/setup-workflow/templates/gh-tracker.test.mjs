@@ -26,7 +26,7 @@ Code host https://github.com/other/elsewhere (not the tracker).
  * `api … --method …` 回一大段 issue JSON（同真的 REST 回應，ron-skills #140）；`issue create` 依序回 #500、#501…的網址（計數存在 temp），
  * 其他 `issue …` 回該 Issue 的網址；參數串含 `fail` 時 exit 4。`temp` 可沿用上一次的暫存 repo（續跑），`files` 先寫進暫存 repo 根目錄。
  */
-function run(t, args, { adapter = ADAPTER('https://github.com/acme/app'), cwd, temp = mkdtempSync(join(realTmpdir(), 'gh-tracker-')), files = {}, fail } = {}) {
+function run(t, args, { adapter = ADAPTER('https://github.com/acme/app'), cwd, temp = mkdtempSync(join(realTmpdir(), 'gh-tracker-')), files = {}, fail, env = {} } = {}) {
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   for (const [name, content] of Object.entries(files)) writeFileSync(join(temp, name), typeof content === 'string' ? content : JSON.stringify(content));
   mkdirSync(join(temp, 'scripts', 'lib'), { recursive: true });
@@ -46,6 +46,23 @@ require('fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n
 if (process.env.GH_HOST || process.env.GH_REPO) require('fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(['ENV', process.env.GH_HOST, process.env.GH_REPO]) + '\\n');
 const fail = process.env.FAKE_GH_FAIL;
 if (fail && args.join(' ').includes(fail)) { console.error('fake gh: fail'); process.exit(4); }
+const fs = require('fs');
+const issuesFile = ${JSON.stringify(join(temp, 'issues.json'))};
+const stored = () => (fs.existsSync(issuesFile) ? JSON.parse(fs.readFileSync(issuesFile, 'utf8')) : []);
+if (args[0] === 'issue' && args[1] === 'list') {
+  if (process.env.FAKE_GH_LIST_FAIL) { console.error('fake gh: list failed'); process.exit(1); }
+  console.log(JSON.stringify(stored()));
+  process.exit(0);
+}
+if (args[0] === 'issue' && args[1] === 'create' && process.env.FAKE_GH_CREATE_FAIL) {
+  const file = ${JSON.stringify(join(temp, 'created'))};
+  const n = (fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 499) + 1;
+  fs.writeFileSync(file, String(n));
+  const title = args.find(a => a.startsWith('--title=')).slice(8);
+  fs.writeFileSync(issuesFile, JSON.stringify([{ number: n, title, createdAt: new Date().toISOString(), url: 'https://github.com/acme/app/issues/' + n }, ...stored()]));
+  console.error('GraphQL: Something went wrong while executing your query on 2026-12-09T08:23:56Z. Please include 4BBA:43E13:70F6B5:B1ABBD:6B191013 when reporting this issue.');
+  process.exit(1);
+}
 if (args[0] === 'issue' && args[1] === 'create') {
   const file = ${JSON.stringify(join(temp, 'created'))};
   const n = (require('fs').existsSync(file) ? Number(require('fs').readFileSync(file, 'utf8')) : 499) + 1;
@@ -61,7 +78,7 @@ if (args.includes('--method')) console.log(JSON.stringify({ number: 1, user: { l
   chmodSync(join(bin, 'gh'), 0o755);
   const result = spawnSync('node', ['scripts/gh-tracker.mjs', ...args], {
     cwd: cwd ?? temp, encoding: 'utf8',
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GH_REPO: 'other/repo', GH_HOST: 'other.example', FAKE_GH_FAIL: fail ?? '' },
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GH_REPO: 'other/repo', GH_HOST: 'other.example', FAKE_GH_FAIL: fail ?? '', ...env },
   });
   let calls = [];
   try { calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)); } catch {}
@@ -310,4 +327,70 @@ test('batch：狀態檔的單號不是正整數（被改成路徑、網址、旗
     assert.match(result.stderr, /狀態檔/);
     assert.deepEqual(result.calls, [], JSON.stringify(created));
   }
+});
+
+// 建單成功卻回報失敗（#883-4）：gh issue create 建出 Issue 後才 exit 1，重跑會開出重複單，所以失敗後查一次同標題的新單。
+const failing = { FAKE_GH_CREATE_FAIL: '1' };
+const issue = (number, title, createdAt) => ({ number, title, createdAt, url: `https://github.com/acme/app/issues/${number}` });
+const HOUR_AGO = () => new Date(Date.now() - 3600_000).toISOString();
+const LIST = ['issue', 'list', '--repo', 'github.com/acme/app', '--state', 'all', '--limit', '30', '--json', 'number,title,createdAt,url'];
+
+test('create：gh 建單後才失敗、list 查得到剛建的單 -> exit 0、stdout 印網址、stderr 留復原說明與 gh 原錯誤', t => {
+  const result = run(t, ['create', '-t', 'T', '-F', 'body.md', '-l', 'retro-candidates'], { env: failing });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'https://github.com/acme/app/issues/500\n');
+  assert.match(result.stderr, /GraphQL: Something went wrong/);
+  assert.match(result.stderr, /create 回報失敗（exit 1）.*#500 已存在/);
+  assert.deepEqual(result.calls, [
+    ['issue', 'create', '--title=T', '--body-file=body.md', '--label=retro-candidates', '--repo', 'github.com/acme/app'],
+    LIST,
+  ]);
+});
+
+test('create：失敗且 list 沒有同標題的單，或只有建單前就有的同標題舊單 -> gh 的 exit code、沒有網址', t => {
+  const failOnly = run(t, ['create', '-t', 'T', '-b', 'x'], { env: { FAKE_GH_FAIL: 'issue create' }, fail: 'issue create' });
+  assert.equal(failOnly.status, 4);
+  assert.equal(failOnly.stdout, '');
+  assert.match(failOnly.stderr, /fake gh: fail/);
+  assert.doesNotMatch(failOnly.stderr, /已存在/);
+  const old = run(t, ['create', '-t', 'T', '-b', 'x'], { fail: 'issue create', files: { 'issues.json': [issue(77, 'T', HOUR_AGO()), issue(78, 'other', new Date().toISOString())] } });
+  assert.equal(old.status, 4);
+  assert.equal(old.stdout, '');
+  assert.deepEqual(old.calls.at(-1), LIST);
+});
+
+test('create：失敗且 list 有兩個以上同標題的新單 -> 不猜，失敗並列出候選單號', t => {
+  const now = new Date().toISOString();
+  const result = run(t, ['create', '-t', 'T', '-b', 'x'], { fail: 'issue create', files: { 'issues.json': [issue(91, 'T', now), issue(90, 'T', now)] } });
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /#91.*#90|#90.*#91/);
+  assert.match(result.stderr, /tracker/);
+});
+
+test('create：list 本身失敗 -> 當作沒查到（gh 的 exit code），stderr 提 list 失敗', t => {
+  const result = run(t, ['create', '-t', 'T', '-b', 'x'], { fail: 'issue create', env: { FAKE_GH_LIST_FAIL: '1' } });
+  assert.equal(result.status, 4);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /list 失敗/);
+});
+
+test('batch：create 建單後才失敗 -> CREATED 照印、記進狀態檔、後面的步驟用這個單號；重跑不再建單', t => {
+  const steps = [{ op: 'create', code: 'a', title: 'A', body: 'x' }, { op: 'comment', issue: 'a', body: 'y' }];
+  const first = run(t, ['batch', 'tickets.json'], { files: { 'tickets.json': steps }, env: failing });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(first.stdout, 'CREATED a 500\nCOMMENTED 500\nBATCH_DONE 2\n');
+  assert.match(first.stderr, /create 回報失敗（exit 1）.*#500 已存在/);
+  assert.deepEqual(first.calls.at(-1), ['issue', 'comment', '500', '--body=y', '--repo', 'github.com/acme/app']);
+  const again = run(t, ['batch', 'tickets.json'], { temp: first.temp, env: failing });
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.stdout, 'BATCH_DONE 2\n');
+  assert.deepEqual(again.calls, []);
+});
+
+test('batch：create 失敗且沒查到 -> 照舊停在該步', t => {
+  const result = run(t, ['batch', 'tickets.json'], { files: { 'tickets.json': [{ op: 'create', code: 'a', title: 'A', body: 'x' }] }, fail: 'issue create' });
+  assert.equal(result.status, 4);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /batch 停在「0 create a」，重跑同一份檔會從這裡接著做/);
 });
