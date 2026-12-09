@@ -63,7 +63,8 @@ function cleanEnv() {
 
 /**
  * spec 報告 → { pass, fail, failures: [{ name, error }] }；failures 取自結尾的 failing tests 段。
- * 只讀正式摘要：最後一個 `ℹ tests <n>` 行起到結尾。測試自己印的東西排在它前面（測試檔的行程結束後 node --test 才印摘要），格式一樣也不算。
+ * 只讀正式摘要：最後一個 `ℹ tests <n>` 行起到結尾。測試自己印的東西通常排在它前面（測試檔的行程結束後 node --test 才印摘要），格式一樣也不算；
+ * --test-isolation=none 時測試跑在 runner 裡，印得到摘要之後，所以這些數字只用在 FAIL 行與 stderr，通過與否由 checkOne 看 exit code。
  */
 function parseSpec(output) {
   const summary = output.slice(output.lastIndexOf('\nℹ tests ') + 1);
