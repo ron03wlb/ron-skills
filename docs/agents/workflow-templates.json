@@ -152,8 +152,8 @@
     },
     "scripts/lib/pilot-store.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/pilot-store.mjs",
-      "commit": "5956b0252ee08c172c897851cecb63e6ed196b0c",
-      "sha256": "16e6ad4bda4beba7def114dd79702937f430dac83612ddc98ab70f65996a5762"
+      "commit": "7719df0464958fa1e20d4382cb3bfc7e20e7b840",
+      "sha256": "7cdc15581e966a46da1737764f178b306c4f7e553907d90f1b3e56562ac133f2"
     },
     "scripts/lib/protected-paths.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/protected-paths.mjs",
@@ -244,6 +244,11 @@
       "template": "skills/engineering/setup-workflow/templates/pilot-idle-wait.mjs",
       "commit": "405b05124c836986d02705b7ade250b47d76f76e",
       "sha256": "5b491a725204b75dadace054287d90630a8196a37174841d9a22b8c7a1a55993"
+    },
+    "scripts/pilot-land-main.mjs": {
+      "template": "skills/engineering/setup-workflow/templates/pilot-land-main.mjs",
+      "commit": "7719df0464958fa1e20d4382cb3bfc7e20e7b840",
+      "sha256": "08667d876d4a020ae481e11282988058a53624227cc0215aa85a4697c34b65de"
     },
     "scripts/pilot-land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-land.mjs",
