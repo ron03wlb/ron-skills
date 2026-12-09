@@ -355,6 +355,70 @@ test('CLI：手動收集者的計畫檔還沒有報告時 RETRO_RUNNING plan-<ke
   assert.match(run().stdout, /^RETRO_DUE /, 'triggers.log 已有 collect 行：收完了');
 });
 
+// #874：計畫檔是別的 repo 的收集借這裡落地時寫的（Close 在那個 repo 跑），這裡永遠不會有報告或 collect 行；
+// retro 的 commit 已在非 retro 分支上，就是收完了，不能擋 Retro trigger 到 4 小時窗結束。
+function landedPlan(t, key, setup) {
+  const fx = fixture(t, { issues: [issue(1, 9)] });
+  const { root } = fx;
+  const git = (...args) => {
+    const env = typeof args.at(-1) === 'object' ? args.pop() : {};
+    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { cwd: root, encoding: 'utf8', timeout: 60000, killSignal: 9, env: { ...process.env, ...env } });
+    assert.equal(r.error, undefined);
+    assert.equal(r.status, 0, r.stderr);
+  };
+  git('init', '-q', '-b', 'main');
+  git('add', '.');
+  git('commit', '-q', '-m', 'init');
+  setup(git);
+  mkdirSync(join(root, '.scratch/retro'), { recursive: true });
+  const plan = join(root, `.scratch/retro/plan-${key}.md`);
+  writeFileSync(plan, '# plan\n');
+  utimesSync(plan, (NOW - HOUR) / 1000, (NOW - HOUR) / 1000);
+  return fx;
+}
+
+test('CLI：計畫檔的 key 的 retro commit 已在 main（subject 或 PR merge subject）時不算在跑，印 RETRO_DUE', t => {
+  const { run } = landedPlan(t, '1208c', git => {
+    git('checkout', '-q', '-b', 'retro/1208c');
+    git('commit', '-q', '--allow-empty', '-m', 'chore: retro 1208c hook 攔 sed 經 symlink 讀 tool-results 存檔');
+    git('checkout', '-q', 'main');
+    git('merge', '-q', '--no-ff', 'retro/1208c', '-m', 'Merge pull request #867 from someone/retro/1208c');
+  });
+  assert.match(run().stdout, /^RETRO_DUE /);
+});
+
+test('CLI：只有 merge subject 落在 main 也算已落地', t => {
+  const { run } = landedPlan(t, '1208c', git => {
+    git('commit', '-q', '--allow-empty', '-m', "Merge branch 'retro/1208c' into 'main'");
+  });
+  assert.match(run().stdout, /^RETRO_DUE /);
+});
+
+test('CLI：retro commit 只在 retro/<key> 分支上（還沒合入）時計畫檔仍算在跑', t => {
+  const { run } = landedPlan(t, '1208c', git => {
+    git('checkout', '-q', '-b', 'retro/1208c');
+    git('commit', '-q', '--allow-empty', '-m', 'chore: retro 1208c hook 攔 sed');
+    git('checkout', '-q', 'main');
+  });
+  assert.equal(run().stdout, 'RETRO_RUNNING plan-1208c 1 oldest=9.0h\n');
+});
+
+test('CLI：main 上只有別的 key（1208cc、1208c2）的 retro commit 時 plan-1208c 仍算在跑', t => {
+  const { run } = landedPlan(t, '1208c', git => {
+    git('commit', '-q', '--allow-empty', '-m', 'chore: retro 1208cc hook 攔 sed');
+    git('commit', '-q', '--allow-empty', '-m', 'Merge pull request #1 from someone/retro/1208c2');
+  });
+  assert.equal(run().stdout, 'RETRO_RUNNING plan-1208c 1 oldest=9.0h\n');
+});
+
+test('CLI：一年前的 retro 1208c commit（key 每年重複）不算落地，新的 plan-1208c 仍算在跑', t => {
+  const old = new Date(Date.now() - 365 * 24 * HOUR).toISOString();
+  const { run } = landedPlan(t, '1208c', git => {
+    git('commit', '-q', '--allow-empty', '-m', 'chore: retro 1208c hook 攔 sed', { GIT_AUTHOR_DATE: old, GIT_COMMITTER_DATE: old });
+  });
+  assert.equal(run().stdout, 'RETRO_RUNNING plan-1208c 1 oldest=9.0h\n');
+});
+
 // #622：收集者跑完整檢查，算進全機帳本。
 test('CLI --start：全機上限已滿時不開分頁，印 RETRO_START_FAILED capacity、exit 4、不寫 collector', t => {
   const { root, run, log, ledger } = fixture(t, { orca: true, issues: [issue(1, 9)] });

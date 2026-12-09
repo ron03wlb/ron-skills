@@ -1,4 +1,6 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
+// 入口轉交的測試把 pilot-land.mjs 與它帶的 heavy-slot.mjs、ci-run.mjs 複製進暫存 checkout；pilot-pr-body.mjs 自己不需要它們，所以宣告在測試檔（#872：單獨帶入時 3 個測試 ENOENT）。
+// copy-templates: requires pilot-land.mjs
 import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

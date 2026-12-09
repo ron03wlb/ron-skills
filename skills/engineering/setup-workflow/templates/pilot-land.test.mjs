@@ -1,4 +1,6 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
+// #860 的 gate hold 測試以 pilot-gate.mjs 開、解 gate；pilot-land.mjs 自己不呼叫它，所以宣告在測試檔（#872：單獨帶入時 2 個測試 Cannot find module）。
+// copy-templates: requires pilot-gate.mjs
 import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

@@ -60,7 +60,7 @@ candidate 是分支 tip。acceptance 是在 candidate SHA、工作樹乾淨時�
 
 證據貼成 Issue 留言（candidate SHA、指令與 exit code、findings）。內文用 Write 寫進 scratchpad 再交給 `--body-file`：沒加引號的 `<<EOF` 會把內文的行內碼當命令執行（#444，同一支 hook 會擋）。
 
-單獨跑的 `/issue-run` 在 acceptance 通過、證據貼好之後自己落地，不等人：把 PR body（`/pr` 格式，每張 Issue 一行 `Closes #<n>`）寫進 scratchpad，用 Bash `run_in_background` 跑 `LAND_CHECKS_TIMEOUT_MS=1800000 node scripts/land.mjs <candidate 所在分支> --title '<標題>' --body-file <檔> --check-command 'bin/check --upstream'`，等完成通知（前景 Bash 有 600 秒上限，`land.mjs` 預設 480 秒的 CI 期限是照前景定的；背景跑沒有這個上限，帶長期限才不會只剩 macOS check 未完就 `STOP checks-timeout`、多重跑一輪，#702）。從主 checkout 執行 `node <worktree>/scripts/land.mjs …`，不要先 `cd` 進要被移除的 worktree（結尾移除它，呼叫端 shell 的 cwd 消失，後續 `pwd`／`tail` 印 `getcwd` 失敗、背景任務 exit 1 被報 failed；在裡面執行時 land.mjs 在 `LANDED` 之前印 `CWD_REMOVED` 行，retro spay2 4f50b4e0#1）。它 push、開 PR、等 CI、以 merge commit 合併，再移除該分支的 worktree、刪本機與 `origin` 分支、讓主 checkout 的 `main` 跟上；多張 ticket 時，各 ticket 的 worktree 在 `LANDED` 之後另外移除（Orca 建的用 `"$ORCA_CLI_COMMAND" worktree rm --worktree path:<path>`，會一起刪掉分支；其餘用 `git worktree remove` 加 `git branch -d`）。讀最後一行，每種結果行怎麼處理在 [issue-run-landing.md](issue-run-landing.md) 的 `## land.mjs 結果行`，用 `node scripts/adapter-line.mjs 'land.mjs 結果行'` 只取那一節；`LANDED <pr> <merge sha>` 是落地完成，其他 `STOP` 照該節處理或停下回報人，不硬合。
+單獨跑的 `/issue-run` 在 acceptance 通過、證據貼好之後自己落地，不等人：`land.mjs` 的指令、從哪裡跑與多張 ticket 的收尾見 [issue-run-landing.md](issue-run-landing.md) 的 `## 單獨跑的落地`，用 `node scripts/adapter-line.mjs '單獨跑的落地'` 只取那一節。
 
 pilot 底下的 worker 印 `DONE` 前在 checkpoint 末尾寫 `State: done, candidate <完整 SHA>`（分頁先結束時 probe 讀它，#529），不落地：push、開 PR、合併與關單都由 coordinator 照 [pilot-after-merge.md](pilot-after-merge.md) 的 Push gate 與 Close 做。
 
