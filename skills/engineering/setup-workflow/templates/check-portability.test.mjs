@@ -69,6 +69,32 @@ test('declare-A 只管 bash 系：zsh 有關聯陣列，其他 shell 規則照�
   assert.deepEqual(violations(scan(repoFixture(t), { 'bin/run': '#!/bin/zsh\nsed -i s/a/b/ f\n' })), ['bin/run:2: sed-i']);
 });
 
+// #899 第 2 項：commit 07c20ecc 的 bin/check 第 199 行，Linux（bash 5.2）與 CI 的 ubuntu job 都過，
+// 只有 PR #896 的 checks-macos（bash 3.2）漏印 CHECK_FAIL、後面的步驟照跑。
+const SUBSHELL_EXIT_07C20ECC = `[[ $sync_status -eq 0 ]] || { step='bin/sync-skills --check'; (exit "$sync_status"); }`;
+test('subshell-exit：07c20ecc 的那一行違規；註解、字串與 $(exit n) 只是提到，帶理由的例外放行', t => {
+  const head = '#!/usr/bin/env bash\nset -euo pipefail\n';
+  assert.deepEqual(violations(scan(repoFixture(t), { 'bin/check': `${head}${SUBSHELL_EXIT_07C20ECC}\n` })), ['bin/check:3: subshell-exit']);
+  passes(scan(repoFixture(t), { 'bin/check': head + [
+    // 修正（f1af177f）之後 bin/check 的註解與寫法。
+    '# 不靠 ERR trap、直接印結果行再結束：bash 3.2（macOS）對 `|| { …; (exit n); }` 既不觸發 ERR trap 也不照 set -e 結束。',
+    `if [[ $sync_status -ne 0 ]]; then step='bin/sync-skills --check'; check_fail "$step"; exit "$sync_status"; fi`,
+    'echo ok # 不要寫 (exit 3)',
+    'echo "bash 3.2 不管 (exit 3) 的失敗"',
+    "echo '改掉 (exit \"$rc\")'",
+    'rc=0; out=$(exit 3) || rc=$?',
+    'echo "$(exit 3)"',
+    '(exit "$rc") || check_fail "$step" # portability-ok: 狀態碼由 || 接手，不靠 set -e',
+  ].join('\n') + '\n' }));
+  // 沒寫理由不算例外。
+  assert.deepEqual(violations(scan(repoFixture(t), { 'bin/check': `${head}(exit "$rc") || check_fail "$step" # portability-ok:\n` })), ['bin/check:3: subshell-exit']);
+});
+
+test('subshell-exit 只管 bash 系（含 sh）：zsh 檔不管', t => {
+  passes(scan(repoFixture(t), { 'bin/run': '#!/bin/zsh\nset -e\n(exit 3)\n' }));
+  assert.deepEqual(violations(scan(repoFixture(t), { 'bin/run': '#!/bin/sh\nset -e\n(exit 3)\n' })), ['bin/run:3: subshell-exit']);
+});
+
 test('case：兩個追蹤檔只差大小寫時違規，各自不同名時通過', t => {
   const f = repoFixture(t);
   // 在不分大小寫的檔案系統上兩個檔會互相覆蓋，所以直接寫進 index。
@@ -123,6 +149,15 @@ const SHELL = [
   ['paste-s', 'paste -sd, < f', 'seq 3 | paste -s -d "," f.txt'],
   ['paste-s', 'seq 3 | paste -s > out', 'seq 3 | paste -s -d"," -'],
   ['sed-i', 'echo a; sed -i s/a/b/ f', 'x="$(seq 3 | paste -s -d "," -)"; echo a;# sed -i x'],
+  // #899：狀態碼的各種寫法（空白、變數、$?、省略、$(…)）；$(exit n) 是 command substitution，(exit) 後面接指令是 case 的樣式。
+  ['subshell-exit', '( exit 1 )', 'exit 1'],
+  ['subshell-exit', 'cmd || { step=sync; (exit $rc); }', 'cmd || { step=sync; check_fail "$step"; exit $rc; }'],
+  ['subshell-exit', 'cmd || (exit 3)', 'cmd || exit 3'],
+  ['subshell-exit', "(exit '2'); echo next", 'x=$(exit 3) || true'],
+  ['subshell-exit', '! cmd; (exit)', 'case $word in (exit) echo bye ;; esac'],
+  ['subshell-exit', 'cmd; (exit $?) && echo ok', 'cmd; rc=$?; (cd "$dir" && exit "$rc")'],
+  ['subshell-exit', '(exit "$(cat "$tmp/rc")")', '(cmd; exit 3)'],
+  ['subshell-exit', '(exit $((rc + 1)))', 'f() { exit 3; }'],
   // 路徑常放在引號裡，proc 比對保留引號內容的那一行；引號外的註解照樣不掃。
   ['proc', 'cat "/proc/cpuinfo"', 'echo "see /proc in docs"'], // portability-ok: 違規 fixture
   ['proc', "f='/proc/meminfo'", "echo ok # cat '/proc/meminfo'"], // portability-ok: 違規 fixture

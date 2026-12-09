@@ -30,7 +30,7 @@
 // （bin/check 的 CHECK_FAIL 把所有失敗的測試名接成一行）。log 讀不到（job 沒啟動、已過期、gh 失敗、超過 64 MiB）或沒有這三種行的 job 什麼都不印；
 // STOP 行仍是最後一行、exit 不變。ci-not-started 與 runner 未取得不讀 log。
 // Orca 從 WSL 移除 worktree 會把主 checkout 設成 bare，所以移除後一律還原：有 scripts/pilot-unbare.sh 就交給它，沒有就自己還原並印 UNBARE。
-// PR 和 main 衝突時（#173；等 CI 之前以 git merge-tree 判斷，等 CI 期間 main 又前進而合併被拒時也一樣）：fetch、把 origin/main 合入分支（在分支的 worktree，沒有就開暫時 worktree）。repo 有
+// PR 和 main 衝突時（#173；等 CI 之前以 git merge-tree 判斷；等 CI 期間 main 又前進而 `gh pr merge` 失敗時，不看 gh 的字樣，fetch 後再以同一個 merge-tree 判斷，#899：gh 2.101.0 的拒絕訊息已不含 `Pull Request has merge conflicts`；merge-tree 不可用的舊 git 才退回比對舊訊息）：fetch、把 origin/main 合入分支（在分支的 worktree，沒有就開暫時 worktree）。repo 有
 // scripts/restamp.mjs、衝突檔全在它 export 的 STAMP_FILES 裡時，呼叫它的 restamp(tree, files)（在合併中途：取目標分支版本、重算並 git add，
 // 回傳 false 表示解不了），commit，在新 tip 以 sh 跑 `--check-command`（預設 bin/check），通過才 push、印 RESTAMPED，再等 CI、合併（`--local-checks` 時留言改附這次檢查的結果行）。
 // repo 的 heavy-slot 名額是 0（CoS item 67：完整檢查改走 GitHub Actions）而且沒帶 `--local-checks` 時，新 tip 不在本機檢查：印
@@ -439,7 +439,11 @@ export function defaultBranch(cwd) {
  */
 const conflictsWithMain = (main, tip) => run('git', ['merge-tree', '--write-tree', `origin/${BASE}`, tip], main).status === 1;
 
-/** GitHub 因 PR 和 base 衝突拒絕合併時 gh 的訊息（retro 1031b、PR #168 實際印出的 `GraphQL: Pull Request has merge conflicts`）。 */
+/**
+ * GitHub 因 PR 和 base 衝突拒絕合併時 gh 的舊訊息（retro 1031b、PR #168 實際印出的 `GraphQL: Pull Request has merge conflicts`）。
+ * gh 2.101.0 改了字樣（最後一行是 `gh pr checkout … && git merge origin/main`，#899：PR #896），所以這只是後備：
+ * 合併失敗時先 fetch 再以 conflictsWithMain 判斷，只有 git 太舊（merge-tree --write-tree 不可用、conflictsWithMain 回 false）才靠這個比對。
+ */
 const MERGE_CONFLICT = /Pull Request has merge conflicts/;
 
 /** 在合入 main 用的 worktree 裡跑 git：同 runLocalChecks，不讓呼叫端的 GIT_* 帶到別的 repo。 */
@@ -642,10 +646,16 @@ export async function land({ branch, keepBranch = false, localChecksSha, checkCo
     await verify();
     let merged = run('gh', ['pr', 'merge', String(pr.number), '--merge'], main);
     // 等 CI 的期間 main 又前進而衝突：同樣合入、restamp，再驗一次（CI 或本機檢查）。
-    if (merged.status !== 0 && MERGE_CONFLICT.test(merged.stderr)) {
-      await absorbMain();
-      await verify();
-      merged = run('gh', ['pr', 'merge', String(pr.number), '--merge'], main);
+    // 不靠 gh 的字樣判斷（#899）：先 fetch（等 CI 可能很久，等 CI 之前那次 fetch 的 origin/main 已經舊了），再問 git 這條分支和 origin/main 合不合得起來；
+    // 分支保護、必要檢查沒過等非衝突的拒絕不會被 conflictsWithMain 抓到，照舊 STOP merge。舊 git（merge-tree 不可用）退回比對 gh 的舊訊息。
+    // fetch 失敗不丟例外：origin/main 還是舊的，conflictsWithMain 看不到衝突，同樣落到下面的 STOP merge，印得出 gh 拒絕的那一行。
+    if (merged.status !== 0) {
+      run('git', ['fetch', 'origin', BASE], main);
+      if ((tip && conflictsWithMain(main, tip)) || MERGE_CONFLICT.test(merged.stderr)) {
+        await absorbMain();
+        await verify();
+        merged = run('gh', ['pr', 'merge', String(pr.number), '--merge'], main);
+      }
     }
     if (merged.status !== 0) throw new Stop(`merge ${pr.number} ${merged.stderr.trim().split('\n').pop()}`);
     pr = JSON.parse(gh(main, 'pr', 'view', String(pr.number), '--json', 'number,state,url,headRefOid,mergeCommit'));
