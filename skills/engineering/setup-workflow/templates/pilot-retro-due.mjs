@@ -28,9 +28,10 @@
 //     以檔案為準：紀錄的啟動時刻之後 reports/ 有檔、或 triggers.log 有 collect 行，就是收完了（collectedSince）。
 //     手動開的收集者（沒經 --start、分頁標題沒有狀態前綴；CoS item 89：term_41eb9968「Retro-collect retro-candidates issues」收 20 張時這裡印了 RETRO_DUE）
 //     由計畫檔認：--collect-in 的 `.scratch/retro/plan-<key>.md` 最近 4 小時內改過，而且還沒有 `reports/<日期>-<key>.md`、triggers.log 也沒有這個 key 的
-//     collect 行（retro-collect 的 Close 兩者都寫，落地失敗也寫）時印 RETRO_RUNNING plan-<key>；超過 4 小時沒動的計畫檔當作中斷，不擋下一次。
+//     collect 行（retro-collect 的 Close 兩者都寫，落地失敗也寫），而且這個 key 的 retro commit 還沒落在非 retro 分支上（#874：別的 repo 的收集借這裡落地、Close 在那個 repo 跑，
+//     這裡永遠不會有報告或 collect 行；本機 refs/heads、refs/remotes 底下短名稱不含 `retro/` 的 ref 有 subject 符合 `retro[ /]<key>` 的 commit 就算落地，只算計畫檔 mtime 往前 7 天之後的 commit（key 每年重複，明年同一天的 key 不能撞到今年的 commit），不 fetch）時印 RETRO_RUNNING plan-<key>；超過 4 小時沒動的計畫檔當作中斷，不擋下一次。
 //   暫停中的收集（#725：1127a 暫停在安全點，恢復後這裡印 RETRO_DUE、開新分頁送 /retro-collect，和接手 worker 撞同一批候選）：
-//     --collect-in 的 `.scratch/retro/<key>/paused`（--pause 寫，`<ISO 時刻> <原因>`；不改計畫檔格式）在、而且該 key 還沒有報告或 collect 行時，
+//     --collect-in 的 `.scratch/retro/<key>/paused`（--pause 寫，`<ISO 時刻> <原因>`；不改計畫檔格式）在、而且該 key 還沒有報告、collect 行、也還沒落地（同上 #874）時，
 //     不看門檻印 RETRO_RESUME <key>（多個時取標記最早的）；pilot 暫停中（hold 是 pilot-hold pause 寫的）印 RETRO_WAIT paused <key>，安全點照樣先判斷（RETRO_WAIT）。該 key 已有接手的收集者時印 RETRO_RUNNING：
 //     收集者分頁同上（#649 的判斷），或 plan-<key>.md 在標記之後、4 小時內改過（暫停時剛寫的計畫檔不算接手）。
 // stdout（一律一行）：
@@ -76,6 +77,8 @@ export const COLLECTOR_FILE = '.scratch/retro/collector';
 export const TRIGGERS_LOG = '.scratch/retro/triggers.log';
 export const TRACKER_LIMIT = 1000;
 export const PLAN_FRESH_HOURS = 4;
+/** retroLanded 往前看多久的 commit（天）：落地在計畫檔之後，7 天留給暫停後接續的收集。 */
+export const LANDED_WINDOW_DAYS = 7;
 export const STUCK_HOURS = 2;
 export const PAUSED_FILE = 'paused';
 const RETRO_KEY = /^[0-9A-Za-z][0-9A-Za-z_-]*$/;
@@ -263,7 +266,30 @@ export function stuckSince(collectIn, now) {
   return !plans.length || now - Math.max(...plans) >= PLAN_FRESH_HOURS * HOUR ? now - at : null;
 }
 
-/** key → 已收完（有 `reports/<日期>-<key>.md`，或 triggers.log 有這個 key 的 collect 行；retro-collect 的 Close 兩者都寫，落地失敗也寫）。 */
+/**
+ * key 的 retro commit 已落在非 retro 分支上（#874）：本機 refs/heads、refs/remotes 底下短名稱不含 `retro/` 的 ref，有 subject 符合
+ * `retro[ /]<key>`（key 後面不是英數字）的 commit，例如 `chore: retro 1208c …`、`Merge pull request #867 from <owner>/retro/1208c`、
+ * `Merge branch 'retro/1208c' into 'main'`。`retro/<key>` 與 `origin/retro/<key>` 落地前就有那個 commit，不算。不 fetch；
+ * 只算 committer date 在 `at`（計畫檔或暫停標記的時間，拿不到用現在）往前 LANDED_WINDOW_DAYS 天之後的 commit：key 是 `<MMDD><字母>`，
+ * 明年同一天的 key 不能撞到今年已在 main 上的 commit（`--grep` 也比對內文，舊 commit 提到 `retro <key>` 同樣不算）；落地在計畫檔之後，7 天留給暫停後接續的收集。
+ * 不是 git repo、git 失敗、沒有符合的 ref 時當作沒落地。
+ */
+export function retroLanded(collectIn, key, at = Date.now()) {
+  const git = args => spawnSync('git', args, { cwd: collectIn, encoding: 'utf8', timeout: 30000, killSignal: 9, maxBuffer: 16 * 1024 * 1024 });
+  const refs = git(['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes']);
+  if (refs.error || refs.status !== 0) return false;
+  const names = refs.stdout.split('\n').filter(ref => ref && !/^refs\/(heads|remotes)\/(.*\/)?retro\//.test(ref) && !/\/HEAD$/.test(ref));
+  if (!names.length) return false;
+  const pattern = `retro[ /]${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^A-Za-z0-9]|$)`;
+  const found = git(['log', '-E', '-i', '-1', '--format=%H', `--since=${new Date(at - LANDED_WINDOW_DAYS * 24 * HOUR).toISOString()}`, `--grep=${pattern}`, ...names, '--']);
+  return !found.error && found.status === 0 && found.stdout.trim() !== '';
+}
+
+/**
+ * key → 已收完：有 `reports/<日期>-<key>.md`，或 triggers.log 有這個 key 的 collect 行（retro-collect 的 Close 兩者都寫，落地失敗也寫），
+ * 或 retro commit 已落在非 retro 分支（retroLanded，#874：別的 repo 的收集借這裡落地、Close 在那個 repo 跑，這裡永遠不會有報告或 collect 行；
+ * 收集者合入後沒寫報告就死掉也一樣）。git 只在前兩者都不成立時才呼叫；第二個參數是計畫檔 mtime（暫停標記用標記的時間），給 retroLanded 當時間下限。planInProgress 與 pausedCollect 共用。
+ */
 function finishedKey(collectIn) {
   const dir = join(collectIn, '.scratch/retro');
   const reports = existsSync(join(dir, 'reports')) ? readdirSync(join(dir, 'reports')) : [];
@@ -271,17 +297,17 @@ function finishedKey(collectIn) {
   const logged = new Set(log.split('\n').flatMap(line => {
     try { const record = JSON.parse(line); return record.event === 'collect' ? [record.key] : []; } catch { return []; }
   }));
-  return key => reports.some(report => report.endsWith(`-${key}.md`)) || logged.has(key);
+  return (key, at) => reports.some(report => report.endsWith(`-${key}.md`)) || logged.has(key) || retroLanded(collectIn, key, at);
 }
 
-/** 還在收集的計畫檔：最近 PLAN_FRESH_HOURS 內改過、沒有報告、triggers.log 沒有 collect 行的 `plan-<key>.md`，回 `plan-<key>`；沒有時 null。 */
+/** 還在收集的計畫檔：最近 PLAN_FRESH_HOURS 內改過、沒有報告、triggers.log 沒有 collect 行、retro commit 也還沒落地（finishedKey）的 `plan-<key>.md`，回 `plan-<key>`；沒有時 null。 */
 export function planInProgress(collectIn, now) {
   const dir = join(collectIn, '.scratch/retro');
   if (!existsSync(dir)) return null;
   const finished = finishedKey(collectIn);
   const plans = readdirSync(dir).map(name => ({ name, key: name.match(/^plan-(.+)\.md$/)?.[1] })).filter(({ key }) => key)
     .map(plan => ({ ...plan, mtime: statSync(join(dir, plan.name)).mtimeMs })).sort((a, b) => b.mtime - a.mtime);
-  const live = plans.find(({ key, mtime }) => now - mtime < PLAN_FRESH_HOURS * HOUR && !finished(key));
+  const live = plans.find(({ key, mtime }) => now - mtime < PLAN_FRESH_HOURS * HOUR && !finished(key, mtime));
   return live ? `plan-${live.key}` : null;
 }
 
@@ -290,7 +316,7 @@ export function pausedCollect(collectIn) {
   const dir = join(collectIn, '.scratch/retro');
   if (!existsSync(dir)) return null;
   const finished = finishedKey(collectIn);
-  const marks = readdirSync(dir).filter(key => RETRO_KEY.test(key) && existsSync(join(dir, key, PAUSED_FILE)) && !finished(key))
+  const marks = readdirSync(dir).filter(key => RETRO_KEY.test(key) && existsSync(join(dir, key, PAUSED_FILE)) && !finished(key, statSync(join(dir, key, PAUSED_FILE)).mtimeMs))
     .map(key => ({ key, at: statSync(join(dir, key, PAUSED_FILE)).mtimeMs })).sort((a, b) => a.at - b.at || a.key.localeCompare(b.key));
   return marks[0] ?? null;
 }
