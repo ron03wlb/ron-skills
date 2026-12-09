@@ -18,6 +18,10 @@
 #   （ci-run 在 CI_FAIL 之前印的上游漂移行 `OVERLAY_FAILED …`、`NEW <上游> <skill>…` 照印在它之前，#810）；
 #   CI_PENDING → `CHECK_CI_PENDING <run url>`、exit 75（稍後重跑同一行接著等）；CI_UNAVAILABLE → 印 `CHECK_CI_FALLBACK <原因>`，以 `heavy-slot.mjs run --fallback` 在本機排隊。
 #   工作樹不乾淨（CI 只能檢查 commit）或 CHECK_FULL=1（使用者明確要本機完整跑）時印 `CHECK_CI_SKIP <dirty|check-full>`，直接 --fallback 在本機排隊。
+# 失敗而輸出有上游漂移行（`OVERLAY_FAILED …`、`NEW <上游> <skill>…`、`MISSING <上游> <skill>…`：ci-run 印在 CI_FAIL 之前的，或本機 bin/sync-skills --check 印到 stderr 的）時，
+#   HEAD 落後本機整合分支（環境變數 CHECK_INTEGRATION_BRANCH，預設 pilot/integration）、而且整合分支那一側（`git diff --name-only HEAD...<整合分支>`）動到
+#   overlays/、matt-skills.txt 或 pstack-skills.txt（漂移的修正會落在的檔），就在結果行之前多印一行 `CHECK_BEHIND_INTEGRATION <整合分支> <落後的 commit 數> <那些路徑，空白分隔、依路徑排序>`：
+#   修正多半已在整合分支，合進它再重跑（#890）。最後一行仍是 `CHECK_FAIL …`、exit 不變；其他情形（通過、沒有漂移行、沒有整合分支、沒落後、落後但沒動到這些路徑）不印；通過或沒有漂移行時也不為它多跑 git。
 # node 測試的併發上限：環境變數 NODE_TEST_CONCURRENCY（預設 6），由 node-test-guarded 帶入 --test-concurrency。
 # 單一測試逾時：環境變數 NODE_TEST_TIMEOUT_MS（預設 300000），每組 node 測試都帶 --test-timeout（#840）。
 # 環境變數 MATT_SKILLS、PSTACK_SKILLS 同 bin/sync-skills；--upstream 會覆寫它們。
@@ -53,6 +57,18 @@ lock_pid() { local p= rest=; { read -r p rest < "$lock"; } 2>/dev/null || true; 
 proc_tree() {
   ps -A -o pid= -o ppid= | awk -v root="$1" -v self="$$" '{ kids[$2] = kids[$2] " " $1 }
     END { n = split(root, q, " "); for (i = 1; i <= n; i++) { if (q[i] != self) print q[i]; m = split(kids[q[i]], c, " "); for (j = 1; j <= m; j++) q[++n] = c[j] } }'
+}
+# $1 是這次失敗的輸出：有上游漂移行、HEAD 落後整合分支、那一側動到 overlays/、matt-skills.txt 或 pstack-skills.txt 時印 CHECK_BEHIND_INTEGRATION（見檔頭，#890：
+# #888 的 worker 的 base 是 pilot/integration @ ee29e143，CI 回 OVERLAY_FAILED grilling 時重做的補丁 11 分鐘前就在本機整合分支，沒有一行指出 base 落後）。
+# 只在失敗時呼叫，沒有漂移行就不碰 git；任何一步查不到（沒有那條分支、沒有共同祖先）都當成不印，git 的錯誤訊息不外漏。呼叫端加 `|| true`。
+behind_integration() {
+  local branch=${CHECK_INTEGRATION_BRANCH:-pilot/integration} behind= paths=
+  grep -Eq '^(OVERLAY_FAILED |(NEW|MISSING) [^ ]+ [^ ]+)' <<<"$1" || return 0
+  behind=$(git rev-list --count "HEAD..refs/heads/$branch" 2>/dev/null) || return 0
+  [[ $behind =~ ^[1-9][0-9]*$ ]] || return 0
+  # git diff --name-only 依路徑排序：matt-skills.txt、overlays/…、pstack-skills.txt。
+  paths=$(git diff --name-only "HEAD...refs/heads/$branch" -- overlays/ matt-skills.txt pstack-skills.txt 2>/dev/null | tr '\n' ' ') || return 0
+  [[ -z ${paths% } ]] || echo "CHECK_BEHIND_INTEGRATION $branch $behind ${paths% }"
 }
 full=
 [[ -n $light || ( -n $changed && -z ${CHECK_FULL:-} ) ]] || full=1
@@ -104,7 +120,8 @@ if [[ -z ${HEAVY_SLOT_HELD:-} && -z ${CI:-} && -z $light && ( -z $changed || -n 
       case $ci_kind in
         CI_PASS) node scripts/check-stamp.mjs record "$(node scripts/check-stamp.mjs tree)" 2>/dev/null || true
           echo "CHECK_PASS ci $ci_sha $ci_url $ci_rest" ;;
-        CI_FAIL) echo "CHECK_FAIL ci $ci_url $ci_rest" ;;
+        CI_FAIL) behind_integration "$ci_out" || true
+          echo "CHECK_FAIL ci $ci_url $ci_rest" ;;
         CI_PENDING) echo "CHECK_CI_PENDING $ci_url" ;;
         *) echo "CHECK_CI_FALLBACK ${ci_out:-ci-run exit $status}"; status=0 ;;
       esac
@@ -133,6 +150,8 @@ check_fail() {
   # 不用 paste -d'｜'：GNU paste 只取分隔符的第一個位元組，兩個以上失敗時整行變成無效 UTF-8（#301）。
   local failed=
   failed=$(cat "$tmp"/*.log 2>/dev/null | sed -n 's/^[[:space:]]*✖ \(.*\) ([0-9.]*m\{0,1\}s)$/\1/p' | sort -u | awk 'NR>1{printf "｜"}{printf "%s",$0}END{if(NR)print ""}') || true
+  # 本機跑到的上游漂移行在 bin/sync-skills --check 的 stderr（下面存成 $tmp/sync-skills.err）；還沒跑到那一步時沒有這個檔。
+  behind_integration "$(cat "$tmp/sync-skills.err" 2>/dev/null)" || true
   echo "CHECK_FAIL ${step:-$1}${failed:+ $failed}"
 }
 trap 'check_fail "$BASH_COMMAND"' ERR
@@ -173,7 +192,11 @@ node scripts/check-conflict-markers.mjs
 # .mjs 原始碼不能留原始 U+00A0 或零寬字元，Edit 對不上也看不出來（#716）；和衝突標記一樣便宜，不分子集都跑。
 node scripts/check-invisible-chars.mjs
 if want sync-skills; then
-bin/sync-skills --check
+# stderr 另存一份再照印：失敗時 check_fail 從裡面找上游漂移行（OVERLAY_FAILED、NEW、MISSING；#890）。失敗的步驟名稱照舊是這條指令。
+sync_status=0
+bin/sync-skills --check 2> "$tmp/sync-skills.err" || sync_status=$?
+cat "$tmp/sync-skills.err" >&2
+[[ $sync_status -eq 0 ]] || { step='bin/sync-skills --check'; false; }
 fi
 if want links; then
 node scripts/check-links.mjs
