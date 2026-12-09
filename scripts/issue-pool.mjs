@@ -35,7 +35,7 @@
 // 印 `PICK_OVERLAP <n> <m> <改到的檔> [**<條目>.**…]`，m 是分支最後一段 `<m>-` 的號碼、取不到時是分支名，條目是本文也提到、那個檔也改到的。
 // 只是提示、不保證準（本文推測會漏，#355 本文沒提 `orca-session-send.mjs` 卻改了它）；查不了 worktree 改動時 stderr 印 `PICK_OVERLAP_SKIP <原因>`、只比本文，exit 不變。最後對開著、有 triage 狀態 label（TRIAGE_STATES）卻沒有分類 label 的單印一行
 // `NO_CATEGORY <n> <n>...`（號碼升冪，沒有時不印），母單（有 sub-issue 或 `parent` label）、`retro-candidates` 與 `--skip-labels` 的 label 不算。分類 label 預設是 DEFAULT_CATEGORIES（triage 的 `bug`、`enhancement`），
-// adapter 用的 label 不同時以 `--categories` 覆寫（逗號分隔）。exit 0。gh 或 glab 失敗時 stderr 印原因、exit 1；用法錯誤或本機 Markdown tracker 時 exit 2。
+// adapter 用的 label 不同時以 `--categories` 覆寫（逗號分隔）。exit 0。gh 或 glab 失敗時 stderr 印原因（只留第一個非空行、最多 200 字，HTML 錯誤頁換成 `(HTML body omitted)`）、exit 1；用法錯誤或本機 Markdown tracker 時 exit 2。
 // 有母單的 ready 行在號碼與標題之間多寫 `parent #<p> `（`ready #<n> parent #<p> <標題>`；別的 repo 的母單寫 `<owner>/<repo>#<p>`，GitLab 是父項目），
 // Shared registry 看同一母單不必逐張查 sub-issue（#397）；其他桶不寫。
 // --pickable-blocked（唯讀，#501：POOL_EMPTY 時 coordinator 逐張手寫 gh api 迴圈判斷 blocked 桶，每輪約 40 次 gh 呼叫）不印上面的行，改為 blocked 桶的單依號碼各一行：
@@ -94,9 +94,16 @@ const GITLAB_QUERY = `query($fullPath:ID!,$cursor:String){project(fullPath:$full
 
 class CliError extends Error {}
 class UsageError extends Error {}
+/** 失敗原因只留 stderr 第一個非空行、最多 200 字；行內有 HTML body（`<!DOCTYPE`、`<html`）時整段 body 換成 `(HTML body omitted)`，gh 遇到 503 會把整頁錯誤頁印出來；gh 的 503 訊息是 `non-200 OK status code: 503 Service Unavailable body: "<!DOCTYPE html>…`，砍掉 HTML 後把殘留的 `body: "` 一起拿掉。 */
+function failureReason(text) {
+  const line = (text || '').split('\n').map(part => part.trim()).find(Boolean) || '';
+  const html = line.search(/<!DOCTYPE|<html/i);
+  const cut = html === -1 ? line : `${line.slice(0, html).replace(/\s*body:\s*"?\s*$/, '').trim()} (HTML body omitted)`.trim();
+  return cut.length > 200 ? `${cut.slice(0, 200)}…` : cut;
+}
 function cli(command, args, env = {}) {
   const result = spawnSync(command, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env } });
-  if (result.status !== 0) throw new CliError(`${command} ${args.slice(0, 2).join(' ')} 失敗：${(result.stderr || result.error?.message || '').trim()}`);
+  if (result.status !== 0) throw new CliError(`${command} ${args.slice(0, 2).join(' ')} 失敗：${failureReason(result.stderr || result.error?.message)}`);
   return result.stdout;
 }
 
@@ -329,7 +336,7 @@ function mergedBranches(subject) {
 /** 整合分支的 commit，新的先，每個是 [sha, 主旨]；查不到這個分支時丟 CliError。 */
 function integrationLog(integration) {
   const result = spawnSync('git', ['log', '--format=%H%x09%s', integration, '--'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-  if (result.status !== 0) throw new CliError(`git log ${integration} 失敗：${(result.stderr || result.error?.message || '').trim()}`);
+  if (result.status !== 0) throw new CliError(`git log ${integration} 失敗：${failureReason(result.stderr || result.error?.message)}`);
   return result.stdout.split('\n').filter(Boolean).map(line => line.split('\t'));
 }
 

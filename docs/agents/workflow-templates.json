@@ -122,8 +122,8 @@
     },
     "scripts/issue-pool.mjs": {
       "template": "skills/engineering/setup-workflow/templates/issue-pool.mjs",
-      "commit": "1611343094fef9dceab34f0e5b39775a39985b87",
-      "sha256": "50aa977039b142d591f768c4eb3bfbf64e8123da936a91614240bc4cda673a12"
+      "commit": "88a96ac70890e53705fdf89f12fb8a715707ae4d",
+      "sha256": "9654222e85d87a76524a7790b6eb2e58079f37b7b005901d383e4ae86f07c4f1"
     },
     "scripts/land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/land.mjs",
@@ -272,8 +272,8 @@
     },
     "scripts/pilot-retro-due.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-retro-due.mjs",
-      "commit": "549db59a96cefc6163aec2607c348cdbe689606c",
-      "sha256": "c9d903662ad6579623a516cad1e18a7c5ed9adafa348be25642b4c2143461140"
+      "commit": "88a96ac70890e53705fdf89f12fb8a715707ae4d",
+      "sha256": "4325c0b01feeec79ddafe8c6addc50c23a2d79b7a5b31b01e5740df4458be608"
     },
     "scripts/pilot-sources.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-sources.mjs",
@@ -297,8 +297,8 @@
     },
     "scripts/retro-tab-close.mjs": {
       "template": "skills/engineering/setup-workflow/templates/retro-tab-close.mjs",
-      "commit": "cd2334e9453cb2961dd9ffd8d6b2ac8ee3d8f9d3",
-      "sha256": "d13dcc5e0f6b0322d2cd203c39b2dd494003b8f1fd28992b9808d9b2a6d4875a"
+      "commit": "88a96ac70890e53705fdf89f12fb8a715707ae4d",
+      "sha256": "4d5c660ca08a288ccc5dd27af6fea09afd1ba8815891338c6216a1d135dd9ee7"
     },
     "scripts/run-codex-review.mjs": {
       "template": "skills/engineering/setup-workflow/templates/run-codex-review.mjs",

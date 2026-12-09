@@ -6,6 +6,10 @@
 
 只有遠端（GitHub Actions）。`main` 開了 branch protection（#402：required checks `checks`、`checks-macos`，含 administrators），這兩個 check 沒綠的 PR `gh pr merge` 一律拒絕，所以 `land.mjs --local-checks` 在本 repo 合不進去（本機檢查過了也停在 `STOP merge`）。失敗的 job 全是 runner 未取得（0 個 step，annotation 含 `not acquired by Runner`）時 `land.mjs` 自動 `gh run rerun --failed` 一次（GitHub 容量的 `capacity constraints` 最多兩次，#789；印 `CHECKS_RERUN <pr> runner-not-acquired <run>`，不必動手，接著等）；`land.mjs` 印 `STOP ci-not-started`（帳務、沒有 runner、重跑過仍 `runner-not-acquired`）時停下回報人，由人恢復 CI 並重跑那個 run（`gh run rerun <run>`），再重跑同一條 land 指令；不改用本機、不關保護、不直推 `main` 繞過。
 
+## 單獨跑的落地
+
+單獨跑的 `/issue-run` 在 acceptance 通過、證據貼好之後自己落地，不等人：把 PR body（`/pr` 格式，每張 Issue 一行 `Closes #<n>`）寫進 scratchpad，用 Bash `run_in_background` 跑 `LAND_CHECKS_TIMEOUT_MS=1800000 node scripts/land.mjs <candidate 所在分支> --title '<標題>' --body-file <檔> --check-command 'bin/check --upstream'`，等完成通知（前景 Bash 有 600 秒上限，`land.mjs` 預設 480 秒的 CI 期限是照前景定的；背景跑沒有這個上限，帶長期限才不會只剩 macOS check 未完就 `STOP checks-timeout`、多重跑一輪，#702）。從主 checkout 執行 `node <worktree>/scripts/land.mjs …`，不要先 `cd` 進要被移除的 worktree（結尾移除它，呼叫端 shell 的 cwd 消失，後續 `pwd`／`tail` 印 `getcwd` 失敗、背景任務 exit 1 被報 failed；在裡面執行時 land.mjs 在 `LANDED` 之前印 `CWD_REMOVED` 行，retro spay2 4f50b4e0#1）。它 push、開 PR、等 CI、以 merge commit 合併，再移除該分支的 worktree、刪本機與 `origin` 分支、讓主 checkout 的 `main` 跟上；多張 ticket 時，各 ticket 的 worktree 在 `LANDED` 之後另外移除（Orca 建的用 `"$ORCA_CLI_COMMAND" worktree rm --worktree path:<path>`，會一起刪掉分支；其餘用 `git worktree remove` 加 `git branch -d`）。讀最後一行，每種結果行怎麼處理在 [issue-run-landing.md](issue-run-landing.md) 的 `## land.mjs 結果行`，用 `node scripts/adapter-line.mjs 'land.mjs 結果行'` 只取那一節；`LANDED <pr> <merge sha>` 是落地完成，其他 `STOP` 照該節處理或停下回報人，不硬合。
+
 ## land.mjs 結果行
 
 `node scripts/land.mjs` 的最後一行：
