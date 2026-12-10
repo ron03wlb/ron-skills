@@ -330,6 +330,11 @@
       "commit": "3260cc30f94b9a83bbe320553609dcf322f392a5",
       "sha256": "61506c20d8872c10bf24ac1cc737b6a3da3a006080f70563cf15450616e5eaf4"
     },
+    "scripts/unit-cascade.mjs": {
+      "template": "skills/engineering/setup-workflow/templates/unit-cascade.mjs",
+      "commit": "61179a1ebc9d7d479908fd226dd1ee4a96a39b1f",
+      "sha256": "1472f30f7129295e10272b5d99b473cc9a3924531e27ff8f4550204e54205778"
+    },
     "scripts/worktree-overlap.mjs": {
       "template": "skills/engineering/setup-workflow/templates/worktree-overlap.mjs",
       "commit": "1e887c62414e5235cb6bba2572dcc2758d7100e9",
