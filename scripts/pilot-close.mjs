@@ -35,7 +35,7 @@
 // 用法：node scripts/pilot-close.mjs <batch key> <pr> <merge sha> --repo [<host>/]<owner>/<repo> [--main <分支>] [--protect-path <路徑>]...（在主 checkout 跑，需要 ORCA_CLI_COMMAND）
 // stdout：每一步一行 `DONE <n> <step>` 或 `SKIP <n> <step>`（branch 之後每刪一個 prior 分支多一行 `DONE <n> prior <分支>`）；counterpart 有對應單交給人時，先每張印 `HANDOFF <n> <ref> ! <指令>`，
 //   該步印 `MANUAL <n> counterpart` 並往下做；其他任何一步失敗都印 `STOP <n> <step> <原因>` 並停下
-//   （<step> 是上面各步的名稱，worktree 步驟另有 dirty；
+//   （<step> 是上面各步的名稱（prior 步驟失敗印 `STOP <n> prior <原因>`），worktree 步驟另有 dirty；
 //   開頭 main 那步的 <n> 是 batch key；checkpoint 讀不到或沒有 done 成員只印 STOP <key> checkpoint；
 //   done 成員的 branch 不是 `issue/<n>-<slug>`（請求分支成員是 `retro/<x>`）時，在任何寫入之前只印 STOP branch-malformed <n> <JSON 字串的 branch>）。Bare guard 還原主 checkout 時另有一行 UNBARE <主 checkout>。
 //   全部成員做完，整合分支只落後 origin/<主分支> 而快轉了就印 `SYNCED <sha> ff`（<sha> 是 origin/<主分支> 的完整 SHA；沒快轉不印），
@@ -304,7 +304,7 @@ function* cleanUp({ cli, main }, { n, branch, handle }, at) {
     .filter(name => name.startsWith(`${branch}-prior`) && /^(\d+)?$/.test(name.slice(`${branch}-prior`.length)));
   for (const prior of priors) {
     at.step = `prior ${prior}`;
-    must('branch', 'git', ['-C', main, 'branch', '-D', prior]);
+    must('prior', 'git', ['-C', main, 'branch', '-D', prior]);
     yield 'DONE';
   }
 
