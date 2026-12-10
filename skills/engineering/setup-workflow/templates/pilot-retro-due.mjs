@@ -5,7 +5,7 @@
 // 舊規則「retro-candidates 累積 ≥3（POOL_EMPTY 時 ≥1）」只寫在 issue-pilot SKILL 的 prose，沒有 script，ron-skills 的 adapter 也沒有 Retro trigger 條目，從沒觸發過。
 //
 // 用法：node scripts/pilot-retro-due.mjs <coordinator checkout> [--collect-in <checkout>] [--start]
-//       node scripts/pilot-retro-due.mjs <Retro collect checkout> --log-collect <key> [--item <Issue 或名單項>=<結果>]...
+//       node scripts/pilot-retro-due.mjs <Retro collect checkout> --log-collect <key> [--stopped] [--item <Issue 或名單項>=<結果>]...
 //       node scripts/pilot-retro-due.mjs <Retro collect checkout> --pause <key> [--reason <原因>]
 //   <coordinator checkout>：`.scratch/pilot/` 與 adapter（工作樹的 docs/agents/issue-run.md 及其 Pilot 段連到、再連到的同目錄 .md）所在。
 //   --collect-in：Retro collect 條目指定 `/retro-collect` 跑的 checkout（Roster command 在這裡跑、分頁在這裡開、紀錄寫在這裡），預設同上。
@@ -26,6 +26,9 @@
 //     到期也只印 RETRO_RUNNING；收集者跑完會把分頁換成待 Retro／待關閉，就不算在跑。讀不到 Orca（沒有 ORCA_CLI_COMMAND 或呼叫失敗）時當作沒有在跑。
 //     標題沒換（#649：收完的分頁停在處理中｜，狀態列殘留「1 shell still running」或「← 1 agent」，連續 12 小時印 RETRO_RUNNING）時，
 //     以檔案為準：紀錄的啟動時刻之後 reports/ 有檔、或 triggers.log 有 collect 行，就是收完了（collectedSince）。
+//     例外（#907）：啟動後最新一筆 collect 行帶 `"stopped": true`（落地沒完成：收集者還在等 CI、或被 --pause 暫停）時，報告和那一行都不算收完，
+//     除非那個 key 的 retro commit 已落在非 retro 分支上（retroLanded）；沒有 stopped 欄位的舊行照舊算收完。同一條規則也用在 key 的判斷（finishedKey）：
+//     stopped 後 --pause 的 key 印 RETRO_RESUME <key>（pilot 暫停中印 RETRO_WAIT paused <key>），不是 RETRO_DUE。
 //     手動開的收集者（沒經 --start、分頁標題沒有狀態前綴；CoS item 89：term_41eb9968「Retro-collect retro-candidates issues」收 20 張時這裡印了 RETRO_DUE）
 //     由計畫檔認：--collect-in 的 `.scratch/retro/plan-<key>.md` 最近 4 小時內改過，而且還沒有 `reports/<日期>-<key>.md`、triggers.log 也沒有這個 key 的
 //     collect 行（retro-collect 的 Close 兩者都寫，落地失敗也寫），而且這個 key 的 retro commit 還沒落在非 retro 分支上（retroLanded，#874：別的 repo 的收集借這裡落地時，這裡永遠不會有報告或 collect 行；
@@ -60,6 +63,7 @@
 //     並以同目錄的 pilot-decision.mjs 在 coordinator checkout 的 decisions.md 記一列（沒有那支或它失敗時 stderr 說明，照樣印 RETRO_STARTED）。
 //   --log-collect <key>：`/retro-collect` 結束時在 `.scratch/retro/triggers.log` 追加 `{"time","event":"collect","key","collected","items":[{"ref","result"}]}`，
 //     collected 是 --item 的數量；印 `RETRO_LOGGED <key> <collected>`。
+//     --stopped（#907）：落地失敗或沒落完（等 CI、被暫停）時帶上，該行多記 `"stopped": true`，印 `RETRO_LOGGED <key> <collected> stopped`；收集沒結束，不算收完。
 //   --pause <key>（--reason 是一行，可含空白）：收集暫停時（pilot-hold pause 時有收集者在跑，或收集者自己停在安全點）寫 `.scratch/retro/<key>/paused`；印 `RETRO_PAUSE_SET <key>`。
 //   `<小時>` 取到小數一位。環境變數 RETRO_DUE_NOW（ISO 時刻）給測試固定現在時刻。
 //   pilot-probe.mjs 每個 tick 以 evaluate() 印同一行（帶它已抓的 Issue，不再多跑一次 gh），coordinator 不必記得另外跑這一支。
@@ -86,7 +90,7 @@ export const PAUSED_FILE = 'paused';
 const RETRO_KEY = /^[0-9A-Za-z][0-9A-Za-z_-]*$/;
 const ADAPTER = 'docs/agents/issue-run.md';
 const HOUR = 3_600_000;
-const USAGE = '用法：node scripts/pilot-retro-due.mjs <coordinator checkout> [--collect-in <checkout>] [--start]｜<checkout> --log-collect <key> [--item <ref>=<result>]...｜<checkout> --pause <key> [--reason <原因>]';
+const USAGE = '用法：node scripts/pilot-retro-due.mjs <coordinator checkout> [--collect-in <checkout>] [--start]｜<checkout> --log-collect <key> [--stopped] [--item <ref>=<result>]...｜<checkout> --pause <key> [--reason <原因>]';
 
 /** #881：`--collect-in`（pilot-probe 的 `--retro-collect-in`）的值不是既有目錄時的 STOP 行，是的時候 null；`path` 照旗標原值印。 */
 export function collectInMissing(path) {
@@ -239,11 +243,20 @@ export function dueLine(result, threshold, startCommand) {
  */
 export function collectedSince(collectIn, since) {
   if (!Number.isFinite(since)) return false;
+  const lines = collectRecords(collectIn).filter(record => Date.parse(record.time) >= since);
+  const last = lines.at(-1);
+  // 最新一筆是 stopped（落地沒完成，收集者還在等 CI 或被暫停）：報告和那一行都不算收完，除非 retro commit 已落地。
+  if (last?.stopped === true) return typeof last.key === 'string' && retroLanded(collectIn, last.key);
+  if (last) return true;
   const dir = join(collectIn, '.scratch/retro/reports');
-  if (existsSync(dir) && readdirSync(dir).some(name => statSync(join(dir, name)).mtimeMs >= since)) return true;
+  return existsSync(dir) && readdirSync(dir).some(name => statSync(join(dir, name)).mtimeMs >= since);
+}
+
+/** triggers.log 的 collect 行（依檔案順序，壞行略過）。 */
+function collectRecords(collectIn) {
   const log = existsSync(join(collectIn, TRIGGERS_LOG)) ? readFileSync(join(collectIn, TRIGGERS_LOG), 'utf8') : '';
-  return log.split('\n').some(line => {
-    try { const record = JSON.parse(line); return record.event === 'collect' && Date.parse(record.time) >= since; } catch { return false; }
+  return log.split('\n').flatMap(line => {
+    try { const record = JSON.parse(line); return record.event === 'collect' ? [record] : []; } catch { return []; }
   });
 }
 
@@ -295,15 +308,14 @@ export function retroLanded(collectIn, key, since = Date.now()) {
   return !found.error && found.status === 0 && found.stdout.trim() !== '';
 }
 
-/** key → 已收完：有 `reports/<日期>-<key>.md`，或 triggers.log 有這個 key 的 collect 行（retro-collect 的 Close 兩者都寫，落地失敗也寫）。planInProgress 與 pausedCollect 共用；「已落地」只有 planInProgress 看（retroLanded）。 */
+/** key → 已收完：有 `reports/<日期>-<key>.md`，或 triggers.log 有這個 key 的 collect 行（retro-collect 的 Close 兩者都寫，落地失敗也寫）；但最新的 collect 行是 stopped 時都不算（#907）。planInProgress 與 pausedCollect 共用；「已落地」只有 planInProgress 看（retroLanded）。 */
 function finishedKey(collectIn) {
   const dir = join(collectIn, '.scratch/retro');
   const reports = existsSync(join(dir, 'reports')) ? readdirSync(join(dir, 'reports')) : [];
-  const log = existsSync(join(collectIn, TRIGGERS_LOG)) ? readFileSync(join(collectIn, TRIGGERS_LOG), 'utf8') : '';
-  const logged = new Set(log.split('\n').flatMap(line => {
-    try { const record = JSON.parse(line); return record.event === 'collect' ? [record.key] : []; } catch { return []; }
-  }));
-  return key => reports.some(report => report.endsWith(`-${key}.md`)) || logged.has(key);
+  const latest = new Map(collectRecords(collectIn).map(record => [record.key, record]));
+  // 該 key 最新一筆 collect 行是 stopped：報告和那一行都不算收完，除非 retro commit 已落地（retroLanded）。
+  return key => latest.get(key)?.stopped === true ? retroLanded(collectIn, key)
+    : reports.some(report => report.endsWith(`-${key}.md`)) || latest.has(key);
 }
 
 /** 還在收集的計畫檔：最近 PLAN_FRESH_HOURS 內改過、沒有報告、triggers.log 沒有 collect 行、retro commit 也還沒落地（retroLanded，排在前兩者之後才呼叫 git）的 `plan-<key>.md`，回 `plan-<key>`；沒有時 null。 */
@@ -435,6 +447,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let collectArg;
   let start = false;
   let logKey;
+  let stopped = false;
   let pauseKey;
   let pauseReason;
   const logItems = [];
@@ -442,6 +455,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--start') start = true;
     else if (args[i] === '--log-collect') { logKey = args[++i]; if (!logKey || logKey.startsWith('--')) bad = true; }
+    else if (args[i] === '--stopped') stopped = true;
     else if (args[i] === '--pause') { pauseKey = args[++i]; if (!RETRO_KEY.test(pauseKey ?? '')) bad = true; }
     else if (args[i] === '--reason') { pauseReason = args[++i]; if (!pauseReason || pauseReason.startsWith('--') || /[\r\n]/.test(pauseReason)) bad = true; }
     else if (args[i] === '--item') {
@@ -455,9 +469,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     else positional.push(args[i]);
   }
   // --item 只跟 --log-collect；--log-collect 不和判斷用的 --start、--collect-in 混用。
-  const logMisuse = logKey === undefined ? logItems.length > 0 : start || collectArg !== undefined;
+  const logMisuse = logKey === undefined ? logItems.length > 0 || stopped : start || collectArg !== undefined;
   // --reason 只跟 --pause；--pause 不和其他模式混用。
-  const pauseMisuse = pauseKey === undefined ? pauseReason !== undefined : start || collectArg !== undefined || logKey !== undefined || logItems.length > 0;
+  const pauseMisuse = pauseKey === undefined ? pauseReason !== undefined : stopped || start || collectArg !== undefined || logKey !== undefined || logItems.length > 0;
   if (bad || positional.length !== 1 || logMisuse || pauseMisuse) {
     console.error(USAGE);
     process.exit(2);
@@ -472,8 +486,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   if (logKey !== undefined) {
     const now = process.env.RETRO_DUE_NOW ? Date.parse(process.env.RETRO_DUE_NOW) : Date.now();
-    appendTrigger(resolve(positional[0]), { time: new Date(now).toISOString(), event: 'collect', key: logKey, collected: logItems.length, items: logItems });
-    console.log(`RETRO_LOGGED ${logKey} ${logItems.length}`);
+    appendTrigger(resolve(positional[0]), { time: new Date(now).toISOString(), event: 'collect', key: logKey, collected: logItems.length, items: logItems, ...(stopped ? { stopped: true } : {}) });
+    console.log(`RETRO_LOGGED ${logKey} ${logItems.length}${stopped ? ' stopped' : ''}`);
     process.exit(0);
   }
   const checkout = resolve(positional[0]);

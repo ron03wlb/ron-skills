@@ -15,7 +15,7 @@
 //        兩者都認不出來時整輪不動（TAB_SWEEP_FAILED coordinator-unknown）。
 //     2. 標題以 `待 Retro｜` 或 `待關閉｜` 開頭（處理中｜、沒有前綴的不動）。例外（#649）：`.scratch/retro/collector` 記的收集者分頁
 //        停在 `處理中｜`，但啟動之後 `.scratch/retro/reports/` 已有檔、或 `.scratch/retro/triggers.log` 已有 collect 行時，收集已完成，
-//        當作待關閉（狀態列殘留的「1 shell still running」「← 1 agent」不算在跑；同 pilot-retro-due.mjs 的 collectedSince）。
+//        當作待關閉（#907：啟動後最新一筆 collect 行帶 `"stopped": true` 時不算收完，收集者還在等 CI 或被暫停，分頁不動；狀態列殘留的「1 shell still running」「← 1 agent」不算在跑；同 pilot-retro-due.mjs 的 collectedSince）。
 //     3. 是分頁的第一個 pane（split 出來的 pane 不代表分頁）；待 Retro 而且沒送過（`.scratch/pilot/tab-sweep.json` 的 sent）。
 //     4. lastOutputAt 距今至少 10 分鐘。例外（#728）：Orca 的 lastOutputAt 會被狀態列／footer 重繪不斷刷新，畫面明明閒置卻永遠 `not-idle 0..9m`
 //        （待關閉的分頁因此多開了約 2 小時）。lastOutputAt 不到 10 分鐘時不立刻跳過，先過第 5 條畫面判斷；畫面閒置（screenBusy 回 null）
@@ -142,19 +142,21 @@ export function lastDoneAt(tail, now) {
 
 /**
  * 已收完的收集者 handle（#649）：`.scratch/retro/collector`（`<ISO 時刻> <handle>`）的啟動時刻之後，reports/ 有 mtime ≥ 該時刻的檔，
- * 或 triggers.log 有 time ≥ 該時刻的 collect 行；否則 null。與 pilot-retro-due.mjs 的 collectedSince 同一條規則，自己帶一份理由同 SPINNER。
+ * 或 triggers.log 有 time ≥ 該時刻的 collect 行；否則 null。但該時刻之後最新一筆 collect 行帶 `stopped: true`（#907）時報告與該行都不算，仍是在收；這裡不跑 git，所以沒有 collectedSince 的 retroLanded 例外（已落地的收集者會再寫一筆非 stopped 的行，之後照關）。其餘與 pilot-retro-due.mjs 的 collectedSince 同一條規則，自己帶一份理由同 SPINNER。
  */
 export function collectedCollector(main) {
   const retro = join(main, '.scratch/retro');
   const [at, handle] = (existsSync(join(retro, 'collector')) ? readFileSync(join(retro, 'collector'), 'utf8') : '').trim().split(/\s+/);
   const since = Date.parse(at);
   if (!handle || !Number.isFinite(since)) return null;
-  const reports = join(retro, 'reports');
-  if (existsSync(reports) && readdirSync(reports).some(name => statSync(join(reports, name)).mtimeMs >= since)) return handle;
   const log = existsSync(join(retro, 'triggers.log')) ? readFileSync(join(retro, 'triggers.log'), 'utf8') : '';
-  return log.split('\n').some(line => {
-    try { const record = JSON.parse(line); return record.event === 'collect' && Date.parse(record.time) >= since; } catch { return false; }
-  }) ? handle : null;
+  const lines = log.split('\n').flatMap(line => {
+    try { const record = JSON.parse(line); return record.event === 'collect' && Date.parse(record.time) >= since ? [record] : []; } catch { return []; }
+  });
+  // #907：啟動後最新一筆 collect 行是 stopped（落地沒完成，收集者還在等 CI 或被暫停）時，報告和那一行都不算收完。
+  if (lines.length) return lines.at(-1).stopped === true ? null : handle;
+  const reports = join(retro, 'reports');
+  return existsSync(reports) && readdirSync(reports).some(name => statSync(join(reports, name)).mtimeMs >= since) ? handle : null;
 }
 
 /** pane 樹（first 先於 second）的第一個 terminal handle。 */

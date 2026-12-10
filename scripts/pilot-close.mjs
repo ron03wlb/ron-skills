@@ -9,7 +9,7 @@
 //                                   主 checkout 的 adapter（docs/agents/issue-run.md）以 `Protected paths:` 行宣告的路徑一律適用，與這個旗標合併；判斷與 land.mjs 共用 lib/protected-paths.mjs（#303）。
 // 先跑 Bare guard（旁邊的 pilot-unbare.sh；上一輪可能中斷在 Orca 設成 bare 之後），確認 merge SHA 已在 origin/<主分支>、主 checkout 的主分支跟上它（落後就 --ff-only），再對每個成員依序做
 // evidence（證據留言）→ counterpart（對應單交接）→ close（關 Issue）→ terminal → worktree（rm 後跑 Bare guard）→ branch（`branch -d`）
-// → remote（刪遠端分支）→ parent（子單全部結束就留言關母單）。每一步先看做過沒有，做過就 SKIP，所以中斷後可以重跑。
+// → prior（刪 `pilot-dispatch --fresh` 留下的本機 <分支>-prior、-prior<數字>，`branch -D`）→ remote（刪遠端分支）→ parent（子單全部結束就留言關母單）。每一步先看做過沒有，做過就 SKIP，所以中斷後可以重跑。
 // 成員都做完之後讓整合分支跟上主分支（#882：合入後它只差主分支的 merge commit，不必等下一輪 Probe 印 BEHIND_MAIN 再跑一次 pilot-land sync-main）：
 // 整合分支是 batch checkpoint `integration: <分支> @ <sha>` 行的分支（沒有這行時 pilot/integration）；它是 origin/<主分支> 的祖先而且落後時快轉
 // （有 worktree checkout 它就在那裡 `merge --ff-only`，沒有就 `update-ref`），印 `SYNCED <sha> ff`。其他情況都不動、不印、不改 exit code，留給 Probe 的 BEHIND_MAIN：
@@ -33,9 +33,9 @@
 // 重跑時才認得出已經留過言。
 //
 // 用法：node scripts/pilot-close.mjs <batch key> <pr> <merge sha> --repo [<host>/]<owner>/<repo> [--main <分支>] [--protect-path <路徑>]...（在主 checkout 跑，需要 ORCA_CLI_COMMAND）
-// stdout：每一步一行 `DONE <n> <step>` 或 `SKIP <n> <step>`；counterpart 有對應單交給人時，先每張印 `HANDOFF <n> <ref> ! <指令>`，
+// stdout：每一步一行 `DONE <n> <step>` 或 `SKIP <n> <step>`（branch 之後每刪一個 prior 分支多一行 `DONE <n> prior <分支>`）；counterpart 有對應單交給人時，先每張印 `HANDOFF <n> <ref> ! <指令>`，
 //   該步印 `MANUAL <n> counterpart` 並往下做；其他任何一步失敗都印 `STOP <n> <step> <原因>` 並停下
-//   （<step> 是上面各步的名稱，worktree 步驟另有 dirty；
+//   （<step> 是上面各步的名稱（prior 步驟失敗印 `STOP <n> prior <原因>`），worktree 步驟另有 dirty；
 //   開頭 main 那步的 <n> 是 batch key；checkpoint 讀不到或沒有 done 成員只印 STOP <key> checkpoint；
 //   done 成員的 branch 不是 `issue/<n>-<slug>`（請求分支成員是 `retro/<x>`）時，在任何寫入之前只印 STOP branch-malformed <n> <JSON 字串的 branch>）。Bare guard 還原主 checkout 時另有一行 UNBARE <主 checkout>。
 //   全部成員做完，整合分支只落後 origin/<主分支> 而快轉了就印 `SYNCED <sha> ff`（<sha> 是 origin/<主分支> 的完整 SHA；沒快轉不印），
@@ -296,6 +296,15 @@ function* cleanUp({ cli, main }, { n, branch, handle }, at) {
     const upstream = gitIn(main, 'for-each-ref', '--format=%(upstream)', `refs/heads/${branch}`).stdout.trim();
     if (upstream && gitIn(main, 'merge-base', '--is-ancestor', branch, config.main).status !== 0) throw new Stop('branch', `${branch} 有沒合進 ${config.main} 的 commit（upstream 已有，branch -d 不會擋）`);
     must('branch', 'git', ['-C', main, 'branch', '-d', branch]);
+    yield 'DONE';
+  }
+
+  // `pilot-dispatch --fresh` 另存的本機 <branch>-prior、-prior2…（沒合進主分支，`branch -d` 會拒絕）：主分支刪掉（或已不在）之後逐一 `-D`；只認完全符合的名稱。
+  const priors = gitIn(main, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/').stdout.split('\n')
+    .filter(name => name.startsWith(`${branch}-prior`) && /^(\d+)?$/.test(name.slice(`${branch}-prior`.length)));
+  for (const prior of priors) {
+    at.step = `prior ${prior}`;
+    must('prior', 'git', ['-C', main, 'branch', '-D', prior]);
     yield 'DONE';
   }
 
