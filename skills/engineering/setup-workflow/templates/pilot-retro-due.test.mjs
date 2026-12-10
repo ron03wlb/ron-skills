@@ -469,6 +469,55 @@ test('CLI --start：開成功時在帳本記一筆 retro session（repo 是 coor
   assert.match(readFileSync(ledger, 'utf8'), /^session\trepo\tretro\tterm_new\t\d{4}-/m);
 });
 
+// #907（retro 1211a）：落地失敗也寫 collect 行與報告，之後收集者還在等 CI 或被 --pause；兩者都不能當成收完。
+const COLLECT_1211A = { time: '2026-12-10T18:24:48.291Z', event: 'collect', key: '1211a', collected: 2, items: [{ ref: '#903', result: 'landing stopped: ci-not-started, PR #906 open' }, { ref: '#904', result: 'landing stopped: ci-not-started, PR #906 open' }] };
+function stoppedFixture(t, collect, opts = {}) {
+  const fx = fixture(t, { orca: true, issues: [issue(1, 9)], ...opts });
+  const retro = join(fx.root, '.scratch/retro');
+  mkdirSync(join(retro, 'reports'), { recursive: true });
+  mkdirSync(join(retro, '1211a'), { recursive: true });
+  appendFileSync(join(retro, 'triggers.log'), `${JSON.stringify(collect)}\n`);
+  const at = (path, iso) => { writeFileSync(path, path.endsWith('paused') ? `${iso} ci-wait\n` : 'x'); utimesSync(path, Date.parse(iso) / 1000, Date.parse(iso) / 1000); };
+  at(join(retro, 'reports/2026-12-11-1211a.md'), '2026-12-10T18:25:00Z');
+  at(join(retro, '1211a/paused'), '2026-12-10T18:54:47Z');
+  const plan = join(retro, 'plan-1211a.md');
+  writeFileSync(plan, '# plan 1211a\n');
+  utimesSync(plan, (NOW - 6 * HOUR) / 1000, (NOW - 6 * HOUR) / 1000);
+  return { ...fx, retro };
+}
+
+test('CLI --log-collect --stopped：該行多記 stopped: true、印 RETRO_LOGGED … stopped；--stopped 單獨或配 --pause 是用法錯誤', t => {
+  const { root, run } = fixture(t);
+  const logged = run('--log-collect', '1211a', '--stopped', '--item', '#903=landing stopped: ci-not-started');
+  assert.equal(logged.stdout, 'RETRO_LOGGED 1211a 1 stopped\n', logged.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(join(root, '.scratch/retro/triggers.log'), 'utf8')).stopped, true);
+  assert.equal(run('--stopped').status, 2);
+  assert.equal(run('--pause', '1211a', '--stopped').status, 2);
+});
+
+test('CLI：1211a 落地失敗後 --pause（collect 行 stopped、報告在、標記較晚）印 RETRO_RESUME 1211a；pilot 暫停中印 RETRO_WAIT；沒有 stopped 的舊行照舊算收完', t => {
+  const { root, run, retro } = stoppedFixture(t, { ...COLLECT_1211A, stopped: true });
+  assert.match(run().stdout, /^RETRO_RESUME 1211a /);
+  mkdirSync(join(root, '.scratch/pilot'), { recursive: true });
+  writeFileSync(join(root, '.scratch/pilot/hold'), JSON.stringify({ kind: 'pause' }));
+  assert.match(run().stdout, /^RETRO_WAIT paused 1211a/);
+  rmSync(join(root, '.scratch/pilot/hold'));
+  // 舊行（沒有 stopped 欄位）：收完了，標記過期、計畫檔已中斷也不算在收。
+  writeFileSync(join(retro, 'triggers.log'), `${JSON.stringify(COLLECT_1211A)}\n`);
+  assert.match(run().stdout, /^RETRO_DUE 1 /);
+});
+
+test('CLI：stopped 的收集者分頁仍是處理中｜、啟動後只有 stopped collect 行與報告時印 RETRO_RUNNING；後面有不帶 stopped 的 collect 行才算收完', t => {
+  const { root, run, tab, retro } = stoppedFixture(t, { ...COLLECT_1211A, time: new Date(NOW - HOUR).toISOString(), stopped: true });
+  rmSync(join(retro, '1211a'), { recursive: true });
+  rmSync(join(retro, 'plan-1211a.md'));
+  writeFileSync(join(retro, 'collector'), `${new Date(NOW - 3 * HOUR).toISOString()} term_new\n`);
+  writeFileSync(tab, '處理中｜retro-collect');
+  assert.match(run().stdout, /^RETRO_RUNNING term_new /);
+  appendFileSync(join(retro, 'triggers.log'), `${JSON.stringify({ ...COLLECT_1211A, time: new Date(NOW - HOUR / 2).toISOString() })}\n`);
+  assert.match(run().stdout, /^RETRO_DUE 1 /);
+});
+
 // #725：retro-collect 1127a 暫停在安全點，恢復後這裡印 RETRO_DUE、開新分頁送 /retro-collect，和接手 worker 撞同一批候選（a8b3bc98）。
 // 暫停中的 key 由 `.scratch/retro/<key>/paused` 標記，印 RETRO_RESUME 接續它；已有接手的收集者時不印、不開。
 function paused(t, opts = {}) {
