@@ -136,6 +136,19 @@ test('沒有 gh-tracker.mjs：留言與關單直接用 gh --repo <repo>，證據
   assert.match(f.checkpoint(), /^current: closed$/m);
 });
 
+test('fresh 重派留下的本機 <branch>-prior、-prior2：主分支刪掉後一併 branch -D，名稱不符的留著', t => {
+  const f = fixture(t);
+  // 只在本機、沒合進主分支的 commit（branch -d 會拒絕）。
+  const unmerged = git(f.repo, 'commit-tree', '-m', 'only local', '-p', `${f.sha}^1`, `${f.sha}^1^{tree}`);
+  for (const name of ['issue/12-x-prior', 'issue/12-x-prior2', 'issue/12-x-priorX', 'issue/12-x-prior2b', 'issue/120-x-prior']) git(f.repo, 'branch', name, unmerged);
+  const result = f.close('--repo', 'acme/app');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(lines(result), ['DONE 12 main', 'DONE 12 evidence', 'SKIP 12 counterpart', 'DONE 12 close', 'SKIP 12 terminal',
+    'SKIP 12 worktree', 'DONE 12 branch', 'DONE 12 prior issue/12-x-prior', 'DONE 12 prior issue/12-x-prior2', 'DONE 12 remote', 'SKIP 12 parent', 'CLOSED 12']);
+  const left = git(f.repo, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/issue/').split('\n').sort();
+  assert.deepEqual(left, ['issue/12-x-prior2b', 'issue/12-x-priorX', 'issue/120-x-prior']);
+});
+
 test('--repo 帶主機（GitHub Enterprise）：gh 的 --repo 帶主機、gh api 帶 --hostname，PR 網址用那個主機', t => {
   const f = fixture(t);
   const result = f.close('--repo', 'ghe.example.com/acme/app');

@@ -147,6 +147,32 @@ test('收完的收集者分頁停在處理中｜、狀態列殘留 shell／agent
   }
 });
 
+// #907（retro 1211a）：落地失敗時 collect 行（帶 stopped）與報告都已寫，收集者還在等 CI；分頁不能被當成待關閉關掉。
+test('收集者啟動後最新 collect 行帶 stopped:true（報告也在）：分頁仍是 working 不關；沒有 stopped 的行照舊算收完', async () => {
+  const main = fixture();
+  try {
+    const started = NOW - 3 * 3_600_000;
+    const retro = join(main, '.scratch/retro');
+    mkdirSync(join(retro, 'reports'), { recursive: true });
+    writeFileSync(join(retro, 'collector'), `${new Date(started).toISOString()} term_collect\n`);
+    const report = join(retro, 'reports/2026-12-11-1211a.md');
+    writeFileSync(report, 'x');
+    utimesSync(report, (NOW - 3_600_000) / 1000, (NOW - 3_600_000) / 1000);
+    const line = extra => `${JSON.stringify({ time: new Date(NOW - 3_600_000).toISOString(), event: 'collect', key: '1211a', collected: 2, items: [{ ref: '#903', result: 'landing stopped: ci-not-started, PR #906 open' }], ...extra })}\n`;
+    writeFileSync(join(retro, 'triggers.log'), line({ stopped: true }));
+    const residue = ['✻ Baked for 20m 9s · done 3:34 PM', '', '│ ❯        │', '  ⏵⏵ auto mode on · 1 shell still running'];
+    const fake = () => fakeOrca({ terminals: [term('term_collect')], titles: { term_collect: '處理中｜retro-collect' }, screens: { term_collect: residue } });
+    const stopped = await run(main, { fake: fake() });
+    assert.deepEqual(sendsAndCloses(stopped.calls), []);
+    assert.ok(stopped.lines.includes('TAB_SKIP term_collect working'));
+    writeFileSync(join(retro, 'triggers.log'), line({}));
+    const old = await run(main, { fake: fake() });
+    assert.deepEqual(sendsAndCloses(old.calls), ['terminal close --terminal term_collect --tab']);
+  } finally {
+    rmSync(main, { recursive: true, force: true });
+  }
+});
+
 test('畫面不閒置就跳過：工作中、有草稿、看不到空的 ❯；看不清楚的記一筆且只記一次', async () => {
   const main = fixture();
   try {
