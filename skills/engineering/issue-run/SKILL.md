@@ -21,7 +21,7 @@ Every mode runs without the human at the screen: each choice the Issue leaves op
 - **Adapter**: `docs/agents/issue-run.md` in the repo. It is the single source for tracker commands, readiness, claim, worktrees, checkpoint, checks, review, candidate, evidence, closing, and extra stop conditions. Load it with the Read tool, not `cat`: it is larger than the Bash output cap, and the persisted-output detour costs every run an extra call. With no adapter, use the Matt setup docs (`docs/agents/issue-tracker.md`, `docs/agents/triage-labels.md`) and the defaults in [ADAPTER.md](ADAPTER.md), and say so in your first message.
 - **Procedures**: `implement` and `implement-spec` are user-invoked, so the Skill tool cannot fire them. Resolve their files with `readlink -f ~/.claude/skills/<name>` and follow `<path>/SKILL.md` as written, with the adapter's overrides.
 - **Methods**: call `tdd`, `code-review`, `diagnosing-bugs`, `domain-modeling`, and `codebase-design` with the Skill tool wherever the procedure or a stuck step calls for them.
-- **Models**: spawn read-only probes, fact-gathering scans (adapter, tracker, and code lookups), and the review-only verifier round with `model: sonnet`, then judge their output yourself. Code-change, conflict-fix, and tooling-fix units inherit your model: a cheaper model writing production code costs more in review cycles than it saves.
+- **Models**: spawn read-only probes, fact-gathering scans (adapter, tracker, and code lookups), and the review-only verifier round with `model: sonnet`, then judge their output yourself. Code-change, conflict-fix, and tooling-fix units inherit your model: a cheaper model writing production code costs more in review cycles than it saves. Under an adapter that turns **Unit cascade** on, code-change and tooling-fix units follow [Unit cascade](#unit-cascade) instead.
 
 ## Steps
 
@@ -40,6 +40,21 @@ Every mode runs without the human at the screen: each choice the Issue leaves op
 - **Scenario verification.** For an Issue in the adapter's high-risk classes, a fresh verifier that did not write the code (the adapter names it) drives at least one named scenario at the candidate SHA with the adapter's driver, and records SHA, command, and observed result. A test the candidate adds or changes is not an independent driver: with no driver for the path, the verifier writes its own requests from the spec. That record is landing evidence; a diff-only review does not replace it.
 - **Codex first.** When the adapter's review command is a Codex runner, run it every round, the final review-only round included. Use the `code-review` skill for a round only when that round's runner output says Codex is unavailable (`REVIEWER=claude reason=…`), and name the reason in the evidence. A quota note from memory, a handoff, a brief, or an earlier round is no reason to skip the runner: the runner itself waits out a recorded quota reset (`reason=quota-wait`) and returns to Codex once it passes.
 - **Cross-model challenge.** A finding still contested after two review cycles, or a finding on a high-risk Issue, goes to Claude and Codex independently with the same question; report where they agree and differ, and decide on that. The two-cycle bound stays.
+
+## Unit cascade
+
+A trial (ADR 0005) behind the adapter's Pilot **Unit cascade** entry. At step 3, before the first code-change or tooling-fix unit, run `node scripts/unit-cascade.mjs` when the repo has it: `UNIT_CASCADE on` puts this section in force for the run, in every mode; `UNIT_CASCADE off`, or a repo without the script, leaves every unit on your model as **Models** says.
+
+With the cascade on you are the **judge** of each code-change and tooling-fix unit:
+
+1. **Write.** Hand the unit to one fresh `general-purpose` subagent with `model: sonnet`, briefed with the Issue's acceptance criteria, the files the unit owns, and step 3's red-test rule (the failing command and its exit code come back in its report).
+2. **Judge.** Run the check the adapter's **Unit cascade** entry names (without one, its Checks command for the files the unit changed) to a verdict: rerun a result the adapter says to rerun (a busy or queued check), and set aside a failure the adapter attributes to the base or to another unit. Then run the review step 3 already calls for, under [Review rules](#review-rules). The unit passes when its check passes and that review has no blocking finding in the unit's diff; a failed check settles it without spending the review.
+3. **Rule.** A unit that passes is `accepted`. A unit that fails, or whose subagent returned no usable diff, is `escalated`: record it at once, as **Record** says, then redo it yourself on your own model, from the subagent's diff or from scratch as you judge, and make every later fix on it yourself (an escalation after a review is that review's fix round). Your redo then passes the same check and the review step 3 calls for, like any unit of yours, an escalation after a failed check included. The subagent gets one attempt per unit: a retry loop spends what the cascade saves.
+4. **Record.** `node scripts/unit-cascade.mjs record <Issue number> <unit> accepted|escalated [<what failed>]` once per unit, as soon as its verdict is in and before any redo, so a redo that ends in a stop still leaves the line; it prints `UNIT_RESULT …`. Done when every unit handed to a subagent has its line.
+
+With several tickets under `implement-spec`, judge each unit on its ticket's branch as soon as its subagent reports, before that branch merges into the run's branch and before any ticket it blocks starts: the check and the review run on that branch's diff, and an `escalated` unit merges only after your redo passes both, so no ticket is built on a change that may still be redone. This per-ticket judgement adds to the review of the run's branch after every ticket merges, which still runs.
+
+Conflict-fix units stay yours: resolving a conflict takes the whole run's context, and a wrong resolution rarely fails a check.
 
 ## Worker mode
 
