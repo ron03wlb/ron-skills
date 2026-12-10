@@ -142,7 +142,7 @@ export function lastDoneAt(tail, now) {
 
 /**
  * 已收完的收集者 handle（#649）：`.scratch/retro/collector`（`<ISO 時刻> <handle>`）的啟動時刻之後，reports/ 有 mtime ≥ 該時刻的檔，
- * 或 triggers.log 有 time ≥ 該時刻的 collect 行；否則 null。但該時刻之後最新一筆 collect 行帶 `stopped: true`（#907）時報告與該行都不算，仍是在收。與 pilot-retro-due.mjs 的 collectedSince 同一條規則，自己帶一份理由同 SPINNER。
+ * 或 triggers.log 有 time ≥ 該時刻的 collect 行；否則 null。但該時刻之後最新一筆 collect 行帶 `stopped: true`（#907）時報告與該行都不算，仍是在收；這裡不跑 git，所以沒有 collectedSince 的 retroLanded 例外（已落地的收集者會再寫一筆非 stopped 的行，之後照關）。其餘與 pilot-retro-due.mjs 的 collectedSince 同一條規則，自己帶一份理由同 SPINNER。
  */
 export function collectedCollector(main) {
   const retro = join(main, '.scratch/retro');
