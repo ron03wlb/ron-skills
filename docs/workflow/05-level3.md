@@ -82,6 +82,7 @@ L3 的專案事實全寫在 adapter 的 `## Pilot` 段，每一條一個項目�
 | Close | 進到主線之後的證據留言、關單、關掉成員 terminal、移除 worktree 與分支（遠端沒有該分支時略過）；有 setup-workflow 正本時用 `pilot-close`（`--repo` 給 tracker 專案），每一步做過就略過，可以重跑 |
 | Handoff | 交棒的指令 |
 | Coordinator model | 選用：`Coordinator model: <model id>`，交接開的後繼 coordinator 跑 `claude --model <model id>`；worker 與其他 session 照全域模型 |
+| Unit cascade | 選用（ADR 0005 試行）：`Unit cascade: on`，issue-run 與 retro-collect 改程式碼、修工具的單位由 `model: sonnet` 子代理先寫，session 用檢查加 review 把關，沒過就自己重做（不讓子代理再試）；每個單位在主 checkout 的 `.scratch/unit-cascade/results.md` 記一行；刪掉這行就還原 |
 | Project tick hooks | 每輪要跑的專案檢查 |
 | Retro collect | `/retro-collect` 需要的事實：retro worktree、檢查、合入與 push |
 | Retro trigger | 選填：啟用自動收集，宣告門檻 `Retro trigger: count=<n> age=<h>h`（沒宣告是 5 則／8 小時）與到期指令 `pilot-retro-due.mjs`；沒寫時由人輸入 `/retro-collect` |
