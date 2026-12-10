@@ -1071,6 +1071,7 @@ function freshDraft(main, key, integration, { n, branch }, allowOverlap) {
     '## 沿用 prior 的 patch',
     '',
     `\`${patch}\``,
+    ...registerLines(main, prior),
     '',
     '## 最後一輪 review-only',
     '',
@@ -1100,6 +1101,24 @@ function entrySurvivalLines(main, integration) {
   if (existsSync(join(main, 'scripts/port-entries.mjs'))) lines.push('- prior 改到的條目已搬到別的檔、`git apply -3` 衝突時，跑 `node scripts/port-entries.mjs <base> <prior> <檔> [<目標檔>]`，再手動處理印出的 `NO_MATCH`／`AMBIGUOUS`。');
   if (existsSync(join(main, 'scripts/merge-line-inserts.mjs'))) lines.push('- 一整行的列或條目（用法表的列、`- **Probe.**` 這類單行條目）兩邊各改一處、`git apply -3` 整列衝突時，先跑 `node scripts/merge-line-inserts.mjs <檔>...` 自動合併（只改工作樹），只手動處理它印的 `LINE_CONFLICT <檔> <行>`，不再手寫合併腳本。');
   return lines;
+}
+
+/**
+ * 草稿 patch 指令後的 --register 行（#903）：patch 排除副本清單，prior 新登記的副本（prior 清單有、主 checkout 清單沒有的 key）不會跟進，
+ * 之後的 `copy-templates.mjs . --staged --no-tests <名>` 只印 SKIP_UNLISTED、exit 0，清單項就丟了。有這種 key 才印一行；範本名是 key 去掉 `scripts/`
+ * （copy-templates 以 templates/ 下的相對路徑找正本，`lib/` 下的要帶子目錄）。主 checkout 沒有 copy-templates.mjs（consumer repo）、清單讀不到或不是 JSON 時不印。
+ */
+function registerLines(main, prior) {
+  const copyTemplates = 'skills/engineering/setup-workflow/scripts/copy-templates.mjs';
+  if (!existsSync(join(main, copyTemplates))) return [];
+  try {
+    const shown = spawnSync('git', ['show', `${prior}:${MANIFEST}`], { cwd: main, encoding: 'utf8' });
+    if (shown.status !== 0) return [];
+    const priorCopies = JSON.parse(shown.stdout).copies ?? {};
+    const mainCopies = JSON.parse(readFileSync(join(main, MANIFEST), 'utf8')).copies ?? {};
+    const templateNames = Object.keys(priorCopies).filter(key => !(key in mainCopies)).map(key => key.replace(/^scripts\//, '')).sort();
+    return templateNames.length ? ['', `prior 新登記了副本清單項；套完 patch 後加跑 \`node ${copyTemplates} . --staged --no-tests --register ${templateNames.join(' ')}\`（不加 --register 只會印 SKIP_UNLISTED、清單項就丟了）。`] : [];
+  } catch { return []; }
 }
 
 /**
