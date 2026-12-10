@@ -1910,10 +1910,15 @@ test('--fresh 不帶 --note：prior 新登記了副本清單項時草稿附 --re
   git(tree, 'commit', '-qam', 'no new copy');
   assert.doesNotMatch(draftOf(), /--register/);
   rmSync(join(fx.repo, '.scratch/pilot/fresh-46.md'));
-  write(tree, manifest, `${JSON.stringify({ copies: { 'scripts/tool.mjs': entry('tool.mjs'), 'scripts/unit-cascade.mjs': entry('unit-cascade.mjs') } })}\n`);
+  write(tree, manifest, `${JSON.stringify({ copies: { 'scripts/tool.mjs': entry('tool.mjs'), 'scripts/unit-cascade.mjs': entry('unit-cascade.mjs'), 'scripts/lib/changed-units.mjs': entry('lib/changed-units.mjs') } })}\n`);
   git(tree, 'commit', '-qam', 'new copy');
+  // consumer repo 沒有 copy-templates.mjs：印了也跑不起來，不印。
+  assert.doesNotMatch(draftOf(), /--register/);
+  rmSync(join(fx.repo, '.scratch/pilot/fresh-46.md'));
+  write(fx.repo, 'skills/engineering/setup-workflow/scripts/copy-templates.mjs', '');
   const draft = draftOf();
-  assert.ok(draft.includes('copy-templates.mjs . --staged --no-tests --register unit-cascade.mjs'), draft);
+  // lib/ 下的範本要帶子目錄：copy-templates 以 templates/ 下的相對路徑找正本（只給 basename 會 exit 2）。
+  assert.ok(draft.includes('copy-templates.mjs . --staged --no-tests --register lib/changed-units.mjs unit-cascade.mjs'), draft);
   assert.doesNotMatch(draft, /--register[^\n]*tool\.mjs/);
 });
 

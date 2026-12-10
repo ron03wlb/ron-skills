@@ -1105,17 +1105,19 @@ function entrySurvivalLines(main, integration) {
 
 /**
  * 草稿 patch 指令後的 --register 行（#903）：patch 排除副本清單，prior 新登記的副本（prior 清單有、主 checkout 清單沒有的 key）不會跟進，
- * 之後的 `copy-templates.mjs . --staged --no-tests <名>` 只印 SKIP_UNLISTED、exit 0，清單項就丟了。有這種 key 才印一行（範本名取清單項 template 的檔名），
- * 讀不到或不是 JSON 時不印。
+ * 之後的 `copy-templates.mjs . --staged --no-tests <名>` 只印 SKIP_UNLISTED、exit 0，清單項就丟了。有這種 key 才印一行；範本名是 key 去掉 `scripts/`
+ * （copy-templates 以 templates/ 下的相對路徑找正本，`lib/` 下的要帶子目錄）。主 checkout 沒有 copy-templates.mjs（consumer repo）、清單讀不到或不是 JSON 時不印。
  */
 function registerLines(main, prior) {
+  const copyTemplates = 'skills/engineering/setup-workflow/scripts/copy-templates.mjs';
+  if (!existsSync(join(main, copyTemplates))) return [];
   try {
     const shown = spawnSync('git', ['show', `${prior}:${MANIFEST}`], { cwd: main, encoding: 'utf8' });
     if (shown.status !== 0) return [];
-    const theirs = JSON.parse(shown.stdout).copies ?? {};
-    const mine = JSON.parse(readFileSync(join(main, MANIFEST), 'utf8')).copies ?? {};
-    const names = Object.keys(theirs).filter(key => !(key in mine)).map(key => basename(theirs[key]?.template ?? key)).sort();
-    return names.length ? ['', `prior 新登記了副本清單項；套完 patch 後加跑 \`node skills/engineering/setup-workflow/scripts/copy-templates.mjs . --staged --no-tests --register ${names.join(' ')}\`（不加 --register 只會印 SKIP_UNLISTED、清單項就丟了）。`] : [];
+    const priorCopies = JSON.parse(shown.stdout).copies ?? {};
+    const mainCopies = JSON.parse(readFileSync(join(main, MANIFEST), 'utf8')).copies ?? {};
+    const templateNames = Object.keys(priorCopies).filter(key => !(key in mainCopies)).map(key => key.replace(/^scripts\//, '')).sort();
+    return templateNames.length ? ['', `prior 新登記了副本清單項；套完 patch 後加跑 \`node ${copyTemplates} . --staged --no-tests --register ${templateNames.join(' ')}\`（不加 --register 只會印 SKIP_UNLISTED、清單項就丟了）。`] : [];
   } catch { return []; }
 }
 
