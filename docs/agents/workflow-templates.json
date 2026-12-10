@@ -222,8 +222,8 @@
     },
     "scripts/pilot-dispatch.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-dispatch.mjs",
-      "commit": "3f6de5524f32e19d5f2eb3b05f775985d716f2fc",
-      "sha256": "b41b63ceba77cb976b20239188dd00123f765f6b57285323a0ce6dffb7a24630"
+      "commit": "c7e7b15a5f4bdde0baa3663abd71a263d0c4a288",
+      "sha256": "2f4970172eccffbaeaca302bd7445593a10d4f65ab1279d92bab78e060c3a6cf"
     },
     "scripts/pilot-gate.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-gate.mjs",
