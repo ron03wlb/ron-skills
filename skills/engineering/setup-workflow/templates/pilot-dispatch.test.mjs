@@ -1884,6 +1884,39 @@ test('--fresh 不帶 --note：草稿附沿用 prior 的 patch 指令，排除 pr
   assert.deepEqual(applied.stdout.trim().split('\n'), ['plain.txt', 'templates/tool.mjs']);
 });
 
+// #903：patch 排除副本清單，prior 新登記的副本（prior 清單有、主 checkout 清單沒有）要在草稿裡多一行 --register，否則 copy-templates 只印 SKIP_UNLISTED。
+test('--fresh 不帶 --note：prior 新登記了副本清單項時草稿附 --register 行，沒有新項時不附', t => {
+  const fx = fixture(t);
+  const manifest = 'docs/agents/workflow-templates.json';
+  const entry = name => ({ template: `templates/${name}` });
+  const write = (root, path, body) => {
+    mkdirSync(join(root, path, '..'), { recursive: true });
+    writeFileSync(join(root, path), body);
+  };
+  write(fx.repo, '.gitignore', '.scratch/\n');
+  write(fx.repo, manifest, `${JSON.stringify({ copies: { 'scripts/tool.mjs': entry('tool.mjs') } })}\n`);
+  write(fx.repo, 'plain.txt', 'base\n');
+  git(fx.repo, 'add', '.');
+  git(fx.repo, 'commit', '-qm', 'base');
+  git(fx.repo, 'branch', '-f', 'pilot/integration', 'main');
+  assert.equal(fx.dispatch(['46', '46:pilot-dispatch']).status, 0);
+  const tree = join(fx.root, 'issue-46');
+  const draftOf = () => {
+    const result = fx.dispatch(['46', '--fresh', '46:pilot-dispatch'], { ORCA_CLI_COMMAND: '' });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return readFileSync(join(fx.repo, '.scratch/pilot/fresh-46.md'), 'utf8');
+  };
+  write(tree, 'plain.txt', 'base\n// 46\n');
+  git(tree, 'commit', '-qam', 'no new copy');
+  assert.doesNotMatch(draftOf(), /--register/);
+  rmSync(join(fx.repo, '.scratch/pilot/fresh-46.md'));
+  write(tree, manifest, `${JSON.stringify({ copies: { 'scripts/tool.mjs': entry('tool.mjs'), 'scripts/unit-cascade.mjs': entry('unit-cascade.mjs') } })}\n`);
+  git(tree, 'commit', '-qam', 'new copy');
+  const draft = draftOf();
+  assert.ok(draft.includes('copy-templates.mjs . --staged --no-tests --register unit-cascade.mjs'), draft);
+  assert.doesNotMatch(draft, /--register[^\n]*tool\.mjs/);
+});
+
 test('--fresh 不帶 --note：checkpoint 用別的寫法記 review-only、沒有結果行時，抄最後一個 review-only 段到下一個標題', t => {
   const fx = drafted(t, { review: false });
   writeFileSync(join(fx.tree, '.scratch/issue-run-46/state.md'),
