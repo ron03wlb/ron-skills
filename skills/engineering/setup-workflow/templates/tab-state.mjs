@@ -43,6 +43,8 @@
 //   --title 讀不到 Orca（`terminal list` 實測 3–8.5 秒、高負載 7.9 秒（#520）、最多 12.8 秒（#295），上限 ORCA_LIST_MS，不受 TAB_STATE_BUDGET_MS 限制）而退回記錄時，stderr 印 `TAB_TITLE_FROM_RECORD <handle>`：這是最後設定的標題，不代表分頁實際如此（同一 retro 就把它讀成改名已生效）。
 // exit：0 已改名，或沒有 ORCA_TERMINAL_HANDLE 也不是 Orca 聊天（不輸出）、Orca 呼叫失敗（不擋 hook 與 script）、改名已送達但讀回過期（TAB_STATE_UNCONFIRMED）；
 //   1 讀回的標題不符（TAB_STATE_OVERWRITTEN、TAB_STATE_MISMATCH）；2 狀態不合法、--topic 沒有值。
+//   Orca 聊天型 worker（handle 開頭 `structworker_`，或改名回 `terminal_unsupported_for_agent_session` 後記下 `<handle>.unsupported` 標記）不能改分頁標題（#910）：
+//   不呼叫 Orca，stderr 印 `TAB_STATE_FAILED <狀態> terminal_unsupported_for_agent_session` 與一行說明、exit 0、stdout 空；claude-hook-tab-state.mjs 也不再要求補前綴。
 // ORCA_CLI_COMMAND 沒設時用 PATH 上的 `orca`。
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -52,6 +54,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 export const WORKING = '處理中';
+export const UNSUPPORTED = 'terminal_unsupported_for_agent_session';
 export const STATES = [WORKING, '待 Retro', '待關閉'];
 const SEP = '｜';
 const PREFIX = new RegExp(`^(?:${STATES.join('|')})${SEP}`);
@@ -165,6 +168,32 @@ export function recordUnconfirmed(handle, entry) {
     return false;
   }
 }
+
+/** 改名不被支援的標記（#910）：Orca 聊天型 worker 的 rename 回 UNSUPPORTED，記在標題記錄旁的 `<handle>.unsupported`。 */
+const unsupportedFile = handle => `${file(handle)}.unsupported`;
+
+/** 這個 handle 的分頁標題改不了：handle 是聊天型 worker（`structworker_` 開頭），或之前改名回過 UNSUPPORTED。讀檔失敗時當成可以改。 */
+export function renameUnsupported(handle) {
+  try {
+    return String(handle ?? '').startsWith('structworker_') || (Boolean(handle) && existsSync(unsupportedFile(handle)));
+  } catch {
+    return false;
+  }
+}
+
+/** 記下這個 handle 改不了標題；記錄只是輔助，寫不進去時傳回 false，不丟錯。 */
+export function recordUnsupported(handle) {
+  try {
+    mkdirSync(dir(), { recursive: true });
+    writeFileSync(unsupportedFile(handle), `${UNSUPPORTED}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 說明行（stderr）：呼叫端不必重跑，hook 也不再要求補前綴。 */
+const unsupportedNote = handle => `這個 session（${handle}）是不能改分頁標題的 Orca 聊天型 worker：分頁狀態 hook 不再要求補前綴，不必重跑。`;
 
 /**
  * `live` 這個讀回的標題是不是清單過期：這個 handle 有清單過期記錄、記錄的標題仍是最後設定的標題，`live` 又是改名前的標題（改名前不知道時不比）。
@@ -288,6 +317,7 @@ export async function currentTitle(ctx, handle) {
 
 /** 把分頁標題換成 `state` 的前綴並記下；有 `topic` 時標題是 `<state>｜<topic>`，不讀目前標題。`ctx.onRename` 收到 rename 的回傳。傳回新標題。 */
 export async function setState(ctx, handle, state, topic) {
+  if (renameUnsupported(handle)) throw new Error(UNSUPPORTED);
   const title = withState(topic ?? await currentTitle(ctx, handle), state);
   // 先記再改名：CLI 一次呼叫要 3 秒，改名送出到生效之間，orca-tab-title hook 靠記錄才知道標題歸本腳本管（retro 2de453a3#6）。改名失敗時還原。
   const previous = recordedTitle(handle);
@@ -300,8 +330,14 @@ export async function setState(ctx, handle, state, topic) {
       : await orca(ctx, 'terminal', 'rename', '--terminal', handle, '--title', title);
     ctx.onRename?.(reply);
   } catch (error) {
-    if (previous === null) forgetTitleRecord(handle);
-    else recordTitle(handle, previous);
+    // 還原記錄失敗（例如 TAB_STATE_DIR 寫不進去）時，UNSUPPORTED 不被它蓋掉：呼叫端靠這個錯誤碼停手（#910）；其他錯誤照舊丟出還原的錯。
+    try {
+      if (previous === null) forgetTitleRecord(handle);
+      else recordTitle(handle, previous);
+    } catch (restoreError) {
+      if (error.message !== UNSUPPORTED) throw restoreError;
+    }
+    if (error.message === UNSUPPORTED) recordUnsupported(handle);
     throw error;
   }
   return title;
@@ -367,6 +403,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   const handle = sessionTarget();
   if (!handle) process.exit(0);
+  if (renameUnsupported(handle)) {
+    console.error(`TAB_STATE_FAILED ${state} ${UNSUPPORTED}`);
+    console.error(unsupportedNote(handle));
+    process.exit(0);
+  }
   // split 出來的 pane 不改分頁標題：標題歸分頁擁有者（例如 coordinator），子 session 改了就蓋掉它（#378）。
   const tab = await liveTab({ cli: orcaContext().cli }, handle);
   if (isSplitChild(tab, handle)) {
@@ -392,7 +433,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       if (wanted === undefined && state !== WORKING) wanted = mainTopic(current ?? await currentTitle(c, handle));
       return setState(c, handle, state, wanted ?? current);
     };
-    const title = await attempt().catch(attempt).catch(error => {
+    // UNSUPPORTED 不重試：再送也一樣，重試的其他錯誤反而蓋掉它（#910）。
+    const retry = error => { if (error.message === UNSUPPORTED) throw error; return attempt(); };
+    const title = await attempt().catch(retry).catch(error => {
       if (error.name !== 'AbortError') throw error;
       return settleTimeout(handle, state, wanted, error, onRename);
     });
@@ -402,7 +445,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     let resent = false;
     if (actual !== null) {
       // 重送失敗就照實回報不符，不改成 TAB_STATE_FAILED：剛才讀到的標題確實不對。
-      resent = await setState(ctx(), handle, state, stripState(title)).then(() => true, () => false);
+      // UNSUPPORTED 交給下面的 TAB_STATE_FAILED 與說明行（#910）。
+      resent = await setState(ctx(), handle, state, stripState(title)).then(() => true, error => { if (error.message === UNSUPPORTED) throw error; return false; });
       if (resent) actual = await titleMismatch(verify, handle, title, seen);
     }
     if (actual !== null) {
@@ -427,6 +471,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log(`TAB_STATE ${title}`);
   } catch (error) {
     console.error(`TAB_STATE_FAILED ${state} ${error.name === 'AbortError' ? `逾時（${ORCA_BUDGET_MS} ms），改名可能已送達` : error.message}`);
+    if (error.message === UNSUPPORTED) console.error(unsupportedNote(handle));
     process.exit(0);
   }
 }
