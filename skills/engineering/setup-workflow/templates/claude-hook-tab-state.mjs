@@ -12,6 +12,8 @@
 //   自己補前綴時同樣分辨：改名已送達、讀回仍是原標題算補上（tab-state.mjs 的 renameOutcome 判為 unconfirmed，並記下清單過期記錄），被別的寫入者蓋掉不算。
 //   分隔符不對、記錄是其他狀態、改名失敗、讀回仍沒有前綴（含被蓋掉）時 exit 2，stderr 交回 agent 改名；session 只回答問題（input.cwd 的工作區乾淨、transcript 沒有 commit）時
 //   訊息多一句指向待關閉（#399：問答 session 選了待 Retro，等於要使用者為一則問答跑 /retro）。
+//   改不了標題的 session（聊天型 worker，handle 開頭 `structworker_`，或改名回過 terminal_unsupported_for_agent_session，見 tab-state.mjs 的 renameUnsupported）整支 hook 略過；
+//   Stop 補前綴時第一次遇到這個錯也 exit 0、不要求改名（#910：每輪都叫 agent 改一個改不了的標題）。
 // 預設觸發條件見 DEFAULT_TRIGGERS；`/retro` 的待關閉由 retro 最後一步自己呼叫 tab-state，記錄的標題已是待關閉時觸發條件不再降回待 Retro（#327）。專案可以在 `docs/agents/tab-state.json`
 // 新增、覆寫或停用觸發條件：`{ "triggers": { "<名稱>": { "event": "PostToolUse"|"Stop", "match": "<regex，逐行比對>", "skipCommand": "<regex>", "state": "<狀態>" } | null } }`，
 // 同名覆寫、null 停用；PostToolUse 的 match 比對 Bash 的 stdout，Stop 的比對最後一段 assistant 文字；
@@ -21,7 +23,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { STATES, currentTitle, hasState, orcaContext, recordTitle, recordUnconfirmed, recordedTitle, renameOutcome, sessionTarget, setState, staleListing, titleMismatch } from './tab-state.mjs';
+import { STATES, currentTitle, hasState, orcaContext, recordTitle, recordUnconfirmed, recordedTitle, UNSUPPORTED, renameOutcome, renameUnsupported, sessionTarget, setState, staleListing, titleMismatch } from './tab-state.mjs';
 
 export const DEFAULT_TRIGGERS = {
   // land.mjs 合入後的最後一行；pilot 的 coordinator 以 `--keep-branch` 或 Push gate 入口 `pilot-land.mjs push`（#395，只認指令開頭或 ; & | ( 之後的 node 呼叫）落地整合分支，它還在運作，不算；
@@ -193,6 +195,7 @@ export function answerOnly(cwd, transcriptPath) {
 
 /**
  * 標題 `title` 沒有前綴時補上處理中；補上且讀回有前綴才傳回 true，改名已送達、讀回仍是 `title`（清單過期，同 tab-state 的 TAB_STATE_UNCONFIRMED）也算。
+ * 改名回 UNSUPPORTED（聊天型 worker 改不了標題，#910）也傳回 true：不必交回 agent，標記寫不寫得進去都一樣。
  * 傳回 false 時未改名、改名沒生效或被別的寫入者蓋掉，由 agent 決定（見檔頭）。
  */
 async function addWorkingPrefix(ctx, handle, title) {
@@ -208,8 +211,8 @@ async function addWorkingPrefix(ctx, handle, title) {
     if (renameOutcome({ reply, tab: seen.tab, title: set, before: title }) !== 'unconfirmed') return false;
     recordUnconfirmed(handle, { title: set, before: title });
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return error?.message === UNSUPPORTED;
   }
 }
 
@@ -220,6 +223,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let input;
   try { input = JSON.parse(readFileSync(0, 'utf8')); } catch { process.exit(0); }
   if (!handle || !input) process.exit(0);
+  if (renameUnsupported(handle)) process.exit(0);
   const ctx = orcaContext();
   const project = process.env.CLAUDE_PROJECT_DIR || input.cwd;
   const list = triggers(project);
@@ -243,7 +247,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       if (!input.stop_hook_active) {
         const title = await currentTitle(ctx, handle);
         // 清單過期（tab-state 印過 TAB_STATE_UNCONFIRMED、讀回仍是改名前的標題）：改名已送達，不補前綴（會把過期標題寫回去）、不要求重跑。
-        if (!hasState(title) && !staleListing(handle, title) && !await addWorkingPrefix(ctx, handle, title)) {
+        if (!hasState(title) && !staleListing(handle, title) && !await addWorkingPrefix(ctx, handle, title)
+          // 讀標題期間別的行程剛記下改不了的標記（#910）：不要求改名。
+          && !renameUnsupported(handle)) {
           process.stderr.write(`分頁狀態：目前分頁標題「${title}」開頭沒有狀態前綴（${STATES.map(s => `${s}｜`).join('、')}）。`
             + '請用 `node scripts/tab-state.mjs <狀態>` 補上前綴，或以 `node scripts/tab-state.mjs <狀態> --topic "<主題>"` 照 adapter Tab state 段的標題格式重設；'
             + '還在處理（含等使用者回答或核准）用處理中，工作已交付、等使用者跑 /retro 用待 Retro，/retro 已結束用待關閉。'
