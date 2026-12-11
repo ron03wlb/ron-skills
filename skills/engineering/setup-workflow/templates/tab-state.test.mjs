@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
-import { forgetTitleRecord, launchPrompts, recordLaunchPrompt, recordTitle, recordUnconfirmed, recordedTitle, renameOutcome, sameTopic, sessionTarget, setState, staleListing, stripState, unconfirmedRename, withState } from './tab-state.mjs';
+import { forgetTitleRecord, launchPrompts, recordLaunchPrompt, recordTitle, recordUnconfirmed, recordedTitle, renameOutcome, renameUnsupported, sameTopic, sessionTarget, setState, staleListing, stripState, unconfirmedRename, withState } from './tab-state.mjs';
 
 const script = fileURLToPath(new URL('./tab-state.mjs', import.meta.url));
 const SELF = 'term_self';
@@ -17,10 +17,11 @@ const SELF = 'term_self';
 // `failing` 為真時每個呼叫都回錯。標題記錄放在 fixture 的 TAB_STATE_DIR，不碰家目錄。
 // `tabTitle` 有值時 rename 會改掉回報的分頁標題；`stuck` 為真時 rename 回 ok、回報的標題不變（2026-11-02 coordinator 回報改名成功，分頁實際沒變）。
 // 本分頁預設是分頁的第一個 pane（擁有者）；`splitChild` 為真時本 pane 排在別的 pane 之後（orca-session-split 的 split 模式開出來的，#378）。
-// `renameReply` 覆寫 rename 回傳的欄位（例如 `{ tabId: 'other-tab' }` 是改名落在別的分頁；預設和 list 那列同一個樣本 tabId）；`resendFails` 為真時第二次 rename 失敗。
+// `renameReply` 覆寫 rename 回傳的欄位（例如 `{ tabId: 'other-tab' }` 是改名落在別的分頁；預設和 list 那列同一個樣本 tabId）；`resendFails` 為真時第二次 rename 失敗（字串時當錯誤碼，否則 `runtime_unavailable`）。
 // `overwriteWith` 有值時每次 rename 回 ok 之後，分頁標題被別的寫入者換成它（和 `stuck` 一起用：改名送達，讀回是第三個標題）。
+// `renameError` 有值時 rename 回這個錯誤碼（例如 `terminal_unsupported_for_agent_session`，#910）。
 // `lagReads` 是改名後還回舊標題的讀取次數。`listDelayMs` 是每次 `terminal list --include-visual-layouts` 回應前睡的毫秒數（高負載的 Orca，#520）。`overwrittenOnce` 為真時第一次 rename 回 ok、標題隨即被別的寫入者蓋回（retro 2de453a3#6：orca-tab-title hook 較晚送出的清標題）。
-function fixture(t, { autoTitle = 'Claude 自動標題', failing = false, tabTitle, slow = '', stuck = false, lagReads = 0, firstRenameFails = false, slowRenames = 0, renameLands = false, overwrittenOnce = false, splitChild = false, listDelayMs = 0, renameReply = {}, resendFails = false, overwriteWith } = {}) {
+function fixture(t, { autoTitle = 'Claude 自動標題', failing = false, tabTitle, slow = '', stuck = false, lagReads = 0, firstRenameFails = false, slowRenames = 0, renameLands = false, overwrittenOnce = false, splitChild = false, listDelayMs = 0, renameReply = {}, resendFails = false, overwriteWith, renameError } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'tab-state-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const log = join(temp, 'orca.log');
@@ -43,7 +44,8 @@ if (b === 'rename' && fs.readFileSync(${JSON.stringify(log)}, 'utf8').split('ter
 }
 if (${failing}) fail('runtime_unavailable');
 else if (${firstRenameFails} && b === 'rename' && fs.readFileSync(${JSON.stringify(log)}, 'utf8').split('terminal rename').length === 2) fail('runtime_unavailable');
-else if (${resendFails} && b === 'rename' && fs.readFileSync(${JSON.stringify(log)}, 'utf8').split('terminal rename').length === 3) fail('runtime_unavailable');
+else if (${JSON.stringify(Boolean(resendFails))} && b === 'rename' && fs.readFileSync(${JSON.stringify(log)}, 'utf8').split('terminal rename').length === 3) fail(${JSON.stringify(typeof resendFails === 'string' ? resendFails : 'runtime_unavailable')});
+else if (${JSON.stringify(renameError ?? null)} !== null && b === 'rename') fail(${JSON.stringify(renameError ?? null)});
 else if (b === 'list' && fs.existsSync(${JSON.stringify(live)}) && process.argv.includes('--include-visual-layouts')) {
   if (${listDelayMs}) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${listDelayMs});
   const left = Number(fs.readFileSync(${JSON.stringify(lag)}, 'utf8'));
@@ -68,8 +70,74 @@ else if (b === 'rename') {
   const run = (args, extra = {}) => spawnSync('node', [script, ...args], {
     encoding: 'utf8', env: { ...process.env, ORCA_CLI_COMMAND: cli, ORCA_TERMINAL_HANDLE: SELF, TAB_STATE_DIR: dir, ...extra },
   });
-  return { log, record, recorded, unconfirmed, run, calls: () => readFileSync(log, 'utf8') };
+  return { dir, log, record, recorded, unconfirmed, run, calls: () => readFileSync(log, 'utf8') };
 }
+
+// #910：Orca 聊天型 worker 不能改分頁標題（terminal_unsupported_for_agent_session）。
+const UNSUPPORTED = 'terminal_unsupported_for_agent_session';
+
+test('聊天型 worker（structworker_ handle）：不呼叫 Orca，印 TAB_STATE_FAILED 與說明行、exit 0', t => {
+  const { run, calls } = fixture(t);
+  const result = run(['處理中', '--topic', 'x'], { ORCA_TERMINAL_HANDLE: 'structworker_x' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+  const lines = result.stderr.trim().split('\n');
+  assert.equal(lines[0], `TAB_STATE_FAILED 處理中 ${UNSUPPORTED}`);
+  assert.match(lines[1], /structworker_x/);
+  assert.match(lines[1], /不必重跑/);
+  assert.equal(calls(), '');
+});
+
+test('一般分頁 rename 回 terminal_unsupported_for_agent_session：印說明行、記下標記，之後不再呼叫 rename', t => {
+  const { run, calls, dir } = fixture(t, { tabTitle: 'x', renameError: UNSUPPORTED });
+  const first = run(['待關閉']);
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(first.stdout, '');
+  assert.match(first.stderr, new RegExp(`^TAB_STATE_FAILED 待關閉 ${UNSUPPORTED}$`, 'm'));
+  assert.match(first.stderr, /不必重跑/);
+  assert.ok(existsSync(join(dir, `${SELF}.unsupported`)));
+  const count = calls().split('terminal rename').length;
+  const second = run(['待關閉']);
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(calls().split('terminal rename').length, count);
+});
+
+// Codex review（#910 第 2 輪）：讀回不符後重送才收到 UNSUPPORTED，照樣是 TAB_STATE_FAILED 與說明行、exit 0，不是 TAB_STATE_MISMATCH。
+test('重送的 rename 回 terminal_unsupported_for_agent_session：印 TAB_STATE_FAILED 與說明行、exit 0、stdout 空', t => {
+  const { run } = fixture(t, { tabTitle: '原標題', stuck: true, resendFails: UNSUPPORTED });
+  const result = run(['處理中', '--topic', '新主題'], { TAB_STATE_VERIFY_MS: '200', TAB_STATE_VERIFY_RETRY_MS: '50', TAB_STATE_MISMATCH_RECHECK_MS: '10' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, new RegExp(`^TAB_STATE_FAILED 處理中 ${UNSUPPORTED}$`, 'm'));
+  assert.match(result.stderr, /不必重跑/);
+});
+
+// 標記寫不進 TAB_STATE_DIR（路徑在一般檔案底下）：第一次就收到 UNSUPPORTED 時不重試，原因照實印出；一般改名失敗的輸出與改動前相同。
+test('標記寫不進去：UNSUPPORTED 不重試、照印原因；一般改名失敗仍照舊回報還原記錄的錯', t => {
+  const unsupported = fixture(t, { tabTitle: 'x', renameError: UNSUPPORTED });
+  const blocker = join(unsupported.dir, '..', 'not-a-dir');
+  writeFileSync(blocker, '');
+  const result = unsupported.run(['處理中'], { TAB_STATE_DIR: join(blocker, 'titles') });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, new RegExp(`^TAB_STATE_FAILED 處理中 ${UNSUPPORTED}$`, 'm'));
+  assert.equal(unsupported.calls().split('terminal rename').length - 1, 1);
+  const generic = fixture(t, { tabTitle: 'x', renameError: 'runtime_unavailable' });
+  const blocked = join(generic.dir, '..', 'not-a-dir');
+  writeFileSync(blocked, '');
+  const failed = generic.run(['處理中'], { TAB_STATE_DIR: join(blocked, 'titles') });
+  assert.equal(failed.status, 0, failed.stderr);
+  assert.match(failed.stderr, /^TAB_STATE_FAILED 處理中 .*ENOTDIR/m);
+});
+
+test('renameUnsupported：structworker_ 開頭或有標記才是；term_ 與 chat: 沒有標記時不是', t => {
+  const { dir } = fixture(t);
+  const before = process.env.TAB_STATE_DIR;
+  process.env.TAB_STATE_DIR = dir;
+  t.after(() => { if (before === undefined) delete process.env.TAB_STATE_DIR; else process.env.TAB_STATE_DIR = before; });
+  assert.equal(renameUnsupported('structworker_abc'), true);
+  assert.equal(renameUnsupported('term_abc'), false);
+  assert.equal(renameUnsupported('chat:abc'), false);
+});
 
 // split 出來的子 pane 和 coordinator 同一個分頁：子 session 的 tab-state 不蓋掉擁有者的標題（#378）。
 test('split 出來的子 pane：帶不帶 --topic 都不改名，印 TAB_STATE_SKIP split、exit 0', t => {

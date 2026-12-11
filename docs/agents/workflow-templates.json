@@ -87,8 +87,8 @@
     },
     "scripts/claude-hook-tab-state.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-tab-state.mjs",
-      "commit": "4f376ea4b790b13cad0d8939752d413c942c27a1",
-      "sha256": "4283285d6003a55f398cdb474dce4ac698351225b998f407b071e937ffba7f4d"
+      "commit": "8a15e737d52cfc6af52112ec16c5bff5b1855de5",
+      "sha256": "cb591f893dfa654049191ccecfbf661b96e81ea27e7678d4174b260631527251"
     },
     "scripts/claude-hook-unbare.sh": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-unbare.sh",
@@ -317,8 +317,8 @@
     },
     "scripts/tab-state.mjs": {
       "template": "skills/engineering/setup-workflow/templates/tab-state.mjs",
-      "commit": "3fa2d96a0045a444b3b9d9808a72a2605909ecb0",
-      "sha256": "c6efe9324e5dfe9eae11923862c2fef27893fea18f9fe6f794ed668378c7da70"
+      "commit": "8a15e737d52cfc6af52112ec16c5bff5b1855de5",
+      "sha256": "57186c79b4cc84b18b88559e4e0f1294379416db2b625784f2ca86241145195e"
     },
     "scripts/tab-sweep.mjs": {
       "template": "skills/engineering/setup-workflow/templates/tab-sweep.mjs",
