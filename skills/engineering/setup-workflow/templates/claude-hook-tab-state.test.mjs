@@ -16,10 +16,10 @@ const SELF = 'term_self';
 const SHA = '4b14f45a922942987473d3a1b9358740c2409777';
 
 // 專案目錄（放 docs/agents/tab-state.json）、記錄呼叫的假 Orca CLI 與 TAB_STATE_DIR。
-// `terminal list` 回本分頁，title 是 Claude 的自動標題；`tabTitle` 是 Orca 分頁資料（--include-visual-layouts）裡的實際標題；`failing` 為真時每個 Orca 呼叫都回錯；`renameFails` 只讓改名回錯；`stuckTab` 時改名回 ok、分頁實際不變；
+// `terminal list` 回本分頁，title 是 Claude 的自動標題；`tabTitle` 是 Orca 分頁資料（--include-visual-layouts）裡的實際標題；`failing` 為真時每個 Orca 呼叫都回錯；`renameFails` 只讓改名回錯（true 回 `rename_failed`，字串則當錯誤碼，例如 `terminal_unsupported_for_agent_session`，#910）；`stuckTab` 時改名回 ok、分頁實際不變；`markOnList` 時每次 `terminal list` 先寫下本分頁的 `.unsupported` 標記（別的行程在 Stop 讀標題期間記下，#910）；
 // `renameReply` 覆寫 rename 回傳的欄位（預設和 list 那列同一個樣本 tabId，`stuckTab` 時就是改名已送達、清單過期；`{ tabId: 'other-tab' }` 是落在別的分頁）。
 // 本分頁放在 panes.first：與樣本合併後放 second 的話 first 是樣本的 term_sample，tab-state.mjs 的 isSplitChild 會當成 split pane 而不改名（#421）。
-function fixture(t, { autoTitle = 'Claude 自動標題', failing = false, config, tabTitle, renameFails = false, stuckTab = false, renameReply = {} } = {}) {
+function fixture(t, { autoTitle = 'Claude 自動標題', failing = false, config, tabTitle, renameFails = false, stuckTab = false, renameReply = {}, markOnList = false } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'claude-hook-tab-state-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const project = join(temp, 'project');
@@ -35,10 +35,11 @@ function fixture(t, { autoTitle = 'Claude 自動標題', failing = false, config
 const fs = require('fs'); const [, b] = process.argv.slice(2); const arg = k => process.argv[process.argv.indexOf(k) + 1];
 fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
 ${orcaReplySource()}
+if (${markOnList} && b === 'list') { fs.mkdirSync(${JSON.stringify(dir)}, { recursive: true }); fs.writeFileSync(${JSON.stringify(join(dir, `${SELF}.unsupported`))}, 'x'); }
 if (${failing}) fail('runtime_unavailable');
 else if (b === 'list' && fs.existsSync(${JSON.stringify(tab)}) && process.argv.includes('--include-visual-layouts')) reply('list-visual', { visualLayouts: [{ root: { second: { tabs: [{ title: fs.readFileSync(${JSON.stringify(tab)}, 'utf8'), panes: { first: { handle: ${JSON.stringify(SELF)} } } }] } } }] });
 else if (b === 'list') reply('list', { terminals: [{ handle: ${JSON.stringify(SELF)}, title: ${JSON.stringify(autoTitle)} }], totalCount: 1 });
-else if (b === 'rename' && ${renameFails}) fail('rename_failed');
+else if (b === 'rename' && ${JSON.stringify(Boolean(renameFails))}) fail(${JSON.stringify(typeof renameFails === 'string' ? renameFails : 'rename_failed')});
 else if (b === 'rename') {
   if (!${stuckTab} && fs.existsSync(${JSON.stringify(tab)})) fs.writeFileSync(${JSON.stringify(tab)}, arg('--title'));
   reply('rename', { rename: { handle: arg('--terminal'), title: arg('--title'), ...${JSON.stringify(renameReply)} } });
@@ -208,7 +209,57 @@ test('Stop：改名失敗，或回 ok 但落在別的分頁、讀回仍沒有前
   }
 });
 
+// #910：Orca 聊天型 worker（structworker_…）不能改分頁標題，rename 回 terminal_unsupported_for_agent_session；Stop 不能每輪都要求 agent 改名。
+const UNSUPPORTED = 'terminal_unsupported_for_agent_session';
+
+test('聊天型 worker（structworker_ handle）：Stop 不補前綴也不要求改名、不呼叫 rename；PostToolUse 也略過', t => {
+  const { hook, say, calls } = fixture(t, { tabTitle: 'Claude 自動標題', renameFails: UNSUPPORTED });
+  say('還在跑測試。');
+  const stop = hook({ hook_event_name: 'Stop', stop_hook_active: false }, { ORCA_TERMINAL_HANDLE: 'structworker_x' });
+  assert.equal(stop.status, 0, stop.stderr);
+  assert.doesNotMatch(stop.stderr, /分頁狀態/);
+  assert.doesNotMatch(calls(), /rename/);
+  const landed = hook(bash('node scripts/land.mjs x', `LANDED 130 ${SHA}`), { ORCA_TERMINAL_HANDLE: 'structworker_x' });
+  assert.equal(landed.status, 0, landed.stderr);
+  assert.doesNotMatch(calls(), /rename/);
+});
+
+test('一般分頁第一次 rename 回 terminal_unsupported_for_agent_session：Stop exit 0，記下標記，之後不再呼叫 rename', t => {
+  const { hook, say, calls } = fixture(t, { tabTitle: 'Claude 自動標題', renameFails: UNSUPPORTED });
+  say('還在跑測試。');
+  const renames = () => calls().split('\n').filter(line => /terminal rename/.test(line)).length;
+  const first = hook({ hook_event_name: 'Stop', stop_hook_active: false });
+  assert.equal(first.status, 0, first.stderr);
+  assert.doesNotMatch(first.stderr, /分頁狀態/);
+  const count = renames();
+  assert.ok(count >= 1);
+  const second = hook({ hook_event_name: 'Stop', stop_hook_active: false });
+  assert.equal(second.status, 0, second.stderr);
+  assert.doesNotMatch(second.stderr, /分頁狀態/);
+  assert.equal(renames(), count);
+});
+
+// Codex review（#910 第 1 輪）：標記寫不進 TAB_STATE_DIR 時，當次 Stop 仍要依 Orca 回的錯誤碼略過，不要求改名。
+test('rename 回 terminal_unsupported_for_agent_session 但標記寫不進去：當次 Stop 仍 exit 0、不要求改名', t => {
+  const { hook, say, project } = fixture(t, { tabTitle: 'Claude 自動標題', renameFails: UNSUPPORTED });
+  say('還在跑測試。');
+  const blocker = join(project, 'not-a-dir');
+  writeFileSync(blocker, '');
+  const result = hook({ hook_event_name: 'Stop', stop_hook_active: false }, { TAB_STATE_DIR: join(blocker, 'titles') });
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stderr, /分頁狀態/);
+});
+
 // 下游專案同步時發現：清單過期時 Stop 仍要求重跑改名，和 TAB_STATE_UNCONFIRMED「不必重跑」矛盾。
+// Codex review（#910 第 3 輪）：Stop 讀標題期間別的行程（例如 agent 的 tab-state）剛記下改不了的標記，標題又是分隔符不對的狀態名：不要求改名。
+test('Stop 讀標題時才出現 UNSUPPORTED 標記：分隔符不對也不要求改名、exit 0', t => {
+  const { hook, say } = fixture(t, { tabTitle: '處理中 缺少分隔符', markOnList: true });
+  say('還在跑測試。');
+  const result = hook({ hook_event_name: 'Stop', stop_hook_active: false });
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stderr, /分頁狀態/);
+});
+
 test('Stop 自己補前綴：改名已送達（同 tabId、回傳應有標題）但讀回仍是原標題，算補上、exit 0，記下清單過期記錄', t => {
   const { hook, say, recorded, unconfirmed } = fixture(t, { tabTitle: 'Claude 自動標題', stuckTab: true });
   say('還在跑測試。');
