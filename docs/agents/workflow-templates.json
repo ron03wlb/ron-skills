@@ -52,8 +52,8 @@
     },
     "scripts/check-test-child-kill.mjs": {
       "template": "skills/engineering/setup-workflow/templates/check-test-child-kill.mjs",
-      "commit": "83bfb537a2e88cec3be4a8cccf1aaaeeaab2841f",
-      "sha256": "f10378f888a025ec4429d3135c04b5857e7dee7e4b1ba06dc04b1487e4b8e5e7"
+      "commit": "ca76a7ca88383524b662a6624129dbbca6fc4f21",
+      "sha256": "f0bf919b7e4e255bcad7c9614519cbe5a697d1df6cc06036523ac61703c1223b"
     },
     "scripts/check-test-git-isolation.mjs": {
       "template": "skills/engineering/setup-workflow/templates/check-test-git-isolation.mjs",
