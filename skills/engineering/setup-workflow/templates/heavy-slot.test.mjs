@@ -6,6 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { gateLoop, killGroup } from './test/gate-loop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { repoSlots, repoSlotsFile, slotDelegatedLine, SLOT_DELEGATED_EXIT, ageMs, effectivePriority, holdersField, labelPriority, parseArgs, percentile, queuePlan, repoOf, resumeKey, resumeMs, repoPriority, repoPriorityFile, slotCommand, slotCount, slotDir, slotTimeoutLine, starveMs, statsLines, reclaimStaleLock, withResumeLock, SLOT_TIMEOUT_EXIT } from './heavy-slot.mjs';
 
@@ -25,10 +26,11 @@ function fixture(t, slots = 2, extraEnv = {}) {
   env.HEAVY_CHECK_REPO_SLOTS = '';
   Object.assign(env, extraEnv);
   const children = [];
-  t.after(() => children.forEach(child => child.kill('SIGKILL')));
+  // detached：heavy-slot 與它的命令自成一個程序群組，killGroup 連 sh 一起收（#917）。
+  t.after(() => children.forEach(child => killGroup(child)));
   /** 背景跑 run：傳回 { child, done（{ code, stderr }）, stderr() }。 */
   const start = (label, command, extra = []) => {
-    const child = spawn(process.execPath, [script, 'run', '--label', label, '--interval', '0.1', ...extra, '--', 'sh', '-c', command], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [script, 'run', '--label', label, '--interval', '0.1', ...extra, '--', 'sh', '-c', command], { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     children.push(child);
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
@@ -45,7 +47,7 @@ function fixture(t, slots = 2, extraEnv = {}) {
   const holdUntil = async (label, name = label.replace(/\W/g, '_')) => {
     const gate = join(dir, `release-${name}`);
     // 測試目錄被刪（測試失敗中途結束）時也結束：heavy-slot 被 SIGKILL 後命令是孤兒，不能一直留著。
-    const run = start(label, `while [ ! -e ${gate} ] && [ -d ${dir} ]; do sleep 0.05; done`);
+    const run = start(label, `${gateLoop(gate, dir)}`);
     await until(() => new RegExp(`SLOT_ACQUIRED ${label} `).test(run.stderr()), `${label} 拿到 slot`);
     return { ...run, release: () => spawnSync('touch', [gate]) };
   };
@@ -63,7 +65,7 @@ test('同時最多 HEAVY_CHECK_SLOTS 支，第三支排隊印 SLOT_WAIT（帶持
   const { dir, start, status, until } = fixture(t, 2);
   const gate = join(dir, 'release');
   // 每支命令記下開始，等 gate 檔出現才結束。
-  const hold = name => `echo ${name} >> ${dir}/started; while [ ! -e ${gate} ]; do sleep 0.05; done`;
+  const hold = name => `echo ${name} >> ${dir}/started; ${gateLoop(gate, dir)}`;
   const a = start('t:a', hold('a'));
   const b = start('t:b', hold('b'));
   const started = () => (existsSync(join(dir, 'started')) ? readFileSync(join(dir, 'started'), 'utf8').trim().split('\n') : []);
@@ -118,7 +120,7 @@ test('持有者被 SIGKILL：flock 隨行程釋放，排隊的下一支拿到 sl
 test('等到上限：印 SLOT_TIMEOUT、exit 75，不執行命令', async t => {
   const { dir, start, until } = fixture(t, 1);
   const gate = join(dir, 'release');
-  const holder = start('t:hold', `while [ ! -e ${gate} ]; do sleep 0.05; done`);
+  const holder = start('t:hold', gateLoop(gate, dir));
   await until(() => /SLOT_ACQUIRED t:hold/.test(holder.stderr()), 't:hold 拿到 slot');
   const late = await start('t:late', `touch ${dir}/late-ran`, ['--timeout', '0.5']).done;
   assert.equal(late.code, SLOT_TIMEOUT_EXIT);
@@ -177,7 +179,7 @@ test('每次 run 在 log.jsonl 記一行（含逾時）；stats 依 label 印件
   const gate = join(dir, 'release');
   const ok = await start('r:pass', 'exit 0').done;
   assert.equal(ok.code, 0);
-  const holder = start('r:hold', `while [ ! -e ${gate} ]; do sleep 0.05; done; exit 3`);
+  const holder = start('r:hold', `${gateLoop(gate, dir)}; exit 3`);
   await until(() => /SLOT_ACQUIRED r:hold/.test(holder.stderr()), 'r:hold 拿到 slot');
   assert.equal((await start('r:late', 'true', ['--timeout', '0.3']).done).code, SLOT_TIMEOUT_EXIT);
   spawnSync('touch', [gate]);
@@ -255,7 +257,7 @@ test('repo 優先序：spay2 在等時，較早排隊的 ron-skills（即使是 
   const early = await enqueue('ron-skills:push-gate');
   // spay2 後到，拿到 slot 後記下名字、拿著直到 release-spay。
   const gate = join(dir, 'release-spay');
-  const spay = start('spay2:pre-commit', `echo spay2:pre-commit >> ${dir}/order; while [ ! -e ${gate} ] && [ -d ${dir} ]; do sleep 0.05; done`);
+  const spay = start('spay2:pre-commit', `echo spay2:pre-commit >> ${dir}/order; ${gateLoop(gate, dir)}`);
   await until(() => new RegExp(`^WAITER spay2:pre-commit pid=${spay.child.pid} .* rank=1 priority=low base=low repo_rank=1$`, 'm').test(status().stdout), 'spay2 排在第一');
   assert.match(status().stdout, /^WAITER ron-skills:push-gate .* rank=2 priority=high base=high repo_rank=2$/m);
   a1.release();
@@ -509,7 +511,7 @@ test('餓死保底實跑：spay2 在等、ron-skills 等滿 HEAVY_CHECK_STARVE_S
   const { dir, env, start, status, holdUntil, enqueue, order, until } = fixture(t, 1, { HEAVY_CHECK_STARVE_S: '1' });
   const hold = await holdUntil('t:hold');
   const gate = join(dir, 'release-ron');
-  const ron = start('ron-skills:pre-commit', `echo ron-skills:pre-commit >> ${dir}/order; while [ ! -e ${gate} ] && [ -d ${dir} ]; do sleep 0.05; done`);
+  const ron = start('ron-skills:pre-commit', `echo ron-skills:pre-commit >> ${dir}/order; ${gateLoop(gate, dir)}`);
   await until(() => /^WAITER ron-skills:pre-commit /m.test(status().stdout), 'ron-skills 排進隊伍');
   const spay = await enqueue('spay2:check');
   await until(() => /^WAITER ron-skills:pre-commit .* repo_rank=2 starve=1$/m.test(status().stdout), 'ron-skills 標 starve=1');
@@ -533,7 +535,7 @@ test('餓死保底實跑：已有 1 個保底 slot 在用時，第 2 個等滿�
   const { dir, start, status, holdUntil, order, until } = fixture(t, 2, { HEAVY_CHECK_STARVE_S: '1' });
   const h1 = await holdUntil('t:one');
   const h2 = await holdUntil('t:two');
-  const gated = (label, name) => start(label, `echo ${label} >> ${dir}/order; while [ ! -e ${join(dir, `release-${name}`)} ] && [ -d ${dir} ]; do sleep 0.05; done`);
+  const gated = (label, name) => start(label, `echo ${label} >> ${dir}/order; ${gateLoop(join(dir, `release-${name}`), dir)}`);
   const ronA = gated('ron-skills:pre-commit', 'a');
   await until(() => /^WAITER ron-skills:pre-commit /m.test(status().stdout), 'ron-skills:pre-commit 排進隊伍');
   const ronB = gated('ron-skills:check', 'b');
