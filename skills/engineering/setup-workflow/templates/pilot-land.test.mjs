@@ -11,6 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { mergeSample, orcaReplySource } from './test/fake-orca.mjs';
 import { GH_SAMPLES } from './test/gh-samples.mjs';
+import { gateLoop, killGroup } from './test/gate-loop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { gateIssues } from './lib/pilot-store.mjs';
 import { needsMacos } from './pilot-land.mjs';
@@ -112,8 +113,8 @@ test('Regression 經 heavy-slot 執行；等 slot 逾時印 STOP load slot-timeo
   // 另一個 repo 的重型檢查佔住唯一的 slot，直到 gate 檔出現。
   const gate = join(slots, 'release');
   const other = spawn(process.execPath, [fileURLToPath(new URL('./heavy-slot.mjs', import.meta.url)), 'run', '--label', 'other:check', '--',
-    'sh', '-c', `while [ ! -e ${gate} ]; do sleep 0.05; done`], { env: { ...env, ...slotEnv }, stdio: 'ignore' });
-  t.after(() => other.kill('SIGKILL'));
+    'sh', '-c', gateLoop(gate, slots)], { env: { ...env, ...slotEnv }, stdio: 'ignore', detached: true });
+  t.after(() => killGroup(other));
   const closed = new Promise(resolve => other.on('close', resolve));
   for (let i = 0; i < 200 && !(existsSync(join(slots, 'slot-1.lock')) && readFileSync(join(slots, 'slot-1.lock'), 'utf8').includes('other:check')); i++) await sleep(25);
 
@@ -194,15 +195,24 @@ test('gateIssues：表格列的 Issue 欄與段落的 `- Issue：` 行，開著�
 // 假 Regression 先跑 bin/check（記 log）、再等放行檔出現才結束：during() 一定在 Regression 執行中跑，不靠秒數；暫存目錄被清掉時也結束，不留孤兒迴圈。
 async function landDuringRegression(t, f, during) {
   const release = join(f.temp, 'release');
-  const child = spawn(process.execPath, [script, f.key, '--check-command', 'bin/check; while [ ! -e "$DURING_RELEASE" ] && [ -d "$DURING_TEMP" ]; do sleep 0.05; done'],
+  const child = spawn(process.execPath, [script, f.key, '--check-command', `bin/check; ${gateLoop('"$DURING_RELEASE"', '"$DURING_TEMP"')}`],
     { cwd: f.repo, env: { ...env, FAKE_CHECK_LOG: join(f.temp, 'check.log'), DURING_RELEASE: release, DURING_TEMP: f.temp } });
   t.after(() => child.kill());
+  // Regression 在脫離前景的工作行程群組裡跑（landing.pid 記它的 pid，它是群組 leader）：child.kill() 殺不到。
+  // 等待時就記下 pid、清理在任何斷言之前註冊，測試中途失敗時連它的 sh 一起收；fixture 的刪目錄比這裡的 t.after 先執行，不能到清理時才讀（#917）。
+  const lock = join(f.repo, '.scratch/pilot/landing.pid');
+  let worker = 0;
+  t.after(() => { if (worker) try { process.kill(-worker, 'SIGKILL'); } catch { /* 已結束 */ } });
   let stdout = '';
   let stderr = '';
   child.stdout.on('data', chunk => { stdout += chunk; });
   child.stderr.on('data', chunk => { stderr += chunk; });
   const exited = new Promise(resolve => child.on('close', resolve));
-  for (let i = 0; i < 2400 && !f.checks() && child.exitCode === null; i++) await sleep(25);
+  for (let i = 0; i < 2400 && !f.checks() && child.exitCode === null; i++) {
+    worker ||= Number((existsSync(lock) ? readFileSync(lock, 'utf8') : '').match(/^pid=(\d+) /)?.[1] ?? 0);
+    await sleep(25);
+  }
+  worker ||= Number((existsSync(lock) ? readFileSync(lock, 'utf8') : '').match(/^pid=(\d+) /)?.[1] ?? 0);
   assert.equal(f.checks(), 'check \n', `Regression 沒開始：${stdout}${stderr}`);
   during();
   writeFileSync(release, '');
@@ -1291,15 +1301,16 @@ test('前景那支連同程序群組被 SIGTERM：工作行程不在它的程序
   const release = join(f.temp, 'release');
   // Regression 等 release 檔出現才通過：殺前景那支時它一定還在跑。暫存目錄被清掉（測試中途失敗）時也結束，不留孤兒迴圈。
   // 路徑經環境變數傳給 check 指令，不嵌進 shell 引號：暫存目錄含單引號或空白時照樣成立。
-  const caller = spawn(process.execPath, [script, f.key, '--check-command', 'while [ ! -e "$SURVIVE_RELEASE" ] && [ -d "$SURVIVE_TEMP" ]; do sleep 0.05; done; echo \'CHECK_PASS tests 1\''],
+  const caller = spawn(process.execPath, [script, f.key, '--check-command', `${gateLoop('"$SURVIVE_RELEASE"', '"$SURVIVE_TEMP"')}; echo 'CHECK_PASS tests 1'`],
     { cwd: f.repo, env: { ...env, FAKE_CHECK_LOG: join(f.temp, 'check.log'), SURVIVE_RELEASE: release, SURVIVE_TEMP: f.temp }, stdio: 'ignore', detached: true });
-  t.after(() => caller.kill());
+  t.after(() => killGroup(caller));
   const exited = new Promise(resolve => caller.on('exit', (code, signal) => resolve({ code, signal })));
   let holder;
   for (let i = 0; i < 400 && !(holder = existsSync(lock) && readFileSync(lock, 'utf8').match(/^pid=(\d+) command=stage /)?.[1]); i++) await sleep(25);
   assert.ok(holder, 'landing.pid 沒出現');
   const worker = Number(holder);
-  t.after(() => { try { process.kill(worker, 'SIGKILL'); } catch { /* 已結束 */ } });
+  // 工作行程是自己群組的 leader（下面驗證）：清理殺整個群組，Regression 的 sh 一起收（#917）。
+  t.after(() => { try { process.kill(-worker, 'SIGKILL'); } catch { /* 已結束 */ } });
   assert.notEqual(worker, caller.pid, 'landing.pid 要指向工作行程，不是前景那支');
   for (let i = 0; i < 400 && !/^STAGED /m.test(existsSync(out) ? readFileSync(out, 'utf8') : ''); i++) await sleep(25);
   assert.match(readFileSync(out, 'utf8'), /^STAGED 447 /m);
