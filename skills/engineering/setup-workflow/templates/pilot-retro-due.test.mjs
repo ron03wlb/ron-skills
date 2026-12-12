@@ -375,6 +375,20 @@ test('CLI：手動收集者的計畫檔還沒有報告時 RETRO_RUNNING plan-<ke
   assert.match(run().stdout, /^RETRO_DUE /, 'triggers.log 已有 collect 行：收完了');
 });
 
+// #913：認領全被別的 session 搶走、空手結束的收集寫了 collect 行；立刻到期會在認領者還活著時一輪開一個空手分頁。
+test('CLI：最新一筆 collect 行每一項都是 left out 時一小時內 RETRO_RUNNING empty-<key>，之後或有收到的項目時照常到期', t => {
+  const { root, run } = fixture(t, { issues: [issue(1, 9)] });
+  assert.equal(run('--log-collect', '1124a', '--item', '#1=left out: claimed elsewhere').status, 0);
+  assert.equal(run().stdout, 'RETRO_RUNNING empty-1124a 1 oldest=9.0h\n', '沒有 stuck= 尾巴');
+  assert.match(run('--start').stdout, /^RETRO_RUNNING empty-1124a /, '--start 也不開');
+  const log = join(root, '.scratch/retro/triggers.log');
+  const old = { time: new Date(NOW - 61 * 60_000).toISOString(), event: 'collect', key: '1124a', collected: 1, items: [{ ref: '#1', result: 'left out: claimed elsewhere' }] };
+  writeFileSync(log, `${JSON.stringify(old)}\n`);
+  assert.match(run().stdout, /^RETRO_DUE /, '滿一小時：認領者若已停由下一個收集者接手');
+  assert.equal(run('--log-collect', '1124b', '--item', '#1=left out: claimed elsewhere', '--item', '#2=closed: 1 done').status, 0);
+  assert.match(run().stdout, /^RETRO_DUE /, '有收到的項目：照常收完');
+});
+
 // #874：計畫檔是別的 repo 的收集借這裡落地時寫的（Close 在那個 repo 跑），這裡永遠不會有報告或 collect 行；
 // retro 的 commit 已在非 retro 分支上，就是收完了，不能擋 Retro trigger 到 4 小時窗結束。
 function landedPlan(t, key, setup) {
