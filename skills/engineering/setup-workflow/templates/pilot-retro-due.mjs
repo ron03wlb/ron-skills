@@ -33,6 +33,7 @@
 //     由計畫檔認：--collect-in 的 `.scratch/retro/plan-<key>.md` 最近 4 小時內改過，而且還沒有 `reports/<日期>-<key>.md`、triggers.log 也沒有這個 key 的
 //     collect 行（retro-collect 的 Close 兩者都寫，落地失敗也寫），而且這個 key 的 retro commit 還沒落在非 retro 分支上（retroLanded，#874：別的 repo 的收集借這裡落地時，這裡永遠不會有報告或 collect 行；
 //     本機 refs/heads、refs/remotes 底下短名稱不含 `retro/` 的 ref 上有 commit message 符合 `retro[ /]<key>` 的 commit 就算落地，不 fetch）時印 RETRO_RUNNING plan-<key>；超過 4 小時沒動的計畫檔當作中斷，不擋下一次。
+//   空手收集（#913：認領全被搶，最新一筆 collect 行的每一項都是 `left out`）後一小時內印 RETRO_RUNNING empty-<key>：認領者還活著時不一輪開一個空手分頁，滿一小時後認領者已停就由下一個收集者 --take-stale 接手。
 //   暫停中的收集（#725：1127a 暫停在安全點，恢復後這裡印 RETRO_DUE、開新分頁送 /retro-collect，和接手 worker 撞同一批候選）：
 //     --collect-in 的 `.scratch/retro/<key>/paused`（--pause 寫，`<ISO 時刻> <原因>`；不改計畫檔格式）在、而且該 key 還沒有報告或 collect 行時，
 //     不看門檻印 RETRO_RESUME <key>（多個時取標記最早的）；pilot 暫停中（hold 是 pilot-hold pause 寫的）印 RETRO_WAIT paused <key>，安全點照樣先判斷（RETRO_WAIT）。該 key 已有接手的收集者時印 RETRO_RUNNING：
@@ -86,6 +87,8 @@ export const PLAN_FRESH_HOURS = 4;
 /** retroLanded 往前看多久的 commit（天）：落地在計畫檔之後，7 天留給暫停後接續的收集。 */
 export const LANDED_WINDOW_DAYS = 7;
 export const STUCK_HOURS = 2;
+/** 空手收集（每一項都是 left out）後等多久再到期：認領者一小時沒寫 transcript 才能被 --take-stale 接手（#913）。 */
+export const EMPTY_WAIT_HOURS = 1;
 export const PAUSED_FILE = 'paused';
 const RETRO_KEY = /^[0-9A-Za-z][0-9A-Za-z_-]*$/;
 const ADAPTER = 'docs/agents/issue-run.md';
@@ -329,6 +332,15 @@ export function planInProgress(collectIn, now) {
   return live ? `plan-${live.key}` : null;
 }
 
+/** 最新一筆 collect 行是空手收集（每一項都 `left out`：認領全被別的 session 搶走，#913）而且還沒滿 EMPTY_WAIT_HOURS 時回 `empty-<key>`，否則 null。
+ *  認領者還活著時立刻到期只會一輪開一個空手分頁；滿一小時後認領者若已停，下一個收集者就能 --take-stale 接手。 */
+export function emptyCollect(collectIn, now) {
+  const last = collectRecords(collectIn).at(-1);
+  const items = Array.isArray(last?.items) ? last.items : [];
+  if (!items.length || !items.every(({ result }) => /^left out\b/.test(result ?? ''))) return null;
+  return now - Date.parse(last.time) < EMPTY_WAIT_HOURS * HOUR ? `empty-${last.key}` : null;
+}
+
 /** 暫停中的收集（#725）：`.scratch/retro/<key>/paused` 在、該 key 還沒收完的，標記最早的那個 { key, at: ms }；沒有時 null。 */
 export function pausedCollect(collectIn) {
   const dir = join(collectIn, '.scratch/retro');
@@ -414,9 +426,9 @@ export async function evaluate({ checkout, collectIn, cli, now, startCommand, is
   }
   const staged = wait?.key ?? null;
   const probe = retroDue({ items, threshold, now, staged, waitReason: wait?.reason });
-  const running = probe.state === 'DUE' ? (await runningCollector(collectIn, cli)) ?? planInProgress(collectIn, now) : null;
+  const running = probe.state === 'DUE' ? (await runningCollector(collectIn, cli)) ?? planInProgress(collectIn, now) ?? emptyCollect(collectIn, now) : null;
   const result = retroDue({ items, threshold, now, staged, running, waitReason: wait?.reason });
-  if (result.state === 'RUNNING' && !running.startsWith('plan-')) result.stuck = stuckSince(collectIn, now);
+  if (result.state === 'RUNNING' && !/^(plan|empty)-/.test(running)) result.stuck = stuckSince(collectIn, now);
   return { line: dueLine(result, threshold, startCommand), result, threshold };
 }
 
