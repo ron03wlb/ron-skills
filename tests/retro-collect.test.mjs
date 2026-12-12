@@ -71,3 +71,17 @@ test('retro-collect：只做一部分的候選，剩下的開 Issue；標題讀�
   assert.match(step('Close'), /title comes back empty[^.]*terminal list --json/);
   assert.ok(step('Close').indexOf('title comes back empty') < step('Close').indexOf('terminal_handle_stale'), '先讀標題才關分頁');
 });
+
+// #909：只比整合分支自 merge-base 以來改的 adapter `.md`：checkout 領先整合分支、或只差 stamp 檔時都不算舊。
+test('retro-collect 的 adapter 新舊比對用三點 diff、只看 docs/agents 的 .md', () => {
+  assert.match(skill, /`git diff --quiet HEAD\.\.\.<ref> -- 'docs\/agents\/\*\.md'`/);
+  assert.doesNotMatch(skill, /git diff --quiet HEAD <ref> -- docs\/agents\//);
+});
+
+// #913：認領全被搶、空手結束的收集也要寫 collect 行，否則 Probe 一直把閒置分頁當 RETRO_RUNNING。
+test('retro-collect 沒認領到任何 Issue 時仍以 --log-collect 記下這次，不帶 --stopped', () => {
+  const roster = skill.split('\n\n').find(paragraph => paragraph.includes('**Roster.**'));
+  const empty = roster.slice(roster.indexOf('with none, report that, and'));
+  assert.ok(empty.length < roster.length, '空手結束的那句不見了');
+  assert.match(empty, /^[^;]*--log-collect <key> --item '#<n>=left out: claimed elsewhere'[^;]*no `--stopped`/);
+});

@@ -245,6 +245,14 @@ fi
 step=docs-rules
 if want docs-rules; then
 docs_rules=(tests/template-copies.test.mjs tests/pilot-split.test.mjs tests/setup-workflow-stations.test.mjs tests/gh-tracker.test.mjs tests/check-coordinator-permissions.test.mjs tests/pilot-probe-adapter-entries.test.mjs tests/pilot-push-gate-scripts.test.mjs tests/pilot-project-flags.test.mjs tests/pilot-store-usage.test.mjs tests/pilot-probe-lines.test.mjs tests/pilot-store-contract.test.mjs)
+# 純讀檔測試自動併入（#909：retro-collect.test.mjs 只 readFileSync SKILL.md 卻不在手寫清單，改 SKILL.md 措辭到 CI 才報）：
+# 所有 import 都來自 node:test／assert／fs／path／url／os／crypto／util，且沒有動態 import、require、child_process、spawn、exec，就是不碰 git、不起子行程的純讀檔測試。
+# 手寫清單照舊（它有 helpers 或 scripts 的 import 也要跑）；bash 3.2 沒有 mapfile，靠 word splitting 收集（檔名不含空白）。
+for f in tests/*.test.mjs; do
+  grep -E "^import[ {*]|^} from |^export .* from " "$f" | grep -oE "from +'[^']+'|^import +'[^']+'" | grep -vqE "'node:(test|assert/strict|assert|fs|path|url|os|crypto|util)'" && continue
+  grep -qE "import\(|require\(|child_process|\bspawn|\bexec(File)?(Sync)?\(" "$f" && continue
+  case " ${docs_rules[*]} " in *" $f "*) ;; *) docs_rules+=("$f") ;; esac
+done
 "${isolated[@]}" node --test --test-reporter=spec "${test_timeout[@]}" "${docs_rules[@]}" > "$tmp/docs-rules.log" 2>&1 || { sed -n '/failing tests:/,$p' "$tmp/docs-rules.log"; false; }
 fi
 if [[ -n $light ]]; then
