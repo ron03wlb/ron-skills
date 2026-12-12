@@ -22,7 +22,7 @@
 //     $PILOT_LOAD_NOW（測試用，逗號序列每讀一次取一個、停在最後一個，全部合格才用，否則讀實測 loadavg）與 pilot-land 同義；
 //     每輪（含基準輪）先讀一次 load：<= 門檻就只印 WAKE load 結束（不看 probe，probe 卡住或失敗都擋不住；其他變化留給 coordinator 醒來後的 probe）；
 //     load 還高時，probe 改非同步跑（同時最多一個，最多跑 max(--interval, 10 秒)，逾時以 SIGTERM 結束算一次 probe 失敗：WARN probe exit SIGTERM，連 3 次 ERROR），
-//     所以 load 約每個 --interval 讀一次，與 probe 快慢無關；每輪同步讀 load、gate 檔、整合分支 HEAD，probe 結果在下一輪取用。
+//     所以 load 約每個 --interval 讀一次，與 probe 快慢無關；probe 一結束就醒來比對（不等下一個 interval），每次醒來都同步讀 gate 檔與整合分支 HEAD。
 //     gate 檔與整合分支 HEAD 的基準取自第一輪，probe 的基準（行與 capacity）取自第一個成功的 probe：基準輪 probe 失敗或逾時，之後被回答的 gate 仍會 WAKE gates；
 //     probe 失敗那輪 probe 行不比，gate 檔與 HEAD 照比。程序結束時還在跑的 probe 會被殺掉。其餘行為（變化喚醒、--max-wait 上限與退避）不變。不帶 --wait-load 完全不讀 load、沿用同步 probe。
 // stdout：WAKE probe <新行>（依 probe 輸出順序）｜WAKE capacity <合計>/<上限>（#802：基準的 probe 有 RETRO_DUE、POOL_READY 或 POOL_TRIAGE 行，且機器帳本（pilot-capacity 的 check，唯讀、不帶 --capacity）基準合計 >= 上限、本輪合計 < 上限＝名額空出；沒有候選行、本來沒滿、仍滿只是組成變了、$PILOT_MACHINE_WORKER_CAP 設壞都不喚醒）｜WAKE gates .scratch/pilot/gates.md｜WAKE integration <舊 SHA 前 7 碼|none> <新 SHA 前 7 碼|none>
@@ -156,13 +156,14 @@ function snapshot(options) {
 
 /**
  * --wait-load（#912）的非同步 probe：不阻塞 load 取樣。逾時（至少 10 秒、不短於 --interval，取整數毫秒）由 spawn 的 timeout 以 SIGTERM 結束，算一次 probe 失敗。
- * 傳回 { done, result, kill }：done 在 probe 結束後變 true，result 是 snapshot 同形的 { probe, capacity } 或 { error }。
+ * 傳回 { done, result, finished, kill }：done 在 probe 結束後變 true，finished 是同時 resolve 的 promise，result 是 snapshot 同形的 { probe, capacity } 或 { error }。
  */
 function startProbe(options) {
-  const handle = { done: false, result: undefined, kill: () => child.kill() };
+  let settle;
+  const handle = { done: false, result: undefined, finished: new Promise(resolve => { settle = resolve; }), kill: () => child.kill() };
   const out = [];
   const err = [];
-  const finish = result => { if (!handle.done) { handle.done = true; handle.result = result; } };
+  const finish = result => { if (!handle.done) { handle.done = true; handle.result = result; settle(); } };
   const child = spawn(process.execPath, probeArgs(options), { cwd: options.checkout, stdio: ['ignore', 'pipe', 'pipe'], timeout: Math.ceil(Math.max(options.intervalMs, PROBE_MIN_MS)) });
   child.stdout.on('data', chunk => out.push(chunk));
   child.stderr.on('data', chunk => err.push(chunk));
@@ -207,8 +208,9 @@ function wake(checkout, lines) {
 }
 
 /**
- * --wait-load（#912）的輪詢：load、gate 檔、整合分支 HEAD 每輪同步讀（約每個 --interval 一次，不受 probe 快慢影響）；
- * probe 非同步跑、同時最多一個，結果在下一輪取用。gate 檔與整合分支 HEAD 的基準取自第一輪，probe 的基準（行與 capacity）取自第一個成功的 probe，
+ * --wait-load（#912）的輪詢：每個 --interval 一個 tick，tick 先讀 load（約每個 interval 一次，不受 probe 快慢影響），沒有 probe 在跑就起一個；
+ * probe 非同步跑、同時最多一個，一結束就醒來比對（新 probe 行與不帶 --wait-load 一樣約一個 interval 內喚醒，不多等一輪）。
+ * 每次醒來都同步讀 gate 檔與整合分支 HEAD；它們的基準取自第一輪，probe 的基準（行與 capacity）取自第一個成功的 probe，
  * 所以基準輪 probe 失敗或逾時不會讓之後已被回答的 gate 變成新基準。傳回要結束的 exit code；到上限沒有變化時傳回 undefined（呼叫端印 IDLE_TIMEOUT）。
  */
 async function waitLoadRounds(options, deadline) {
@@ -217,19 +219,30 @@ async function waitLoadRounds(options, deadline) {
   let gitBase;
   let failures = 0;
   let compared = 0;
+  let nextTick = Date.now();
   try {
-    for (let round = 0; ; round++) {
-      if (round) {
+    for (;;) {
+      if (gitBase) {
         const left = deadline - Date.now();
         // 逾時前至少完成一次 gate／HEAD 比對（#566）：只有基準不是「沒有變化」的證據。
         if (left <= 0 && compared) return undefined;
-        await sleep(Math.max(0, Math.min(options.intervalMs, left)));
+        // 等到下一個 tick、上限或 probe 結束，先到者為準；提前醒來時取消計時器，程序結束才不被它拖住。
+        const timer = new AbortController();
+        const pending = probe && !probe.done ? [probe.finished] : [];
+        await Promise.race([sleep(Math.max(0, Math.min(nextTick - Date.now(), left)), undefined, { signal: timer.signal }).catch(() => {}), ...pending]);
+        timer.abort();
       }
-      // 每輪先讀 load：降到門檻就只印 WAKE load 結束，不看 probe（probe 卡住或失敗都擋不住）。
-      const load = readLoad();
-      if (load <= Number(options.loadMax)) return wake(options.checkout, [`WAKE load ${load} ${options.loadMax}`]);
+      const now = Date.now();
+      const tick = now >= nextTick || now >= deadline;
+      if (tick) {
+        nextTick = now + options.intervalMs;
+        // tick 先讀 load：降到門檻就只印 WAKE load 結束，不看 probe（probe 卡住或失敗都擋不住）。
+        const load = readLoad();
+        if (load <= Number(options.loadMax)) return wake(options.checkout, [`WAKE load ${load} ${options.loadMax}`]);
+      }
       const gates = readGates(options.checkout);
       const integration = readTip(options.checkout, options.integration);
+      if (gitBase) compared++;
       gitBase ??= { gates, integration };
       // 取用已結束的 probe：成功就更新（或建立）probe 基準的比較對象，失敗時 probe 行沿用基準、不比。
       let failure;
@@ -244,7 +257,6 @@ async function waitLoadRounds(options, deadline) {
           probeNow = result;
         }
       }
-      if (round) compared++;
       const base = { probe: probeBase?.probe ?? [], capacity: probeBase?.capacity, ...gitBase };
       const lines = wakeLines(base, { probe: probeNow?.probe ?? [], capacity: probeNow?.capacity, gates, integration });
       if (lines.length) return wake(options.checkout, lines);
@@ -257,7 +269,7 @@ async function waitLoadRounds(options, deadline) {
         }
         process.stderr.write(`${`WARN probe exit ${code} ${detail}`.trimEnd()}\n`);
       }
-      probe ??= startProbe(options);
+      if (tick) probe ??= startProbe(options);
     }
   } finally {
     // 結束時還在跑的 probe 要殺掉，程序才不會被它拖住。

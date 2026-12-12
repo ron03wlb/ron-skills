@@ -409,6 +409,16 @@ test('--wait-load：基準輪 probe 失敗、之後 gate 被回答：仍印 WAKE
   assert.equal(result.stdout, 'WAKE gates .scratch/pilot/gates.md\n');
 });
 
+// #912 review：非同步 probe 一結束就比對，不等下一輪；新 probe 行在約一個 interval 內喚醒，與不帶 --wait-load 相同（改前要約兩個 interval）。
+test('--wait-load：probe 很快結束時新行在約一個 interval 內喚醒，不多等一輪（#912）', t => {
+  const { run } = fixture(t, [idle, { lines: ['POOL_EMPTY', 'POOL_READY 5'] }]);
+  const started = Date.now();
+  const result = run(['--wait-load', '--load-max', '30', '--max-wait', '30', '--interval', '2'], { ...noLoadEnv, PILOT_LOAD_NOW: '99' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'WAKE probe POOL_READY 5\n');
+  assert.ok(Date.now() - started < 3500, `WAKE probe 花了 ${Date.now() - started} ms`);
+});
+
 test('--wait-load：--interval 帶小數（毫秒非整數）也能跑 probe，不因 timeout 參數出錯（#912）', t => {
   const { run } = fixture(t, [idle]);
   const result = run(['--wait-load', '--load-max', '30', '--max-wait', '0.01', '--interval', '16.001'], { ...noLoadEnv, PILOT_LOAD_NOW: '35.99' });
