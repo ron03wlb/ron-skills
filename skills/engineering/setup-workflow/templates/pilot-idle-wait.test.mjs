@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { availableParallelism } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const script = new URL('./pilot-idle-wait.mjs', import.meta.url).pathname;
@@ -33,7 +35,7 @@ function fixture(t, rounds) {
   copyFileSync(new URL('./pilot-capacity.mjs', import.meta.url).pathname, join(scripts, 'pilot-capacity.mjs'));
   const log = join(temp, 'probe.log');
   writeFileSync(join(scripts, 'pilot-probe.mjs'), `
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 const rounds = ${JSON.stringify(rounds)};
 const counter = ${JSON.stringify(join(temp, 'count'))};
@@ -43,14 +45,21 @@ appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
 appendFileSync(${JSON.stringify(`${log}.jsonl`)}, JSON.stringify(process.argv.slice(2)) + '\\n');
 const round = rounds[Math.min(i, rounds.length - 1)];
 const checkout = process.argv[2];
-if (round.act === 'gates') writeFileSync(checkout + '/.scratch/pilot/gates.md', '# gates\\n| G1 | #9 | 問題 | resolved 選 A |\\n');
+if (round.act === 'gates' || round.act === 'gates-hang') writeFileSync(checkout + '/.scratch/pilot/gates.md', '# gates\\n| G1 | #9 | 問題 | resolved 選 A |\\n');
 if (round.act === 'commit') spawnSync('git', ['-C', checkout, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', '-m', 'x', '-p', 'pilot/integration', 'pilot/integration^{tree}'], { encoding: 'utf8' }).stdout.trim()
   .replace(/.+/, sha => spawnSync('git', ['-C', checkout, 'update-ref', 'refs/heads/pilot/integration', sha]));
 if (round.ledger !== undefined) writeFileSync(process.env.PILOT_WORKERS_LEDGER, round.ledger);
+if (round.act === 'unstreak') rmSync(checkout + '/.scratch/pilot/idle-wait.json', { force: true });
+if (round.act === 'hang' || round.act === 'gates-hang') await new Promise(resolve => setTimeout(resolve, 60_000));
 if (round.act === 'fail') { process.stderr.write('gh: API rate limit\\n'); process.exit(3); }
 process.stdout.write(round.lines.map(line => line + '\\n').join(''));
 `);
-  const run = (args = [], env = {}) => spawnSync('node', [join(scripts, 'pilot-idle-wait.mjs'), checkout, '--interval', '0.02', ...args], { encoding: 'utf8', timeout: 20000, env: { ...process.env, ...env } });
+  // env 值給 undefined ＝ 從繼承的環境移除該變數（#912：測試不能吃到父程序真實的 PILOT_LOAD_MAX／PILOT_LOAD_NOW）。
+  const run = (args = [], env = {}) => {
+    const merged = { ...process.env, ...env };
+    for (const [key, value] of Object.entries(merged)) if (value === undefined) delete merged[key];
+    return spawnSync('node', [join(scripts, 'pilot-idle-wait.mjs'), checkout, '--interval', '0.02', ...args], { encoding: 'utf8', timeout: 20000, env: merged });
+  };
   const calls = () => readFileSync(log, 'utf8').trim().split('\n');
   const argvs = () => readFileSync(`${log}.jsonl`, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   return { checkout, run, calls, argvs };
@@ -216,6 +225,45 @@ test('連續 IDLE_TIMEOUT 逐次加倍上限（#766）：base、2×、4×、仍 
   assert.equal(woke.run(['--max-wait', '0.1']).stdout, 'IDLE_TIMEOUT 0.1\n');
 });
 
+// #912 review：等 load 的 wait 可能和另一支 wait 並行（不同 batch），另一支 WAKE 歸零後，這支逾時不能把等待前讀到的次數寫回。
+test('等待中 idle-wait.json 被別支 WAKE 清掉：逾時時重讀，計數從 0 加一（Wait then act，#912）', t => {
+  const { checkout, run } = fixture(t, [idle, { ...idle, act: 'unstreak' }, idle]);
+  writeFileSync(join(checkout, '.scratch/pilot/idle-wait.json'), `${JSON.stringify({ timeouts: 1, at: Date.now() })}\n`);
+  assert.equal(run(['--max-wait', '0.1']).stdout, 'IDLE_TIMEOUT 0.2\n');
+  assert.equal(JSON.parse(readFileSync(join(checkout, '.scratch/pilot/idle-wait.json'), 'utf8')).timeouts, 1);
+});
+
+// #912 review：啟動時對 idle-wait.json 只讀一次，次數與比對用的原文出自同一份內容。
+// 以 --import 預載把第一次讀到 idle-wait.json 之後立刻刪檔（模擬另一支 wait 在兩次讀取之間 WAKE 歸零）：逾時要寫 1，不是舊次數＋1。
+test('啟動讀到 idle-wait.json 後另一支 wait 立刻 WAKE 刪檔：逾時寫回 1，下一次上限是 2 倍（Wait then act，#912）', t => {
+  const { checkout, run } = fixture(t, [idle]);
+  writeFileSync(join(checkout, '.scratch/pilot/idle-wait.json'), `${JSON.stringify({ timeouts: 1, at: Date.now() })}\n`);
+  const preload = join(checkout, '..', 'interleave.mjs');
+  writeFileSync(preload, `
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const real = fs.readFileSync;
+let done = false;
+fs.readFileSync = function (path, ...rest) {
+  const text = real.call(this, path, ...rest);
+  if (!done && String(path).endsWith('idle-wait.json')) { done = true; fs.rmSync(path); }
+  return text;
+};
+syncBuiltinESMExports();
+`);
+  assert.equal(run(['--max-wait', '0.1'], { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` }).stdout, 'IDLE_TIMEOUT 0.2\n');
+  assert.equal(JSON.parse(readFileSync(join(checkout, '.scratch/pilot/idle-wait.json'), 'utf8')).timeouts, 1);
+  assert.equal(run(['--max-wait', '0.1']).stdout, 'IDLE_TIMEOUT 0.2\n');
+});
+
+// #912 review：等待中沒人動過 idle-wait.json 時沿用啟動時的計數；等待本身超過 15 分鐘（7200 秒的上限）不能讓計數在逾時時被當成過期歸零。
+test('等待中 idle-wait.json 沒變、但等待期間跨過 15 分鐘：逾時照舊加一，不歸零（#912）', t => {
+  const { checkout, run } = fixture(t, [idle]);
+  writeFileSync(join(checkout, '.scratch/pilot/idle-wait.json'), `${JSON.stringify({ timeouts: 1, at: Date.now() - 15 * 60_000 + 1500 })}\n`);
+  assert.equal(run(['--max-wait', '1']).stdout, 'IDLE_TIMEOUT 2\n');
+  assert.equal(JSON.parse(readFileSync(join(checkout, '.scratch/pilot/idle-wait.json'), 'utf8')).timeouts, 2);
+});
+
 test('idle-wait.json 壞掉或缺：當成 0', t => {
   const { checkout, run } = fixture(t, [idle]);
   writeFileSync(join(checkout, '.scratch/pilot/idle-wait.json'), 'not json');
@@ -271,4 +319,146 @@ test('近似不喚醒：基準本來就沒滿（#802）', t => {
 test('上限環境變數寫壞（machineCap 是 undefined）：不做 capacity 喚醒（#802）', t => {
   const result = capacity(t, [{ lines: pending, ledger: rows(['a', 3]) }, { lines: pending, ledger: rows(['a', 0]) }], { cap: 'abc', args: ['--max-wait', '0.1'] });
   assert.match(result.stdout, /^IDLE_TIMEOUT /);
+});
+
+// #912：pilot-land 印 `STOP load` 後，coordinator 以 --wait-load 背景等負載降到門檻，不再固定 1800/2400 秒重跑。
+// 每輪（含基準輪）在 probe 前讀一次 1 分鐘 load；$PILOT_LOAD_NOW 以逗號給序列（每讀一次用一個，停在最後一個）。
+const noLoadEnv = { PILOT_LOAD_MAX: undefined, PILOT_LOAD_NOW: undefined };
+
+test('--wait-load：load 序列 35.99,127.57,107.26,54.45,12.3 到第 5 次才降到 30 以下才喚醒（#912）', t => {
+  const { run, calls } = fixture(t, [idle]);
+  const result = run(['--wait-load', '--load-max', '30', '--max-wait', '30'], { ...noLoadEnv, PILOT_LOAD_NOW: '35.99,127.57,107.26,54.45,12.3' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'WAKE load 12.3 30\n');
+  // probe 改非同步、同時最多一個（#912）：呼叫次數取決於 probe 啟動快慢，只保證不超過讀 load 的前 4 輪
+  assert.ok(calls().length >= 1 && calls().length <= 4, `probe 跑了 ${calls().length} 次`);
+});
+
+test('--wait-load：load 一直高於門檻：照常 IDLE_TIMEOUT 並退避加倍，不印 WAKE load（#912）', t => {
+  const { run } = fixture(t, [idle]);
+  const env = { ...noLoadEnv, PILOT_LOAD_NOW: '35.99,127.57' };
+  const first = run(['--wait-load', '--load-max', '30', '--max-wait', '0.2'], env);
+  assert.equal(first.stdout, 'IDLE_TIMEOUT 0.2\n');
+  const second = run(['--wait-load', '--load-max', '30', '--max-wait', '0.2'], env);
+  assert.equal(second.stdout, 'IDLE_TIMEOUT 0.4\n');
+});
+
+test('--wait-load：等負載期間 gate 變了或有新 probe 行仍照常喚醒（#912）', t => {
+  const env = { ...noLoadEnv, PILOT_LOAD_NOW: '99' };
+  const gates = fixture(t, [idle, { ...idle, act: 'gates' }]);
+  assert.equal(gates.run(['--wait-load', '--load-max', '30', '--max-wait', '30'], env).stdout, 'WAKE gates .scratch/pilot/gates.md\n');
+  const probe = fixture(t, [idle, { lines: ['POOL_EMPTY', 'POOL_READY 5'] }]);
+  assert.equal(probe.run(['--wait-load', '--load-max', '30', '--max-wait', '30'], env).stdout, 'WAKE probe POOL_READY 5\n');
+});
+
+test('--wait-load：第一次讀就已低於門檻：立刻印 WAKE load，不跑 probe（#912）', t => {
+  const { run, calls } = fixture(t, [idle]);
+  const result = run(['--wait-load', '--load-max', '30', '--max-wait', '30'], { ...noLoadEnv, PILOT_LOAD_NOW: '3' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'WAKE load 3 30\n');
+  assert.throws(calls, { code: 'ENOENT' });
+});
+
+// #912 review：load 降下的那一輪不跑 probe，probe 卡住（tracker 請求沒有逾時）或失敗都擋不住 WAKE load；其他變化留給 coordinator 醒來後自己的 probe。
+test('--wait-load：load 降下的那一輪不跑 probe，下一次 probe 卡住或失敗也照樣印 WAKE load、exit 0（#912）', t => {
+  for (const act of ['hang', 'fail']) {
+    const { run, calls } = fixture(t, [idle, { ...idle, act }]);
+    const result = run(['--wait-load', '--load-max', '30', '--max-wait', '30'], { ...noLoadEnv, PILOT_LOAD_NOW: '99,10' });
+    assert.equal(result.status, 0, `${act}: ${result.stderr}`);
+    assert.equal(result.stdout, 'WAKE load 10 30\n');
+    // 降下那一輪不啟動新 probe：只有基準輪啟動的那一個（可能還沒來得及寫 log 就被結束時殺掉）
+    let ran = 0;
+    try { ran = calls().length; } catch { /* probe 還沒啟動完成就被殺 */ }
+    assert.ok(ran <= 1, `${act}: probe 跑了 ${ran} 次`);
+  }
+});
+
+// #912 review：load 還高時跑的 probe 卡住，也不能讓下一輪讀不到 load：--wait-load 的 probe 最多跑一個輪詢間隔（至少 10 秒），逾時以 SIGTERM 結束、算一次 probe 失敗（WARN），load 降下照樣 WAKE load。
+test('--wait-load：probe 卡住超過 10 秒被砍：WARN probe exit SIGTERM，load 降下照樣 WAKE load（#912）', t => {
+  const { run } = fixture(t, [{ ...idle, act: 'hang' }]);
+  const loads = [...Array(24).fill(99), 10].join(',');
+  const result = run(['--wait-load', '--load-max', '30', '--max-wait', '30', '--interval', '0.5'], { ...noLoadEnv, PILOT_LOAD_NOW: loads });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'WAKE load 10 30\n');
+  assert.match(result.stderr, /^WARN probe exit SIGTERM/);
+});
+
+// #912 final review：probe 逾時那一輪仍比對 gate 檔與整合分支 HEAD，人回答 gate 不會因 probe 慢而被吞掉。
+test('--wait-load：probe 逾時的那一輪 gate 被回答：仍印 WAKE gates（#912）', t => {
+  const { run } = fixture(t, [idle, { ...idle, act: 'gates-hang' }]);
+  const result = run(['--wait-load', '--load-max', '30', '--max-wait', '30', '--interval', '0.5'], { ...noLoadEnv, PILOT_LOAD_NOW: '99' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'WAKE gates .scratch/pilot/gates.md\n');
+});
+
+// #912 review：probe 改非同步後，load 取樣間隔不受 probe 卡住或逾時影響（改前 probe 逾時 10 秒再睡一個 interval，WAKE load 要到 ~20 秒）。
+test('--wait-load：probe 卡住時 load 仍約每個 interval 讀一次：第 2 次讀到 10 就 WAKE load，遠早於 probe 逾時（#912）', t => {
+  const { run } = fixture(t, [{ ...idle, act: 'hang' }]);
+  const started = Date.now();
+  const result = run(['--wait-load', '--load-max', '30', '--max-wait', '30', '--interval', '0.5'], { ...noLoadEnv, PILOT_LOAD_NOW: '99,10' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'WAKE load 10 30\n');
+  assert.ok(Date.now() - started < 5000, `WAKE load 花了 ${Date.now() - started} ms`);
+});
+
+// #912 review：基準輪 probe 失敗或逾時時，gate 檔與整合分支 HEAD 的基準仍是第一輪讀到的值，之後 gate 被回答要喚醒。
+test('--wait-load：基準輪 probe 失敗、之後 gate 被回答：仍印 WAKE gates，不被當成基準（#912）', t => {
+  const { run } = fixture(t, [{ act: 'fail' }, { ...idle, act: 'gates' }]);
+  const result = run(['--wait-load', '--load-max', '30', '--max-wait', '2', '--interval', '0.3'], { ...noLoadEnv, PILOT_LOAD_NOW: '99' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'WAKE gates .scratch/pilot/gates.md\n');
+});
+
+test('--wait-load：--interval 帶小數（毫秒非整數）也能跑 probe，不因 timeout 參數出錯（#912）', t => {
+  const { run } = fixture(t, [idle]);
+  const result = run(['--wait-load', '--load-max', '30', '--max-wait', '0.01', '--interval', '16.001'], { ...noLoadEnv, PILOT_LOAD_NOW: '35.99' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'IDLE_TIMEOUT 0.01\n');
+});
+
+test('--wait-load 門檻來源：--load-max > $PILOT_LOAD_MAX > 3 × availableParallelism（#912）', t => {
+  const { run } = fixture(t, [idle]);
+  assert.equal(run(['--wait-load'], { PILOT_LOAD_MAX: '40', PILOT_LOAD_NOW: '39' }).stdout, 'WAKE load 39 40\n');
+  assert.equal(run(['--wait-load'], { ...noLoadEnv, PILOT_LOAD_NOW: '0' }).stdout, `WAKE load 0 ${3 * availableParallelism()}\n`);
+  assert.equal(run(['--wait-load', '--load-max', '5'], { PILOT_LOAD_MAX: '40', PILOT_LOAD_NOW: '39,4' }).stdout, 'WAKE load 4 5\n');
+});
+
+test('--wait-load：$PILOT_LOAD_NOW 有不合格的值就整串不用，改讀真的 loadavg，並取兩位小數（#912）', t => {
+  const { run } = fixture(t, [idle]);
+  const result = run(['--wait-load', '--load-max', '1000000'], { ...noLoadEnv, PILOT_LOAD_NOW: '1,abc' });
+  assert.match(result.stdout, /^WAKE load \d+(\.\d{1,2})? 1000000\n$/);
+});
+
+test('不帶 --wait-load：不讀 load，$PILOT_LOAD_NOW 被忽略，行為與以前相同（#912）', t => {
+  const { run } = fixture(t, [idle]);
+  assert.equal(run(['--max-wait', '0.1'], { ...noLoadEnv, PILOT_LOAD_NOW: '0' }).stdout, 'IDLE_TIMEOUT 0.1\n');
+});
+
+test('--wait-load 的用法錯誤 exit 2、不跑 probe（#912）', t => {
+  const { run, calls } = fixture(t, [idle]);
+  for (const [args, env] of [
+    [['--load-max', '30'], {}],
+    [['--wait-load', '--load-max', 'abc'], {}],
+    [['--wait-load', '--load-max', '-1'], {}],
+    [['--wait-load', '--load-max'], {}],
+    [['--wait-load'], { PILOT_LOAD_MAX: 'abc' }],
+  ]) {
+    const result = run(args, { ...noLoadEnv, PILOT_LOAD_NOW: '0', ...env });
+    assert.equal(result.status, 2, `${args.join(' ')} ${JSON.stringify(env)}`);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /\[--wait-load \[--load-max <n>\]\]/);
+  }
+  assert.throws(calls, { code: 'ENOENT' });
+  // 不帶 --wait-load 時壞掉的 $PILOT_LOAD_MAX 不管
+  assert.equal(run(['--max-wait', '0.1'], { ...noLoadEnv, PILOT_LOAD_MAX: 'abc' }).stdout, 'IDLE_TIMEOUT 0.1\n');
+});
+
+test('WAKE load 把退避連續次數歸零：之後一直高負載的逾時回到 base 上限（#912）', t => {
+  const { run } = fixture(t, [idle]);
+  const high = { ...noLoadEnv, PILOT_LOAD_NOW: '99' };
+  const args = ['--wait-load', '--load-max', '30', '--max-wait', '0.1'];
+  assert.equal(run(args, high).stdout, 'IDLE_TIMEOUT 0.1\n');
+  assert.equal(run(args, high).stdout, 'IDLE_TIMEOUT 0.2\n');
+  assert.equal(run(args, { ...noLoadEnv, PILOT_LOAD_NOW: '1' }).stdout, 'WAKE load 1 30\n');
+  assert.equal(run(args, high).stdout, 'IDLE_TIMEOUT 0.1\n');
 });
