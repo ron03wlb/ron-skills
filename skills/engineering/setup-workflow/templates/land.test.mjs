@@ -9,6 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { mergeSample } from './test/fake-orca.mjs';
 import { GH_SAMPLES } from './test/gh-samples.mjs';
 import { checksVerdict, failedLogLines, firstSentence, pickMergedPr, pickPr, rollupBucket, rollupChecks } from './land.mjs';
+import { gateLoop, killGroup } from './test/gate-loop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const script = new URL('./land.mjs', import.meta.url).pathname;
@@ -1068,8 +1069,8 @@ test('--local-checks 等 heavy-slot 逾時：STOP slot-timeout <sha> <秒數>s�
   // 另一個 repo 的重型檢查佔住唯一的 slot，直到 gate 檔出現。
   const gate = join(slots, 'release');
   const other = spawn(process.execPath, [new URL('./heavy-slot.mjs', import.meta.url).pathname, 'run', '--label', 'other:check', '--',
-    'sh', '-c', `while [ ! -e ${gate} ]; do sleep 0.05; done`], { env: { ...env, ...slotEnv }, stdio: 'ignore' });
-  t.after(() => other.kill('SIGKILL'));
+    'sh', '-c', gateLoop(gate, slots)], { env: { ...env, ...slotEnv }, stdio: 'ignore', detached: true });
+  t.after(() => killGroup(other));
   const lock = join(slots, 'slot-1.lock');
   for (let i = 0; i < 200 && !(existsSync(lock) && readFileSync(lock, 'utf8').includes('other:check')); i++) await sleep(25);
 
