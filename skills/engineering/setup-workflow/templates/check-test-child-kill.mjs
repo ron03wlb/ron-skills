@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
-// node:test 內以 spawn／fork／execFile 產生並存進變數的子行程，下一個語句必須是 t.after(() => <child>.kill())（spay2 #653）。
+// node:test 內以 spawn／fork／execFile 產生並存進變數的子行程，下一個語句必須是 t.after(() => <child>.kill())（spay2 #653；也認 process.kill(-<child>.pid) 與 test/gate-loop.mjs 的 killGroup(<child>)，#917）。
 // assertion 失敗會跳過之後的程式，測試中段的 kill() 不會執行，子行程讓測試檔的 event loop 不結束（spay2 #279／#284：sleep 300 卡到外層逾時）。
 // 無法在更上層消除：共用 spawn helper 只涵蓋改用它的測試，強制改用仍要一支 lint；`node --test --import` 預載只涵蓋經包裝的呼叫。
 // 等待 close／exit 的一次性子行程（測試 await 它結束）不檢查。
@@ -70,6 +70,19 @@ function blockEnd(code, from) {
   return code.length;
 }
 
+/** 呼叫 (open, close) 的引數裡，有沒有物件引數在自己的頂層寫 detached: true；巢狀在 env 之類的物件裡不算（#917）。 */
+function detachedOption(code, open, close) {
+  let depth = 0;
+  let top = '';
+  for (let i = open + 1; i < close; i++) {
+    const c = code[i];
+    if (OPENERS[c]) { depth++; if (depth === 1 && c === '{') top += ','; continue; }
+    if (')]}'.includes(c)) { if (depth === 1) top += ','; depth--; continue; }
+    if (depth === 1) top += c;
+  }
+  return /(?:^|,)\s*detached\s*:\s*true\b/.test(top);
+}
+
 const escape = name => name.replaceAll('$', '\\$');
 // EventEmitter 方法回傳子行程本身，鏈在 spawn(…) 後面時變數仍拿到子行程；其他鏈式呼叫（如 unref()）不回傳子行程。
 const RETURNS_CHILD = /^\.\s*(?:on|once|addListener|prependListener|prependOnceListener|off|removeListener|setMaxListeners)\s*\(/;
@@ -119,6 +132,10 @@ export function findLeaks(text) {
       const end = closing(code, pos + after[0].length - 1);
       const body = code.slice(pos, end < 0 ? code.length : end + 1);
       if (new RegExp(`(?<![\\w$.])${id}\\s*\\.\\s*kill\\s*\\(|\\bprocess\\s*\\.\\s*kill\\s*\\(\\s*${id}\\s*\\.\\s*pid\\b`).test(body)) continue;
+      // killGroup(<child>) 與 process.kill(-<child>.pid)：連同它起的 sh 整個群組收掉（#917）。只在同一個呼叫帶 detached: true 時算：
+      // 否則子行程不是群組 leader，群組訊號 ESRCH、子行程照活。
+      const detached = detachedOption(code, match.index + match[0].length - 1, close);
+      if (detached && new RegExp(`\\bprocess\\s*\\.\\s*kill\\s*\\(\\s*-\\s*${id}\\s*\\.\\s*pid\\b|\\bkillGroup\\s*\\(\\s*${id}\\s*[,)]`).test(body)) continue;
     }
     if (listensForEnd(text, code, `(?<![\\w$.])${id}`, chainEnd, blockEnd(code, chainEnd))) continue;
     leaks.push({ line: text.slice(0, match.index + match[0].indexOf(name)).split('\n').length, name, call });

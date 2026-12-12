@@ -39,6 +39,17 @@ test('同一行以分號接 t.after、多行引數、try 包住的 kill、proces
   assert.deepEqual(findLeaks("const holder = spawn('node', ['-e', `setTimeout(() => {\n  x(); }, 700)`], { stdio: 'ignore' });\nt.after(() => holder.kill());\n"), []);
   assert.deepEqual(findLeaks("const w = fork(script);\nt.after(() => { try { w.kill('SIGKILL'); } catch { /* 已結束 */ } });\n"), []);
   assert.deepEqual(findLeaks("const w = execFile('x');\nctx.after(() => process.kill(w.pid));\n"), []);
+  // #917：detached 子行程連同它的 sh 一起收，殺整個程序群組也算。
+  assert.deepEqual(findLeaks("const g = spawn('x', [], { detached: true });\nt.after(() => killGroup(g));\n"), []);
+  assert.deepEqual(findLeaks("const g = spawn('x', [], { detached: true });\nt.after(() => process.kill(-g.pid, 'SIGKILL'));\n"), []);
+  assert.deepEqual(findLeaks("const g = spawn('x');\nt.after(() => killGroup(other));\n").map(leak => leak.name), ['g']);
+  // 沒有 detached 時子行程不是群組 leader，群組訊號殺不到它。
+  assert.deepEqual(findLeaks("const g = spawn('x');\nt.after(() => killGroup(g));\n").map(leak => leak.name), ['g']);
+  assert.deepEqual(findLeaks("const g = spawn('x', [], { stdio: 'ignore' });\nt.after(() => process.kill(-g.pid));\n").map(leak => leak.name), ['g']);
+  // 只看啟動選項物件頂層的 detached：巢狀在 env 之類的物件裡不會讓子行程成為群組 leader。
+  assert.deepEqual(findLeaks("const g = spawn('x', [], { env: { detached: true } });\nt.after(() => killGroup(g));\n").map(leak => leak.name), ['g']);
+  assert.deepEqual(findLeaks("const g = spawn('x', [], { env: { ...env, detached: true }, stdio: 'ignore' });\nt.after(() => process.kill(-g.pid));\n").map(leak => leak.name), ['g']);
+  assert.deepEqual(findLeaks("const g = spawn('x', [], { env: { a: 1 }, detached: true });\nt.after(() => killGroup(g));\n"), []);
 });
 
 test('下一個語句不是 t.after、或 t.after 沒有 kill 這個子行程，都算漏殺', () => {
