@@ -8,7 +8,7 @@ macOS, WSL2, Linux（母單 #82 決策 R1-Q1；原生 Windows 不支援）。本
 
 ## Tracker
 
-[issue-tracker.md](issue-tracker.md)。讀 Issue 一律用 `--json`：`gh issue view <n> --comments` 在非 tty 環境只印 metadata 與留言、沒有 body（#428，`claude-hook-bash-pitfalls.mjs` 會擋）。
+[issue-tracker.md](issue-tracker.md)。讀 Issue 一律用 `--json`：`gh issue view <n> --comments` 在非 tty 環境只印 metadata 與留言、沒有 body（#428，`claude-hook-bash-pitfalls.mjs` 會擋）。worker 讀自己的單用 `node scripts/issue-pool.mjs view <n>`（形狀同 `gh issue view <n> --json number,title,body,labels,comments,state`）：有 `# fresh-<n>` 註記時只留 triage Agent Brief 與最後一則 fresh 註記起的留言，略過的則數在 `omittedComments`；要查被略過的舊 STOP 時才改用 `gh issue view`（#914：重派兩次後 #912 讀了 30 KB，11 KB 已被取代）。
 
 寫入目標是 https://github.com/ron03wlb/ron-skills ：`scripts/gh-tracker.mjs` 從這一段讀主機與 repo，段裡的 GitHub 專案網址只能指向這一個專案（多一個或少了它都 exit 2，#244）。
 
