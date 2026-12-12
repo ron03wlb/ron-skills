@@ -50,6 +50,9 @@ test('同一行以分號接 t.after、多行引數、try 包住的 kill、proces
   assert.deepEqual(findLeaks("const g = spawn('x', [], { env: { detached: true } });\nt.after(() => killGroup(g));\n").map(leak => leak.name), ['g']);
   assert.deepEqual(findLeaks("const g = spawn('x', [], { env: { ...env, detached: true }, stdio: 'ignore' });\nt.after(() => process.kill(-g.pid));\n").map(leak => leak.name), ['g']);
   assert.deepEqual(findLeaks("const g = spawn('x', [], { env: { a: 1 }, detached: true });\nt.after(() => killGroup(g));\n"), []);
+  // execFile 不支援 detached，子行程不會成為群組 leader：群組清理不算；fork 支援，算。
+  assert.deepEqual(findLeaks("const g = execFile('x', [], { detached: true });\nt.after(() => killGroup(g));\n").map(leak => leak.name), ['g']);
+  assert.deepEqual(findLeaks("const g = fork('x', [], { detached: true });\nt.after(() => killGroup(g));\n"), []);
 });
 
 test('下一個語句不是 t.after、或 t.after 沒有 kill 這個子行程，都算漏殺', () => {

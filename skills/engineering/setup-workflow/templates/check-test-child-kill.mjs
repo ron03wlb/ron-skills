@@ -132,9 +132,10 @@ export function findLeaks(text) {
       const end = closing(code, pos + after[0].length - 1);
       const body = code.slice(pos, end < 0 ? code.length : end + 1);
       if (new RegExp(`(?<![\\w$.])${id}\\s*\\.\\s*kill\\s*\\(|\\bprocess\\s*\\.\\s*kill\\s*\\(\\s*${id}\\s*\\.\\s*pid\\b`).test(body)) continue;
-      // killGroup(<child>) 與 process.kill(-<child>.pid)：連同它起的 sh 整個群組收掉（#917）。只在同一個呼叫帶 detached: true 時算：
+      // killGroup(<child>) 與 process.kill(-<child>.pid)：連同它起的 sh 整個群組收掉（#917）。只在同一個 spawn／fork 呼叫帶 detached: true 時算：
       // 否則子行程不是群組 leader，群組訊號 ESRCH、子行程照活。
-      const detached = detachedOption(code, match.index + match[0].length - 1, close);
+      // execFile 不支援 detached（子行程不會成為群組 leader），只有 spawn／fork 算。
+      const detached = call !== 'execFile' && detachedOption(code, match.index + match[0].length - 1, close);
       if (detached && new RegExp(`\\bprocess\\s*\\.\\s*kill\\s*\\(\\s*-\\s*${id}\\s*\\.\\s*pid\\b|\\bkillGroup\\s*\\(\\s*${id}\\s*[,)]`).test(body)) continue;
     }
     if (listensForEnd(text, code, `(?<![\\w$.])${id}`, chainEnd, blockEnd(code, chainEnd))) continue;
