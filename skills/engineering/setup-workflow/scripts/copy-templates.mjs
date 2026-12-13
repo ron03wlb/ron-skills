@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 // /setup-workflow 的複製：把 setup-workflow 正本連同執行期相依與測試複製到目標 repo 的 scripts/，
 // 並在 docs/agents/workflow-templates.json 記錄每個副本的正本路徑、ron-skills commit 與 sha256（體檢以此判斷分歧）。
-// 用法：node copy-templates.mjs <repo> [--dry-run] [--no-tests] [--yes] <template>...（template 為 templates/ 下的檔名，可省略 .mjs；
+// 用法：node copy-templates.mjs --help | -h：印用法（每個旗標一句）、exit 0、不寫任何檔。
+//       node copy-templates.mjs <repo> [--dry-run | --status-only] [--no-tests] [--yes] <template>...（template 為 templates/ 下的檔名，可省略 .mjs；
 //       .sh 正本保留執行權限，並帶上它以 "$(dirname "$0")/<檔名>" 呼叫的同目錄腳本；<名稱>.test.mjs 是它的測試）
 //       相依的測試：明列範本帶入的相依程式副本（.mjs／.sh，fixtures/ 下的不算）在目標 repo 不是 SAME（COPY／UPDATE／DIFF）、正本旁又有
 //       <相依>.test.mjs 時，那份測試照明列範本的測試同一套規則帶入（連它的相依與 fixtures；它帶入的相依同樣適用，走到不再增加）；
 //       相依是 SAME、被 --exclude／localExceptions 排除、或帶 --no-tests 時不帶（#870：investing 明列三支範本，UPDATE 的四支相依
 //       配著舊測試，node 測試紅了兩輪才補齊）。目標是 ron-skills 本身時只看清單已列的相依，帶入的測試照下面算進 SKIP_UNLISTED_DEPS。
 //       node copy-templates.mjs <repo> --verify
-//       node copy-templates.mjs <repo> --all [--dry-run] [--no-tests] [--yes] [--staged]：整批刷新（#549，investing #616 的同步每一步都靠臨時拼湊）：
+//       node copy-templates.mjs <repo> --all [--dry-run | --status-only] [--no-tests] [--yes] [--staged]：整批刷新（#549，investing #616 的同步每一步都靠臨時拼湊）：
 //       名稱取自清單 `copies` 裡的程式副本（.mjs／.sh，測試與 fixtures 由明列正本照常帶入），扣掉 `localExceptions` 與 --exclude，不能再明列名稱；
 //       複製完接著跑 --verify（--dry-run 不跑）。`copies` 仍列著被排除的檔時先印 `UNLIST <副本路徑>`，並把它從清單的 `copies` 拿掉（--dry-run 只印）。
 //       --verify 遇到同樣的重疊印 `EXCEPTION_LISTED <副本路徑>`（不再印 MISMATCH／NO_ORIGIN，exit 1）；actionable：跑 `--all`，或手動把它從 `copies` 移除。
@@ -27,8 +28,12 @@
 //   `ALSO_TESTED tests/<名稱>.test.mjs`：目標 repo 另有測副本的測試（不是 SAME 才印）；改範本時它和正本旁的測試都要跑（#454：只跑正本旁的那份，bin/check 才紅）。
 // 明列的範本在 setup-workflow SKILL.md Templates 表那列的 brings 漏了它的相依時，stderr 每項一行 `SKILL_BRINGS_MISSING <範本> <相依>`
 //   （tests/skill-brings.test.mjs 同一套比對；只警告，exit code 不變）。actionable：把相依補進該列括號，或改掉範本的引用（#631）。
+//   `ALSO_CHANGED <副本路徑> (<commit 前 8 碼>)`：這次 UPDATE 的副本，自清單記的 commit 以來改它正本的 commit，同時也改了清單裡另一支副本的正本，
+//     而那支副本不在這次的計畫裡（沒明列也沒被帶入）、沒被排除、也還落後（UPDATE／DIFF）：印在觸發它的 UPDATE 那幾行之後、diff 之前，
+//     每個（副本, commit）只印一次；只提示，不複製、不動清單。清單記的 commit 正本 repo 不認得時略過不印。
+//   --status-only：隱含 --dry-run（不寫檔、不寫清單、不查 SOURCE_BEHIND），輸出與 --dry-run 相同但 UPDATE、DIFF 與鏡像 UPDATE 後都不接 unified diff；最後一行仍是 PLANNED <n>。
 // 最後一行：
-//   PLANNED <n>（--dry-run）、COPIED <n>、CONFIRM_OVERWRITE <路徑...>（exit 3：既有檔內容不同且與清單記錄不一致，人確認後加 --yes 重跑；不是明列的範本時路徑緊接來源，例如 `scripts/b.mjs（a、c 的相依）`）、
+//   PLANNED <n>（--dry-run、--status-only）、COPIED <n>、CONFIRM_OVERWRITE <路徑...>（exit 3：既有檔內容不同且與清單記錄不一致，人確認後加 --yes 重跑；不是明列的範本時路徑緊接來源，例如 `scripts/b.mjs（a、c 的相依）`）、
 //   VERIFIED <n>（--verify 全部一致；有 MISMATCH／MISSING／NO_ORIGIN／EXCEPTION_LISTED 或沒有清單時 exit 1；--all 複製後也印，不一致時 exit 1）。
 // 來源 checkout 有 upstream 且落後（`git rev-list --count HEAD..@{u}` > 0，只看上次 fetch）時，複製前 stderr 印
 //   `SOURCE_BEHIND <n> <upstream> → git -C <來源> merge --ff-only <upstream>`（actionable：照箭頭快轉後重跑）、exit 1、不寫任何檔；
@@ -77,11 +82,26 @@ const templatePath = path => path.replace(/^(\.\/)?(scripts\/)?/, '').replace(/\
 /** 每個排除路徑 → 來源（`--exclude` 或清單的 `localExceptions`），排除明列的正本時報錯用。 */
 const exclusions = new Map();
 const excluded = file => [...exclusions.keys()].find(path => file === path || file.startsWith(`${path}/`));
+/** --help／-h：用法，每個旗標一句。 */
+const USAGE = `用法：copy-templates.mjs <repo> [旗標]... <template>... | <repo> --all [旗標]... | <repo> --verify | --help
+  --dry-run              只列出計畫（COPY／UPDATE／DIFF 等狀態與 diff），不寫任何檔、不寫清單，最後一行 PLANNED <n>。
+  --status-only          和 --dry-run 一樣不寫檔，但 UPDATE、DIFF 後不接 unified diff，只看狀態行。
+  --no-tests             不帶入正本旁的測試與測試相依。
+  --yes                  既有檔內容不同且與清單不一致（DIFF）時直接覆蓋，不停在 CONFIRM_OVERWRITE。
+  --staged               正本已 git add、還沒 commit 時用：以 index 為準，清單記現在的 HEAD。
+  --verify               只核對清單與副本（MISSING／MISMATCH／NO_ORIGIN／EXCEPTION_LISTED），全部一致印 VERIFIED。
+  --all                  整批刷新：名稱取自清單 copies 裡的程式副本，不能再明列名稱。
+  --register             目標是 ron-skills 本身時，把明列但清單沒有的範本登記進清單。
+  --exclude <路徑>       目標 repo 有自己版本的檔（templates/ 下的檔或目錄），不複製、不記清單，可重複。
+  --help, -h             印這份用法，exit 0。`;
+if (args.some(arg => arg === '--help' || arg === '-h')) { console.log(USAGE); await exit(0); }
 const flags = new Set(args.filter(arg => arg.startsWith('--')));
+// --status-only 只是少印 diff 的 --dry-run：所有查 --dry-run 的地方（不寫檔、不查 SOURCE_BEHIND、不擋未提交正本）一併生效。
+if (flags.has('--status-only')) flags.add('--dry-run');
 const [repoArg, ...names] = args.filter(arg => !arg.startsWith('--'));
-const unknown = [...flags].filter(flag => !['--dry-run', '--no-tests', '--yes', '--verify', '--staged', '--all', '--register'].includes(flag));
+const unknown = [...flags].filter(flag => !['--dry-run', '--status-only', '--no-tests', '--yes', '--verify', '--staged', '--all', '--register'].includes(flag));
 if (unknown.length) fail(`不認得的旗標：${unknown.join(' ')}`);
-if (!repoArg) fail('用法：copy-templates.mjs <repo> [--dry-run] [--no-tests] [--yes] [--staged] [--register] [--exclude <路徑>]... <template>... | <repo> --all [--dry-run] [--no-tests] [--yes] [--staged] [--exclude <路徑>]... | <repo> --verify');
+if (!repoArg) fail('用法：copy-templates.mjs <repo> [--dry-run] [--status-only] [--no-tests] [--yes] [--staged] [--register] [--exclude <路徑>]... <template>... | <repo> --all [--dry-run] [--status-only] [--no-tests] [--yes] [--staged] [--exclude <路徑>]... | <repo> --verify | --help');
 if (flags.has('--all') && (names.length || flags.has('--verify'))) fail('--all 的名稱取自清單，不能再明列正本或加 --verify');
 if (flags.has('--all') && flags.has('--register')) fail('--register 只登記明列的新範本，不能和 --all 一起用');
 const repo = resolve(repoArg);
@@ -130,14 +150,23 @@ if (flags.has('--all')) {
 }
 if (!names.length) fail(flags.has('--all') ? `${MANIFEST} 的 copies 沒有程式副本` : '沒有指定正本');
 
-const git = (...rest) => spawnSync('git', ['-C', TEMPLATES, ...rest], { encoding: 'utf8' });
-const sourceRoot = git('rev-parse', '--show-toplevel').stdout.trim();
+// 對正本 repo 的 git 查詢：從下游 repo 的 git hook 呼叫時，繼承的 GIT_DIR／GIT_WORK_TREE／GIT_INDEX_FILE 指向下游，
+// 清單 commit 會查成空字串、未提交檢查看不到正本、ALSO_CHANGED 查到下游歷史，所以剝掉 GIT_*。
+// 呼叫端（cwd 加繼承的環境）所在的 repo 就是正本 repo 時（ron-skills 自己的 pre-commit），只留 GIT_INDEX_FILE（換成絕對路徑）：
+// --staged 要讀這次 commit 的 index。git 給 hook 的環境：一般 repo 只設相對 cwd 的 GIT_INDEX_FILE，linked worktree 另設 GIT_DIR、
+// 不設 GIT_WORK_TREE，原樣帶到 -C 正本目錄會把相對路徑與工作樹根都解析錯（#924）。
+const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+const gitDir = (args, env) => spawnSync('git', [...args, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8', env }).stdout.trim();
+const sourceGitDir = gitDir(['-C', TEMPLATES], cleanEnv);
+const ownRepo = Boolean(sourceGitDir) && gitDir([], process.env) === sourceGitDir;
+const sourceEnv = ownRepo && process.env.GIT_INDEX_FILE ? { ...cleanEnv, GIT_INDEX_FILE: resolve(process.env.GIT_INDEX_FILE) } : cleanEnv;
+const sourceRoot = spawnSync('git', ['-C', TEMPLATES, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', env: cleanEnv }).stdout.trim();
+const git = (...rest) => spawnSync('git', ['-C', TEMPLATES, ...rest], { encoding: 'utf8', env: sourceEnv });
+const sourceGit = (...rest) => spawnSync('git', ['-C', sourceRoot, ...rest], { encoding: 'utf8', env: sourceEnv });
 
 // 來源 checkout 落後 upstream（只看上次 fetch）時不複製：舊版範本會進下游，下游的 --against-source 也比對舊版（#568，spay2 retro 0b324fb8#2）。
-// --dry-run 不寫檔，不擋。剝掉 GIT_*：在 git hook 內呼叫時它們會把指令導向別的 repo。
+// --dry-run 不寫檔，不擋。
 if (!flags.has('--dry-run')) {
-  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  const sourceGit = (...rest) => spawnSync('git', ['-C', sourceRoot, ...rest], { encoding: 'utf8', env: cleanEnv });
   const upstream = sourceGit('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}');
   const behind = upstream.status === 0 ? Number(sourceGit('rev-list', '--count', 'HEAD..@{u}').stdout.trim()) : 0;
   if (behind > 0) {
@@ -277,20 +306,45 @@ const unlistedDeps = unlisted.filter(file => !named.has(file)).length;
 if (unlistedDeps) console.log(`SKIP_UNLISTED_DEPS ${unlistedDeps}（帶入的未登記相依；要登記就明列它們並加 --register）`);
 for (const file of registered) console.log(`REGISTER ${join('scripts', file)}`);
 const diffs = [];
+const showDiff = !flags.has('--status-only');
+const planned = new Set(plan.map(({ dest }) => dest));
+const alsoPrinted = new Set();
+/** UPDATE 的副本：自清單記的 commit 以來改它正本的 commit，連帶改到清單裡其他落後副本的正本時，每個（副本, commit）印一行 ALSO_CHANGED（#924）。 */
+const alsoChanged = dest => {
+  const { template, commit } = manifest.copies[dest] ?? {};
+  if (!template || !commit) return;
+  // --full-history：預設的歷史簡化在 merge 時只沿一側走，另一側同時改了兩支正本的 commit 會被略過。
+  const log = sourceGit('log', '--full-history', '--format=%H', `${commit}..HEAD`, '--', template);
+  if (log.status !== 0) return;
+  for (const hash of log.stdout.split('\n').filter(Boolean)) {
+    // -c：merge commit 也列出解衝突時改的檔（不加時 diff-tree 對 merge 什麼都不印）。
+    const changed = new Set(sourceGit('diff-tree', '-c', '--no-commit-id', '--name-only', '--root', '-r', hash).stdout.split('\n'));
+    // --full-history 也列出明列正本只照抄某一側的 merge：這種 merge 沒改它，不算「同一個 commit 一起改」。
+    if (!changed.has(template)) continue;
+    for (const [other, entry] of Object.entries(manifest.copies ?? {})) {
+      if (other === dest || planned.has(other) || !changed.has(entry.template) || excluded(fromCopy(other)) || alsoPrinted.has(`${other} ${hash}`)) continue;
+      // 正本已在來源刪掉或換成目錄、或目標那條路徑是目錄的副本不算落後（stateOf 讀不了）。
+      if (!existsSync(join(TEMPLATES, fromCopy(other))) || isDir(fromCopy(other)) || (existsSync(join(repo, other)) && statSync(join(repo, other)).isDirectory()) || !['UPDATE', 'DIFF'].includes(stateOf(fromCopy(other)))) continue;
+      alsoPrinted.add(`${other} ${hash}`);
+      console.log(`ALSO_CHANGED ${other} (${hash.slice(0, 8)})`);
+    }
+  }
+};
 for (const { file, dest, target, state } of plan) {
   console.log(`${state} ${dest}`);
   if (state !== 'COPY' && modeOf(target) !== modeOf(join(TEMPLATES, file))) console.log(`MODE ${dest} ${modeOf(target)}→${modeOf(join(TEMPLATES, file))}`);
   const alsoTested = join('tests', file.replace(/\.(mjs|sh)$/, '.test.mjs'));
   if (state !== 'SAME' && !file.endsWith('.test.mjs') && /\.(mjs|sh)$/.test(file) && existsSync(join(repo, alsoTested))) console.log(`ALSO_TESTED ${alsoTested}`);
+  if (state === 'UPDATE') alsoChanged(dest);
   if (state === 'DIFF') diffs.push(`${dest}${origin(file)}`);
   // --staged 的 UPDATE 不印 diff：內容就是剛暫存的正本改動，已在 git diff --cached（#454 第 2 項）。
-  if (state === 'DIFF' || (state === 'UPDATE' && !flags.has('--staged'))) {
+  if (showDiff && (state === 'DIFF' || (state === 'UPDATE' && !flags.has('--staged')))) {
     process.stdout.write(spawnSync('git', ['diff', '--no-index', '--', target, join(TEMPLATES, file)], { encoding: 'utf8' }).stdout);
   }
 }
 for (const { file, dest, target, state } of mirrors) {
   console.log(`${state} ${dest}`);
-  if (state === 'UPDATE' && !flags.has('--staged')) process.stdout.write(spawnSync('git', ['diff', '--no-index', '--', target, join(TEMPLATES, file)], { encoding: 'utf8' }).stdout);
+  if (showDiff && state === 'UPDATE' && !flags.has('--staged')) process.stdout.write(spawnSync('git', ['diff', '--no-index', '--', target, join(TEMPLATES, file)], { encoding: 'utf8' }).stdout);
 }
 if (flags.has('--dry-run')) { console.log(`PLANNED ${plan.length + mirrors.length}`); await exit(0); }
 if (diffs.length && !flags.has('--yes')) { console.log(`CONFIRM_OVERWRITE ${diffs.join(' ')}`); await exit(3); }
