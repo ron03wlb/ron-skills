@@ -648,7 +648,7 @@ test('#870：--no-tests 不帶相依的測試；被排除的相依不帶測試�
   git(source, 'commit', '-qam', 'b 3');
   const bare = run(copier, target, '--dry-run', '--no-tests', 'a');
   assert.equal(bare.status, 0, bare.stderr);
-  assert.deepEqual(resultLines(bare.stdout), ['SAME scripts/a.mjs', 'UPDATE scripts/b.mjs', 'SAME scripts/lib/pre.mjs', 'PLANNED 3']);
+  assert.deepEqual(resultLines(bare.stdout), ['SAME scripts/a.mjs', 'UPDATE scripts/b.mjs', `ALSO_CHANGED scripts/b.test.mjs (${git(source, 'rev-parse', 'HEAD').slice(0, 8)})`, 'SAME scripts/lib/pre.mjs', 'PLANNED 3']);
   const noDep = run(copier, target, '--dry-run', '--exclude', 'b.mjs', 'a');
   assert.equal(noDep.status, 0, noDep.stderr);
   assert.deepEqual(resultLines(noDep.stdout).filter(line => /b\./.test(line)), ['EXCLUDE scripts/b.mjs']);
@@ -855,4 +855,224 @@ test('#855：讀端慢時，--dry-run 印完 diff 後的結果行照樣送到（
   const lines = Buffer.concat(out).toString('utf8').trimEnd().split('\n');
   assert.equal(lines[0], 'DIFF scripts/big.mjs');
   assert.equal(lines.at(-1), 'PLANNED 1');
+});
+
+// #924：x、y 兩支範本互不相依；明列 x 時，同一個 commit 一起改到的 y 副本也落後，要提示，不能悄悄漏掉。
+const TPL = 'skills/engineering/setup-workflow/templates';
+/** x、y 副本先在舊 commit 複製好；再改兩支範本（together：同一個 commit，否則各一個 commit）。 */
+function alsoChangedFixture(t, together = true) {
+  const f = fixture(t);
+  write(join(f.source, TPL), { 'x.mjs': 'export const x = 1;\n', 'y.mjs': 'export const y = 1;\n' });
+  git(f.source, 'add', '.');
+  git(f.source, 'commit', '-qm', 'x y');
+  assert.equal(run(f.copier, f.target, '--no-tests', 'x', 'y').status, 0);
+  write(join(f.source, TPL), { 'x.mjs': 'export const x = 2;\n' });
+  if (!together) git(f.source, 'commit', '-qam', 'x 2');
+  write(join(f.source, TPL), { 'y.mjs': 'export const y = 2;\n' });
+  git(f.source, 'commit', '-qam', 'y 2');
+  return { ...f, change: git(f.source, 'rev-parse', 'HEAD') };
+}
+
+test('明列的 UPDATE 副本的範本與另一支範本同一個 commit 改：印 ALSO_CHANGED，不複製、不動清單', t => {
+  const { target, copier, change } = alsoChangedFixture(t);
+  const manifest = readFileSync(join(target, MANIFEST), 'utf8');
+  const result = run(copier, target, '--dry-run', '--no-tests', 'x');
+  assert.equal(result.status, 0, result.stderr);
+  const lines = result.stdout.split('\n');
+  assert.ok(lines.includes(`ALSO_CHANGED scripts/y.mjs (${change.slice(0, 8)})`), result.stdout);
+  assert.ok(lines.indexOf('UPDATE scripts/x.mjs') < lines.indexOf(`ALSO_CHANGED scripts/y.mjs (${change.slice(0, 8)})`));
+  assert.doesNotMatch(result.stdout, /UPDATE scripts\/y\.mjs/);
+  assert.equal(readFileSync(join(target, 'scripts/y.mjs'), 'utf8'), 'export const y = 1;\n');
+  assert.equal(readFileSync(join(target, 'scripts/x.mjs'), 'utf8'), 'export const x = 1;\n');
+  assert.equal(readFileSync(join(target, MANIFEST), 'utf8'), manifest);
+  const real = run(copier, target, '--no-tests', 'x');
+  assert.equal(real.status, 0, real.stderr);
+  assert.match(real.stdout, /^ALSO_CHANGED scripts\/y\.mjs /m);
+  assert.equal(readFileSync(join(target, 'scripts/y.mjs'), 'utf8'), 'export const y = 1;\n');
+  assert.equal(JSON.parse(readFileSync(join(target, MANIFEST), 'utf8')).copies['scripts/y.mjs'].sha256, JSON.parse(manifest).copies['scripts/y.mjs'].sha256);
+});
+
+test('ALSO_CHANGED 負向：兩支範本不同 commit 改、另一支已 SAME、另一支也明列，都不印', t => {
+  const apart = alsoChangedFixture(t, false);
+  assert.doesNotMatch(run(apart.copier, apart.target, '--dry-run', '--no-tests', 'x').stdout, /ALSO_CHANGED/);
+  const same = alsoChangedFixture(t);
+  assert.equal(run(same.copier, same.target, '--no-tests', 'y').status, 0);
+  assert.doesNotMatch(run(same.copier, same.target, '--dry-run', '--no-tests', 'x').stdout, /ALSO_CHANGED/);
+  const both = alsoChangedFixture(t);
+  const result = run(both.copier, both.target, '--dry-run', '--no-tests', 'x', 'y');
+  assert.doesNotMatch(result.stdout, /ALSO_CHANGED/);
+  assert.match(result.stdout, /^UPDATE scripts\/y\.mjs$/m);
+});
+
+test('--status-only 只印狀態行（不接 diff）、不寫檔、不動清單；--dry-run 照舊接 diff', t => {
+  const { target, copier } = alsoChangedFixture(t);
+  const manifest = readFileSync(join(target, MANIFEST), 'utf8');
+  const result = run(copier, target, '--status-only', '--no-tests', 'x');
+  assert.equal(result.status, 0, result.stderr);
+  const lines = result.stdout.trim().split('\n');
+  assert.equal(lines.pop(), 'PLANNED 1');
+  for (const line of lines) assert.match(line, /^(UPDATE|MODE|ALSO_TESTED|ALSO_CHANGED) /);
+  assert.ok(lines.some(line => line.startsWith('ALSO_CHANGED ')));
+  assert.doesNotMatch(result.stdout, /^(@@|diff --git|---|\+\+\+)/m);
+  assert.equal(readFileSync(join(target, 'scripts/x.mjs'), 'utf8'), 'export const x = 1;\n');
+  assert.equal(readFileSync(join(target, MANIFEST), 'utf8'), manifest);
+  assert.match(run(copier, target, '--dry-run', '--no-tests', 'x').stdout, /^@@/m);
+});
+
+test('--help 與 -h 印用法、exit 0、不用 <repo>、不寫任何檔；不認得的旗標仍 exit 2', t => {
+  const { target, copier } = fixture(t);
+  for (const flag of ['--help', '-h']) {
+    const result = run(copier, flag);
+    assert.equal(result.status, 0, result.stderr);
+    for (const word of ['--status-only', '--dry-run', '--verify', '--all']) assert.ok(result.stdout.includes(word), `${flag} ${word}`);
+  }
+  const withRepo = run(copier, target, '--help');
+  assert.equal(withRepo.status, 0, withRepo.stderr);
+  assert.equal(existsSync(join(target, 'scripts')), false);
+  assert.equal(existsSync(join(target, MANIFEST)), false);
+  assert.equal(run(copier, target, '--bogus').status, 2);
+});
+
+test('ALSO_CHANGED：同一個 commit 刪掉另一支範本時不讀已刪的正本，照常印到 PLANNED', t => {
+  const { source, target, copier } = alsoChangedFixture(t);
+  write(join(source, TPL), { 'x.mjs': 'export const x = 3;\n' });
+  git(source, 'rm', '-q', join(TPL, 'y.mjs'));
+  git(source, 'commit', '-qam', 'x 3, drop y');
+  const result = run(copier, target, '--status-only', '--no-tests', 'x');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim().split('\n').at(-1), 'PLANNED 1');
+});
+
+test('ALSO_CHANGED：merge commit 解衝突時一起改的兩支範本也算同一個 commit', t => {
+  const f = fixture(t);
+  write(join(f.source, TPL), { 'x.mjs': 'export const x = 1;\n', 'y.mjs': 'export const y = 1;\n' });
+  git(f.source, 'add', '.');
+  git(f.source, 'commit', '-qm', 'x y');
+  assert.equal(run(f.copier, f.target, '--no-tests', 'x', 'y').status, 0);
+  git(f.source, 'checkout', '-qb', 'side');
+  write(join(f.source, TPL), { 'x.mjs': 'export const x = 2;\n', 'y.mjs': 'export const y = 2;\n' });
+  git(f.source, 'commit', '-qam', 'side');
+  git(f.source, 'checkout', '-q', 'main');
+  write(join(f.source, TPL), { 'x.mjs': 'export const x = 3;\n', 'y.mjs': 'export const y = 3;\n' });
+  git(f.source, 'commit', '-qam', 'main');
+  assert.equal(spawnSync('git', ['-C', f.source, '-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', 'side'], { env }).status, 1);
+  write(join(f.source, TPL), { 'x.mjs': 'export const x = 4;\n', 'y.mjs': 'export const y = 4;\n' });
+  git(f.source, 'commit', '-qam', 'merge side');
+  const merge = git(f.source, 'rev-parse', 'HEAD');
+  assert.ok(git(f.source, 'rev-parse', 'HEAD^2'));
+  const result = run(f.copier, f.target, '--status-only', '--no-tests', 'x');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`^ALSO_CHANGED scripts/y\\.mjs \\(${merge.slice(0, 8)}\\)$`, 'm'));
+});
+
+test('ALSO_CHANGED：merge 的另一側同時改兩支範本、主線只把明列那支改成相同內容時也印（不被歷史簡化略過）', t => {
+  const f = fixture(t);
+  write(join(f.source, TPL), { 'x.mjs': 'export const x = 1;\n', 'y.mjs': 'export const y = 1;\n' });
+  git(f.source, 'add', '.');
+  git(f.source, 'commit', '-qm', 'x y');
+  assert.equal(run(f.copier, f.target, '--no-tests', 'x', 'y').status, 0);
+  git(f.source, 'checkout', '-qb', 'side');
+  write(join(f.source, TPL), { 'x.mjs': 'export const x = 2;\n', 'y.mjs': 'export const y = 2;\n' });
+  git(f.source, 'commit', '-qam', 'side');
+  const side = git(f.source, 'rev-parse', 'HEAD');
+  git(f.source, 'checkout', '-q', 'main');
+  write(join(f.source, TPL), { 'x.mjs': 'export const x = 2;\n' });
+  git(f.source, 'commit', '-qam', 'main x 2');
+  git(f.source, 'merge', '-q', '--no-edit', 'side');
+  const result = run(f.copier, f.target, '--status-only', '--no-tests', 'x');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`^ALSO_CHANGED scripts/y\\.mjs \\(${side.slice(0, 8)}\\)$`, 'm'));
+});
+
+test('ALSO_CHANGED 負向：merge 只在解衝突時改兄弟範本、明列的範本照抄一側時不印', t => {
+  const f = fixture(t);
+  write(join(f.source, TPL), { 'x.mjs': 'export const x = 1;\n', 'y.mjs': 'export const y = 1;\n' });
+  git(f.source, 'add', '.');
+  git(f.source, 'commit', '-qm', 'x y');
+  assert.equal(run(f.copier, f.target, '--no-tests', 'x', 'y').status, 0);
+  git(f.source, 'checkout', '-qb', 'side');
+  write(join(f.source, TPL), { 'x.mjs': 'export const x = 2;\n', 'y.mjs': 'export const y = 2;\n' });
+  git(f.source, 'commit', '-qam', 'side');
+  git(f.source, 'checkout', '-q', 'main');
+  write(join(f.source, TPL), { 'y.mjs': 'export const y = 3;\n' });
+  git(f.source, 'commit', '-qam', 'main y 3');
+  assert.equal(spawnSync('git', ['-C', f.source, '-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', 'side'], { env }).status, 1);
+  write(join(f.source, TPL), { 'y.mjs': 'export const y = 4;\n' });
+  git(f.source, 'commit', '-qam', 'merge side');
+  const merge = git(f.source, 'rev-parse', 'HEAD');
+  const result = run(f.copier, f.target, '--status-only', '--no-tests', 'x');
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout, new RegExp(`ALSO_CHANGED scripts/y\\.mjs \\(${merge.slice(0, 8)}\\)`));
+});
+
+test('ALSO_CHANGED：同一個 commit 把另一支範本換成目錄時不讀那個目錄，照常印到 PLANNED', t => {
+  const { source, target, copier } = alsoChangedFixture(t);
+  write(join(source, TPL), { 'x.mjs': 'export const x = 3;\n' });
+  git(source, 'rm', '-q', join(TPL, 'y.mjs'));
+  write(join(source, TPL), { 'y.mjs/z.mjs': 'export const z = 1;\n' });
+  git(source, 'add', '.');
+  git(source, 'commit', '-qm', 'x 3, y becomes a directory');
+  const result = run(copier, target, '--status-only', '--no-tests', 'x');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim().split('\n').at(-1), 'PLANNED 1');
+});
+
+test('ALSO_CHANGED：從目標 repo 的 git hook 呼叫（繼承 GIT_DIR／GIT_WORK_TREE）時仍查來源 checkout 的歷史', t => {
+  const { target, copier, change } = alsoChangedFixture(t);
+  const result = spawnSync('node', [copier, target, '--status-only', '--no-tests', 'x'], { encoding: 'utf8', env: { ...env, GIT_DIR: join(target, '.git'), GIT_WORK_TREE: target } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`^ALSO_CHANGED scripts/y\\.mjs \\(${change.slice(0, 8)}\\)$`, 'm'));
+});
+
+// #924 r3：下游 hook 繼承的 GIT_* 讓清單 commit 查到下游（寫成空字串，之後 ALSO_CHANGED 靜靜失效）、未提交檢查也看不到正本。
+// git 給 hook 的環境有兩種形狀：一般 repo 只設相對 cwd 的 GIT_INDEX_FILE；linked worktree 設絕對的 GIT_DIR 與 GIT_INDEX_FILE。
+/** 目標 repo（下游）的 hook 呼叫 copy-templates 時繼承的 cwd 與環境，兩種形狀。 */
+const downstreamHooks = target => ({
+  'GIT_DIR／GIT_WORK_TREE／GIT_INDEX_FILE': { cwd: target, env: { ...env, GIT_DIR: join(target, '.git'), GIT_WORK_TREE: target, GIT_INDEX_FILE: join(target, '.git/index') } },
+  '相對 GIT_INDEX_FILE': { cwd: target, env: { ...env, GIT_INDEX_FILE: '.git/index' } },
+});
+test('從目標 repo 的 git hook 呼叫時，清單 commit 取自正本 repo（最後改到該正本的 commit，非空）、正本未提交檢查看正本 repo；之後 ALSO_CHANGED 照常', t => {
+  for (const shape of ['GIT_DIR／GIT_WORK_TREE／GIT_INDEX_FILE', '相對 GIT_INDEX_FILE']) {
+    const { source, target, copier } = alsoChangedFixture(t);
+    const hook = { ...downstreamHooks(target)[shape], encoding: 'utf8' };
+    // 清單記的是正本 repo 裡最後改到該正本的 commit（和不在 hook 裡跑時一樣），不是下游的、也不是空字串；HEAD 是無關 commit，兩者不同。
+    const last = git(source, 'rev-parse', 'HEAD');
+    write(join(source, TPL), { 'other.mjs': '// unrelated HEAD\n' });
+    git(source, 'commit', '-qam', 'unrelated');
+    const copied = spawnSync('node', [copier, target, '--no-tests', 'x'], hook);
+    assert.equal(copied.status, 0, `${shape}: ${copied.stderr}`);
+    assert.equal(JSON.parse(readFileSync(join(target, MANIFEST), 'utf8')).copies['scripts/x.mjs'].commit, last, shape);
+    write(join(source, TPL), { 'x.mjs': 'export const x = 3;\n', 'y.mjs': 'export const y = 3;\n' });
+    const dirty = spawnSync('node', [copier, target, '--no-tests', 'x'], hook);
+    assert.equal(dirty.status, 2, `${shape}: ${dirty.stdout}`);
+    assert.match(dirty.stderr, /未提交/, shape);
+    git(source, 'commit', '-qam', 'x y 3');
+    const later = spawnSync('node', [copier, target, '--status-only', '--no-tests', 'x'], hook);
+    assert.match(later.stdout, new RegExp(`^ALSO_CHANGED scripts/y\\.mjs \\(${git(source, 'rev-parse', 'HEAD').slice(0, 8)}\\)$`, 'm'), shape);
+  }
+});
+
+// #924 r3：ron-skills 自己的 pre-commit（呼叫端就在正本 repo）裡，--staged 要讀這次 commit 的 index（GIT_INDEX_FILE），預設 index 裡沒暫存。
+test('正本 repo 自己的 pre-commit 呼叫 --staged 時讀 GIT_INDEX_FILE 指的 index（一般 repo 與 linked worktree 的 hook 環境）', t => {
+  for (const shape of ['相對 GIT_INDEX_FILE', 'GIT_DIR＋絕對 GIT_INDEX_FILE']) {
+    const { source, target, copier, commit } = fixture(t);
+    writeFileSync(join(source, TPL, 'b.mjs'), 'export const b = 2;\n');
+    cpSync(join(source, '.git/index'), join(source, '.git/index.commit'));
+    spawnSync('git', ['-C', source, 'add', join(TPL, 'b.mjs')], { env: { ...env, GIT_INDEX_FILE: join(source, '.git/index.commit') } });
+    const hookEnv = shape === '相對 GIT_INDEX_FILE' ? { ...env, GIT_INDEX_FILE: '.git/index.commit' } : { ...env, GIT_DIR: join(source, '.git'), GIT_INDEX_FILE: join(source, '.git/index.commit') };
+    const result = spawnSync('node', [copier, target, '--no-tests', '--staged', 'b'], { encoding: 'utf8', cwd: source, env: hookEnv });
+    assert.equal(result.status, 0, `${shape}: ${result.stderr}`);
+    assert.equal(readFileSync(join(target, 'scripts/b.mjs'), 'utf8'), 'export const b = 2;\n', shape);
+    assert.equal(JSON.parse(readFileSync(join(target, MANIFEST), 'utf8')).copies['scripts/b.mjs'].commit, commit, shape);
+    assert.match(run(copier, target, '--no-tests', '--staged', 'b').stderr, /未暫存/, shape);
+  }
+});
+
+test('ALSO_CHANGED：目標 repo 的兄弟副本路徑是目錄時不讀它，照常印到 PLANNED', t => {
+  const { target, copier } = alsoChangedFixture(t);
+  rmSync(join(target, 'scripts/y.mjs'));
+  mkdirSync(join(target, 'scripts/y.mjs'));
+  const result = run(copier, target, '--status-only', '--no-tests', 'x');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim().split('\n').at(-1), 'PLANNED 1');
 });
