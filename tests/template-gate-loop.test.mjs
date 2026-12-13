@@ -65,12 +65,30 @@ test('gateLoop：killGroup 殺整個程序群組，連 sh 一起消失', async t
   await waitFor(() => !alive(pid), 'killGroup 後 sh 消失', 2000);
 });
 
+// #917 驗收「父程序異常結束時不會無限輪詢」：只殺 heavy-slot（不殺群組）時 sh 變成父程序為 1 的孤兒，gate 與目錄都還在，也要很快自己結束。
+test('gateLoop：父程序被單獨殺掉、gate 與目錄都還在，sh 在 2 秒內自己結束', async t => {
+  const { child, dir, gate, pid } = await holder(t);
+  process.kill(child.pid, 'SIGKILL');
+  await waitFor(() => !alive(pid), `父程序消失後 sh ${pid} 仍在輪詢`, 2000);
+  assert.ok(existsSync(dir) && !existsSync(gate), '目錄仍在、gate 沒寫');
+});
+
 test('gateLoop：gate 與目錄都還在時，到輪詢上限自己結束', async t => {
   const { gate, dir, pid, closed } = await holder(t, 0.2, { expectLooping: false });
   assert.equal(await closed, 0, 'heavy-slot 照傳迴圈正常結束的 exit 0');
   assert.ok(!alive(pid), 'sh 在上限後結束');
   assert.ok(existsSync(dir) && !existsSync(gate), '目錄仍在、gate 沒寫');
   writeFileSync(gate, '');
+});
+
+// #917 重開：macOS 對只剩殭屍的程序群組（leader 已結束、還沒被 node 回收，其餘成員都已結束）送 kill(-pgid) 回 EPERM，Linux 回成功。
+// killGroup 丟錯會讓 t.after 中止、之後註冊的清理全被略過（node:test 依註冊順序跑 after，一個丟錯其餘略過）。
+test('killGroup：群組只剩還沒回收的殭屍 leader 時不丟錯', t => {
+  const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore', detached: true });
+  t.after(() => child.kill('SIGKILL'));
+  // 同步等待卡住事件迴圈，node 收不到 SIGCHLD、不回收：子行程結束後停在殭屍狀態。
+  for (let i = 0; i < 100 && !spawnSync('ps', ['-o', 'stat=', '-p', String(child.pid)], { encoding: 'utf8' }).stdout.trim().startsWith('Z'); i++) spawnSync('sleep', ['0.05']);
+  assert.doesNotThrow(() => killGroup(child));
 });
 
 /** 寫一個子 node --test 測試檔：照 land.test 的寫法經 heavy-slot 起 gateLoop 佔住 slot（detached、t.after killGroup 再刪目錄），
