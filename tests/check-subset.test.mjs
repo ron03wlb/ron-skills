@@ -324,16 +324,19 @@ test('bin/check --changed：沒有規則的路徑、CHECK_FULL=1、沒有 --chan
   assert.equal(unmapped.status, 0, unmapped.stdout + unmapped.stderr);
   assert.match(unmapped.stdout, /^CHECK_SUBSET full unmapped somewhere\/new\.txt$/m);
   const full = ['guarded tests/a.test.mjs tests/b.test.mjs tests/check-coordinator-permissions.test.mjs tests/gh-tracker.test.mjs tests/pilot-probe-adapter-entries.test.mjs tests/pilot-probe-lines.test.mjs tests/pilot-project-flags.test.mjs tests/pilot-push-gate-scripts.test.mjs tests/pilot-split.test.mjs tests/pilot-store-contract.test.mjs tests/pilot-store-usage.test.mjs tests/setup-workflow-stations.test.mjs tests/template-copies.test.mjs', 'guarded skills/engineering/setup-workflow/templates/t.test.mjs'];
-  assert.deepEqual(unmapped.steps.filter(step => step.startsWith('guarded')), full);
+  // template-tests 與 tests 兩條線同時跑（#918），兩組的呼叫先後不固定：比對排序後的集合。
+  const guarded = result => result.steps.filter(step => step.startsWith('guarded')).sort();
+  full.sort();
+  assert.deepEqual(guarded(unmapped), full);
   assert.ok(unmapped.steps.includes('sync-skills') && unmapped.steps.includes('hook-acceptance.mjs'));
   assert.match(unmapped.stdout.trim().split('\n').at(-1), /^CHECK_PASS tests /);
   rmSync(join(f.repo, 'somewhere'), { recursive: true });
   f.write('docs/workflow/README.md', '# 改\n');
   const forced = f.run(['--changed', 'main'], { CHECK_FULL: '1' });
   assert.doesNotMatch(forced.stdout, /CHECK_SUBSET/);
-  assert.deepEqual(forced.steps.filter(step => step.startsWith('guarded')), full);
+  assert.deepEqual(guarded(forced), full);
   const plain = f.run([]);
-  assert.deepEqual(plain.steps.filter(step => step.startsWith('guarded')), full);
+  assert.deepEqual(guarded(plain), full);
   assert.match(plain.stdout.trim().split('\n').at(-1), /^CHECK_PASS tests /);
 });
 
