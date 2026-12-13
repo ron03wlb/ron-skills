@@ -14,9 +14,11 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !ke
 // bin/check 以 `grep -l` 這個字挑 fake-orca-macos 組的檔：拆開寫，本檔自己才不會被挑進去重跑。
 const ORCA_MARK = ['orcaReply', 'Source'].join('');
 
-/** 測試檔原始碼：寫出 $MEET/<mine>，等 $MEET/<theirs> 出現（最多 60 秒）；fail 為真時直接以斷言失敗，failMacos 只在 macOS 樣本那輪失敗。 */
-const meeting = (name, mine, theirs, { fail = false, failMacos = false, orca = false } = {}) => `import { test } from 'node:test';
+/** 測試檔原始碼：寫出 $MEET/<mine>，等 $MEET/<theirs> 出現（最多 60 秒）；fail 為真時直接以斷言失敗，failMacos 只在 macOS 樣本那輪失敗；
+ * killLane 為真時先以 SIGKILL 殺掉最近一個指令含 bin/check 的祖先（就是這條線的 subshell），測試本身照常通過。 */
+const meeting = (name, mine, theirs, { fail = false, failMacos = false, orca = false, killLane = false } = {}) => `import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -25,6 +27,11 @@ ${orca ? `// 用到假 Orca：${ORCA_MARK}（bin/check 以 grep -l 挑進 fake-o
   const macos = process.env.FAKE_ORCA_PLATFORM === 'macos';
   writeFileSync(join(meet, macos ? 'macos' : ${JSON.stringify(mine)}), '');
   ${fail ? `assert.fail(${JSON.stringify(`${name} 壞了`)});` : ''}
+  ${killLane ? `for (let pid = process.ppid; pid > 1;) {
+    const [ppid, ...command] = spawnSync('ps', ['-o', 'ppid=,command=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim().split(/\\s+/);
+    if (command.join(' ').includes('bin/check')) { process.kill(pid, 'SIGKILL'); break; }
+    pid = Number(ppid);
+  }` : ''}
   ${failMacos ? `if (macos) assert.fail(${JSON.stringify(`${name} 在 macOS 樣本壞了`)});` : ''}
   if (macos) return;
   for (let i = 0; i < 2400 && !existsSync(join(meet, ${JSON.stringify(theirs)})); i++) await sleep(25);
@@ -36,7 +43,7 @@ ${orca ? `// 用到假 Orca：${ORCA_MARK}（bin/check 以 grep -l 挑進 fake-o
  * 暫存 git repo 放真的 bin/check 與 node-test-guarded；check-subset.mjs 換成挑 tests/meet.test.mjs 與範本 meet.test.mjs、不挑任何步驟的替身，
  * 測試之前的三支檢查腳本換成空檔。兩個測試互等對方的標記檔：兩組依序跑時先跑的那組等到逾時失敗。範本那支帶 ORCA_MARK，會再進 fake-orca-macos 組。
  */
-function fixture(t, { failIn } = {}) {
+function fixture(t, { failIn, killLane = false } = {}) {
   const repo = mkdtempSync(join(realTmpdir(), 'bin-check-lanes-'));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   assert.equal(spawnSync('git', ['init', '-q'], { cwd: repo, env }).status, 0);
@@ -47,7 +54,7 @@ function fixture(t, { failIn } = {}) {
   cpSync(join(root, TEMPLATES, 'lib'), join(repo, TEMPLATES, 'lib'), { recursive: true });
   for (const name of ['check-node-version.mjs', 'check-conflict-markers.mjs', 'check-invisible-chars.mjs']) writeFileSync(join(repo, 'scripts', name), '');
   writeFileSync(join(repo, 'scripts/check-subset.mjs'), `console.log('SUBSET_STEPS');\nconsole.log('SUBSET_TESTS tests/meet.test.mjs ${TEMPLATES}/meet.test.mjs');\n`);
-  writeFileSync(join(repo, 'tests/meet.test.mjs'), meeting('tests 會合', 'tests', 'template', { fail: failIn === 'tests' }));
+  writeFileSync(join(repo, 'tests/meet.test.mjs'), meeting('tests 會合', 'tests', 'template', { fail: failIn === 'tests', killLane }));
   writeFileSync(join(repo, TEMPLATES, 'meet.test.mjs'), meeting('template 會合', 'template', 'tests', { fail: failIn === 'template', failMacos: failIn === 'macos', orca: true }));
   return repo;
 }
@@ -85,3 +92,11 @@ for (const [failIn, step, name] of [['tests', 'tests', 'tests 會合'], ['templa
     assert.equal(stdout.trimEnd().split('\n').at(-1), `CHECK_FAIL ${step} ${name}`);
   });
 }
+
+// #918 review（Standards P2）：第二條線不是因測試失敗而結束（被 SIGKILL、OOM）時不會寫失敗標記，原本 `wait … || true` 就以殘缺的結果印 CHECK_PASS。
+test('另一條線被 SIGKILL：bin/check 失敗，最後一行 CHECK_FAIL tests', async t => {
+  const repo = fixture(t, { killLane: true });
+  const { code, stdout } = await check(t, repo);
+  assert.notEqual(code, 0, stdout);
+  assert.equal(stdout.trimEnd().split('\n').at(-1), 'CHECK_FAIL tests');
+});

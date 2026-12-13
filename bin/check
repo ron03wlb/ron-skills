@@ -296,12 +296,17 @@ trap '[[ -z ${lane_b:-} ]] || kill $(proc_tree "$lane_b") 2>/dev/null || true; r
 template_status=0
 echo "TEMPLATE_TESTS ${#templates[@]}: ${templates[@]+${templates[*]##*/}}"
 [[ ${#templates[@]} -eq 0 ]] || "${isolated[@]}" node skills/engineering/setup-workflow/templates/node-test-guarded.mjs --test-force-exit --test-concurrency="$jobs_a" "${test_timeout[@]}" "${templates[@]}" | tee "$tmp/template-tests.out" || template_status=$?
-wait "$lane_b" || true
+lane_b_status=0
+wait "$lane_b" || lane_b_status=$?
 lane_b=
 cat "$tmp/tests.out" "$tmp/fake-orca-macos.out"
 cat "$tmp/lane-b.err" >&2
 cat "$tmp/tests.out" "$tmp/template-tests.out" "$tmp/fake-orca-macos.out" > "$tmp/tests.log" 2>/dev/null || true
 lane_b_fail=$(cat "$tmp/lane-b.fail" 2>/dev/null || true)
+# 那條線不是因測試失敗而結束（被 SIGKILL、OOM、寫檔失敗）時沒有失敗標記：當成它正在跑的組失敗，不能拿殘缺的結果印 CHECK_PASS（#918 review）。
+if [[ $lane_b_status -ne 0 && -z $lane_b_fail ]]; then
+  if [[ -s "$tmp/fake-orca-macos.out" ]]; then lane_b_fail=fake-orca-macos; else lane_b_fail=tests; fi
+fi
 if [[ $lane_b_fail == tests ]]; then step=tests; false; fi
 if [[ $template_status -ne 0 ]]; then step=template-tests; false; fi
 if [[ -n $lane_b_fail ]]; then step=$lane_b_fail; false; fi
