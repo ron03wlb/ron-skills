@@ -11,13 +11,16 @@ const root = new URL('..', import.meta.url).pathname;
 const TEMPLATES = 'skills/engineering/setup-workflow/templates';
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_') && !key.startsWith('NODE_TEST') && key !== 'NODE_OPTIONS' && key !== 'CHECK_LOCK_PID' && key !== 'CHECK_FULL' && key !== 'FAKE_ORCA_PLATFORM'));
 
+// bin/check 以 `grep -l` 這個字挑 fake-orca-macos 組的檔：拆開寫，本檔自己才不會被挑進去重跑。
+const ORCA_MARK = ['orcaReply', 'Source'].join('');
+
 /** 測試檔原始碼：寫出 $MEET/<mine>，等 $MEET/<theirs> 出現（最多 60 秒）；fail 為真時直接以斷言失敗，failMacos 只在 macOS 樣本那輪失敗。 */
 const meeting = (name, mine, theirs, { fail = false, failMacos = false, orca = false } = {}) => `import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-${orca ? '// 用到假 Orca：orcaReplySource（bin/check 以 grep -l 挑進 fake-orca-macos 組）\n' : ''}test(${JSON.stringify(name)}, async () => {
+${orca ? `// 用到假 Orca：${ORCA_MARK}（bin/check 以 grep -l 挑進 fake-orca-macos 組）\n` : ''}test(${JSON.stringify(name)}, async () => {
   const meet = process.env.MEET;
   const macos = process.env.FAKE_ORCA_PLATFORM === 'macos';
   writeFileSync(join(meet, macos ? 'macos' : ${JSON.stringify(mine)}), '');
@@ -31,7 +34,7 @@ ${orca ? '// 用到假 Orca：orcaReplySource（bin/check 以 grep -l 挑進 fak
 
 /**
  * 暫存 git repo 放真的 bin/check 與 node-test-guarded；check-subset.mjs 換成挑 tests/meet.test.mjs 與範本 meet.test.mjs、不挑任何步驟的替身，
- * 測試之前的三支檢查腳本換成空檔。兩個測試互等對方的標記檔：兩組依序跑時先跑的那組等到逾時失敗。範本那支提到 orcaReplySource，會再進 fake-orca-macos 組。
+ * 測試之前的三支檢查腳本換成空檔。兩個測試互等對方的標記檔：兩組依序跑時先跑的那組等到逾時失敗。範本那支帶 ORCA_MARK，會再進 fake-orca-macos 組。
  */
 function fixture(t, { failIn } = {}) {
   const repo = mkdtempSync(join(realTmpdir(), 'bin-check-lanes-'));
