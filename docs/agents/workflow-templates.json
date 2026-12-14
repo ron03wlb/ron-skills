@@ -332,8 +332,8 @@
     },
     "scripts/unit-cascade.mjs": {
       "template": "skills/engineering/setup-workflow/templates/unit-cascade.mjs",
-      "commit": "61179a1ebc9d7d479908fd226dd1ee4a96a39b1f",
-      "sha256": "1472f30f7129295e10272b5d99b473cc9a3924531e27ff8f4550204e54205778"
+      "commit": "1be245ab6ddbf05c8b5f5d7ad838f993dd60e46b",
+      "sha256": "70f7e2042a73d576dc4e7d9df927e1ec7120782580e89c71a8410ae029f7f0aa"
     },
     "scripts/worktree-overlap.mjs": {
       "template": "skills/engineering/setup-workflow/templates/worktree-overlap.mjs",
