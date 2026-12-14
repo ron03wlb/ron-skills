@@ -6,12 +6,9 @@ import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { env, git, write } from './helpers/git-fixture.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
+import { copyCopier } from './helpers/fake-setup-workflow.mjs';
 
 const script = new URL('../skills/engineering/setup-workflow/scripts/copy-templates.mjs', import.meta.url).pathname;
-/** copy-templates.mjs import 的引用解析（#851）與 git 環境（#929）：假的 ron-skills 也要有這兩支，放在它的 templates/ 下。 */
-const REFS = 'templates/lib/template-refs.mjs';
-const GIT_ENV = 'templates/git-env.mjs';
-const imported = [REFS, GIT_ENV].map(path => [path, new URL(`../skills/engineering/setup-workflow/${path}`, import.meta.url).pathname]);
 const MANIFEST = 'docs/agents/workflow-templates.json';
 const sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex');
 
@@ -22,8 +19,7 @@ function fixture(t) {
   const source = join(temp, 'ron-skills');
   const skill = join(source, 'skills/engineering/setup-workflow');
   mkdirSync(join(skill, 'scripts'), { recursive: true });
-  cpSync(script, join(skill, 'scripts/copy-templates.mjs'));
-  for (const [path, from] of imported) cpSync(from, join(skill, path));
+  copyCopier(skill);
   write(join(skill, 'templates'), {
     'a.mjs': "import { b } from './b.mjs';\nconst PRELOAD = new URL('./lib/pre.mjs', import.meta.url);\n",
     'b.mjs': 'export const b = 1;\n',

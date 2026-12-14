@@ -8,10 +8,10 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, re
 import { join } from 'node:path';
 import { env as baseEnv, git, write } from './helpers/git-fixture.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
+import { copyCopier } from './helpers/fake-setup-workflow.mjs';
 
 const root = new URL('..', import.meta.url).pathname;
 const script = join(root, 'scripts/check-template-standalone.mjs');
-const TEMPLATES = join(root, 'skills/engineering/setup-workflow/templates');
 // 在 node:test 裡再開 node --test：帶著 NODE_TEST_CONTEXT 時子行程不印 spec 報告。
 const env = Object.fromEntries(Object.entries(baseEnv).filter(([key]) => !key.startsWith('NODE_TEST') && key !== 'NODE_OPTIONS'));
 
@@ -39,11 +39,12 @@ test('不靠別的檔', () => {});
 test('要旁邊的 opt.mjs', () => { readFileSync(join(import.meta.dirname, 'opt.mjs')); });
 `;
 
-/** 假的範本目錄：copy-templates.mjs import 的 lib/template-refs.mjs 與 git-env.mjs（#929）取真的，其餘照 files。 */
+/** 假的範本目錄：copy-templates.mjs 在範本目錄裡的相依取真的（copyCopier），其餘照 files。 */
 function templates(t, files) {
-  const dir = mkdtempSync(join(realTmpdir(), 'standalone-templates-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (const name of ['lib/template-refs.mjs', 'git-env.mjs']) cpSync(join(TEMPLATES, name), join(dir, name), { recursive: true });
+  const skill = mkdtempSync(join(realTmpdir(), 'standalone-templates-'));
+  t.after(() => rmSync(skill, { recursive: true, force: true }));
+  copyCopier(skill);
+  const dir = join(skill, 'templates');
   write(dir, { 'opt.mjs': 'export const opt = 1;\n', ...files });
   return dir;
 }
@@ -101,7 +102,7 @@ test('沒有名稱或不認得的旗標：印用法、exit 2', () => {
 
 const SKILL = 'skills/engineering/setup-workflow';
 /**
- * 假的 repo（還不是 git repo）：真的檢查腳本與 setup-workflow 的 scripts/，範本目錄只有真的 lib/template-refs.mjs 與 files。
+ * 假的 repo（還不是 git repo）：真的檢查腳本與 setup-workflow 的 scripts/，範本目錄只有 copy-templates.mjs 的真相依與 files。
  * 回 { repo, run }：run(參數..., 要加的環境變數) 在裡面跑那份檢查腳本。
  */
 function fakeRepo(t, files) {
@@ -109,7 +110,7 @@ function fakeRepo(t, files) {
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   cpSync(script, join(repo, 'scripts/check-template-standalone.mjs'), { recursive: true });
   cpSync(join(root, SKILL, 'scripts'), join(repo, SKILL, 'scripts'), { recursive: true });
-  for (const name of ['lib/template-refs.mjs', 'git-env.mjs']) cpSync(join(TEMPLATES, name), join(repo, SKILL, 'templates', name), { recursive: true });
+  copyCopier(join(repo, SKILL));
   write(join(repo, SKILL, 'templates'), files);
   const run = (...args) => spawnSync('node', [join(repo, 'scripts/check-template-standalone.mjs'), ...args.filter(arg => typeof arg === 'string')], { cwd: repo, encoding: 'utf8', env: { ...env, ...args.find(arg => typeof arg === 'object') } });
   return { repo, run };

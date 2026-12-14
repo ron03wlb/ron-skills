@@ -6,10 +6,11 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { git, env as gitEnv, write } from './helpers/git-fixture.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
+import { copyCopier } from './helpers/fake-setup-workflow.mjs';
 import { bringsMissing, bringsRows, templatesTable } from '../skills/engineering/setup-workflow/scripts/skill-brings.mjs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -72,7 +73,6 @@ test('#491：SKILL.md Templates 表每列的 brings 涵蓋 copy-templates 實際
 // 假 ron-skills：真的 copy-templates.mjs 與 skill-brings.mjs、當時那列的 SKILL.md、照當時相依形狀寫的 stub 正本。
 const ROW_BEFORE = "| `pilot-land.mjs` (brings `heavy-slot.mjs`, `orca-worktree-create.mjs`, `pilot-unbare.sh`, and `pilot-probe.mjs` with what it brings, its row) | L3, with Orca | the adapter's Pilot line |";
 const ROW_FIXED = "| `pilot-land.mjs` (brings `heavy-slot.mjs`, `land.mjs`, `lib/protected-paths.mjs`, `orca-worktree-create.mjs`, `pilot-pr-body.mjs`, `pilot-unbare.sh`, and `pilot-probe.mjs` with what it brings, its row) | L3, with Orca | the adapter's Pilot line |";
-const SCRIPTS = new URL('../skills/engineering/setup-workflow/scripts/', import.meta.url);
 
 function bringsFixture(t, row) {
   const temp = mkdtempSync(join(realTmpdir(), 'skill-brings-copy-'));
@@ -80,9 +80,7 @@ function bringsFixture(t, row) {
   const source = join(temp, 'ron-skills');
   const skill = join(source, 'skills/engineering/setup-workflow');
   mkdirSync(join(skill, 'scripts'), { recursive: true });
-  for (const name of ['copy-templates.mjs', 'skill-brings.mjs']) cpSync(fileURLToPath(new URL(name, SCRIPTS)), join(skill, 'scripts', name));
-  // copy-templates.mjs import 的引用解析（#851）與 git 環境（#929）。
-  for (const name of ['lib/template-refs.mjs', 'git-env.mjs']) cpSync(fileURLToPath(new URL(`../templates/${name}`, SCRIPTS)), join(skill, 'templates', name));
+  copyCopier(skill, ['scripts/skill-brings.mjs']);
   write(skill, {
     'SKILL.md': `# setup-workflow\n\n## Templates\n\n| Template | Level | Wiring |\n|---|---|---|\n${row}\n\n## Health\n`,
     'templates/pilot-land.mjs': "// copy-templates: requires orca-worktree-create.mjs pilot-unbare.sh land.mjs lib/protected-paths.mjs pilot-pr-body.mjs\nimport { slot } from './heavy-slot.mjs';\nimport { memberOverlaps } from './pilot-probe.mjs';\n",
