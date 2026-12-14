@@ -70,6 +70,19 @@ test('沒有 GIT_* 時原樣回傳複本；目標不是 git repo 時清光', t =
   assert.deepEqual(gitKeys(gitEnv(plain, { env: { ...base, GIT_INDEX_FILE: '.git/index' }, cwd: self })), []);
 });
 
+test('git-dir 只差在結尾空白的兩個 repo 不算同一個：index 不帶給另一個', t => {
+  const { temp } = fixture(t);
+  const make = name => {
+    const repo = join(temp, `sep-${name.length}`); mkdirSync(repo);
+    git(repo, 'init', '-q', '--initial-branch=main', `--separate-git-dir=${join(temp, name)}`);
+    return repo;
+  };
+  const spaced = make('meta '); const plain = make('meta');
+  const env = { ...base, GIT_INDEX_FILE: join(temp, 'meta ', 'index') };
+  assert.equal(gitEnv(spaced, { env, cwd: spaced }).GIT_INDEX_FILE, join(temp, 'meta ', 'index'));
+  assert.deepEqual(gitKeys(gitEnv(plain, { env, cwd: spaced })), []);
+});
+
 /** 在 repo 裝一支 pre-commit：以 helper 對 self（hook 所在）列 staged 檔、對 other 取 HEAD，寫進 out。 */
 function hook(repo, other, out) {
   const script = join(repo, 'probe.mjs');
