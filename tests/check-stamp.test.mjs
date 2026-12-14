@@ -30,7 +30,7 @@ function fixture(t) {
   mkdirSync(join(repo, 'scripts'));
   mkdirSync(join(repo, 'bin'));
   mkdirSync(join(repo, '.githooks'));
-  cpSync(join(root, 'scripts/check-stamp.mjs'), join(repo, 'scripts/check-stamp.mjs'));
+  for (const name of ['check-stamp.mjs', 'git-env.mjs']) cpSync(join(root, 'scripts', name), join(repo, 'scripts', name));
   cpSync(join(root, '.githooks/pre-commit'), join(repo, '.githooks/pre-commit'));
   writeFileSync(join(repo, 'bin/check'), FAKE_CHECK);
   chmodSync(join(repo, 'bin/check'), 0o755);

@@ -259,7 +259,7 @@ function fixture(t) {
     if (mode) chmodSync(join(repo, path), mode);
   };
   const git = (...args) => spawnSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', ...args], { cwd: repo, encoding: 'utf8', env });
-  for (const path of ['bin/check', 'scripts/check-subset.mjs', 'scripts/check-subset.json', 'scripts/check-stamp.mjs']) {
+  for (const path of ['bin/check', 'scripts/check-subset.mjs', 'scripts/check-subset.json', 'scripts/check-stamp.mjs', 'scripts/git-env.mjs']) {
     mkdirSync(dirname(join(repo, path)), { recursive: true });
     copyFileSync(join(root, path), join(repo, path));
   }
