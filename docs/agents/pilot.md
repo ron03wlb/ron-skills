@@ -86,7 +86,7 @@
 
 - **Coordinator model.** `Coordinator model: claude-opus-5-5`：handoff 後繼 coordinator 用；11-25 改回 Opus 求判斷一致（CoS 134）。
 
-- **Unit cascade.** `Unit cascade: on`：試行一批 8–10 張單（ADR 0005，owner 2026-12-10 核准，只在 ron-skills）；還原刪這行。
+- **Unit cascade.** `Unit cascade: on`：只作用在 retro-collect 的群組（ADR 0005，owner 2026-12-10 核准試行，2026-12-14 決定 retro 保留、issue-run worker 關掉，只在 ron-skills）；還原刪這行。
 
 - **Memory audit.** `Memory audit days: 7`。Probe 印 `MEMORY_AUDIT_DUE` 時，當輪在主 checkout 跑它箭頭後的指令，處理照 issue-pilot 的 PILOT-STORE.md `memory-audit.md` 段（#347）。
 

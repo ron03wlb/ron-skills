@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
-// 單位層級 Cascade 的開關（ADR 0005，issue-run SKILL 的 Unit cascade 段、ADAPTER.md 的 Pilot **Unit cascade** 條目）。
+// 單位層級 Cascade 的開關（ADR 0005，retro-collect SKILL 的 Implement 步驟、ADAPTER.md 的 Pilot **Unit cascade** 條目；issue-run worker 不讀它）。
 // 用法：node scripts/unit-cascade.mjs
 //       node scripts/unit-cascade.mjs record <ref> <unit> accepted|escalated [<原因>...]
 //   讀主 checkout（`git worktree list` 的第一個）的 adapter：`docs/agents/issue-run.md` 的 Pilot 段與它連到的檔
