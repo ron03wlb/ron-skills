@@ -1,17 +1,18 @@
 ---
 name: session-handoff
-description: For Orca bots only — before a new Home chat opens (by the owner, or by the bot itself when the context hook fires), land the conversation's live state into the bot's own MEMORY.md and items and write a fixed snapshot at memory/session-handoff.md that the new chat picks up. Use when the context-handoff hook fires, an Orca bot conversation grows long, the owner wants a new chat, or work reaches a stopping point. Not for handing work to another agent: a one-off handoff document is `handoff`, and continuing in a background agent is `claude-handoff`. User-facing output in Traditional Chinese.
+description: For Orca bots only — before a new Home chat opens (when the owner says to switch, or by the bot itself under the context hook's auto mode), land the conversation's live state into the bot's own MEMORY.md and items and write a fixed snapshot at memory/session-handoff.md that the new chat picks up. Use when the owner asks for a new chat (「換新聊天」「交接」), the context-handoff hook fires in auto mode, an Orca bot conversation grows long, or work reaches a stopping point. Not for handing work to another agent: a one-off handoff document is `handoff`, and continuing in a background agent is `claude-handoff`. User-facing output in Traditional Chinese.
 ---
 
 # Session Handoff
 
 A fresh Orca Home chat auto-reads only SOUL.md + MEMORY.md. So before the chat turns over, this skill lands everything a new chat needs and writes one snapshot the new chat can pick up from. **Durable facts go to MEMORY.md/items; the snapshot is the ephemeral "where am I right now".** Talk to the owner in Traditional Chinese.
 
-Three ways it starts:
+Four ways it starts:
 
-- **Context hook (automatic turnover, owner-decided 2026-12-14, CoS item 359)**: the Stop hook `scripts/context-handoff-hook.mjs` blocks the turn when the chat's context reaches the threshold (see "Context hook"). First run `orca bot chats`: if the row marked `(this chat)` is not titled「Home Chat」(a scheduled, side or topic chat), do nothing and end the turn. If it is Home, run steps 0–3, then step 4 in its **automatic** form: you run `orca bot new-chat` yourself as the last action.
-- **Owner asks** (wants a new chat, or invokes `/session-handoff`): steps 0–3, then step 4 in its **owner** form: the owner opens the new chat.
-- **On your own**, without asking, when the conversation has grown long or a unit of work reaches a stopping point (owner-approved, 2026-11-20): same as owner-asks, and the step-4 summary opens with「我先做了交接」so the owner knows why.
+- **Context hook, `ask` mode (the default; owner-decided 2026-12-14, CoS item 370: the owner decides when to hand off)**: the Stop hook `scripts/context-handoff-hook.mjs` blocks the turn when the chat's context reaches the threshold (see "Context hook"). First run `orca bot chats`: if the row marked `(this chat)` is not titled「Home Chat」(a scheduled, side or topic chat), do nothing and end the turn. If it is Home, only end the reply with one line for the owner:「context 已到約 <n> 萬，要交接時說一聲『換新聊天』」. Do not run this skill, write the snapshot, or run `orca bot new-chat`.
+- **Owner says to switch** (「換新聊天」「交接」or similar, including after the `ask` reminder): steps 0–3, then step 4 in its **switch** form: you run `orca bot new-chat` yourself as the last action.
+- **Context hook, `auto` mode** (only a bot whose `.claude/context-handoff.json` sets `"mode": "auto"`): same Home check; if Home, steps 0–3, then step 4 in its **switch** form, with the line「context 已到約 <n> 萬，已寫好交接並換到新的主聊天。」.
+- **Owner invokes `/session-handoff`, or on your own** without asking, when a unit of work reaches a stopping point (owner-approved, 2026-11-20): steps 0–3, then step 4 in its **summary** form. On your own, the summary opens with「我先做了交接」so the owner knows why.
 
 Landing to memory, items and the snapshot is reversible, so no confirmation is needed.
 
@@ -74,13 +75,13 @@ Keep it skimmable — links and ids, not prose. Done when the snapshot is writte
 
 ## 4. Summary, then the new chat
 
-**Owner form** (owner asked, or you ran it on your own): give the owner a short 交接摘要 in chat (Traditional Chinese): what was landed to memory/items, the snapshot path, the top 3 next steps, and anything waiting on them. Ask them to verify, then the owner opens the new chat with `orca bot new-chat`; do not open it yourself.
+**Summary form** (`/session-handoff`, or you ran it on your own): give the owner a short 交接摘要 in chat (Traditional Chinese): what was landed to memory/items, the snapshot path, the top 3 next steps, and anything waiting on them. Ask them to verify; the owner opens the new chat when ready (`orca bot new-chat`, or by saying「換新聊天」); do not open it yourself.
 
-**Automatic form** (the context hook fired in the Home Chat): the old chat is collapsed once the new one opens, so the owner may never see the answer they were waiting for there. Write the final message first, then turn over:
+**Switch form** (the owner said to switch, or the context hook fired in `auto` mode in the Home Chat): the old chat is collapsed once the new one opens, so the owner may never see the answer they were waiting for there. Write the final message first, then turn over:
 
-1. Restate in full the previous answer the owner was waiting on (not a summary of it), then the 交接摘要, then the line「context 已到約 <n> 萬，已寫好交接並換到新的主聊天。」
+1. Restate in full the previous answer the owner was waiting on (not a summary of it), then the 交接摘要. In `auto` mode end with the line「context 已到約 <n> 萬，已寫好交接並換到新的主聊天。」.
 2. As the last action, run `orca bot new-chat`.
-3. If it fails, end the reply with the error and ask the owner to say「換新聊天」. Do not retry in a loop.
+3. If it fails, end the reply with the error and ask the owner to say「換新聊天」again or open the new chat themselves. Do not retry in a loop.
 
 Done when the new Home chat is open, or the owner has the failure reason.
 
@@ -97,8 +98,9 @@ On pickup: read the snapshot, re-check each item/worker/thread is still live (it
 
 `scripts/context-handoff-hook.mjs` is the single source; each bot's `.claude/settings.json` Stop hook points at it through the synced skill (on Windows: `node "C:/Users/user/.claude/skills/session-handoff/scripts/context-handoff-hook.mjs"`). Other Stop hooks stay as their own entries. The bot home is `$CLAUDE_PROJECT_DIR` (else the hook input's `cwd`); per-session state is under `<home>/.scratch/context-handoff/`.
 
-- **Threshold, first match wins**: env `CONTEXT_HANDOFF_THRESHOLD` > `<home>/.claude/context-handoff.json` `{ "threshold": 170000 }` > computed from this bot's own transcripts > 200000.
+- **Mode**: `"mode"` in the same `<home>/.claude/context-handoff.json`, `"ask"` or `"auto"`; absent means `"ask"`, and any other value warns and falls back to `"ask"`. `ask` only tells the bot to remind the owner (the reason names neither this skill nor `new-chat`); `auto` tells it to run this skill and `orca bot new-chat` itself.
+- **Threshold, first match wins**: env `CONTEXT_HANDOFF_THRESHOLD` > `<home>/.claude/context-handoff.json` `{ "threshold": 200000 }` (each bot pins 200000) > computed from this bot's own transcripts > 200000.
 - **Computed**: new-chat start median + √(2 × handoff cost × per-call growth median), over the newest 200 sessions, sidechains skipped, each `message.id` counted once; handoff cost defaults to 2,000,000 tokens (`handoffCost` in the same file, or env `CONTEXT_HANDOFF_COST`); clamped to 130000–200000. Fewer than 5 sessions of 30+ calls means the default. Cached a day in `threshold.json`.
-- **Repeats**: fires once at the threshold and once per further step (`step`, default 100000: 17 萬, 27 萬…), never twice at the same level in one session.
+- **Repeats**: fires once at the threshold and once per further step (`step`, default 100000: 20 萬, 30 萬…), never twice at the same level in one session.
 - **Errors are loud**: an unreadable transcript, config, or transcript directory produces a `systemMessage` warning (once per session and kind) and a line in `errors.log`.
-- **Suggested value**: `node scripts/context-handoff-suggest.mjs <bot home>` prints the computed threshold, the numbers behind it, and the threshold in effect.
+- **Suggested value**: `node scripts/context-handoff-suggest.mjs <bot home>` prints the computed threshold, the numbers behind it, the threshold in effect, and the mode.

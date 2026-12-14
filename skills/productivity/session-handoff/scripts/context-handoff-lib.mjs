@@ -5,6 +5,7 @@
 // > 從這個 bot 自己的 transcript 算出的值 > 預設 20 萬。
 // 算法（CoS item 359，owner 2026-12-14）：門檻 = new-chat 起始中位數 + √(2 × 交接成本 × 每次呼叫成長中位數)，
 // clamp 在 13 萬～20 萬；30+ 次呼叫的 session 少於 5 個（或成長樣本少於 5 個）就用預設。
+// 到門檻後怎麼做看同一個設定檔的 mode（CoS item 370，owner 2026-12-14）：ask（預設）只提醒 owner，auto 自己交接並換新 chat。
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -18,6 +19,8 @@ export const LONG_SESSION_CALLS = 30;
 export const MIN_SAMPLES = 5;
 export const MAX_SESSIONS = 200; // 只看最新的 200 個 session，hook 才不會在大 bot 上超時
 export const CACHE_MS = 24 * 60 * 60 * 1000;
+export const MODES = ['ask', 'auto'];
+export const DEFAULT_MODE = 'ask';
 
 const usageCtx = u => (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
 
@@ -118,6 +121,10 @@ export function readConfig(home, warn) {
     if (positive(cfg[key])) out[key] = cfg[key];
     else warn('config', `設定檔 ${path} 的 ${key} 不是正數（${JSON.stringify(cfg[key])}），略過`);
   }
+  if (cfg?.mode !== undefined) {
+    if (MODES.includes(cfg.mode)) out.mode = cfg.mode;
+    else warn('config', `設定檔 ${path} 的 mode 不是 ${MODES.map(m => `"${m}"`).join(' 或 ')}（${JSON.stringify(cfg.mode)}），用預設 "${DEFAULT_MODE}"`);
+  }
   return out;
 }
 
@@ -130,12 +137,17 @@ function envNumber(env, name, warn) {
 }
 
 /**
- * 決定門檻。回傳 { threshold, step, source, details }，source 是 env / config / dynamic / default。
+ * 決定門檻。回傳 { threshold, step, source, details, mode }，source 是 env / config / dynamic / default；
+ * mode 是設定檔的 mode，沒寫就是 ask。
  * dynamic 的結果快取在 <stateDir>/threshold.json，一天重算一次。
  * dynamic=false 時不量 transcript（呼叫端知道 context 還低於下限、不需要真正的門檻時用）。
  */
-export function resolveThreshold({ env = process.env, home, transcriptDir, stateDir, now = Date.now(), warn = () => {}, dynamic = true }) {
+export function resolveThreshold({ home, warn = () => {}, ...rest }) {
   const cfg = home ? readConfig(home, warn) : {};
+  return { ...thresholdFrom(cfg, { warn, ...rest }), mode: cfg.mode || DEFAULT_MODE };
+}
+
+function thresholdFrom(cfg, { env = process.env, transcriptDir, stateDir, now = Date.now(), warn, dynamic = true }) {
   const step = envNumber(env, 'CONTEXT_HANDOFF_STEP', warn) || cfg.step || DEFAULT_STEP;
   const fromEnv = envNumber(env, 'CONTEXT_HANDOFF_THRESHOLD', warn);
   if (fromEnv) return { threshold: fromEnv, step, source: 'env' };
