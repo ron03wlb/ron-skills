@@ -52,7 +52,7 @@ function fixture(t) {
   // 替身在 HOLD_PID_FILE 記下自己的 pid，測試才查得到持有者底下的子行程有沒有一起收掉。
   writeFileSync(join(repo, 'scripts/check-node-version.mjs'), "import { writeFileSync } from 'node:fs';\nif (process.env.HOLD_PID_FILE) writeFileSync(process.env.HOLD_PID_FILE, String(process.pid));\nawait new Promise(done => setTimeout(done, Number(process.env.HOLD_MS ?? 0)));\n");
   // 真的 check-stamp.mjs：完整跑在 pid 檔記下它檢查的樹（#821）。
-  cpSync(join(root, 'scripts/check-stamp.mjs'), join(repo, 'scripts/check-stamp.mjs'));
+  for (const name of ['check-stamp.mjs', 'git-env.mjs']) cpSync(join(root, 'scripts', name), join(repo, 'scripts', name));
   const lock = join(repo, '.git/check.pid');
   const run = (extra = {}, args = []) => spawnSync('bin/check', args, { cwd: repo, encoding: 'utf8', env: { ...env, ...extra }, timeout: 60_000 });
   return { repo, lock, run };

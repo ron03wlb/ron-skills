@@ -9,9 +9,10 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { gitEnv } from './git-env.mjs';
 
-// hook 帶入的 GIT_DIR、GIT_INDEX_FILE 不算：這裡只看目前目錄的 repo。
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+// hook 帶入的 GIT_DIR 不算，這裡只看目前目錄的 repo（git-env.mjs，#929）；帶回的 GIT_INDEX_FILE 也不讀：工作樹的樹用自己的暫存 index 算。
+const env = gitEnv(process.cwd());
 
 function git(args, extraEnv = {}) {
   const result = spawnSync('git', args, { encoding: 'utf8', env: { ...env, ...extraEnv } });
