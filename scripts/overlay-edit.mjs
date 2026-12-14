@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { gitEnv } from './git-env.mjs';
 import { applyPatch, upstreamSkill } from './sync-skills.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -26,7 +27,7 @@ const USAGE = `用法：node scripts/overlay-edit.mjs <name> [--reset | --write]
   --write       從編輯目錄重產 overlays/<name>.patch
   --dir <dir>   編輯目錄（預設 .scratch/overlay-edit/<name>）`;
 
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+// 繼承的 GIT_*（從 git hook 呼叫時）不帶到 -C 的目標：每個目標各取 git-env.mjs 的環境（#929）。
 const fail = line => {
   console.error(line);
   return 1;
@@ -56,7 +57,7 @@ function makePatch(src, edit) {
   try {
     cpSync(src, join(tmp, 'a'), { recursive: true, verbatimSymlinks: true });
     cpSync(edit, join(tmp, 'b'), { recursive: true, verbatimSymlinks: true });
-    const diff = spawnSync('git', ['-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', 'diff', '--no-index', '--no-prefix', '--no-color', '--no-ext-diff', 'a', 'b'], { cwd: tmp, env, encoding: 'utf8' });
+    const diff = spawnSync('git', ['-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', 'diff', '--no-index', '--no-prefix', '--no-color', '--no-ext-diff', 'a', 'b'], { cwd: tmp, env: gitEnv(tmp), encoding: 'utf8' });
     if (diff.status > 1 || diff.status === null) throw new Error(`git diff --no-index 失敗：${diff.stderr}`);
     return diff.stdout;
   } finally {
@@ -66,6 +67,7 @@ function makePatch(src, edit) {
 
 /** 清單檔 git 歷史上的 pin，新的在前（去重）；patch 最後修改的 commit 當時的 pin 排最前面。 */
 function pinHistory(list, patchRel) {
+  const env = gitEnv(ROOT);
   const git = args => spawnSync('git', ['-C', ROOT, ...args], { env, encoding: 'utf8' });
   const pinOf = text => /^#\s*pin:\s*([0-9a-f]{7,40})\s*$/m.exec(text)?.[1];
   const current = pinOf(readFileSync(join(ROOT, list), 'utf8'));
@@ -84,7 +86,7 @@ const filesOf = dir => (existsSync(dir) ? readdirSync(dir, { recursive: true }).
  * 回傳 { conflicts: [檔名] }；舊 pin 的物件不在、補丁套不上舊版時回傳 null。
  */
 function rebase(upstream, patch, patchRel, dir) {
-  const probe = args => spawnSync('git', ['-C', upstream.dir, 'rev-parse', ...args], { env, encoding: 'utf8' });
+  const probe = args => spawnSync('git', ['-C', upstream.dir, 'rev-parse', ...args], { env: gitEnv(upstream.dir), encoding: 'utf8' });
   const base = probe(['--show-toplevel']).stdout.trim();
   const rel = probe(['--show-prefix']).stdout.trim().replace(/\/$/, '');
   if (!base || !rel) return null;
@@ -94,7 +96,7 @@ function rebase(upstream, patch, patchRel, dir) {
     try {
       const baseDir = join(tmp, 'base');
       mkdirSync(baseDir);
-      const archive = spawnSync('git', ['-C', base, 'archive', `${pin}:${rel}`], { env, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28 });
+      const archive = spawnSync('git', ['-C', base, 'archive', `${pin}:${rel}`], { env: gitEnv(base), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28 });
       if (archive.status !== 0) continue;
       if (spawnSync('tar', ['-x', '-C', baseDir], { input: archive.stdout }).status !== 0) continue;
       const theirs = join(tmp, 'theirs');
@@ -114,7 +116,7 @@ function rebase(upstream, patch, patchRel, dir) {
           else if (hasN) conflicts.push(file);
         } else if (!hasN) conflicts.push(file); // 補丁改的檔，目前上游已刪
         else {
-          const merged = spawnSync('git', ['merge-file', '-p', '-L', 'upstream', '-L', `pin ${pin.slice(0, 7)}`, '-L', 'overlay', n, b, o], { env, encoding: 'utf8' });
+          const merged = spawnSync('git', ['merge-file', '-p', '-L', 'upstream', '-L', `pin ${pin.slice(0, 7)}`, '-L', 'overlay', n, b, o], { env: gitEnv(tmp), encoding: 'utf8' });
           if (merged.status === null || merged.status < 0 || merged.status > 127) { conflicts.push(file); continue; } // merge-file 異常結束：不默默丟掉補丁，當衝突交給 agent
           writeFileSync(n, merged.stdout);
           if (merged.status > 0) conflicts.push(file);

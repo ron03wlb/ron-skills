@@ -39,11 +39,11 @@ test('不靠別的檔', () => {});
 test('要旁邊的 opt.mjs', () => { readFileSync(join(import.meta.dirname, 'opt.mjs')); });
 `;
 
-/** 假的範本目錄：copy-templates.mjs import 的 lib/template-refs.mjs 取真的，其餘照 files。 */
+/** 假的範本目錄：copy-templates.mjs import 的 lib/template-refs.mjs 與 git-env.mjs（#929）取真的，其餘照 files。 */
 function templates(t, files) {
   const dir = mkdtempSync(join(realTmpdir(), 'standalone-templates-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  cpSync(join(TEMPLATES, 'lib/template-refs.mjs'), join(dir, 'lib/template-refs.mjs'), { recursive: true });
+  for (const name of ['lib/template-refs.mjs', 'git-env.mjs']) cpSync(join(TEMPLATES, name), join(dir, name), { recursive: true });
   write(dir, { 'opt.mjs': 'export const opt = 1;\n', ...files });
   return dir;
 }
@@ -109,7 +109,7 @@ function fakeRepo(t, files) {
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   cpSync(script, join(repo, 'scripts/check-template-standalone.mjs'), { recursive: true });
   cpSync(join(root, SKILL, 'scripts'), join(repo, SKILL, 'scripts'), { recursive: true });
-  cpSync(join(TEMPLATES, 'lib/template-refs.mjs'), join(repo, SKILL, 'templates/lib/template-refs.mjs'), { recursive: true });
+  for (const name of ['lib/template-refs.mjs', 'git-env.mjs']) cpSync(join(TEMPLATES, name), join(repo, SKILL, 'templates', name), { recursive: true });
   write(join(repo, SKILL, 'templates'), files);
   const run = (...args) => spawnSync('node', [join(repo, 'scripts/check-template-standalone.mjs'), ...args.filter(arg => typeof arg === 'string')], { cwd: repo, encoding: 'utf8', env: { ...env, ...args.find(arg => typeof arg === 'object') } });
   return { repo, run };
