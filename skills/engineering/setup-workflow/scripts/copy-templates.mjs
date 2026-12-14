@@ -53,6 +53,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gitEnv } from '../templates/git-env.mjs';
 import { hasRefs, templateRefs } from '../templates/lib/template-refs.mjs';
 
 const TEMPLATES = fileURLToPath(new URL('../templates/', import.meta.url));
@@ -151,16 +152,10 @@ if (flags.has('--all')) {
 if (!names.length) fail(flags.has('--all') ? `${MANIFEST} 的 copies 沒有程式副本` : '沒有指定正本');
 
 // 對正本 repo 的 git 查詢：從下游 repo 的 git hook 呼叫時，繼承的 GIT_DIR／GIT_WORK_TREE／GIT_INDEX_FILE 指向下游，
-// 清單 commit 會查成空字串、未提交檢查看不到正本、ALSO_CHANGED 查到下游歷史，所以剝掉 GIT_*。
-// 呼叫端（cwd 加繼承的環境）所在的 repo 就是正本 repo 時（ron-skills 自己的 pre-commit），只留 GIT_INDEX_FILE（換成絕對路徑）：
-// --staged 要讀這次 commit 的 index。git 給 hook 的環境：一般 repo 只設相對 cwd 的 GIT_INDEX_FILE，linked worktree 另設 GIT_DIR、
-// 不設 GIT_WORK_TREE，原樣帶到 -C 正本目錄會把相對路徑與工作樹根都解析錯（#924）。
-const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-const gitDir = (args, env) => spawnSync('git', [...args, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8', env }).stdout.trim();
-const sourceGitDir = gitDir(['-C', TEMPLATES], cleanEnv);
-const ownRepo = Boolean(sourceGitDir) && gitDir([], process.env) === sourceGitDir;
-const sourceEnv = ownRepo && process.env.GIT_INDEX_FILE ? { ...cleanEnv, GIT_INDEX_FILE: resolve(process.env.GIT_INDEX_FILE) } : cleanEnv;
-const sourceRoot = spawnSync('git', ['-C', TEMPLATES, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', env: cleanEnv }).stdout.trim();
+// 清單 commit 會查成空字串、未提交檢查看不到正本、ALSO_CHANGED 查到下游歷史（#924）。templates/git-env.mjs 剝掉 GIT_*，
+// 只在呼叫端就是正本 repo（ron-skills 自己的 pre-commit）時帶回絕對化的 GIT_INDEX_FILE：--staged 要讀這次 commit 的 index（#929）。
+const sourceEnv = gitEnv(TEMPLATES);
+const sourceRoot = spawnSync('git', ['-C', TEMPLATES, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', env: sourceEnv }).stdout.trim();
 const git = (...rest) => spawnSync('git', ['-C', TEMPLATES, ...rest], { encoding: 'utf8', env: sourceEnv });
 const sourceGit = (...rest) => spawnSync('git', ['-C', sourceRoot, ...rest], { encoding: 'utf8', env: sourceEnv });
 

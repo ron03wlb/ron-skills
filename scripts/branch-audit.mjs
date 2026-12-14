@@ -5,13 +5,16 @@
 // exit：0；1 不是 git repo；2 用法錯誤。gh 失敗時 PR 欄印 pr-unknown，其他欄照印。
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { gitEnv } from './git-env.mjs';
 
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-const git = (cwd, ...args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env });
+// 繼承的 GIT_*（從 git hook 呼叫時）不能帶到 -C 其他 worktree：每個目標各取 git-env.mjs 的環境（#929）。
+const envs = new Map();
+const envFor = cwd => envs.get(cwd) ?? envs.set(cwd, gitEnv(cwd)).get(cwd);
+const git = (cwd, ...args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: envFor(cwd) });
 
 /** gh 的 PR：分支名 → 最新一張；gh 失敗時 null。 */
 function pullRequests(cwd) {
-  const result = spawnSync('gh', ['pr', 'list', '--state', 'all', '--limit', '500', '--json', 'number,headRefName,state'], { cwd, encoding: 'utf8', env });
+  const result = spawnSync('gh', ['pr', 'list', '--state', 'all', '--limit', '500', '--json', 'number,headRefName,state'], { cwd, encoding: 'utf8', env: envFor(cwd) });
   if (result.status !== 0) return null;
   const prs = new Map();
   for (const pr of JSON.parse(result.stdout)) if (!prs.has(pr.headRefName) || prs.get(pr.headRefName).number < pr.number) prs.set(pr.headRefName, pr);

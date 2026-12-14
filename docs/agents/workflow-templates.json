@@ -110,6 +110,11 @@
       "commit": "b0aef82c3c8748bca540caf1d677b5152c1ee541",
       "sha256": "154f66936f86f51cbfbf1240da33ff1966aab82e406c348c7d6695d01177ce20"
     },
+    "scripts/git-env.mjs": {
+      "template": "skills/engineering/setup-workflow/templates/git-env.mjs",
+      "commit": "03d51cf32cf7b38bb714a12675e2bbbf77fd928f",
+      "sha256": "730bb42112892e0da5d1068a86808b35bd54521ecde591e7a4d2e147fb514c66"
+    },
     "scripts/heavy-slot.mjs": {
       "template": "skills/engineering/setup-workflow/templates/heavy-slot.mjs",
       "commit": "289177bde0cce3a7beec3f3f1cfe9be875e0b8c8",
