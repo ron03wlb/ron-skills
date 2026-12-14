@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Orca bot 的 context 交接 Stop hook（單一來源；各 bot 的 .claude/settings.json Stop hook 指向這裡）。
 // 每輪結束讀 transcript 最後一則有 usage 的 assistant 訊息，context＝input＋cache_creation＋cache_read。
-// 到門檻第一次、之後每多一個 step（預設 10 萬）各觸發一次：用 decision:block 回灌，叫 bot 確認是 Home Chat 後
-// 跑 session-handoff、最後自己執行 orca bot new-chat（owner 2026-12-14 經 CoS item 359 決定自動交接）。
+// 到門檻第一次、之後每多一個 step（預設 10 萬）各觸發一次：用 decision:block 回灌，叫 bot 先確認是 Home Chat。
+// 之後看 <home>/.claude/context-handoff.json 的 mode（CoS item 370，owner 2026-12-14：預設 ask，owner 決定交接時機）：
+//   ask（預設，不寫就是 ask）：只在回覆最後加一行提醒 owner，不交接、不寫快照、不換 chat；owner 說要換才跑 session-handoff。
+//   auto：跑 session-handoff、最後自己執行 orca bot new-chat（item 359 原本的自動交接）。
 // 門檻怎麼定見 context-handoff-lib.mjs（env > <home>/.claude/context-handoff.json > 動態 > 預設 20 萬）。
 // 同一個 session 同一級只觸發一次，紀錄在 <home>/.scratch/context-handoff/<session_id>.json。
 // bot home 取 CLAUDE_PROJECT_DIR，沒有就取 hook 輸入的 cwd。
@@ -17,16 +19,30 @@ import { level, lastContext, MIN_THRESHOLD, resolveThreshold } from './context-h
 const safeId = id => String(id || 'unknown').replace(/[^\w.-]/g, '_');
 const wan = n => Math.round(n / 10000);
 
-function reason(ctx, threshold, source) {
+const homeCheck = '先用 `orca bot chats` 看這個 chat 是不是 Home Chat（標 (this chat) 的那列標題是「Home Chat」）。不是 Home（排程、側聊或主題 chat）就什麼都不做，照常結束這一輪。';
+
+// ask 只提醒：reason 裡不出現交接 skill 或換 chat 指令的名字，bot 才不會順手執行。
+function askReason(ctx, threshold, source) {
   return [
-    `這個 chat 的 context 已到約 ${wan(ctx)} 萬 token（交接門檻 ${wan(threshold)} 萬，來源 ${source}；owner 2026-12-14 經 CoS item 359 決定自動交接）。`,
-    '先用 `orca bot chats` 看這個 chat 是不是 Home Chat（標 (this chat) 的那列標題是「Home Chat」）。不是 Home（排程、側聊或主題 chat）就什麼都不做，照常結束這一輪。',
+    `這個 chat 的 context 已到約 ${wan(ctx)} 萬 token（提醒門檻 ${wan(threshold)} 萬，來源 ${source}；mode ask：CoS item 370，owner 2026-12-14 決定由 owner 決定交接時機）。`,
+    homeCheck,
+    `是 Home 的話，只在回覆最後加一行提醒 owner：「context 已到約 ${wan(ctx)} 萬，要交接時說一聲『換新聊天』」。`,
+    '這一輪不要自己寫交接、不要寫快照、不要換聊天；等 owner 明確說要換再做。',
+  ].join('');
+}
+
+function autoReason(ctx, threshold, source) {
+  return [
+    `這個 chat 的 context 已到約 ${wan(ctx)} 萬 token（交接門檻 ${wan(threshold)} 萬，來源 ${source}；mode auto：這個 bot 設定成自動交接）。`,
+    homeCheck,
     '是 Home 的話：① 跑 session-handoff skill：把進行中的狀態落到 MEMORY.md、items，寫 memory/session-handoff.md 快照（狀態「接續中」，寫清楚下一步）；',
     '② 最後一個動作自己執行 `orca bot new-chat`（owner 已授權自動換新 Home chat）；',
     `③ 最後的訊息要把上一則給 owner 的答覆完整重述一次（上一則會被收起來，不能丟掉 owner 在等的答覆），最後再加一行：「context 已到約 ${wan(ctx)} 萬，已寫好交接並換到新的主聊天。」`,
     '如果 new-chat 失敗，改成在回覆最後告訴 owner 失敗原因，並請他說一聲「換新聊天」。',
   ].join('');
 }
+
+const reason = (ctx, t) => (t.mode === 'auto' ? autoReason : askReason)(ctx, t.threshold, t.source);
 
 function main() {
   const warnings = [];
@@ -80,14 +96,14 @@ function main() {
   const lv = level(ctx, t.threshold, t.step);
   if (lv === 0) return finish();
 
-  if (!stateDir) return finish({ decision: 'block', reason: reason(ctx, t.threshold, t.source) });
+  if (!stateDir) return finish({ decision: 'block', reason: reason(ctx, t) });
   mkdirSync(stateDir, { recursive: true });
   const stateFile = join(stateDir, `${safeId(sessionId)}.json`);
   let notified = 0;
   try { notified = JSON.parse(readFileSync(stateFile, 'utf8')).notified || 0; } catch { /* 沒提醒過 */ }
   if (lv <= notified) return finish();
   writeFileSync(stateFile, JSON.stringify({ notified: lv, context: ctx, threshold: t.threshold, source: t.source, at: new Date().toISOString() }));
-  finish({ decision: 'block', reason: reason(ctx, t.threshold, t.source) });
+  finish({ decision: 'block', reason: reason(ctx, t) });
 }
 
 try { main(); } catch (e) {
