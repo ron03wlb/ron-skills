@@ -34,3 +34,18 @@
 ## 後果
 
 試行期間 ron-skills 的 issue-run 行為依開關分兩種；spay2 不變。試行結果寫回這份 ADR，或另開一份 ADR 取代它。
+
+## 試行結果與決定（2026-12-14）
+
+證據是主 checkout 的 `.scratch/unit-cascade/results.md`（不 commit）加上 `token-usage.mjs` 的量測，試行 2026-12-11～12-14。
+
+- **retro-collect：收下 4/5。** 5 個群組有 4 個 `accepted`，只有 `retro-1211a` 的 `pilot-dispatch` 因 spec review P2 升級。
+- **issue-run worker：升級 4/5。** 5 個單位只有 #912 的 `U1-idle-wait-load` 收下；#910、#912 的第二個單位、#917、#924 都因 review P2 升級。跟基準比，每張單加權 token 的中位數多了 37%（1.62M 對 1.18M），review 呼叫中位數 6.5 對 2，牆鐘 0.82h 對 0.36h。樣本只有 4 張 worker 單，但三項都往壞的方向走，而且升級率已經超過提早停止門檻的 50%。
+
+決定（owner 2026-12-14，CoS item 318「可以，照建議做」，skills item 316）：
+
+1. **retro-collect 保留 Cascade。** `Unit cascade: on` 繼續作用在 retro-collect 的 Implement 步驟：Sonnet 先寫群組、session（Opus）把關。
+2. **issue-run worker 關掉 Cascade。** issue-run SKILL 拿掉 Unit cascade 段；改程式碼、修工具的單位回到 **Models** 條原本的規則，由 worker 自己的模型寫，開關也不再作用在 worker。ADAPTER.md 的 **Unit cascade** 條目改成只講 retro-collect。
+3. **不同步 spay2**，其他 repo 不變。
+
+上面「試行的預設值」的成功門檻與提早停止只用在這次 worker 試行；retro-collect 繼續累積 `.scratch/unit-cascade/results.md` 的紀錄，之後要擴大或撤回時再評估。
