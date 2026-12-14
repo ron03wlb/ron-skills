@@ -45,22 +45,53 @@ function bot(t, { longSessions = 0, start = 50000, growth = 2500, config } = {})
   return { home, projects, transcript, run, state: join(home, '.scratch', 'context-handoff') };
 }
 
-test('門檻 17 萬：16.9 萬不觸發、17 萬觸發、同一級不重複、27 萬再觸發', t => {
-  const b = bot(t, { config: { threshold: 170000 } });
-  assert.deepEqual(b.run(169999), {});
-  const hit = b.run(170000);
+test('門檻 20 萬：19.9 萬不觸發、20 萬觸發、同一級不重複、30 萬再觸發', t => {
+  const b = bot(t, { config: { threshold: 200000 } });
+  assert.deepEqual(b.run(199999), {});
+  const hit = b.run(200000);
   assert.equal(hit.decision, 'block');
-  assert.match(hit.reason, /約 17 萬.*門檻 17 萬，來源 config/);
+  assert.match(hit.reason, /約 20 萬.*門檻 20 萬，來源 config/);
+  assert.deepEqual(b.run(210000), {});
+  assert.deepEqual(b.run(299999), {});
+  assert.equal(b.run(300000).decision, 'block');
+  assert.deepEqual(b.run(305000), {});
+});
+
+// CoS item 370（owner 2026-12-14）：預設 ask，到門檻只提醒，owner 決定交接時機。
+for (const [name, config] of [['mode 未設', { threshold: 200000 }], ['mode ask', { threshold: 200000, mode: 'ask' }]]) {
+  test(`${name}：到門檻只提醒 owner，不叫 bot 交接或換 chat`, t => {
+    const b = bot(t, { config });
+    const hit = b.run(203000);
+    assert.equal(hit.decision, 'block');
+    assert.match(hit.reason, /mode ask/);
+    assert.match(hit.reason, /orca bot chats.*不是 Home.*什麼都不做/);
+    assert.match(hit.reason, /回覆最後加一行提醒 owner：「context 已到約 20 萬，要交接時說一聲『換新聊天』」/);
+    assert.doesNotMatch(hit.reason, /new-chat|session-handoff|359/);
+    assert.equal(hit.systemMessage, undefined);
+  });
+}
+
+test('mode auto：照舊叫 bot 跑 session-handoff，最後自己執行 orca bot new-chat', t => {
+  const b = bot(t, { config: { threshold: 200000, mode: 'auto' } });
+  const hit = b.run(203000);
+  assert.equal(hit.decision, 'block');
+  assert.match(hit.reason, /mode auto/);
   assert.match(hit.reason, /orca bot chats/);
-  assert.match(hit.reason, /orca bot new-chat/);
-  assert.deepEqual(b.run(180000), {});
-  assert.deepEqual(b.run(269999), {});
-  assert.equal(b.run(270000).decision, 'block');
-  assert.deepEqual(b.run(275000), {});
+  assert.match(hit.reason, /session-handoff skill/);
+  assert.match(hit.reason, /自己執行 `orca bot new-chat`/);
+  assert.match(hit.reason, /已寫好交接並換到新的主聊天/);
+});
+
+test('mode 寫錯：示警並退回 ask', t => {
+  const b = bot(t, { config: { threshold: 200000, mode: 'always' } });
+  const hit = b.run(203000);
+  assert.match(hit.systemMessage, /示警（config）.*mode 不是 "ask" 或 "auto"（"always"），用預設 "ask"/);
+  assert.match(hit.reason, /mode ask/);
+  assert.doesNotMatch(hit.reason, /new-chat/);
 });
 
 test('stop_hook_active 時不回灌', t => {
-  const b = bot(t, { config: { threshold: 170000 } });
+  const b = bot(t, { config: { threshold: 200000 } });
   assert.deepEqual(b.run(300000, { input: { stop_hook_active: true } }), {});
 });
 
@@ -135,13 +166,14 @@ test('sessionContexts 略過 sidechain、同一個 message.id 只算一次', () 
 });
 
 test('建議值指令印出公式與生效門檻', t => {
-  const b = bot(t, { longSessions: 5, config: { threshold: 170000 } });
+  const b = bot(t, { longSessions: 5, config: { threshold: 200000 } });
   const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('CONTEXT_HANDOFF_')));
   const r = spawnSync(process.execPath, [suggest, b.home, '--transcripts', b.projects], { env: clean, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /起始中位數：50k；每次呼叫成長中位數：2500 token/);
   assert.match(r.stdout, /建議 150000（15\.0 萬）/);
-  assert.match(r.stdout, /生效門檻：170000（17\.0 萬，來源 config，設定檔 pin 170000）/);
+  assert.match(r.stdout, /生效門檻：200000（20\.0 萬，來源 config，設定檔 pin 200000）/);
+  assert.match(r.stdout, /到門檻的做法：mode ask（預設）；只提醒 owner/);
   const missing = spawnSync(process.execPath, [suggest, b.home, '--transcripts', join(b.projects, 'gone')], { env: clean, encoding: 'utf8' });
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /讀不到 transcript 目錄/);
