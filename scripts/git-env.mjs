@@ -18,7 +18,7 @@ const isGitKey = key => key.startsWith('GIT_');
 /** 在 cwd 以 env 解析出的 git-dir（真實路徑）；不是 git repo 時空字串。 */
 function gitDir(cwd, env) {
   const result = spawnSync('git', ['rev-parse', '--absolute-git-dir'], { cwd, env, encoding: 'utf8' });
-  const dir = result.status === 0 ? result.stdout.trim() : '';
+  const dir = result.status === 0 ? result.stdout.replace(/\n$/, '') : ''; // 只去掉 git 加的換行：路徑本身可以以空白結尾
   if (!dir) return '';
   try {
     return realpathSync(dir); // macOS 的 /var 是 /private/var 的 symlink：GIT_DIR 原樣傳回，探索出來的是真實路徑
