@@ -35,7 +35,7 @@
 ## 3b. 自行觸發（owner 已核准）
 - bot 不必先問，可在「對話變長」或「一段工作告一段落」時自己跑；owner 說要開新 chat 或輸入 `/session-handoff` 時也跑。
 - 自己觸發時，交接摘要開頭寫「我先做了交接」，讓 owner 知道原因。
-- 只寫 memory、items 和快照，都可逆；`orca bot new-chat` 一律由 owner 執行。
+- 只寫 memory、items 和快照，都可逆；`orca bot new-chat` 一律由 owner 執行。（2026-12-14 CoS item 359 改了：context hook 在 Home Chat 觸發時 bot 自己跑 new-chat，見 SKILL.md。）
 - SKILL.md 不加 `disable-model-invocation`（保留 bot 自行呼叫）。
 
 ## 4. 決策狀態
