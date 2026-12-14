@@ -22,7 +22,7 @@
 #   HEAD 落後本機整合分支（環境變數 CHECK_INTEGRATION_BRANCH，預設 pilot/integration）、而且整合分支那一側（`git diff --name-only HEAD...<整合分支>`）動到
 #   overlays/、matt-skills.txt 或 pstack-skills.txt（漂移的修正會落在的檔），就在結果行之前多印一行 `CHECK_BEHIND_INTEGRATION <整合分支> <落後的 commit 數> <那些路徑，空白分隔、依路徑排序>`：
 #   修正多半已在整合分支，base 是整合分支的 pilot worker 合進它再重跑（#890；目標是 main 的分支平常就落後整合分支，不合，見 adapter 的 CI delegation）。漂移行的樣式同 scripts/ci-run.mjs 的 DRIFT_PATTERNS：`MISSING <上游> checkout：…`、`MISSING windows …` 不算。最後一行仍是 `CHECK_FAIL …`、exit 不變；其他情形（通過、沒有漂移行、沒有整合分支、沒落後、落後但沒動到這些路徑）不印；通過或沒有漂移行時也不為它多跑 git。
-# node 測試的併發上限：環境變數 NODE_TEST_CONCURRENCY（預設 6），由 node-test-guarded 帶入 --test-concurrency。
+# node 測試的併發上限：環境變數 NODE_TEST_CONCURRENCY（預設 6）。tests、template-tests、fake-orca-macos 分成同時跑的兩條線，各帶一半（--test-concurrency，見跑測試組那段的兩條線說明，#918）。
 # 單一測試逾時：環境變數 NODE_TEST_TIMEOUT_MS（預設 300000），每組 node 測試都帶 --test-timeout（#840）。
 # 環境變數 MATT_SKILLS、PSTACK_SKILLS 同 bin/sync-skills；--upstream 會覆寫它們。
 set -euo pipefail
@@ -266,21 +266,50 @@ if [[ -n $subset ]]; then
   test_files=($(tr ' ' '\n' <<<"$subset_tests" | grep '^tests/' || true))
   templates=($(tr ' ' '\n' <<<"$subset_tests" | grep '^skills/engineering/setup-workflow/templates/' || true))
 fi
-: > "$tmp/tests.log"
-# 每組測試各印一行 `ℹ tests <n>`，只看尾段會漏掉前面幾組（retro a6：PR #63、#64 只記到第二組的 120），所以最後彙總成一行。
+# 每組測試各印一行 `ℹ tests <n>`，只看尾段會漏掉前面幾組（retro a6：PR #63、#64 只記到第二組的 120），所以最後依 tests、template-tests、fake-orca-macos 的順序彙總進 tests.log、加總成一行。
 # 帶 --test-force-exit 的組一律經 node-test-guarded 跑，補跑靜默遺失的測試（#483：高負載時這組少了 31 個測試仍印 CHECK_PASS、exit 0）。
-[[ ${#test_files[@]} -eq 0 ]] || "${isolated[@]}" node skills/engineering/setup-workflow/templates/node-test-guarded.mjs --test-reporter=spec --test-force-exit "${test_timeout[@]}" "${test_files[@]}" | tee "$tmp/tests.log"
-# setup-workflow 的 script 正本與測試：先列出檔名（node --test 的輸出不帶檔名），再以正本的 node-test-guarded 跑，它會補跑靜默遺失的測試。
-step=template-tests
-echo "TEMPLATE_TESTS ${#templates[@]}: ${templates[@]+${templates[*]##*/}}"
-[[ ${#templates[@]} -eq 0 ]] || "${isolated[@]}" node skills/engineering/setup-workflow/templates/node-test-guarded.mjs --test-force-exit "${test_timeout[@]}" "${templates[@]}" | tee -a "$tmp/tests.log"
+# 兩條線同時跑（#918）：每個測試檔內部依序執行，一組的牆鐘由最長的單檔決定（template-tests 的 pilot-dispatch.test.mjs 約 380 秒），依序跑三組時各組尾段只剩它在跑、其餘名額閒著，
+# 本機完整 bin/check 超過 900 秒。所以 template-tests 一條線、tests 接 fake-orca-macos 另一條線，名額平分 NODE_TEST_CONCURRENCY（預設 6 → 3＋3），總並行數不變。
+# template-tests 在前景照常即時輸出；另一條線寫進 $tmp 的檔，兩條都結束後依序印出（stdout 與 stderr 分開照轉），不和前景交錯。
+# 另一條線的 tests 組失敗時不再跑 fake-orca-macos（同原本依序跑時的行為）；CHECK_FAIL 的步驟依 tests、template-tests、fake-orca-macos 的順序取第一個失敗的組。
+jobs=${NODE_TEST_CONCURRENCY:-6}; [[ $jobs =~ ^[1-9][0-9]*$ ]] || jobs=6
+jobs_a=$(( (jobs + 1) / 2 )) jobs_b=$(( jobs / 2 )); ((jobs_b > 0)) || jobs_b=1
 # 用到假 Orca 的測試再以 macOS 樣本跑一次（樣本見 templates/test/fake-orca.mjs 檔頭，#101）。
-step=fake-orca-macos
 # 空陣列寫成 ${a[@]+"${a[@]}"}：macOS 的 bash 3.2 在 set -u 下展開空陣列會報 unbound variable（--changed 時兩組都可能是空的）。
 orca_tests=()
 [[ ${#test_files[@]} -eq 0 && ${#templates[@]} -eq 0 ]] || orca_tests=($(grep -l orcaReplySource ${test_files[@]+"${test_files[@]}"} ${templates[@]+"${templates[@]}"} || true))
-echo "FAKE_ORCA_PLATFORM=macos ${#orca_tests[@]}: ${orca_tests[@]+${orca_tests[*]##*/}}"
-[[ ${#orca_tests[@]} -eq 0 ]] || "${isolated[@]}" FAKE_ORCA_PLATFORM=macos node skills/engineering/setup-workflow/templates/node-test-guarded.mjs --test-force-exit "${test_timeout[@]}" "${orca_tests[@]}" | tee -a "$tmp/tests.log"
+: > "$tmp/tests.out"; : > "$tmp/fake-orca-macos.out"; : > "$tmp/lane-b.err"
+(
+  if [[ ${#test_files[@]} -gt 0 ]]; then
+    "${isolated[@]}" node skills/engineering/setup-workflow/templates/node-test-guarded.mjs --test-reporter=spec --test-force-exit --test-concurrency="$jobs_b" "${test_timeout[@]}" "${test_files[@]}" > "$tmp/tests.out" 2>> "$tmp/lane-b.err" || { echo tests > "$tmp/lane-b.fail"; exit 1; }
+  fi
+  echo "FAKE_ORCA_PLATFORM=macos ${#orca_tests[@]}: ${orca_tests[@]+${orca_tests[*]##*/}}" > "$tmp/fake-orca-macos.out"
+  if [[ ${#orca_tests[@]} -gt 0 ]]; then
+    "${isolated[@]}" FAKE_ORCA_PLATFORM=macos node skills/engineering/setup-workflow/templates/node-test-guarded.mjs --test-force-exit --test-concurrency="$jobs_b" "${test_timeout[@]}" "${orca_tests[@]}" >> "$tmp/fake-orca-macos.out" 2>> "$tmp/lane-b.err" || { echo fake-orca-macos > "$tmp/lane-b.fail"; exit 1; }
+  fi
+) &
+lane_b=$!
+# bin/check 中途結束（ERR、被收掉）時連另一條線的 node 測試一起收，不留著跑、不寫進已刪的 $tmp。
+# 等完之後清掉 lane_b，結束時不再對可能已被重用的 pid 送訊號。
+trap '[[ -z ${lane_b:-} ]] || kill $(proc_tree "$lane_b") 2>/dev/null || true; rm -rf "$tmp"; [[ $(lock_pid) != "$$" ]] || rm -f "$lock"' EXIT
+# setup-workflow 的 script 正本與測試：先列出檔名（node --test 的輸出不帶檔名），再以正本的 node-test-guarded 跑，它會補跑靜默遺失的測試。
+template_status=0
+echo "TEMPLATE_TESTS ${#templates[@]}: ${templates[@]+${templates[*]##*/}}"
+[[ ${#templates[@]} -eq 0 ]] || "${isolated[@]}" node skills/engineering/setup-workflow/templates/node-test-guarded.mjs --test-force-exit --test-concurrency="$jobs_a" "${test_timeout[@]}" "${templates[@]}" | tee "$tmp/template-tests.out" || template_status=$?
+lane_b_status=0
+wait "$lane_b" || lane_b_status=$?
+lane_b=
+cat "$tmp/tests.out" "$tmp/fake-orca-macos.out"
+cat "$tmp/lane-b.err" >&2
+cat "$tmp/tests.out" "$tmp/template-tests.out" "$tmp/fake-orca-macos.out" > "$tmp/tests.log" 2>/dev/null || true
+lane_b_fail=$(cat "$tmp/lane-b.fail" 2>/dev/null || true)
+# 那條線不是因測試失敗而結束（被 SIGKILL、OOM、寫檔失敗）時沒有失敗標記：當成它正在跑的組失敗，不能拿殘缺的結果印 CHECK_PASS（#918 review）。
+if [[ $lane_b_status -ne 0 && -z $lane_b_fail ]]; then
+  if [[ -s "$tmp/fake-orca-macos.out" ]]; then lane_b_fail=fake-orca-macos; else lane_b_fail=tests; fi
+fi
+if [[ $lane_b_fail == tests ]]; then step=tests; false; fi
+if [[ $template_status -ne 0 ]]; then step=template-tests; false; fi
+if [[ -n $lane_b_fail ]]; then step=$lane_b_fail; false; fi
 # 測試正本單獨帶入後要自足（#877）：變更路徑碰到的範本各以 copy-templates.mjs 單獨帶進空 repo、跑它的測試（scripts/check-template-standalone.mjs）。
 # 要查哪些由 scripts/check-subset.mjs --standalone 依 diff 決定（對應表的 standalone；完整跑與 --changed 同一套，base 沒給時 origin/main，沒有時 main）：
 # 改到 templates/<名>.test.mjs 或 templates/<名>.mjs 查 <名>，改到 copy-templates.mjs 或 template-refs.mjs 全部都查，其他不查。--light 在上面就結束，不查。
