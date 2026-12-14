@@ -17,7 +17,7 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !ke
 function fixture(t) {
   const dir = mkdtempSync(join(realTmpdir(), 'overlay-edit-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (const path of ['scripts/overlay-edit.mjs', 'scripts/sync-skills.mjs', 'matt-skills.txt', 'pstack-skills.txt', 'overlays']) {
+  for (const path of ['scripts/overlay-edit.mjs', 'scripts/git-env.mjs', 'scripts/sync-skills.mjs', 'matt-skills.txt', 'pstack-skills.txt', 'overlays']) {
     cpSync(join(root, path), join(dir, path), { recursive: true });
   }
   spawnSync('git', ['init', '-q', dir], { env });
@@ -128,7 +128,7 @@ function rebaseFixture(t, { oldText, patched, newText, missingOldObject = false 
   const pinB = sh(up, 'rev-parse', 'HEAD');
 
   const home = join(repo, 'home');
-  for (const path of ['scripts/overlay-edit.mjs', 'scripts/sync-skills.mjs', 'pstack-skills.txt']) cpSync(join(root, path), join(home, path), { recursive: true });
+  for (const path of ['scripts/overlay-edit.mjs', 'scripts/git-env.mjs', 'scripts/sync-skills.mjs', 'pstack-skills.txt']) cpSync(join(root, path), join(home, path), { recursive: true });
   sh(repo, 'init', '-q', home);
   mkdirSync(join(home, 'overlays'), { recursive: true });
   const tmp = mkdtempSync(join(realTmpdir(), 'overlay-rebase-ab-'));
