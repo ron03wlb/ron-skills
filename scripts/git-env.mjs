@@ -15,15 +15,16 @@ import { resolve } from 'node:path';
 
 const isGitKey = key => key.startsWith('GIT_');
 
-/** 在 cwd 以 env 解析出的 git-dir（真實路徑）；不是 git repo 時空字串。 */
-function gitDir(cwd, env) {
-  const result = spawnSync('git', ['rev-parse', '--absolute-git-dir'], { cwd, env, encoding: 'utf8' });
-  const dir = result.status === 0 ? result.stdout.replace(/\n$/, '') : ''; // 只去掉 git 加的換行：路徑本身可以以空白結尾
-  if (!dir) return '';
+/** 在 cwd 以 env 跑 `git [-C dir] rev-parse --absolute-git-dir` 得到的 git-dir（真實路徑）；不是 git repo 時空字串。 */
+function gitDir(cwd, env, dir) {
+  // dir 原樣交給 git -C：先 path.resolve 會以字串消去 `link/..`，指到的不是 git 實際走到的目錄。
+  const result = spawnSync('git', [...(dir === undefined ? [] : ['-C', dir]), 'rev-parse', '--absolute-git-dir'], { cwd, env, encoding: 'utf8' });
+  const found = result.status === 0 ? result.stdout.replace(/\n$/, '') : ''; // 只去掉 git 加的換行：路徑本身可以以空白結尾
+  if (!found) return '';
   try {
-    return realpathSync(dir); // macOS 的 /var 是 /private/var 的 symlink：GIT_DIR 原樣傳回，探索出來的是真實路徑
+    return realpathSync(found); // macOS 的 /var 是 /private/var 的 symlink：GIT_DIR 原樣傳回，探索出來的是真實路徑
   } catch {
-    return dir;
+    return found;
   }
 }
 
@@ -31,7 +32,7 @@ export function gitEnv(target, { env = process.env, cwd = process.cwd() } = {}) 
   if (!Object.keys(env).some(isGitKey)) return { ...env };
   const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !isGitKey(key)));
   if (!env.GIT_INDEX_FILE) return clean;
-  const own = gitDir(resolve(cwd, target), clean);
+  const own = gitDir(cwd, clean, target);
   if (own && gitDir(cwd, env) === own) clean.GIT_INDEX_FILE = resolve(cwd, env.GIT_INDEX_FILE);
   return clean;
 }
