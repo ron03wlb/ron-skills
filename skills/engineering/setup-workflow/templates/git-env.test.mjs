@@ -5,7 +5,7 @@
 import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { realTmpdir } from './test/real-tmpdir.mjs';
@@ -81,6 +81,13 @@ test('git-dir 只差在結尾空白的兩個 repo 不算同一個：index 不帶
   const env = { ...base, GIT_INDEX_FILE: join(temp, 'meta ', 'index') };
   assert.equal(gitEnv(spaced, { env, cwd: spaced }).GIT_INDEX_FILE, join(temp, 'meta ', 'index'));
   assert.deepEqual(gitKeys(gitEnv(plain, { env, cwd: spaced })), []);
+});
+
+test('目標經 symlink 再 `..` 走到別的 repo 時照 git 的解析，不以字串消去：index 不帶過去', t => {
+  const { self, other } = fixture(t);
+  mkdirSync(join(other, 'sub')); symlinkSync(join(other, 'sub'), join(self, 'link'));
+  const env = { ...base, GIT_INDEX_FILE: '.git/index' };
+  assert.deepEqual(gitKeys(gitEnv('link/..', { env, cwd: self })), []);
 });
 
 /** 在 repo 裝一支 pre-commit：以 helper 對 self（hook 所在）列 staged 檔、對 other 取 HEAD，寫進 out。 */
