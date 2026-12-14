@@ -49,5 +49,6 @@ if (m) {
   }
 }
 console.log(`生效門檻：${eff.threshold}（${wan(eff.threshold)}，來源 ${eff.source}${cfg.threshold ? `，設定檔 pin ${cfg.threshold}` : ''}）；之後每多 ${eff.step} 再觸發一次`);
+console.log(`到門檻的做法：mode ${eff.mode}${cfg.mode ? '（設定檔）' : '（預設）'}；${eff.mode === 'auto' ? 'bot 自己交接並換新 chat' : '只提醒 owner，owner 說要換才交接'}`);
 for (const w of warnings) console.error(w);
 process.exitCode = warnings.length ? 1 : 0;
