@@ -1,11 +1,11 @@
-# pin: 1fffdf0c54d934d4cde43044cdf7477ec5284dfd
+# pin: 4cf254eb8ad1036500595515332f8b3030c25cce
 engineering/ask-matt
-in-progress/chief-of-staff
 in-progress/claude-handoff
 engineering/code-review
 engineering/codebase-design
 engineering/diagnosing-bugs
 engineering/domain-modeling
+in-progress/ea
 productivity/grill-me
 engineering/grill-with-docs
 productivity/grilling
