@@ -62,7 +62,7 @@
 
 - **Probe.** 見 [pilot-round.md](pilot-round.md)：每輪 Reconcile 跑 Probe 前讀（Entry 時取一次，之後條目沒改就不必重取）；整條用 `node scripts/adapter-line.mjs 'Probe'` 取。
 
-- **Probe lines.** 見 [pilot-exceptions.md](pilot-exceptions.md)：Probe 印了 Probe 條目沒處理的行（如 `OVERLAP`、`MOVE`、`PARKED`、`UNPARK`、`UNPARK_FRESH`、`UNBLOCKED`、`ADAPTER_AHEAD`、`SCRIPT_AHEAD`、`HOOK_BEHIND`、`BLOCKER_OPEN_SCOPE`、`SCOPE_CHANGED`、`DEPS_PROSE`、`RESTAGE`、`REGRESSING`、`PUSH_PARKED`、`MAIN_PAUSED`）時讀，查單一行名用 `doc-excerpt.mjs --entry 'Probe lines'`。
+- **Probe lines.** 見 [pilot-exceptions.md](pilot-exceptions.md)：Probe 印了 Probe 條目沒處理的行（如 `OVERLAP`、`MOVE`、`PARKED`、`UNPARK`、`UNPARK_FRESH`、`UNBLOCKED`、`ADAPTER_AHEAD`、`SCRIPT_AHEAD`、`HOOK_BEHIND`、`BLOCKER_OPEN_SCOPE`、`SCOPE_CHANGED`、`DEPS_PROSE`、`RESTAGE`、`REGRESSING`、`PUSH_PARKED`、`MAIN_PAUSED`）時讀，查單一行名用 `node scripts/doc-excerpt.mjs --entry 'Probe lines' '<行名>' docs/agents/pilot-exceptions.md`。
 
 - **Hold flag.** 見 [pilot-exceptions.md](pilot-exceptions.md)：Probe 印 `HOLD`、`PAUSED`，或要設、清、看、暫停、恢復 hold 時讀。
 

@@ -3,7 +3,7 @@
 // setup-workflow 正本。在單行很長的文件裡只取比對處前後的字：docs/agents/*.md 的條目都是單行（**Probe lines.** 約 5 KB），直接 grep 會印整行。
 // `grep -o '.\\{0,60\\}<詞>.\\{0,60\\}'` 在 ugrep 報 `exceeds complexity limits`、exit 2（#295，兩個 session 都踩到），所以不靠 grep 的引擎。
 // 用法：node scripts/doc-excerpt.mjs [--width <n>] [--entry '<名稱>'] [--] <regex> <檔案或目錄>...（前後各取 n 個字，預設 60）
-//   第一個位置參數就是 regex，即使以 `-` 開頭（`'--pause'` 可直接用）；只有 `--width <n>` 是選項；`--` 之後全是位置參數（連 `--width` 也是）。
+//   第一個位置參數就是 regex，即使以 `-` 開頭（`'--pause'` 可直接用）；只有 `--width <n>` 與 `--entry <名稱>` 是選項；`--` 之後全是位置參數（連 `--width`、`--entry` 也是）。
 //   `--entry '<名稱>'`：只搜條目行 `- **<名稱>.**` 或 `- **<名稱>**`（可有前置縮排，名稱精確、區分大小寫），其他行略過；重複給則以最後一個為準，沒給值是用法錯誤（#935：`doc-excerpt.mjs '`OVERLAP' docs/agents/pilot-exceptions.md` 先命中 Dispatch stops 條目（第 9 行），規則在 Probe lines（第 21 行））；條目內沒相符照舊 exit 1。
 //   regex 先以 `gu` 編譯，失敗再退回 `g`（`\-` 在 u 旗標下是非法跳脫，#729）；兩者都失敗印 `DOC_EXCERPT_BAD_REGEX <regex>: <錯誤>` 到 stderr、exit 2，不再只印用法。
 //   目錄參數遞迴讀底下的 *.md（略過 node_modules、.git、.scratch；#586：`doc-excerpt.mjs RECORDED docs skills` 原本只印 EISDIR）；檔案參數照舊，不限副檔名。
