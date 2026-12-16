@@ -24,7 +24,8 @@
 //   --batch    監看 <主 checkout>/.scratch/pilot/batch-<key>.md 裡 state 為 running 的成員；可重複，每一批都監看（investing 舊版只看最後一批，發生三次）。
 //              --checkout 預設是目前目錄所屬 repo 的主 checkout（`git worktree list` 的第一個）。
 //   <checkpoint>.md  直接給 batch checkpoint 的路徑，同 --batch；batch 名取檔名 `batch-<key>.md` 的 key（不是這個形狀時取去掉 .md 的檔名）。
-//              worktree 已不在的成員比對的分支 tip 讀 --checkout（預設同上的主 checkout），不看檔案放在哪裡（#943）。
+//              worktree 已不在的成員比對的分支 tip（#943）依序讀 --checkout、檔案在 <checkout>/.scratch/pilot/ 下時的那個 checkout、
+//              目前目錄所屬 repo 的主 checkout；--checkout 只用在這裡。
 //   batch 成員只認自己號碼的結果行；直接給的 handle 任何號碼都算。`# batch req-<n>` 的 checkpoint（pilot-dispatch --unit 的 fix unit，#590）裡
 //   Issue 欄是 `-` 的列也是成員，號碼是 `req-<n>`（pilot-probe.mjs 的 parseBatch），認 `DONE req-<n> <sha>`、`STOP req-<n> <cause>`；直接給的 handle 也認。
 //   unit 的 POSTLAND 不記成 `postland:` 行（讀取端只認 Issue 號碼）。
@@ -45,7 +46,7 @@
 //       2 用法錯誤或沒有 $ORCA_CLI_COMMAND。
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { orca } from './orca-session-send.mjs';
@@ -107,7 +108,7 @@ export function parseArgs(argv) {
     return { tail, lines: lines ?? 40 };
   }
   if (lines !== undefined) return { error: '--lines 只能和 --tail 或 --pid 一起用' };
-  if (options.checkout !== undefined && !options.batches.length) return { error: '--checkout 只能和 --batch 一起用' };
+  if (options.checkout !== undefined && !options.batches.length && !options.checkpoints.length) return { error: '--checkout 只能和 --batch 或 checkpoint 一起用' };
   if (options.workerState !== undefined && !options.batches.length && !options.checkpoints.length) return { error: '--worker-state 只能和 batch 一起用' };
   if (!options.handles.length && !options.checkpoints.length && !options.batches.length) return { error: '沒有 handle、checkpoint 或 --batch' };
   return options;
@@ -256,13 +257,14 @@ async function main(argv) {
   }
   const targets = options.handles.map(handle => ({ batch: '-', handle }));
   const checkout = options.batches.length ? options.checkout ?? mainCheckout() : undefined;
-  // worktree 已不在時 stateResult 讀成員分支 tip 的主 checkout（#943）：直接給的 checkpoint 路徑也用同一個，不從檔案位置推。
-  const repo = checkout ?? (options.checkpoints.length ? mainCheckout() : undefined);
+  // worktree 已不在時 stateResult 讀成員分支 tip 的主 checkout（#943）：--batch 用上面的 checkout；直接給的 checkpoint 路徑依序取
+  // --checkout、檔案在 <checkout>/.scratch/pilot/ 下時的那個 checkout、目前目錄所屬 repo 的主 checkout。
+  const repoFor = file => options.checkout ?? (basename(dirname(file)) === 'pilot' && basename(dirname(dirname(file))) === '.scratch' ? resolve(dirname(file), '../..') : mainCheckout());
   const files = [
-    ...options.batches.map(key => ({ key, file: checkout && join(checkout, '.scratch/pilot', `batch-${key}.md`) })),
-    ...options.checkpoints.map(file => ({ key: batchKey(file), file })),
+    ...options.batches.map(key => ({ key, file: checkout && join(checkout, '.scratch/pilot', `batch-${key}.md`), repo: checkout })),
+    ...options.checkpoints.map(file => ({ key: batchKey(file), file, repo: repoFor(file) })),
   ];
-  for (const { key, file } of files) {
+  for (const { key, file, repo } of files) {
     let text;
     try {
       if (!file) throw new Error('找不到主 checkout（不在 git repo 裡？用 --checkout）');
