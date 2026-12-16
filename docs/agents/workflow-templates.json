@@ -102,8 +102,8 @@
     },
     "scripts/doc-excerpt.mjs": {
       "template": "skills/engineering/setup-workflow/templates/doc-excerpt.mjs",
-      "commit": "923b6cd7a95869e388152edc5b5fca7fa7ca793c",
-      "sha256": "a0f467f1f70fbb54041c15fbb3e649bacfc76e866fbe5da4865542716d0edcfe"
+      "commit": "527d4bb6f8515c2a72c416f455ee706de2de1284",
+      "sha256": "27936a943d5e022ea46fe15f827c923549467e3883e26006b75003470a2fc70c"
     },
     "scripts/gh-tracker.mjs": {
       "template": "skills/engineering/setup-workflow/templates/gh-tracker.mjs",
