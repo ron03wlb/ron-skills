@@ -302,8 +302,8 @@
     },
     "scripts/pilot-watch.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-watch.mjs",
-      "commit": "d72a5d03fe9b392326c8c7ac98d089f27de7e2de",
-      "sha256": "50a68a121cf9c18e25bacd4ac01f6c5ca0af408e92a85f5fe7b18137d006419a"
+      "commit": "957ae29bf22dab6bb5c081a616f93ec1e785df6f",
+      "sha256": "cb650dc1a4662624ea89aa67234b331f054f56602f8d7ec17620036761e1071e"
     },
     "scripts/retro-tab-close.mjs": {
       "template": "skills/engineering/setup-workflow/templates/retro-tab-close.mjs",
