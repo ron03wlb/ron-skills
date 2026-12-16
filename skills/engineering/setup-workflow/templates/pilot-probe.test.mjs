@@ -233,6 +233,53 @@ test('--worker-state：checkpoint 路徑照 <worktree>、<n> 佔位符展開（i
   assert.ok(lines(result).includes(`WORKER 445 DONE ${head} from-state`), result.stdout);
 });
 
+// #943（investing#970）：worker 的 worktree 目錄已被刪、分支還在，checkpoint（--worker-state 放在 worktree 外）記著 candidate，
+// stateResult 一見 worktree 不在就回 undefined，probe 印 STUCK exited，coordinator 得手動 accept。worktree 不在時改比主 checkout 的成員分支 tip。
+test('worktree 不在：分支 tip 等於 checkpoint 的 candidate 時印 DONE from-state 並寫回；tip 不符或分支不在仍 STUCK exited', t => {
+  const { repo, temp, pilot, git, batch, probe } = fixture(t, { screens: {
+    term_950: { status: 'exited', tail: [] },
+    term_951: { status: 'exited', tail: [] },
+    term_952: { status: 'exited', tail: [] },
+  } });
+  const head = git('rev-parse', 'HEAD');
+  git('branch', 'issue/950-x', head);
+  git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'later');
+  // 951 的分支在 checkpoint 記錄之後又 commit 了：tip 不等於 candidate。
+  git('branch', 'issue/951-x', 'HEAD');
+  for (const n of [950, 951, 952]) {
+    mkdirSync(join(temp, `notes/issue-${n}`), { recursive: true });
+    writeFileSync(join(temp, `notes/issue-${n}/state.md`), `State: done, candidate ${head.slice(0, 8)}\n`);
+  }
+  // worktree 欄是不存在的 /w/issue-<n>（fixture 預設）；952 沒有分支。
+  batch('950-952', 'dispatched 2026-12-16T15:00:00+08:00', [950, 951, 952].map(n => ({ n })));
+  const result = probe({ args: ['--apply', '--worker-state', join(temp, 'notes/issue-<n>/state.md')] });
+  assert.equal(result.status, 0, result.stderr);
+  const out = lines(result);
+  assert.ok(out.includes(`WORKER 950 DONE ${head} from-state`), result.stdout);
+  assert.ok(out.includes('WORKER 951 STUCK exited'), result.stdout);
+  assert.ok(out.includes('WORKER 952 STUCK exited'), result.stdout);
+  const text = readFileSync(join(pilot, 'batch-950-952.md'), 'utf8');
+  assert.match(text, new RegExp(`^\\| 950 \\|.*\\| done \\| ${head} \\|$`, 'm'));
+  assert.match(text, /^\| 951 \|.*\| running \|/m);
+});
+
+test('stateResult：worktree 不在時比主 checkout 的分支 tip；沒給 checkout、成員沒有 branch 時 undefined；worktree 在時仍比 HEAD 不比分支', t => {
+  const { repo, temp, git } = fixture(t);
+  const head = git('rev-parse', 'HEAD');
+  git('branch', 'issue/960-x', head);
+  mkdirSync(join(temp, 'notes'), { recursive: true });
+  const pattern = join(temp, 'notes/<n>.md');
+  writeFileSync(join(temp, 'notes/960.md'), `State: done, candidate ${head}\n`);
+  const gone = { n: '960', branch: 'issue/960-x', worktree: join(temp, 'gone') };
+  assert.equal(stateResult(gone, pattern, repo), head);
+  assert.equal(stateResult(gone, pattern), undefined);
+  assert.equal(stateResult({ ...gone, branch: undefined }, pattern, repo), undefined);
+  assert.equal(stateResult({ ...gone, branch: '-' }, pattern, repo), undefined);
+  // worktree 在（repo 本身），分支 tip 是 candidate 但 HEAD 已前進：照舊以 HEAD 為準。
+  git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'later');
+  assert.equal(stateResult({ ...gone, worktree: repo }, pattern, repo), undefined);
+});
+
 // #743（investing retro 1201b）：issue-run 的 checkpoint 常只有表格列（`| 707 | … | candidate | <sha> |`）、沒有 `State:` 行，
 // stateResult 讀不到，probe 只印 STUCK exited。表格列第一格是成員號碼、某格恰為 candidate／done 時取下一格當 SHA，仍要等於 worktree HEAD。
 test('stateResult：沒有 State 行時讀表格列的 candidate／done 欄；HEAD 不同時 undefined；兩種並存取最後出現者', t => {
