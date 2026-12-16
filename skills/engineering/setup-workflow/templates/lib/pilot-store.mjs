@@ -413,20 +413,36 @@ export function coordinatorSessions(text) {
 }
 
 /**
+ * `## G<n>` 段落的最新答案（#942）：最後一個 `- resolved` 或 `- superseded`（pilot-gate resolve --supersede 的改判）行；沒有時 undefined。
+ * `how` 是該行時間之後的文字，`resolver` 是緊接其後的 `- resolver：<session>`（沒有時 undefined），
+ * `applied` 是該行之後有沒有 `- applied` 行：前一個答案的 applied 不算，改判後要重新套用。
+ */
+export function latestAnswer(body) {
+  const lines = body.split('\n');
+  const answer = /^- (?:(?:G\d+ )?resolved|superseded) \S+(?: (.*))?$/;
+  const index = lines.findLastIndex(line => answer.test(line));
+  if (index < 0) return undefined;
+  return {
+    how: lines[index].match(answer)[1] ?? '',
+    resolver: lines[index + 1]?.match(/^- resolver[：:]\s*(\S+)/)?.[1],
+    applied: lines.slice(index + 1).some(line => /^- applied\b/.test(line)),
+  };
+}
+
+/**
  * 別人代為 resolve、答案還沒套用的 gate（#466 第 3 項，investing G80）：`## G<n>` 段落有 `- by：<session>`（pilot-gate open 記的開啟者）而那是
- * sessions.md 的 coordinator session、已 resolved、沒有 `- applied` 行，而且 `- resolver：<session>` 不在或不是任何 coordinator session 時，
- * 每個印 `GATE_RESOLVED G<n> by <resolver|?> <how>`（how 是 resolved 行時間之後的文字）。coordinator 自己 resolve 的當場套用，不印；表格列沒有這些欄，不印。
+ * sessions.md 的 coordinator session、已 resolved，最新答案（latestAnswer：最後的 resolved 或 superseded 行，#942）之後沒有 `- applied` 行，
+ * 而且緊接最新答案的 `- resolver：<session>` 不在或不是任何 coordinator session 時，每個印 `GATE_RESOLVED G<n> by <resolver|?> <how>`（how 是最新答案行時間之後的文字）。
+ * coordinator 自己 resolve 或改判的當場套用，不印；表格列沒有這些欄，不印。
  */
 export function resolvedGateLines(text, sessions) {
   const coordinators = coordinatorSessions(sessions);
   return gateSections(text).flatMap(({ id, body }) => {
-    const field = name => body.match(new RegExp(`^- ${name}[：:]\\s*(\\S+)`, 'm'))?.[1];
-    const resolved = body.match(/^- (?:G\d+ )?resolved \S+(?: (.*))?$/m);
-    const by = field('by');
-    if (!resolved || !by || !coordinators.has(by) || /^- applied\b/m.test(body)) return [];
-    const resolver = field('resolver');
-    if (resolver && coordinators.has(resolver)) return [];
-    return [`GATE_RESOLVED ${id} by ${resolver ?? '?'} ${resolved[1] ?? ''}`.trimEnd()];
+    const by = body.match(/^- by[：:]\s*(\S+)/m)?.[1];
+    const answer = isResolvedSection(body) ? latestAnswer(body) : undefined;
+    if (!answer || !by || !coordinators.has(by) || answer.applied) return [];
+    if (answer.resolver && coordinators.has(answer.resolver)) return [];
+    return [`GATE_RESOLVED ${id} by ${answer.resolver ?? '?'} ${answer.how}`.trimEnd()];
   });
 }
 

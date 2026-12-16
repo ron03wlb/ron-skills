@@ -69,8 +69,9 @@
 //            fetch 每小時最多一次（stamp `.scratch/pilot/templates-source.json`，格式見 PILOT-STORE.md），一小時內照上次 fetch 的 ref 比、上次失敗就重印同一行；沒有宣告時不印、不連網
 //   開著的列：REQUEST <requests.md 原文>｜GATE <id> <Issue> <question 或段落標題>｜GATE_MALFORMED <id> <把 resolved 寫進別的欄位的那一行>｜
 //            GATE_DEADLINE <id> <剩餘整分鐘>（#741：開著的段落有 `- deadline：<時間>`，無條件進位、過期為 0；依檔案順序、在 GATE 行之後；舊的 `- done-check：` 欄位只是文字，不執行）｜
-//            GATE_RESOLVED <id> by <resolver|?> <how>（#466：`## G<n>` 段落的 `- by：` 是 sessions.md 的 coordinator session，已 resolved、沒有 `- applied`，
-//            `- resolver：` 不在（`?`）或不是 coordinator session：別的 session 或 bot 代為解了，coordinator 套用答案後跑 pilot-gate.mjs applied；依檔案順序，在 GATE 行之後）
+//            GATE_RESOLVED <id> by <resolver|?> <how>（#466：`## G<n>` 段落的 `- by：` 是 sessions.md 的 coordinator session，已 resolved，
+//            最新答案（最後的 `- resolved` 或 `- superseded` 行，#942 的 resolve --supersede 改判）之後沒有 `- applied`，緊接其後的 `- resolver：` 不在（`?`）
+//            或不是 coordinator session：別的 session 或 bot 代為解了或改判，<how> 取最新答案，coordinator 套用答案後跑 pilot-gate.mjs applied；依檔案順序，在 GATE 行之後）
 //   Issue 依賴：DEPS_PROSE <n> #<m>（開著的 `ready-for-agent` Issue 內文以「依賴」或先後寫法（「排在 #m 之後」「以 #m 為 blocker」「等 #m 合入」）帶出 #m，#m 還開著，blocked_by 卻沒有它；Pool 只讀 blocked_by）｜
 //               DEPS_PROSE <n> last new #<m> [#<k>…]（內文寫「最後做」卻沒號碼，#m… 比 blocked_by 最新一張（空時比自己）還新、開著、不在 blocked_by，
 //                 retro-candidates、母單與已在等 #n 的單不算；要等哪些由 coordinator 判斷）｜DEPS_PROSE <n> last ok（同上但沒有這種新單，不必處理）｜
