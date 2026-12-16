@@ -334,7 +334,8 @@ export async function setState(ctx, handle, state, topic) {
   } catch (error) {
     // 還原記錄失敗（例如 TAB_STATE_DIR 寫不進去）時，UNSUPPORTED 不被它蓋掉：呼叫端靠這個錯誤碼停手（#910）；其他錯誤照舊丟出還原的錯。
     try {
-      if (previous === null) forgetTitleRecord(handle);
+      // 只刪暫寫的標題記錄：forgetTitleRecord 連標記一起刪，會擦掉同一 handle 重疊請求剛記下的 `.unsupported`（#939 review）。
+      if (previous === null) rmSync(file(handle), { force: true });
       else recordTitle(handle, previous);
     } catch (restoreError) {
       if (error.message !== UNSUPPORTED) throw restoreError;

@@ -322,8 +322,8 @@
     },
     "scripts/tab-state.mjs": {
       "template": "skills/engineering/setup-workflow/templates/tab-state.mjs",
-      "commit": "33eb1a5b5ccb9475d21712cdd16f2b2f514b927e",
-      "sha256": "77a133fe6e18993e61a694ecdb49f90c668355f64bbd5206ef0fb31929eaa3f6"
+      "commit": "17e0f83cd13156294227d3438ffd6dc7d878dc1f",
+      "sha256": "d1cd1a08a0e8d9b879cf279519dd6204574ca82287aed614aac0265c4d89126c"
     },
     "scripts/tab-sweep.mjs": {
       "template": "skills/engineering/setup-workflow/templates/tab-sweep.mjs",

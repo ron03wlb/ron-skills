@@ -282,6 +282,22 @@ test('setState：改名送出時記錄已是新標題（hook 靠它讓路）；�
   assert.equal(recordedTitle(SELF), null);
 });
 
+// #939 review 第 2 輪：改名失敗的還原只刪暫寫的標題記錄；同一 handle 重疊的另一個請求剛記下的 `.unsupported` 不能被一起刪掉。
+test('setState 改名失敗、原本沒有記錄：還原只刪標題記錄，重疊請求寫下的 .unsupported 留著', async t => {
+  const temp = mkdtempSync(join(realTmpdir(), 'tab-state-rollback-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const dir = join(temp, 'titles');
+  const previousDir = process.env.TAB_STATE_DIR;
+  process.env.TAB_STATE_DIR = dir;
+  t.after(() => { if (previousDir === undefined) delete process.env.TAB_STATE_DIR; else process.env.TAB_STATE_DIR = previousDir; });
+  const cli = join(temp, 'orca');
+  writeFileSync(cli, `#!/bin/sh\necho terminal_unsupported_for_agent_session > ${JSON.stringify(join(dir, `${SELF}.unsupported`))}\necho '{"ok":false,"error":{"code":"runtime_unavailable"}}'\n`);
+  chmodSync(cli, 0o755);
+  await assert.rejects(setState({ cli }, SELF, '待 Retro', '主題'), /runtime_unavailable/);
+  assert.equal(recordedTitle(SELF), null);
+  assert.equal(renameUnsupported(SELF), true);
+});
+
 test('改名後標題被別的寫入者蓋回：再送一次，讀回相符就是成功（retro 2de453a3#6 的假 TAB_STATE_MISMATCH）', t => {
   const { run, calls, recorded } = fixture(t, { tabTitle: '785驗收單實作處理', overwrittenOnce: true });
   const result = run(['處理中', '--topic', '確認 #785 實作狀態']);
