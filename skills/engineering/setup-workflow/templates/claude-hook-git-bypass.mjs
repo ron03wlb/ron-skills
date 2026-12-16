@@ -53,7 +53,7 @@
 //   不帶 `--detach` 的 `git checkout <rev>` 不呼叫 git，`<rev>` 以字面判斷：7–40 位十六進位、含 `~`／`^`／`@{`（`@{-N}` 同 `-`，不算）、`HEAD` 開頭帶後綴，或 `origin/`、`refs/remotes/`、`refs/tags/` 開頭；
 //   分支名稱、`-`、建分支（`-b`／`-B`／`--orphan`）與帶路徑的 `git checkout <rev> -- <path>`、`git checkout <rev> <path>` 放行。
 // 另攔分隔字沒加引號的 here-doc（`<<EOF`、`<<-EOF`）本文含沒跳脫的反引號（內建規則，見 heredocBacktickReason）：訊息「here-doc 分隔字沒加引號（<<EOF），本文的反引號會被 shell 當成命令替換執行：<該行>」；
-//   actionable：分隔字改加引號（<<'EOF'），變數改由環境變數或 argv 傳入；真的要命令替換改寫 `$(…)`（retro spay2 8fe6c812#1：`python3 - <<EOF` 貼的 note 66411 路徑與 hash 全空）。
+//   actionable：分隔字改加引號（<<'EOF'；`<<-EOF` 的提示保留 `-`，#939），變數改由環境變數或 argv 傳入；真的要命令替換改寫 `$(…)`（retro spay2 8fe6c812#1：`python3 - <<EOF` 貼的 note 66411 路徑與 hash 全空）。
 //   `<<'EOF'`／`<<"EOF"`／`<<\EOF`、本文只有 `$(…)` 或 `\``、引號與註解裡的 `<<EOF` 不攔。
 // `--background-only` 另有內建項目 BUILTIN_BACKGROUND_ONLY（`orca-session-send.mjs --when-idle`，retro spay2 1a01bf03#8），訊息同 `--background-only`。
 // 另攔 `sed` 經 symlink 讀 Claude Code 的 tool-results 存檔（內建規則，見 symlinkedSedReason；retro spay2 a8ac7c86#1：Orca profile 的設定目錄
@@ -1058,7 +1058,7 @@ function bareBacktickLine(body) {
  * 引號、註解內的 `<<` 與加引號的分隔字不算；雙引號內 `$(…)` 裡的 here-doc 也看（`git commit -m "$(cat <<EOF … EOF⏎)"`）。
  * `$(…)` 不算：要命令替換的人寫 `$(…)`，反引號在本文幾乎都是 Markdown。
  * @param {string} command Bash tool 的完整指令
- * @returns {{delimiter: string, line: string}|null} 命中的分隔字與含反引號的那行；未命中為 null
+ * @returns {{delimiter: string, line: string, op: string}|null} 命中的分隔字、含反引號的那行與運算子（`<<` 或 `<<-`，改法提示要照抄）；未命中為 null
  */
 export function heredocBacktickReason(command) {
   let pending = [];
@@ -1095,7 +1095,7 @@ export function heredocBacktickReason(command) {
         if (end < 0) return null;
         const body = command.slice(at, end).replace(/[^\n]*\n?$/, '');
         const line = bare ? bareBacktickLine(body) : null;
-        if (line !== null) return { delimiter, line };
+        if (line !== null) return { delimiter, line, op: strip ? '<<-' : '<<' };
         at = end;
       }
       pending = [];
@@ -1128,8 +1128,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   }
   const backtick = heredocBacktickReason(command);
   if (backtick) {
-    deny(`拒絕：here-doc 分隔字沒加引號（<<${backtick.delimiter}），本文的反引號會被 shell 當成命令替換執行：${backtick.line}\n`
-      + `分隔字改加引號（<<'${backtick.delimiter}'），本文要用的 shell 變數改由環境變數或 argv 傳入（例：\`python3 - "$S" <<'${backtick.delimiter}'\` 讀 sys.argv[1]，或 \`export S\` 後讀 os.environ）；`
+    const { delimiter, op } = backtick;
+    deny(`拒絕：here-doc 分隔字沒加引號（${op}${delimiter}），本文的反引號會被 shell 當成命令替換執行：${backtick.line}\n`
+      + `分隔字改加引號（${op}'${delimiter}'），本文要用的 shell 變數改由環境變數或 argv 傳入（例：\`python3 - "$S" ${op}'${delimiter}'\` 讀 sys.argv[1]，或 \`export S\` 後讀 os.environ）；`
       + '真的要命令替換時改寫成 `$(…)`，字面反引號寫成 `\\``。\n');
   }
   if (wideGrepReason(command)) {

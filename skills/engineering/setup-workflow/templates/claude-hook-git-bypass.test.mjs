@@ -1210,7 +1210,7 @@ const NOTE_66411 = "cd /home/ron/orca/workspaces/spay2/feature-ron-issue-1275; S
 
 test('heredocBacktickReason：未加引號的 here-doc 本文有反引號就攔（8fe6c812#1 原指令與同型寫法）', () => {
   assert.deepEqual(heredocBacktickReason(NOTE_66411),
-    { delimiter: 'EOF', line: '- Artifact `sql/V4/upgrade-agent-device.sql` SHA-256 `254b273158d0da050c3af11eaaf03a6a888d7fba67d704bd3e0da70551275a8e`' });
+    { delimiter: 'EOF', line: '- Artifact `sql/V4/upgrade-agent-device.sql` SHA-256 `254b273158d0da050c3af11eaaf03a6a888d7fba67d704bd3e0da70551275a8e`', op: '<<' });
   for (const command of [
     // retro c215a8fd#6：cat 寫 retro 檔，本文的 `spay4FastCheck` 等被執行。
     'cat > .scratch/retro/c215a8fd.md <<EOF\n# retro ${HANDLE}\n\n1. 命令 `timeout 590 ./gradlew -q :x:fastCheck`\nEOF',
@@ -1241,7 +1241,7 @@ test('heredocBacktickReason：算術位移、<< 不剝 tab 的結尾、here-doc 
     ['(( y = 1<<2 ))\ncat <<EOF\n`x`\nEOF', '`x`'],
     ["cat <<EOF it's\n`x`\nEOF", '`x`'],
     ['cat <<EOF "open\n`x`\nEOF', '`x`'],
-  ]) assert.deepEqual(heredocBacktickReason(command), { delimiter: 'EOF', line }, command);
+  ]) assert.deepEqual(heredocBacktickReason(command), { delimiter: 'EOF', line, op: '<<' }, command);
   for (const command of ['cat <<-EOF\n\tok\n\tEOF\necho `date`', "cat <<'EOF'\n`x`\nEOF", 'echo $((1<<2))', "cat <<'EOF' it's\n`x`\nEOF"]) {
     assert.equal(heredocBacktickReason(command), null, command);
   }
@@ -1251,10 +1251,10 @@ test('heredocBacktickReason：算術位移、<< 不剝 tab 的結尾、here-doc 
 const F499 = 'cat > $S/axes-brief-r1.md <<EOF\n# 審查 brief\n\n- 沒有 session 時回 `_no_session`，不呼叫 `send`。\n- 判斷式是 `_taipei_day(asked_at) <= session`。\nEOF\necho ok';
 
 test('heredocBacktickReason：#498 的案例（從 zsh-equals 搬來）：未加引號才攔、多個 here-doc 只看本文含反引號的那個', () => {
-  assert.deepEqual(heredocBacktickReason(F499), { delimiter: 'EOF', line: '- 沒有 session 時回 `_no_session`，不呼叫 `send`。' });
-  assert.deepEqual(heredocBacktickReason('cat <<-END\n\tsee `x`\n\tEND\necho ok'), { delimiter: 'END', line: 'see `x`' });
-  assert.deepEqual(heredocBacktickReason("cat <<'A' <<B\nsee `x`\nA\nalso `y`\nB"), { delimiter: 'B', line: 'also `y`' });
-  assert.deepEqual(heredocBacktickReason('cat <<A\nok\nA\ncat <<B\n`x`\nB\ncat <<C\n$(y)\nC'), { delimiter: 'B', line: '`x`' });
+  assert.deepEqual(heredocBacktickReason(F499), { delimiter: 'EOF', line: '- 沒有 session 時回 `_no_session`，不呼叫 `send`。', op: '<<' });
+  assert.deepEqual(heredocBacktickReason('cat <<-END\n\tsee `x`\n\tEND\necho ok'), { delimiter: 'END', line: 'see `x`', op: '<<-' });
+  assert.deepEqual(heredocBacktickReason("cat <<'A' <<B\nsee `x`\nA\nalso `y`\nB"), { delimiter: 'B', line: 'also `y`', op: '<<' });
+  assert.deepEqual(heredocBacktickReason('cat <<A\nok\nA\ncat <<B\n`x`\nB\ncat <<C\n$(y)\nC'), { delimiter: 'B', line: '`x`', op: '<<' });
   for (const command of [
     "cat <<A <<'B'\nplain\nA\nsee `x`\nB", "cat > a.md <<-'END'\n\tsee `x`\n\tEND", 'cat > a.md <<EOF\nliteral \\`x\\`\nEOF',
     'echo `date`; cat <<EOF\nplain\nEOF', 'cat <<E"OF"\nsee `x`\nEOF\necho ok', "cat <<'E'OF\nsee `x`\nEOF\necho ok",
@@ -1268,6 +1268,14 @@ test('hook：F499 只拒絕一次（zsh-equals 不再報，#939）', () => {
   const zsh = spawnHook('node', [fileURLToPath(new URL('./claude-hook-zsh-equals.mjs', import.meta.url))],
     { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: F499 } }), encoding: 'utf8', env: { ...process.env, SHELL: '/bin/zsh' } });
   assert.equal(zsh.status, 0, zsh.stderr);
+});
+
+// #939 review 第 1 輪：zsh-equals 原本對 `<<-END` 提示 `<<-'END'`；搬過來後改法要保留 `-`，否則 tab 縮排的結尾對不上。
+test('hook：<<-END 的拒絕訊息與改法保留 -', () => {
+  const denied = hook(JSON.stringify({ tool_input: { command: 'cat <<-END\n\tsee `x`\n\tEND\necho ok' } }), ARGS);
+  assert.equal(denied.status, 2);
+  assert.ok(denied.stderr.includes('（<<-END）'), denied.stderr);
+  assert.ok(denied.stderr.includes("分隔字改加引號（<<-'END'）"), denied.stderr);
 });
 
 test('hook：8fe6c812#1 原指令拒絕並印出改法，加引號版放行', () => {
