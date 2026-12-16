@@ -24,6 +24,8 @@
 //   --batch    監看 <主 checkout>/.scratch/pilot/batch-<key>.md 裡 state 為 running 的成員；可重複，每一批都監看（investing 舊版只看最後一批，發生三次）。
 //              --checkout 預設是目前目錄所屬 repo 的主 checkout（`git worktree list` 的第一個）。
 //   <checkpoint>.md  直接給 batch checkpoint 的路徑，同 --batch；batch 名取檔名 `batch-<key>.md` 的 key（不是這個形狀時取去掉 .md 的檔名）。
+//              worktree 已不在的成員比對的分支 tip（#943）依序讀 --checkout、檔案在 <checkout>/.scratch/pilot/ 下時的那個 checkout、
+//              目前目錄所屬 repo 的主 checkout；--checkout 只用在這裡。
 //   batch 成員只認自己號碼的結果行；直接給的 handle 任何號碼都算。`# batch req-<n>` 的 checkpoint（pilot-dispatch --unit 的 fix unit，#590）裡
 //   Issue 欄是 `-` 的列也是成員，號碼是 `req-<n>`（pilot-probe.mjs 的 parseBatch），認 `DONE req-<n> <sha>`、`STOP req-<n> <cause>`；直接給的 handle 也認。
 //   unit 的 POSTLAND 不記成 `postland:` 行（讀取端只認 Issue 號碼）。
@@ -38,13 +40,13 @@
 // stdout（<batch> 是批次名，直接給的 handle 是 `-`）：
 //   RESULT <batch> <handle> <結果行>（新的 `DONE <n> <sha>`、`STOP <n> <cause>`，去掉縮排與框線）｜
 //   RESULT <batch> <handle> DONE <n> <sha> from-state（#466：batch 成員的 terminal 已結束、沒有結果行，worker checkpoint 最後一行 `State:` 是
-//     `done, candidate <sha>` 而 sha 等於成員 worktree 的 HEAD；<sha> 是完整的 HEAD，判斷同 Probe 的 `WORKER <n> DONE <sha> from-state`）｜EXITED <batch> <handle>（terminal 已結束且沒有新結果行；batch 成員第一輪就已 exited、沒有結果行也沒有 from-state 時（例如 WSL 重開前的舊 terminal）不算，還有別的 terminal 活著就不印、交給 Probe 的 STUCK exited，全部都已結束才印，#573）
+//     `done, candidate <sha>` 而 sha 等於成員 worktree 的 HEAD，worktree 目錄已不在時等於主 checkout 裡成員分支的 tip（#943）；<sha> 是完整的 HEAD 或 tip，判斷同 Probe 的 `WORKER <n> DONE <sha> from-state`）｜EXITED <batch> <handle>（terminal 已結束且沒有新結果行；batch 成員第一輪就已 exited、沒有結果行也沒有 from-state 時（例如 WSL 重開前的舊 terminal）不算，還有別的 terminal 活著就不印、交給 Probe 的 STUCK exited，全部都已結束才印，#573）
 //   READ_FAILED <batch> <handle> <原因>（讀不到，下一輪重試）｜NO_RUNNING <key>（那一批沒有 running 成員）｜BATCH_FAILED <key> <原因>（checkpoint 讀不到）
 // exit：0 印出 RESULT／EXITED（同一輪的全部印完），或沒有任何可監看的 handle；1 BATCH_FAILED 或 --tail 讀不到；
 //       2 用法錯誤或沒有 $ORCA_CLI_COMMAND。
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { orca } from './orca-session-send.mjs';
@@ -106,7 +108,7 @@ export function parseArgs(argv) {
     return { tail, lines: lines ?? 40 };
   }
   if (lines !== undefined) return { error: '--lines 只能和 --tail 或 --pid 一起用' };
-  if (options.checkout !== undefined && !options.batches.length) return { error: '--checkout 只能和 --batch 一起用' };
+  if (options.checkout !== undefined && !options.batches.length && !options.checkpoints.length) return { error: '--checkout 只能和 --batch 或 checkpoint 一起用' };
   if (options.workerState !== undefined && !options.batches.length && !options.checkpoints.length) return { error: '--worker-state 只能和 batch 一起用' };
   if (!options.handles.length && !options.checkpoints.length && !options.batches.length) return { error: '沒有 handle、checkpoint 或 --batch' };
   return options;
@@ -182,9 +184,9 @@ export async function watch({ targets, intervalMs = 60_000, read, scrollback = a
           // #573：第一輪就已結束的成員（WSL 重開前的舊 terminal，成員列仍是 running）若沒有結果也沒有 from-state，不當事件；
           // 還有別的 terminal 活著時留給 Probe 的 STUCK exited，全部都已結束時才在這一輪結尾補印 EXITED（沒東西可等）。
           if (stale.has(handle)) continue;
-          if (round === 0 && !stateResult(target, workerState)) { stale.add(handle); exitedFirst.push(target); continue; }
+          if (round === 0 && !stateResult(target, workerState, target.checkout)) { stale.add(handle); exitedFirst.push(target); continue; }
           // #466：分頁已結束卻沒有結果行時讀 worker checkpoint（與 Probe 的 workerState 同一判斷）。
-          const sha = stateResult(target, workerState);
+          const sha = stateResult(target, workerState, target.checkout);
           const commands = sha && /^\d+$/.test(n) ? postlandCommands(tail, n) : [];
           if (commands.length) postland(target, commands);
           print(sha ? `RESULT ${batch} ${handle} DONE ${n} ${sha} from-state` : `EXITED ${batch} ${handle}`);
@@ -255,11 +257,14 @@ async function main(argv) {
   }
   const targets = options.handles.map(handle => ({ batch: '-', handle }));
   const checkout = options.batches.length ? options.checkout ?? mainCheckout() : undefined;
+  // worktree 已不在時 stateResult 讀成員分支 tip 的主 checkout（#943）：--batch 用上面的 checkout；直接給的 checkpoint 路徑依序取
+  // --checkout、檔案在 <checkout>/.scratch/pilot/ 下時的那個 checkout、目前目錄所屬 repo 的主 checkout。
+  const repoFor = file => options.checkout ?? (basename(dirname(file)) === 'pilot' && basename(dirname(dirname(file))) === '.scratch' ? resolve(dirname(file), '../..') : mainCheckout());
   const files = [
-    ...options.batches.map(key => ({ key, file: checkout && join(checkout, '.scratch/pilot', `batch-${key}.md`) })),
-    ...options.checkpoints.map(file => ({ key: batchKey(file), file })),
+    ...options.batches.map(key => ({ key, file: checkout && join(checkout, '.scratch/pilot', `batch-${key}.md`), repo: checkout })),
+    ...options.checkpoints.map(file => ({ key: batchKey(file), file, repo: repoFor(file) })),
   ];
-  for (const { key, file } of files) {
+  for (const { key, file, repo } of files) {
     let text;
     try {
       if (!file) throw new Error('找不到主 checkout（不在 git repo 裡？用 --checkout）');
@@ -270,7 +275,7 @@ async function main(argv) {
     }
     const running = parseBatch(text).members.filter(member => member.state === 'running' && member.handle);
     if (!running.length) process.stdout.write(`NO_RUNNING ${key}\n`);
-    targets.push(...running.map(member => ({ batch: key, handle: member.handle, n: member.n, resumed: member.resumed, worktree: member.worktree, pilot: dirname(file), file })));
+    targets.push(...running.map(member => ({ batch: key, handle: member.handle, n: member.n, branch: member.branch, resumed: member.resumed, worktree: member.worktree, pilot: dirname(file), checkout: repo, file })));
   }
   // 記下每個 handle 上一次讀到的畫面是不是工作中，兩輪之間只對工作中的起 tui-idle 等待。
   const working = new Set();
