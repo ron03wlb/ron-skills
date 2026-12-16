@@ -2,7 +2,7 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 // pilot 的人工 gate（PILOT-STORE.md 的 `.scratch/pilot/gates.md`）：開、解、列出 gate，coordinator 不手改檔案（手寫曾把 resolved 寫進別的欄位，probe 才有 GATE_MALFORMED）。
 // 用法：node scripts/pilot-gate.mjs <checkout> open --title <text> --issue <text> --question <text> --options <text> --default <text> --parked <text> [--hold <n>] [--script <file>] [--deadline <time>]
-//       node scripts/pilot-gate.mjs <checkout> resolve <G<n>> --how <text>
+//       node scripts/pilot-gate.mjs <checkout> resolve <G<n>> [--supersede] --how <text>
 //       node scripts/pilot-gate.mjs <checkout> applied <G<n>>
 //       node scripts/pilot-gate.mjs <checkout> list
 // stdout：open 以表格與段落中最大的 G<n> 加一為 id，附加 `## G<n> <title>` 段落（六個欄位，`- opened：<time>`），檔案不存在或是空的就先寫 `# Gates`；印 `GATE_OPENED G<n>`。
@@ -18,19 +18,22 @@
 //   GATE_OPENED 行尾加 ` deadline <ISO 時間>`（轉送端放進主旨）；pilot-probe 對開著的 gate 每 tick 印 `GATE_DEADLINE G<n> <剩餘整分鐘>`，過期印 0（#741：G86 的窗口過了沒人跑）。
 //   resolve 在該段落最後一個 `- ` 欄位之後插入 `- resolved <time> <how>`（表格列則把 status 欄換成 `resolved <time> <how>`），印 `GATE_RESOLVED G<n>`；
 //   gate 已 resolved 印 `STOP G<n> resolved`、找不到印 `STOP G<n> missing`，都不改檔。
+//   resolve --supersede（#942，沒有值的旗標，位置不拘）改判已解的 gate：在段落最後一個 `- ` 欄位之後插入 `- superseded <time> <how>`（與下面的 resolver 欄），
+//   原本的 resolved、resolver、applied 行都不動，可以連續改判；ISSUE_COMMENT_NEEDED 與 GATE_RESOLVED 照 resolve 印。段落的「最新答案」是最後的 resolved 或 superseded 行。
+//   gate 還沒 resolved 印 `STOP G<n> open`（先用不帶旗標的 resolve）、表格列印 `STOP G<n> table`、找不到印 `STOP G<n> missing`，都不改檔。
 //   resolve 成功時，gate 的 Issue 欄（段落的 `- Issue：`、表格的第二欄）每個 `#<n>` 或 `<owner>/<repo>#<n>` 在 GATE_RESOLVED 前各印一行
 //   `ISSUE_COMMENT_NEEDED <ref> G<n>`：解的人把 --how 的答案留言到那張 Issue（#543：bot 代解後只跑 resolve，Issue 仍停在「待 Operator 決定」）。
 //   session（#466）：有 $CLAUDE_CODE_SESSION_ID 時 open 在 opened 前多一個 `- by：<session>` 欄位（開啟者），resolve 段落在 resolved 行之後多一個
-//   `- resolver：<session>`（表格列沒有這欄）；pilot-probe 對 coordinator 開、別的 session 或 bot 解的 gate 印 `GATE_RESOLVED G<n> by <resolver|?> <how>`。
+//   `- resolver：<session>`（表格列沒有這欄）；pilot-probe 對 coordinator 開、別的 session 或 bot 解（或改判）的 gate 以最新答案印 `GATE_RESOLVED G<n> by <resolver|?> <how>`。
 //   applied 在段落最後一個 `- ` 欄位之後插入 `- applied <time>`（coordinator 套用了別人代解的答案），印 `GATE_APPLIED G<n>`；還沒 resolved 印 `STOP G<n> open`、
-//   已 applied 印 `STOP G<n> applied`、表格列印 `STOP G<n> table`、找不到印 `STOP G<n> missing`，都不改檔。
+//   最新答案之後已有 applied 印 `STOP G<n> applied`（改判前的 applied 不算）、表格列印 `STOP G<n> table`、找不到印 `STOP G<n> missing`，都不改檔。
 //   list 印開著的 gate，與 pilot-probe 的 `GATE …`、`GATE_MALFORMED <id> <行>` 相同（沒有就不輸出）。
 // exit：0 成功；4 STOP；2 用法錯誤（每個旗標給一次；欄位不能空白、含換行或三個連續空白，--how 也不能含 `|`；--hold 是正整數、不帶 #；--script 的檔案要存在；--deadline 要是含時區的 ISO 8601），不寫任何檔。
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { gateLines, gateRow, gateSections, isField, isResolvedRow, isResolvedSection, now, storeDir, usage } from './lib/pilot-store.mjs';
+import { gateLines, gateRow, gateSections, isField, isResolvedRow, isResolvedSection, latestAnswer, now, storeDir, usage } from './lib/pilot-store.mjs';
 
-const USAGE = '用法：node scripts/pilot-gate.mjs <checkout> open --title <text> --issue <text> --question <text> --options <text> --default <text> --parked <text> [--hold <n>] [--script <file>] [--deadline <time>] | <checkout> resolve <G<n>> --how <text> | <checkout> applied <G<n>> | <checkout> list';
+const USAGE = '用法：node scripts/pilot-gate.mjs <checkout> open --title <text> --issue <text> --question <text> --options <text> --default <text> --parked <text> [--hold <n>] [--script <file>] [--deadline <time>] | <checkout> resolve <G<n>> [--supersede] --how <text> | <checkout> applied <G<n>> | <checkout> list';
 // 旗標名與段落欄位名：只有 Issue 的大小寫不同。
 // gate 腳本與完成標記的目錄，相對於 checkout。
 const SCRIPT_DIR = '.scratch/pilot/gates';
@@ -139,9 +142,13 @@ if (command === 'list' && !rest.length) {
   console.log(`GATE_OPENED ${id}${deadline ? ` deadline ${deadline}` : ''}`);
 } else if (command === 'resolve' && /^G[1-9]\d*$/.test(rest[0] ?? '')) {
   const [id, ...args] = rest;
-  const { how } = parseFlags(args, ['how']);
+  // --supersede 沒有值：先抽掉再成對解析其餘旗標（#942）。
+  const supersedes = args.filter(arg => arg === '--supersede').length;
+  if (supersedes > 1) usage(USAGE, '參數錯誤：--supersede 只能給一次');
+  const supersede = supersedes === 1;
+  const { how } = parseFlags(args.filter(arg => arg !== '--supersede'), ['how']);
   if (how.includes('|')) usage(USAGE, '--how 不能含 |');
-  const mark = `resolved ${now()} ${how}`;
+  const mark = `${supersede ? 'superseded' : 'resolved'} ${now()} ${how}`;
   const text = read();
   const lines = text.split('\n');
   const rowIndex = lines.findIndex(line => gateRow(line)?.[0] === id);
@@ -150,11 +157,12 @@ if (command === 'list' && !rest.length) {
   if (rowIndex >= 0) {
     const row = gateRow(lines[rowIndex]);
     issueField = row[1] ?? '';
+    if (supersede) { console.log(`STOP ${id} table`); process.exit(4); }
     if (isResolvedRow(row)) { console.log(`STOP ${id} resolved`); process.exit(4); }
     lines[rowIndex] = `| ${[...row.slice(0, -1), mark].join(' | ')} |`;
     writeFileSync(file, lines.join('\n'));
   } else if (section) {
-    if (isResolvedSection(section.body)) { console.log(`STOP ${id} resolved`); process.exit(4); }
+    if (isResolvedSection(section.body) !== supersede) { console.log(`STOP ${id} ${supersede ? 'open' : 'resolved'}`); process.exit(4); }
     writeFileSync(file, insertAfterFields(text, section, [`- ${mark}`, ...(session ? [`- resolver：${session}`] : [])]));
     issueField = section.body.match(/^- Issue[：:]\s*(.*)$/m)?.[1] ?? '';
   } else { console.log(`STOP ${id} missing`); process.exit(4); }
@@ -168,7 +176,7 @@ if (command === 'list' && !rest.length) {
   const stop = cause => { console.log(`STOP ${id} ${cause}`); process.exit(4); };
   if (!section) stop(text.split('\n').some(line => gateRow(line)?.[0] === id) ? 'table' : 'missing');
   if (!isResolvedSection(section.body)) stop('open');
-  if (/^- applied\b/m.test(section.body)) stop('applied');
+  if (latestAnswer(section.body)?.applied) stop('applied');
   writeFileSync(file, insertAfterFields(text, section, [`- applied ${now()}`]));
   console.log(`GATE_APPLIED ${id}`);
 } else usage(USAGE);
