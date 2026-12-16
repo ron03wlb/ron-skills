@@ -302,8 +302,8 @@ test('batch 成員 worktree 不在、主 checkout 的分支 tip 等於 checkpoin
   assert.equal(result.stdout, `RESULT 950-951 term_950 DONE 950 ${head} from-state\nEXITED 950-951 term_951\n`);
 });
 
-// #943 review：直接給放在主 checkout 外的 checkpoint 路徑時，分支 tip 照樣在目前目錄的主 checkout 讀，不從檔案位置推。
-test('直接給 checkpoint 路徑（在主 checkout 外）、成員 worktree 不在：分支 tip 在目前目錄的主 checkout 讀', t => {
+// #943 review：直接給 checkpoint 路徑時，成員分支 tip 依序在 --checkout、檔案所在的 <checkout>/.scratch/pilot/ 的 checkout、目前目錄的主 checkout 讀。
+test('直接給 checkpoint 路徑、成員 worktree 不在：分支 tip 依 --checkout、檔案所屬 checkout、目前目錄的主 checkout 的順序讀', t => {
   const { temp, pilot, batch, cli } = fixture(t, { term_950: [{ status: 'exited', tail: [] }] });
   const checkout = join(temp, 'checkout');
   const git = (...args) => spawnSync('git', ['-C', checkout, ...args], { encoding: 'utf8', env });
@@ -317,10 +317,21 @@ test('直接給 checkpoint 路徑（在主 checkout 外）、成員 worktree 不
   const elsewhere = join(temp, 'elsewhere');
   mkdirSync(elsewhere);
   writeFileSync(join(elsewhere, 'batch-950.md'), readFileSync(join(pilot, 'batch-950.md'), 'utf8'));
-  const result = spawnSync('node', [script, join(elsewhere, 'batch-950.md'), '--worker-state', join(temp, 'notes/<n>.md'), ...fast],
-    { encoding: 'utf8', env: { ...env, ORCA_CLI_COMMAND: cli }, cwd: checkout, timeout: 20000 });
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, `RESULT 950 term_950 DONE 950 ${head} from-state\n`);
+  // temp 本身不是 git repo：在那裡跑時讀不到「目前目錄的主 checkout」。
+  const watch = (cwd, ...args) => spawnSync('node', [script, ...args, '--worker-state', join(temp, 'notes/<n>.md'), ...fast],
+    { encoding: 'utf8', env: { ...env, ORCA_CLI_COMMAND: cli }, cwd, timeout: 20000 });
+  const done = `RESULT 950 term_950 DONE 950 ${head} from-state\n`;
+  for (const [cwd, args] of [
+    [checkout, [join(elsewhere, 'batch-950.md')]],
+    [temp, [join(pilot, 'batch-950.md')]],
+    [temp, [join(elsewhere, 'batch-950.md'), '--checkout', checkout]],
+  ]) {
+    const result = watch(cwd, ...args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, done, `${cwd} ${args.join(' ')}`);
+  }
+  // 都讀不到 checkout：照舊 EXITED。
+  assert.equal(watch(temp, join(elsewhere, 'batch-950.md')).stdout, 'EXITED 950 term_950\n');
 });
 
 // #204：tail 含反斜線（Windows 路徑、ANSI 殘留）時 Orca 的 JSON 有不成立的跳脫，zsh echo 加 jq 報 Invalid escape。
