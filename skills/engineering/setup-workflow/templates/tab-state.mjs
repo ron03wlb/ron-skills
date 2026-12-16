@@ -43,7 +43,7 @@
 //   --title 讀不到 Orca（`terminal list` 實測 3–8.5 秒、高負載 7.9 秒（#520）、最多 12.8 秒（#295），上限 ORCA_LIST_MS，不受 TAB_STATE_BUDGET_MS 限制）而退回記錄時，stderr 印 `TAB_TITLE_FROM_RECORD <handle>`：這是最後設定的標題，不代表分頁實際如此（同一 retro 就把它讀成改名已生效）。
 // exit：0 已改名，或沒有 ORCA_TERMINAL_HANDLE 也不是 Orca 聊天（不輸出）、Orca 呼叫失敗（不擋 hook 與 script）、改名已送達但讀回過期（TAB_STATE_UNCONFIRMED）；
 //   1 讀回的標題不符（TAB_STATE_OVERWRITTEN、TAB_STATE_MISMATCH）；2 狀態不合法、--topic 沒有值。
-//   Orca 聊天型 worker（handle 開頭 `structworker_`，或改名回 `terminal_unsupported_for_agent_session` 後記下 `<handle>.unsupported` 標記）不能改分頁標題（#910）：
+//   Orca 聊天型 worker（handle 開頭 `structworker_`，或改名回 `terminal_unsupported_for_agent_session` 後記下 `<handle>.unsupported` 標記，分頁關掉清標題記錄時一起刪，#939）不能改分頁標題（#910）：
 //   不呼叫 Orca，stderr 印 `TAB_STATE_FAILED <狀態> terminal_unsupported_for_agent_session` 與一行說明、exit 0、stdout 空；claude-hook-tab-state.mjs 也不再要求補前綴。
 // ORCA_CLI_COMMAND 沒設時用 PATH 上的 `orca`。
 import { spawn } from 'node:child_process';
@@ -137,9 +137,11 @@ export function recordTitle(handle, title) {
   }
 }
 
-/** 刪掉這個 handle 的標題記錄（分頁關了之後用）；沒有記錄或沒給 handle 時什麼都不做，刪不掉時丟錯。 */
+/** 刪掉這個 handle 的標題記錄與旁邊的 `.unconfirmed`、`.unsupported` 標記（分頁關了之後用：Orca 會重用 handle，留下的標記會讓新分頁被拒改名，#939）；
+ *  沒有記錄或沒給 handle 時什麼都不做，刪不掉時丟錯。 */
 export function forgetTitleRecord(handle) {
-  if (handle) rmSync(file(handle), { force: true });
+  if (!handle) return;
+  for (const path of [file(handle), `${file(handle)}.unconfirmed`, `${file(handle)}.unsupported`]) rmSync(path, { force: true });
 }
 
 /**
@@ -332,7 +334,8 @@ export async function setState(ctx, handle, state, topic) {
   } catch (error) {
     // 還原記錄失敗（例如 TAB_STATE_DIR 寫不進去）時，UNSUPPORTED 不被它蓋掉：呼叫端靠這個錯誤碼停手（#910）；其他錯誤照舊丟出還原的錯。
     try {
-      if (previous === null) forgetTitleRecord(handle);
+      // 只刪暫寫的標題記錄：forgetTitleRecord 連標記一起刪，會擦掉同一 handle 重疊請求剛記下的 `.unsupported`（#939 review）。
+      if (previous === null) rmSync(file(handle), { force: true });
       else recordTitle(handle, previous);
     } catch (restoreError) {
       if (error.message !== UNSUPPORTED) throw restoreError;

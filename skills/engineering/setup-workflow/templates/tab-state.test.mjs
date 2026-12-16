@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
-import { forgetTitleRecord, launchPrompts, recordLaunchPrompt, recordTitle, recordUnconfirmed, recordedTitle, renameOutcome, renameUnsupported, sameTopic, sessionTarget, setState, staleListing, stripState, unconfirmedRename, withState } from './tab-state.mjs';
+import { forgetTitleRecord, launchPrompts, recordLaunchPrompt, recordTitle, recordUnconfirmed, recordUnsupported, recordedTitle, renameOutcome, renameUnsupported, sameTopic, sessionTarget, setState, staleListing, stripState, unconfirmedRename, withState } from './tab-state.mjs';
 
 const script = fileURLToPath(new URL('./tab-state.mjs', import.meta.url));
 const SELF = 'term_self';
@@ -139,6 +139,25 @@ test('renameUnsupported：structworker_ 開頭或有標記才是；term_ 與 cha
   assert.equal(renameUnsupported('chat:abc'), false);
 });
 
+// #939（investing#919）：`.unsupported` 標記從不刪，Orca 重用 terminal handle 時新分頁永遠被拒改名；分頁關了清標題記錄時一起刪（`.unconfirmed` 也是）。
+test('forgetTitleRecord：連同 .unsupported 與 .unconfirmed 標記一起刪；structworker_ 開頭的仍不能改', t => {
+  const { dir } = fixture(t);
+  const before = process.env.TAB_STATE_DIR;
+  process.env.TAB_STATE_DIR = dir;
+  t.after(() => { if (before === undefined) delete process.env.TAB_STATE_DIR; else process.env.TAB_STATE_DIR = before; });
+  for (const handle of ['term_reused', 'structworker_abc']) {
+    recordTitle(handle, '處理中｜x');
+    assert.equal(recordUnsupported(handle), true);
+    assert.equal(recordUnconfirmed(handle, { title: '處理中｜x', before: null }), true);
+    assert.equal(renameUnsupported(handle), true);
+    forgetTitleRecord(handle);
+    assert.equal(recordedTitle(handle), null, handle);
+    assert.equal(unconfirmedRename(handle), null, handle);
+  }
+  assert.equal(renameUnsupported('term_reused'), false);
+  assert.equal(renameUnsupported('structworker_abc'), true);
+});
+
 // split 出來的子 pane 和 coordinator 同一個分頁：子 session 的 tab-state 不蓋掉擁有者的標題（#378）。
 test('split 出來的子 pane：帶不帶 --topic 都不改名，印 TAB_STATE_SKIP split、exit 0', t => {
   const { record, recorded, run, calls } = fixture(t, { tabTitle: '處理中｜[維運] issue-pilot coordinator', splitChild: true });
@@ -261,6 +280,22 @@ test('setState：改名送出時記錄已是新標題（hook 靠它讓路）；�
   forgetTitleRecord(SELF);
   await assert.rejects(setState({ cli }, SELF, '待 Retro', '別的主題'), /runtime_unavailable/);
   assert.equal(recordedTitle(SELF), null);
+});
+
+// #939 review 第 2 輪：改名失敗的還原只刪暫寫的標題記錄；同一 handle 重疊的另一個請求剛記下的 `.unsupported` 不能被一起刪掉。
+test('setState 改名失敗、原本沒有記錄：還原只刪標題記錄，重疊請求寫下的 .unsupported 留著', async t => {
+  const temp = mkdtempSync(join(realTmpdir(), 'tab-state-rollback-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const dir = join(temp, 'titles');
+  const previousDir = process.env.TAB_STATE_DIR;
+  process.env.TAB_STATE_DIR = dir;
+  t.after(() => { if (previousDir === undefined) delete process.env.TAB_STATE_DIR; else process.env.TAB_STATE_DIR = previousDir; });
+  const cli = join(temp, 'orca');
+  writeFileSync(cli, `#!/bin/sh\necho terminal_unsupported_for_agent_session > ${JSON.stringify(join(dir, `${SELF}.unsupported`))}\necho '{"ok":false,"error":{"code":"runtime_unavailable"}}'\n`);
+  chmodSync(cli, 0o755);
+  await assert.rejects(setState({ cli }, SELF, '待 Retro', '主題'), /runtime_unavailable/);
+  assert.equal(recordedTitle(SELF), null);
+  assert.equal(renameUnsupported(SELF), true);
 });
 
 test('改名後標題被別的寫入者蓋回：再送一次，讀回相符就是成功（retro 2de453a3#6 的假 TAB_STATE_MISMATCH）', t => {
