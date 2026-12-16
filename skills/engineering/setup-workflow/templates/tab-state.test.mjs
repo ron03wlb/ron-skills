@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
-import { forgetTitleRecord, launchPrompts, recordLaunchPrompt, recordTitle, recordUnconfirmed, recordedTitle, renameOutcome, renameUnsupported, sameTopic, sessionTarget, setState, staleListing, stripState, unconfirmedRename, withState } from './tab-state.mjs';
+import { forgetTitleRecord, launchPrompts, recordLaunchPrompt, recordTitle, recordUnconfirmed, recordUnsupported, recordedTitle, renameOutcome, renameUnsupported, sameTopic, sessionTarget, setState, staleListing, stripState, unconfirmedRename, withState } from './tab-state.mjs';
 
 const script = fileURLToPath(new URL('./tab-state.mjs', import.meta.url));
 const SELF = 'term_self';
@@ -137,6 +137,25 @@ test('renameUnsupported：structworker_ 開頭或有標記才是；term_ 與 cha
   assert.equal(renameUnsupported('structworker_abc'), true);
   assert.equal(renameUnsupported('term_abc'), false);
   assert.equal(renameUnsupported('chat:abc'), false);
+});
+
+// #939（investing#919）：`.unsupported` 標記從不刪，Orca 重用 terminal handle 時新分頁永遠被拒改名；分頁關了清標題記錄時一起刪（`.unconfirmed` 也是）。
+test('forgetTitleRecord：連同 .unsupported 與 .unconfirmed 標記一起刪；structworker_ 開頭的仍不能改', t => {
+  const { dir } = fixture(t);
+  const before = process.env.TAB_STATE_DIR;
+  process.env.TAB_STATE_DIR = dir;
+  t.after(() => { if (before === undefined) delete process.env.TAB_STATE_DIR; else process.env.TAB_STATE_DIR = before; });
+  for (const handle of ['term_reused', 'structworker_abc']) {
+    recordTitle(handle, '處理中｜x');
+    assert.equal(recordUnsupported(handle), true);
+    assert.equal(recordUnconfirmed(handle, { title: '處理中｜x', before: null }), true);
+    assert.equal(renameUnsupported(handle), true);
+    forgetTitleRecord(handle);
+    assert.equal(recordedTitle(handle), null, handle);
+    assert.equal(unconfirmedRename(handle), null, handle);
+  }
+  assert.equal(renameUnsupported('term_reused'), false);
+  assert.equal(renameUnsupported('structworker_abc'), true);
 });
 
 // split 出來的子 pane 和 coordinator 同一個分頁：子 session 的 tab-state 不蓋掉擁有者的標題（#378）。

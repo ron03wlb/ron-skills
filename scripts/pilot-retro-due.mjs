@@ -332,13 +332,15 @@ export function planInProgress(collectIn, now) {
   return live ? `plan-${live.key}` : null;
 }
 
-/** 最新一筆 collect 行是空手收集（每一項都 `left out`：認領全被別的 session 搶走，#913）而且還沒滿 EMPTY_WAIT_HOURS 時回 `empty-<key>`，否則 null。
+/** 最新一筆 collect 行是空手收集（每一項都 `left out`：認領全被別的 session 搶走，#913）而且還沒滿 EMPTY_WAIT_HOURS（`time` 缺或解析不了時算還沒滿）時回 `empty-<key>`，否則 null。
  *  認領者還活著時立刻到期只會一輪開一個空手分頁；滿一小時後認領者若已停，下一個收集者就能 --take-stale 接手。 */
 export function emptyCollect(collectIn, now) {
   const last = collectRecords(collectIn).at(-1);
   const items = Array.isArray(last?.items) ? last.items : [];
   if (!items.length || !items.every(({ result }) => /^left out\b/.test(result ?? ''))) return null;
-  return now - Date.parse(last.time) < EMPTY_WAIT_HOURS * HOUR ? `empty-${last.key}` : null;
+  // time 缺或解析不了（NaN）時當成剛收過、冷卻中：`now - NaN < …` 為 false 會 fail open 立刻到期（#939）。
+  const at = Date.parse(last.time);
+  return Number.isNaN(at) || now - at < EMPTY_WAIT_HOURS * HOUR ? `empty-${last.key}` : null;
 }
 
 /** 暫停中的收集（#725）：`.scratch/retro/<key>/paused` 在、該 key 還沒收完的，標記最早的那個 { key, at: ms }；沒有時 null。 */
