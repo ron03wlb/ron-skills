@@ -38,13 +38,13 @@
 // stdout（<batch> 是批次名，直接給的 handle 是 `-`）：
 //   RESULT <batch> <handle> <結果行>（新的 `DONE <n> <sha>`、`STOP <n> <cause>`，去掉縮排與框線）｜
 //   RESULT <batch> <handle> DONE <n> <sha> from-state（#466：batch 成員的 terminal 已結束、沒有結果行，worker checkpoint 最後一行 `State:` 是
-//     `done, candidate <sha>` 而 sha 等於成員 worktree 的 HEAD；<sha> 是完整的 HEAD，判斷同 Probe 的 `WORKER <n> DONE <sha> from-state`）｜EXITED <batch> <handle>（terminal 已結束且沒有新結果行；batch 成員第一輪就已 exited、沒有結果行也沒有 from-state 時（例如 WSL 重開前的舊 terminal）不算，還有別的 terminal 活著就不印、交給 Probe 的 STUCK exited，全部都已結束才印，#573）
+//     `done, candidate <sha>` 而 sha 等於成員 worktree 的 HEAD，worktree 目錄已不在時等於主 checkout 裡成員分支的 tip（#943）；<sha> 是完整的 HEAD 或 tip，判斷同 Probe 的 `WORKER <n> DONE <sha> from-state`）｜EXITED <batch> <handle>（terminal 已結束且沒有新結果行；batch 成員第一輪就已 exited、沒有結果行也沒有 from-state 時（例如 WSL 重開前的舊 terminal）不算，還有別的 terminal 活著就不印、交給 Probe 的 STUCK exited，全部都已結束才印，#573）
 //   READ_FAILED <batch> <handle> <原因>（讀不到，下一輪重試）｜NO_RUNNING <key>（那一批沒有 running 成員）｜BATCH_FAILED <key> <原因>（checkpoint 讀不到）
 // exit：0 印出 RESULT／EXITED（同一輪的全部印完），或沒有任何可監看的 handle；1 BATCH_FAILED 或 --tail 讀不到；
 //       2 用法錯誤或沒有 $ORCA_CLI_COMMAND。
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { orca } from './orca-session-send.mjs';
@@ -182,9 +182,9 @@ export async function watch({ targets, intervalMs = 60_000, read, scrollback = a
           // #573：第一輪就已結束的成員（WSL 重開前的舊 terminal，成員列仍是 running）若沒有結果也沒有 from-state，不當事件；
           // 還有別的 terminal 活著時留給 Probe 的 STUCK exited，全部都已結束時才在這一輪結尾補印 EXITED（沒東西可等）。
           if (stale.has(handle)) continue;
-          if (round === 0 && !stateResult(target, workerState)) { stale.add(handle); exitedFirst.push(target); continue; }
+          if (round === 0 && !stateResult(target, workerState, target.checkout)) { stale.add(handle); exitedFirst.push(target); continue; }
           // #466：分頁已結束卻沒有結果行時讀 worker checkpoint（與 Probe 的 workerState 同一判斷）。
-          const sha = stateResult(target, workerState);
+          const sha = stateResult(target, workerState, target.checkout);
           const commands = sha && /^\d+$/.test(n) ? postlandCommands(tail, n) : [];
           if (commands.length) postland(target, commands);
           print(sha ? `RESULT ${batch} ${handle} DONE ${n} ${sha} from-state` : `EXITED ${batch} ${handle}`);
@@ -270,7 +270,8 @@ async function main(argv) {
     }
     const running = parseBatch(text).members.filter(member => member.state === 'running' && member.handle);
     if (!running.length) process.stdout.write(`NO_RUNNING ${key}\n`);
-    targets.push(...running.map(member => ({ batch: key, handle: member.handle, n: member.n, resumed: member.resumed, worktree: member.worktree, pilot: dirname(file), file })));
+    // checkout：batch 檔在 <主 checkout>/.scratch/pilot/ 下，worktree 已不在時 stateResult 在這裡讀成員分支的 tip（#943）。
+    targets.push(...running.map(member => ({ batch: key, handle: member.handle, n: member.n, branch: member.branch, resumed: member.resumed, worktree: member.worktree, pilot: dirname(file), checkout: resolve(dirname(file), '../..'), file })));
   }
   // 記下每個 handle 上一次讀到的畫面是不是工作中，兩輪之間只對工作中的起 tui-idle 等待。
   const working = new Set();
