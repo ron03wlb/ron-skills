@@ -282,6 +282,58 @@ test('batch 成員 terminal 已結束、checkpoint 最後的 State 是 done 且 
   assert.equal(result.stdout, `RESULT 445-446 term_445 DONE 445 ${head} from-state\nEXITED 445-446 term_446\n`);
 });
 
+// #943（investing#970）：worktree 目錄已不在、分支還在：與 Probe 一樣比主 checkout 的分支 tip，印 RESULT … from-state（第一輪就已結束也算）。
+test('batch 成員 worktree 不在、主 checkout 的分支 tip 等於 checkpoint 的 candidate：印 RESULT … DONE <n> <sha> from-state', t => {
+  const { temp, batch, run } = fixture(t, { term_950: [{ status: 'exited', tail: [] }], term_951: [{ status: 'exited', tail: [] }] });
+  const checkout = join(temp, 'checkout');
+  const git = (...args) => spawnSync('git', ['-C', checkout, ...args], { encoding: 'utf8', env });
+  spawnSync('git', ['init', '-q', checkout], { env });
+  git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'c');
+  const head = git('rev-parse', 'HEAD').stdout.trim();
+  git('branch', 'issue/950-x', head);
+  git('branch', 'issue/951-x', head);
+  for (const [n, sha] of [[950, head], [951, SHA]]) {
+    mkdirSync(join(temp, `notes/issue-${n}`), { recursive: true });
+    writeFileSync(join(temp, `notes/issue-${n}/state.md`), `State: done, candidate ${sha}\n`);
+  }
+  batch('950-951', [{ n: 950, handle: 'term_950', worktree: join(temp, 'gone-950') }, { n: 951, handle: 'term_951', worktree: join(temp, 'gone-951') }]);
+  const result = run(['--batch', '950-951', '--checkout', 'checkout', '--worker-state', join(temp, 'notes/issue-<n>/state.md'), ...fast]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, `RESULT 950-951 term_950 DONE 950 ${head} from-state\nEXITED 950-951 term_951\n`);
+});
+
+// #943 review：直接給 checkpoint 路徑時，成員分支 tip 依序在 --checkout、檔案所在的 <checkout>/.scratch/pilot/ 的 checkout、目前目錄的主 checkout 讀。
+test('直接給 checkpoint 路徑、成員 worktree 不在：分支 tip 依 --checkout、檔案所屬 checkout、目前目錄的主 checkout 的順序讀', t => {
+  const { temp, pilot, batch, cli } = fixture(t, { term_950: [{ status: 'exited', tail: [] }] });
+  const checkout = join(temp, 'checkout');
+  const git = (...args) => spawnSync('git', ['-C', checkout, ...args], { encoding: 'utf8', env });
+  spawnSync('git', ['init', '-q', checkout], { env });
+  git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'c');
+  const head = git('rev-parse', 'HEAD').stdout.trim();
+  git('branch', 'issue/950-x', head);
+  mkdirSync(join(temp, 'notes'), { recursive: true });
+  writeFileSync(join(temp, 'notes/950.md'), `State: done, candidate ${head}\n`);
+  batch('950', [{ n: 950, handle: 'term_950', worktree: join(temp, 'gone-950') }]);
+  const elsewhere = join(temp, 'elsewhere');
+  mkdirSync(elsewhere);
+  writeFileSync(join(elsewhere, 'batch-950.md'), readFileSync(join(pilot, 'batch-950.md'), 'utf8'));
+  // temp 本身不是 git repo：在那裡跑時讀不到「目前目錄的主 checkout」。
+  const watch = (cwd, ...args) => spawnSync('node', [script, ...args, '--worker-state', join(temp, 'notes/<n>.md'), ...fast],
+    { encoding: 'utf8', env: { ...env, ORCA_CLI_COMMAND: cli }, cwd, timeout: 20000 });
+  const done = `RESULT 950 term_950 DONE 950 ${head} from-state\n`;
+  for (const [cwd, args] of [
+    [checkout, [join(elsewhere, 'batch-950.md')]],
+    [temp, [join(pilot, 'batch-950.md')]],
+    [temp, [join(elsewhere, 'batch-950.md'), '--checkout', checkout]],
+  ]) {
+    const result = watch(cwd, ...args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, done, `${cwd} ${args.join(' ')}`);
+  }
+  // 都讀不到 checkout：照舊 EXITED。
+  assert.equal(watch(temp, join(elsewhere, 'batch-950.md')).stdout, 'EXITED 950 term_950\n');
+});
+
 // #204：tail 含反斜線（Windows 路徑、ANSI 殘留）時 Orca 的 JSON 有不成立的跳脫，zsh echo 加 jq 報 Invalid escape。
 test('screen JSON 帶不成立的反斜線跳脫：照樣讀出結果行', t => {
   const raw = String.raw`{"ok":true,"result":{"terminal":{"handle":"term_w","status":"running","tail":["C:\Users\ron\x","DONE 6 abcdef1"]}}}` + '\n';
