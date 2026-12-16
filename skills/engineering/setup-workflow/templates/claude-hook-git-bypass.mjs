@@ -77,7 +77,20 @@ const RUNS_CODE = /(?:^|[\s/])(?:python[\d.]*|node|perl|ruby)\b[^\n]*\s(?:-[a-zA
 const FEEDS_SHELL = new RegExp(String.raw`^[^;\n]*?\|&?\s*(?:sudo\s+)?(?:\S*\/)?${SHELL_NAME}\b`);
 const HEREDOC_SHELL = new RegExp(String.raw`(?:^|[\s/])(?:${SHELL_NAME}(?:\s+-\S*)*\s*<<|ssh\s[^\n]*<<)`);
 const HEREDOC_CODE = /(?:^|[\s/])(?:python[\d.]*|node|perl|ruby)(?:\s+-\S*)*\s*<</;
-const HEREDOC = /^<<-?\s*(['"]?)([\w.-]+)\1/;
+const HEREDOC = /^<<(-?)\s*(['"]?)([\w.-]+)\2/;
+/** HEREDOC 的比對結果 → heredocEnd 要的 { word, strip }：只有 `<<-` 剝結尾標記行首的 tab（#939）。 */
+const heredocOf = match => ({ word: match[3], strip: match[1] === '-' });
+
+/** text[start] 是 `((` 的第一個 `(`（`((…))` 算術指令或 `$((…))` 算術展開）→ 對應 `))` 之後的位置；不成對為 -1。
+ *  裡面的 `<<` 是位移，不是 here-doc（#939：`echo $((1<<2))` 被當成分隔字 2 的 here-doc，找不到結尾就整段放行）。 */
+function arithmeticEnd(text, start) {
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')' && --depth === 0) return i + 1;
+  }
+  return -1;
+}
 
 /** text[start] 是單引號開頭 → 結束位置與內容；不成對為 null。 */
 function singleQuoted(text, start) {
@@ -94,6 +107,11 @@ function doubleQuoted(text, start) {
     if (text[i] === '\\') {
       literal += /["\\$`]/.test(text[i + 1] ?? '') ? text[i + 1] : text.slice(i, i + 2);
       i += 2;
+    } else if (text.startsWith('$((', i)) {
+      const end = arithmeticEnd(text, i + 1);
+      if (end < 0) return null;
+      literal += text.slice(i, end);
+      i = end;
     } else if (text.startsWith('$(', i)) {
       const end = closingParen(text, i + 2);
       if (end < 0) return null;
@@ -111,16 +129,17 @@ function doubleQuoted(text, start) {
   return null;
 }
 
-/** 換行之後的 here-doc 內容：回傳結束標記那行之後的位置；找不到標記為 -1。 */
+/** 換行之後的 here-doc 內容（delimiters 是 heredocOf 的 { word, strip }，依出現順序）：回傳結束標記那行之後的位置；找不到標記為 -1。
+ *  `<<` 的結尾標記要整行相符，只有 `<<-` 先剝行首 tab（bash、zsh 都是；#939：`<<EOF` 被 `<TAB>EOF` 提前結束）。 */
 function heredocEnd(text, lineStart, delimiters) {
   let at = lineStart;
-  for (const delimiter of delimiters) {
+  for (const { word, strip } of delimiters) {
     for (;;) {
       if (at >= text.length) return -1;
       const newline = text.indexOf('\n', at);
       const line = text.slice(at, newline < 0 ? text.length : newline);
       at = newline < 0 ? text.length : newline + 1;
-      if (line.replace(/^\t+/, '') === delimiter) break;
+      if ((strip ? line.replace(/^\t+/, '') : line) === word) break;
     }
   }
   return at;
@@ -143,8 +162,10 @@ function closingParen(text, start) {
       i = newline;
     } else if (text.startsWith('<<', i) && !text.startsWith('<<<', i)) {
       const match = HEREDOC.exec(text.slice(i));
-      if (match) delimiters.push(match[2]);
+      if (match) delimiters.push(heredocOf(match));
       i += match ? match[0].length : 2;
+    } else if (text.startsWith('((', i) && arithmeticEnd(text, i) > 0) {
+      i = arithmeticEnd(text, i);
     } else if (c === '\n' && delimiters.length) {
       i = heredocEnd(text, i + 1, delimiters);
       if (i < 0) return -1;
@@ -209,7 +230,7 @@ function commandView(command, codeIsData = false, inlineSubs = true) {
       i += 3;
     } else if (command.startsWith('<<', i)) {
       const match = HEREDOC.exec(command.slice(i));
-      if (match) delimiters.push(match[2]);
+      if (match) delimiters.push(heredocOf(match));
       out += match ? match[0] : '<<';
       i += match ? match[0].length : 2;
     } else if (c === '\n' && delimiters.length) {
@@ -717,7 +738,7 @@ function simpleCommands(command) {
     } else if (command.startsWith('<<', i) && !command.startsWith('<<<', i)) {
       endWord();
       const match = HEREDOC.exec(command.slice(i));
-      if (match) delimiters.push(match[2]);
+      if (match) delimiters.push(heredocOf(match));
       i += match ? match[0].length : 2;
     } else if (c === '\n') {
       endCommand();
@@ -1046,7 +1067,13 @@ export function heredocBacktickReason(command) {
     if (c === '\\') i += 2;
     else if (c === "'" || c === '"') {
       const quoted = (c === "'" ? singleQuoted : doubleQuoted)(command, i);
-      if (!quoted) return null;
+      // here-doc 那行的引號不成對（`cat <<EOF it's`）：行尾之前的字略過，here-doc 照記，本文照掃（#939）；前面沒有 here-doc 時照舊放行。
+      if (!quoted) {
+        const newline = pending.length ? command.indexOf('\n', i) : -1;
+        if (newline < 0) return null;
+        i = newline;
+        continue;
+      }
       for (const sub of quoted.subs) {
         const found = heredocBacktickReason(sub);
         if (found) return found;
@@ -1055,15 +1082,16 @@ export function heredocBacktickReason(command) {
     } else if (c === '#' && /[\s;&|(]/.test(command[i - 1] ?? ' ')) {
       const newline = command.indexOf('\n', i);
       i = newline < 0 ? command.length : newline;
-    } else if (command.startsWith('<<<', i)) i += 3;
+    } else if (command.startsWith('((', i) && arithmeticEnd(command, i) > 0) i = arithmeticEnd(command, i);
+    else if (command.startsWith('<<<', i)) i += 3;
     else if (command.startsWith('<<', i)) {
       const match = HEREDOC_WORD.exec(command.slice(i));
-      if (match) pending.push({ delimiter: match[3] ?? match[4] ?? match[5], bare: Boolean(match[5]) });
+      if (match) pending.push({ delimiter: match[3] ?? match[4] ?? match[5], bare: Boolean(match[5]), strip: match[1] === '-' });
       i += match ? match[0].length : 2;
     } else if (c === '\n' && pending.length) {
       let at = i + 1;
-      for (const { delimiter, bare } of pending) {
-        const end = heredocEnd(command, at, [delimiter]);
+      for (const { delimiter, bare, strip } of pending) {
+        const end = heredocEnd(command, at, [{ word: delimiter, strip }]);
         if (end < 0) return null;
         const body = command.slice(at, end).replace(/[^\n]*\n?$/, '');
         const line = bare ? bareBacktickLine(body) : null;
