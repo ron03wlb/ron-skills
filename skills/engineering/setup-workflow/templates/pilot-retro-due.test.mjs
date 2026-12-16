@@ -389,6 +389,17 @@ test('CLI：最新一筆 collect 行每一項都是 left out 時一小時內 RET
   assert.match(run().stdout, /^RETRO_DUE /, '有收到的項目：照常收完');
 });
 
+// #939（investing#919）：空手 collect 行的 time 缺或解析不了時，舊碼 `now - NaN < …` 為 false 而立刻 RETRO_DUE（fail open）；當成剛收過，冷卻中。
+test('CLI：最新一筆空手 collect 行沒有 time 或 time 解析不了時仍 RETRO_RUNNING empty-<key>', t => {
+  const { root, run } = fixture(t, { issues: [issue(1, 9)] });
+  const log = join(root, '.scratch/retro/triggers.log');
+  mkdirSync(join(root, '.scratch/retro'), { recursive: true });
+  for (const time of [undefined, 'not a time']) {
+    writeFileSync(log, `${JSON.stringify({ time, event: 'collect', key: '1124a', collected: 0, items: [{ ref: '#1', result: 'left out: claimed elsewhere' }] })}\n`);
+    assert.equal(run().stdout, 'RETRO_RUNNING empty-1124a 1 oldest=9.0h\n', String(time));
+  }
+});
+
 // #874：計畫檔是別的 repo 的收集借這裡落地時寫的（Close 在那個 repo 跑），這裡永遠不會有報告或 collect 行；
 // retro 的 commit 已在非 retro 分支上，就是收完了，不能擋 Retro trigger 到 4 小時窗結束。
 function landedPlan(t, key, setup) {
