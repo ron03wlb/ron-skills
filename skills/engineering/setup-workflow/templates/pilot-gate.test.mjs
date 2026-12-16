@@ -355,6 +355,66 @@ test('probe 的 GATE_RESOLVED：coordinator 開、不是 coordinator 的 session
   assert.deepEqual(openRows(join(dir, '.scratch/pilot')).filter(line => line.startsWith('GATE_RESOLVED')), [`GATE_RESOLVED G81 by ${BOT} 選 B`]);
 });
 
+// #942：已解的 gate 由 Operator 改判（investing G133：bot 以 A 結案、Operator 改選 B），追加 superseded 行，原結案行保留。
+test('resolve --supersede：已解 gate 追加 `- superseded <time> <how>`（與 resolver），保留原 resolved 行，印 ISSUE_COMMENT_NEEDED 與 GATE_RESOLVED；可連續改判', t => {
+  const dir = checkout(t);
+  const before = gates(dir);
+  const result = runAs(BOT, dir, 'resolve', 'G2', '--supersede', '--how', '改選 1 補樣本');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'ISSUE_COMMENT_NEEDED #11 G2\nGATE_RESOLVED G2\n');
+  assert.match(gates(dir), new RegExp(`- resolved 2026-10-30T21:30:00\\+08:00 人選 2\\n- superseded ${TIME} 改選 1 補樣本\\n- resolver：${BOT}\\n\\n## G3 `));
+  // 只在 G2 段落裡多了兩行，其他內容不動。
+  assert.equal(gates(dir).replace(new RegExp(`- superseded ${TIME} 改選 1 補樣本\\n- resolver：${BOT}\\n`), ''), before);
+  // 旗標放在 --how 之後也行；沒有 session 時不寫 resolver。
+  assert.equal(run(dir, 'resolve', 'G2', '--how', '再改回 2', '--supersede').stdout, 'ISSUE_COMMENT_NEEDED #11 G2\nGATE_RESOLVED G2\n');
+  assert.match(gates(dir), new RegExp(`- resolver：${BOT}\\n- superseded ${TIME} 再改回 2\\n\\n## G3 `));
+  // 改判不重新開 gate。
+  assert.ok(!run(dir, 'list').stdout.includes('G2'));
+});
+
+test('resolve --supersede：不帶旗標仍 STOP resolved；未解印 STOP open、表格列 STOP table、找不到 STOP missing，都 exit 4 不改檔；旗標重複是用法錯誤', t => {
+  const dir = checkout(t);
+  run(dir, 'open', ...OPEN);
+  const before = gates(dir);
+  for (const [args, stop] of [
+    [['G2', '--how', '改選 1'], 'STOP G2 resolved'],
+    [['G4', '--supersede', '--how', '改選 2'], 'STOP G4 open'],
+    [['G1', '--supersede', '--how', '改選 1'], 'STOP G1 table'],
+    [['G9', '--supersede', '--how', '改選 1'], 'STOP G9 missing'],
+  ]) {
+    const result = run(dir, 'resolve', ...args);
+    assert.equal(result.status, 4, `${args.join(' ')}\n${result.stderr}`);
+    assert.equal(result.stdout, `${stop}\n`);
+  }
+  const twice = run(dir, 'resolve', 'G2', '--supersede', '--supersede', '--how', '改選 1');
+  assert.equal(twice.status, 2);
+  assert.equal(run(dir, 'resolve', 'G2', '--supersede').status, 2);
+  assert.equal(gates(dir), before);
+});
+
+test('probe 的 GATE_RESOLVED：已 applied 的 gate 被改判後以新答案再印一次，applied 後不印，再改判又印；coordinator 自己改判不印', t => {
+  const dir = checkout(t, '# Gates\n');
+  writeFileSync(join(dir, '.scratch/pilot/sessions.md'), `2026-11-21T09:00:00+08:00   session ${COORDINATOR}   pid 111   investing-7\n`);
+  const resolvedLines = () => openRows(join(dir, '.scratch/pilot')).filter(line => line.startsWith('GATE_RESOLVED'));
+  runAs(COORDINATOR, dir, 'open', ...OPEN);
+  runAs(BOT, dir, 'resolve', 'G1', '--how', '選 A');
+  assert.deepEqual(resolvedLines(), [`GATE_RESOLVED G1 by ${BOT} 選 A`]);
+  assert.equal(run(dir, 'applied', 'G1').stdout, 'GATE_APPLIED G1\n');
+  assert.deepEqual(resolvedLines(), []);
+  // Operator 在別的分頁改判：沒有 session 時 resolver 是 ?。
+  assert.equal(run(dir, 'resolve', 'G1', '--supersede', '--how', '改選 B').status, 0);
+  assert.deepEqual(resolvedLines(), ['GATE_RESOLVED G1 by ? 改選 B']);
+  // 前一個答案的 applied 在新答案之前，不算；套用新答案後 applied 不 STOP。
+  assert.equal(run(dir, 'applied', 'G1').stdout, 'GATE_APPLIED G1\n');
+  assert.deepEqual(resolvedLines(), []);
+  assert.equal(run(dir, 'applied', 'G1').stdout, 'STOP G1 applied\n');
+  runAs(BOT, dir, 'resolve', 'G1', '--supersede', '--how', '再改選 C');
+  assert.deepEqual(resolvedLines(), [`GATE_RESOLVED G1 by ${BOT} 再改選 C`]);
+  // coordinator 自己改判當場套用，不印（即使前一個答案還沒 applied）。
+  runAs(COORDINATOR, dir, 'resolve', 'G1', '--supersede', '--how', '定案 D');
+  assert.deepEqual(resolvedLines(), []);
+});
+
 // #741：限時 gate 的截止時間進 GATE_OPENED。
 test('open --deadline <time>：段落多 deadline 欄，GATE_OPENED 行尾帶 deadline', t => {
   const dir = checkout(t, null);
