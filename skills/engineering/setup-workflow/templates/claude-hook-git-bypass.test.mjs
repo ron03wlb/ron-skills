@@ -1247,6 +1247,28 @@ test('heredocBacktickReason：算術位移、<< 不剝 tab 的結尾、here-doc 
   }
 });
 
+// #941（investing#973 推送審查）：漏寫結尾標記時 shell 把讀到字串結尾的內容都當本文，反引號照樣執行；#939 搬移後回 null 放行。
+test('heredocBacktickReason：沒有結尾標記的 here-doc 把剩下的文字當本文掃（#941）', () => {
+  for (const [command, expected] of [
+    ['cat <<EOF\n`x`', { delimiter: 'EOF', line: '`x`', op: '<<' }],
+    ['cat > a.md <<EOF\n- 呼叫 `_no_session`', { delimiter: 'EOF', line: '- 呼叫 `_no_session`', op: '<<' }],
+    ['cat <<-EOF\n\tsee `x`\n\tEOS', { delimiter: 'EOF', line: 'see `x`', op: '<<-' }],
+    ['cat <<A <<B\nok\nA\nalso `y`', { delimiter: 'B', line: 'also `y`', op: '<<' }],
+  ]) assert.deepEqual(heredocBacktickReason(command), expected, command);
+  // 本文沒有反引號、分隔字加引號（含 `E"OF"` 這種部分加引號的字），以及加引號的 here-doc 沒結尾時吃掉後面 here-doc 的本文：照舊放行。
+  for (const command of [
+    'cat <<EOF\nplain $HOME', "cat <<'EOF'\n`x`", 'cat <<"EOF"\n`x`', 'cat <<\\EOF\n`x`', 'cat <<E"OF"\nsee `x`',
+    "cat <<'A' <<B\n`x`", 'cat <<EOF\nliteral \\`x\\`',
+  ]) assert.equal(heredocBacktickReason(command), null, command);
+});
+
+test('hook：沒有結尾標記的 here-doc 本文含反引號以 exit 2 拒絕（#941）', () => {
+  const denied = hook(JSON.stringify({ tool_input: { command: 'cat > a.md <<EOF\n- 呼叫 `_no_session`' } }), ARGS);
+  assert.equal(denied.status, 2, denied.stderr);
+  assert.ok(denied.stderr.includes('here-doc 分隔字沒加引號（<<EOF）'), denied.stderr);
+  assert.equal(hook(JSON.stringify({ tool_input: { command: "cat > a.md <<'EOF'\n- 呼叫 `_no_session`" } }), ARGS).status, 0);
+});
+
 // 從 claude-hook-zsh-equals.test.mjs 搬來（#498，investing session f499bd65；#939 起 heredoc 反引號只由這支 hook 攔）。
 const F499 = 'cat > $S/axes-brief-r1.md <<EOF\n# 審查 brief\n\n- 沒有 session 時回 `_no_session`，不呼叫 `send`。\n- 判斷式是 `_taipei_day(asked_at) <= session`。\nEOF\necho ok';
 
