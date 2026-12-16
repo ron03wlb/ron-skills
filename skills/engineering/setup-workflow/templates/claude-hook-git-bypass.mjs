@@ -1037,7 +1037,30 @@ function viaSymlink(path, cwd) {
 }
 
 // here-doc 運算子與分隔字：`'EOF'`／`"EOF"`／`\EOF` 是加引號的（本文原樣），只有裸字 `EOF` 的本文會展開 `$`、反引號。
-const HEREDOC_WORD = /^<<(-?)[ \t]*(?:(['"])([\w.-]+)\2|\\([\w.-]+)|([\w.-]+))/;
+/** text[i] 是 `<<` → here-doc 的分隔字：整個 shell 字去掉引號後的文字，任一片段加引號或反斜線就算加引號（`<<E"OF"` 的分隔字是加引號的 `EOF`，#941）；
+ *  字是空的或引號不成對為 null。 */
+function heredocWord(text, i) {
+  const strip = text[i + 2] === '-';
+  let at = i + (strip ? 3 : 2);
+  while (text[at] === ' ' || text[at] === '\t') at++;
+  let delimiter = '';
+  let quoted = false;
+  while (at < text.length && !/[\s;&|<>()]/.test(text[at])) {
+    const c = text[at];
+    if (c === "'" || c === '"') {
+      const close = text.indexOf(c, at + 1);
+      if (close < 0) return null;
+      delimiter += text.slice(at + 1, close);
+      quoted = true;
+      at = close + 1;
+    } else if (c === '\\') {
+      delimiter += text[at + 1] ?? '';
+      quoted = true;
+      at += 2;
+    } else delimiter += text[at++];
+  }
+  return delimiter ? { delimiter, bare: !quoted, strip, end: at } : null;
+}
 
 /** 未加引號 here-doc 本文中第一個沒跳脫的反引號所在行；沒有為 null（`\`` 在本文是字面反引號）。 */
 function bareBacktickLine(body) {
@@ -1085,17 +1108,18 @@ export function heredocBacktickReason(command) {
     } else if (command.startsWith('((', i) && arithmeticEnd(command, i) > 0) i = arithmeticEnd(command, i);
     else if (command.startsWith('<<<', i)) i += 3;
     else if (command.startsWith('<<', i)) {
-      const match = HEREDOC_WORD.exec(command.slice(i));
-      if (match) pending.push({ delimiter: match[3] ?? match[4] ?? match[5], bare: Boolean(match[5]), strip: match[1] === '-' });
-      i += match ? match[0].length : 2;
+      const word = heredocWord(command, i);
+      if (word) pending.push(word);
+      i = word ? word.end : i + 2;
     } else if (c === '\n' && pending.length) {
       let at = i + 1;
       for (const { delimiter, bare, strip } of pending) {
         const end = heredocEnd(command, at, [{ word: delimiter, strip }]);
-        if (end < 0) return null;
-        const body = command.slice(at, end).replace(/[^\n]*\n?$/, '');
+        // 找不到結尾標記：shell 把剩下的文字都當這個 here-doc 的本文（後面的 here-doc 本文為空），照樣掃，寧可攔（#941）。
+        const body = end < 0 ? command.slice(at) : command.slice(at, end).replace(/[^\n]*\n?$/, '');
         const line = bare ? bareBacktickLine(body) : null;
         if (line !== null) return { delimiter, line, op: strip ? '<<-' : '<<' };
+        if (end < 0) return null;
         at = end;
       }
       pending = [];
