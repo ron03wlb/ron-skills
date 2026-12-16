@@ -99,7 +99,7 @@
 //               PARENT_REOPEN <n>（開著的子單的母單 #n 在同一個 repo、已關閉）；各依號碼、每張一次
 //   running 成員：WORKER <n> DONE <sha>｜WORKER <n> STOP <cause>｜WORKER <n> RUNNING <分鐘>｜WORKER <n> dispatching（handle 空：--unit 正在派的預留列，不讀 terminal、算在跑，#590）｜
 //                 WORKER <n> DONE <sha> from-state（#466：terminal 已結束、畫面沒有結果行，worker checkpoint 最後一行 `State:` 是 `done, candidate <sha>`
-//                 而 sha 等於成員 worktree 的 HEAD；<sha> 是完整的 HEAD，--apply 與 DONE 一樣寫回）｜
+//                 而 sha 等於成員 worktree 的 HEAD，worktree 目錄已不在時等於主 checkout 裡成員分支的 tip（#943）；<sha> 是完整的 HEAD 或 tip，--apply 與 DONE 一樣寫回）｜
 //                 WORKER <n> STUCK exited|stuck-after <分鐘>|orca <錯誤碼>|no-orca|checkpoint <欄位> <值>
 //                 （terminal 已結束卻沒有結果行、超過 stuck-after、讀不到 terminal、沒有 ORCA_CLI_COMMAND、checkpoint 的時間欄位解析不了，
 //                 含 worker checkpoint 最後的 `waiting-until` 值不是 none 也不是 ISO 時間：STUCK checkpoint waiting-until <值>）｜
@@ -1263,16 +1263,20 @@ export { WORKER_STATE };
 /**
  * 分頁已結束卻沒有結果行時，從 worker 的 checkpoint 讀結果（#466 第 2 項，investing#445）：checkpoint 記的 candidate（lib/pilot-store.mjs 的
  * checkpointCandidate：最後的 `State: done, candidate <sha>` 行，或第一格是成員號碼、`candidate`／`done` 格後面是 SHA 的表格列，#743）
- * 等於成員 worktree 的 HEAD（前綴相符）時傳回完整的 HEAD；其他情況（檔案或 worktree 不在、最後的 State 不是 done、
- * worker 之後又 commit 了）傳回 undefined。
+ * 等於成員 worktree 的 HEAD（前綴相符）時傳回完整的 HEAD。worktree 目錄已不在時（#943，investing#970：worktree 被刪、分支還在）
+ * 改比主 checkout `checkout` 裡成員分支（成員列的 branch 欄）的 tip，相符時傳回完整的 tip；checkpoint 要在 worktree 外（`--worker-state`）才讀得到。
+ * 其他情況（檔案不在、worktree 與分支都不在或沒給 checkout、最後的 State 不是 done、worker 之後又 commit 了）傳回 undefined。
  */
-export function stateResult(member, pattern = WORKER_STATE) {
-  if (!member.worktree || !existsSync(member.worktree)) return undefined;
+export function stateResult(member, pattern = WORKER_STATE, checkout) {
+  if (!member.worktree) return undefined;
+  const present = existsSync(member.worktree);
+  const branch = member.branch ?? '';
+  if (!present && (!checkout || !branch)) return undefined;
   const text = readWorkerCheckpoint(member, pattern);
   const sha = text === undefined ? undefined : checkpointCandidate(text, member.n);
   if (!sha) return undefined;
-  const head = git(member.worktree, 'rev-parse', '--verify', '-q', 'HEAD');
-  const full = head.status === 0 ? head.stdout.trim() : '';
+  const tip = present ? git(member.worktree, 'rev-parse', '--verify', '-q', 'HEAD') : git(checkout, 'rev-parse', '--verify', '-q', `refs/heads/${branch}^{commit}`);
+  const full = tip.status === 0 ? tip.stdout.trim() : '';
   return full && full.startsWith(sha) ? full : undefined;
 }
 
@@ -1286,7 +1290,8 @@ export function workerResult(state) {
 /**
  * 一個 running 成員的狀態行（不含 `WORKER <n> ` 前綴）。`ctx.cli` 缺省時（沒有 ORCA_CLI_COMMAND）讀不到 terminal。
  * `saved` 是 savedResult 的結果：畫面上沒有結果行（讀不到、terminal 已結束、還在跑）時以它為準（#413）。
- * terminal 已結束、畫面與 saved 都沒有結果行時再讀 worker checkpoint（stateResult，路徑 `ctx.workerState`），讀到時是 `DONE <sha> from-state`（#466）。
+ * terminal 已結束、畫面與 saved 都沒有結果行時再讀 worker checkpoint（stateResult，路徑 `ctx.workerState`），讀到時是 `DONE <sha> from-state`（#466）；
+ * worktree 已不在時比 `ctx.checkout`（主 checkout）裡成員分支的 tip（#943）。
  */
 export async function workerState(ctx, member, now = Date.now(), saved = null) {
   // handle 空的 running 列是 --unit 正在派的預留列（#590）：還沒有分頁可讀，當作工作中。
@@ -1312,7 +1317,7 @@ export async function workerState(ctx, member, now = Date.now(), saved = null) {
     } catch { /* 讀不到累積輸出時照畫面判斷 */ }
   }
   if (terminal.status === 'exited') {
-    const sha = stateResult(member, ctx.workerState);
+    const sha = stateResult(member, ctx.workerState, ctx.checkout);
     return sha ? `DONE ${sha} from-state` : 'STUCK exited';
   }
   const started = Date.parse(member.started);
@@ -1944,7 +1949,7 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
     const results = [];
     // 已 closed 的 batch 沒有在跑的 worker：殘留的 running 列不讀 terminal、不算容量（#295：batch-53-55 的兩列印 STUCK orca terminal_handle_stale，帳本記 2）。
     for (const member of /^closed\b/.test(current) ? [] : members.filter(m => m.state === 'running')) {
-      const state = await workerState(ctx, member, Date.now(), savedResult(pilot, member));
+      const state = await workerState({ ...ctx, checkout }, member, Date.now(), savedResult(pilot, member));
       const { kind, sha } = workerResult(state);
       if (kind) results.push({ n: member.n, state: kind === 'DONE' ? 'done' : 'stop', sha, handle: member.handle });
       // terminal 已結束（STUCK exited）的成員不佔機器，不算容量（#408：investing 的 437 exited 仍被算進帳本，派工印 STOP capacity 4/3）。
