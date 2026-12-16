@@ -82,3 +82,20 @@ test('pattern 以 - 開頭、-- 結束選項、\\- 跳脫與壞 regex（#729）'
   assert.match(usage.stderr, /^DOC_EXCERPT_USAGE /);
   assert.match(run('x', file, '--width', 'abc').stderr, /^DOC_EXCERPT_USAGE /);
 });
+
+test('--entry 只搜指定條目行，條目內沒相符 exit 1，沒給值 exit 2（#935）', t => {
+  const dir = mkdtempSync(join(realTmpdir(), 'excerpt-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'a.md');
+  writeFileSync(file, '- **Dispatch stops.** 提到 OVERLAP 但不是規則\n- **Probe lines.** 規則在此 OVERLAP 處理\n  - **Plain** 無句點 OVERLAP\n其他行 OVERLAP\n');
+
+  const hit = run('--entry', 'Probe lines', 'OVERLAP', file, '--width', '3');
+  assert.equal(hit.status, 0, hit.stderr);
+  assert.equal(hit.stdout, `${file}:2: …在此 OVERLAP 處理\n`);
+  assert.equal(run('--entry', 'Plain', 'OVERLAP', file, '--width', '3').stdout, `${file}:3: …句點 OVERLAP\n`);
+  assert.equal(run('--entry', 'probe lines', 'OVERLAP', file).status, 1);
+  assert.equal(run('--entry', 'Probe lines', 'NOPE', file).status, 1);
+  const missing = run('OVERLAP', file, '--entry');
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /^DOC_EXCERPT_USAGE /);
+});
