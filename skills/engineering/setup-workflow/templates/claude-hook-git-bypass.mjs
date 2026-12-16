@@ -53,7 +53,7 @@
 //   不帶 `--detach` 的 `git checkout <rev>` 不呼叫 git，`<rev>` 以字面判斷：7–40 位十六進位、含 `~`／`^`／`@{`（`@{-N}` 同 `-`，不算）、`HEAD` 開頭帶後綴，或 `origin/`、`refs/remotes/`、`refs/tags/` 開頭；
 //   分支名稱、`-`、建分支（`-b`／`-B`／`--orphan`）與帶路徑的 `git checkout <rev> -- <path>`、`git checkout <rev> <path>` 放行。
 // 另攔分隔字沒加引號的 here-doc（`<<EOF`、`<<-EOF`）本文含沒跳脫的反引號（內建規則，見 heredocBacktickReason）：訊息「here-doc 分隔字沒加引號（<<EOF），本文的反引號會被 shell 當成命令替換執行：<該行>」；
-//   actionable：分隔字改加引號（<<'EOF'），變數改由環境變數或 argv 傳入；真的要命令替換改寫 `$(…)`（retro spay2 8fe6c812#1：`python3 - <<EOF` 貼的 note 66411 路徑與 hash 全空）。
+//   actionable：分隔字改加引號（<<'EOF'；`<<-EOF` 的提示保留 `-`，#939），變數改由環境變數或 argv 傳入；真的要命令替換改寫 `$(…)`（retro spay2 8fe6c812#1：`python3 - <<EOF` 貼的 note 66411 路徑與 hash 全空）。
 //   `<<'EOF'`／`<<"EOF"`／`<<\EOF`、本文只有 `$(…)` 或 `\``、引號與註解裡的 `<<EOF` 不攔。
 // `--background-only` 另有內建項目 BUILTIN_BACKGROUND_ONLY（`orca-session-send.mjs --when-idle`，retro spay2 1a01bf03#8），訊息同 `--background-only`。
 // 另攔 `sed` 經 symlink 讀 Claude Code 的 tool-results 存檔（內建規則，見 symlinkedSedReason；retro spay2 a8ac7c86#1：Orca profile 的設定目錄
@@ -77,7 +77,20 @@ const RUNS_CODE = /(?:^|[\s/])(?:python[\d.]*|node|perl|ruby)\b[^\n]*\s(?:-[a-zA
 const FEEDS_SHELL = new RegExp(String.raw`^[^;\n]*?\|&?\s*(?:sudo\s+)?(?:\S*\/)?${SHELL_NAME}\b`);
 const HEREDOC_SHELL = new RegExp(String.raw`(?:^|[\s/])(?:${SHELL_NAME}(?:\s+-\S*)*\s*<<|ssh\s[^\n]*<<)`);
 const HEREDOC_CODE = /(?:^|[\s/])(?:python[\d.]*|node|perl|ruby)(?:\s+-\S*)*\s*<</;
-const HEREDOC = /^<<-?\s*(['"]?)([\w.-]+)\1/;
+const HEREDOC = /^<<(-?)\s*(['"]?)([\w.-]+)\2/;
+/** HEREDOC 的比對結果 → heredocEnd 要的 { word, strip }：只有 `<<-` 剝結尾標記行首的 tab（#939）。 */
+const heredocOf = match => ({ word: match[3], strip: match[1] === '-' });
+
+/** text[start] 是 `((` 的第一個 `(`（`((…))` 算術指令或 `$((…))` 算術展開）→ 對應 `))` 之後的位置；不成對為 -1。
+ *  裡面的 `<<` 是位移，不是 here-doc（#939：`echo $((1<<2))` 被當成分隔字 2 的 here-doc，找不到結尾就整段放行）。 */
+function arithmeticEnd(text, start) {
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')' && --depth === 0) return i + 1;
+  }
+  return -1;
+}
 
 /** text[start] 是單引號開頭 → 結束位置與內容；不成對為 null。 */
 function singleQuoted(text, start) {
@@ -94,6 +107,11 @@ function doubleQuoted(text, start) {
     if (text[i] === '\\') {
       literal += /["\\$`]/.test(text[i + 1] ?? '') ? text[i + 1] : text.slice(i, i + 2);
       i += 2;
+    } else if (text.startsWith('$((', i)) {
+      const end = arithmeticEnd(text, i + 1);
+      if (end < 0) return null;
+      literal += text.slice(i, end);
+      i = end;
     } else if (text.startsWith('$(', i)) {
       const end = closingParen(text, i + 2);
       if (end < 0) return null;
@@ -111,16 +129,17 @@ function doubleQuoted(text, start) {
   return null;
 }
 
-/** 換行之後的 here-doc 內容：回傳結束標記那行之後的位置；找不到標記為 -1。 */
+/** 換行之後的 here-doc 內容（delimiters 是 heredocOf 的 { word, strip }，依出現順序）：回傳結束標記那行之後的位置；找不到標記為 -1。
+ *  `<<` 的結尾標記要整行相符，只有 `<<-` 先剝行首 tab（bash、zsh 都是；#939：`<<EOF` 被 `<TAB>EOF` 提前結束）。 */
 function heredocEnd(text, lineStart, delimiters) {
   let at = lineStart;
-  for (const delimiter of delimiters) {
+  for (const { word, strip } of delimiters) {
     for (;;) {
       if (at >= text.length) return -1;
       const newline = text.indexOf('\n', at);
       const line = text.slice(at, newline < 0 ? text.length : newline);
       at = newline < 0 ? text.length : newline + 1;
-      if (line.replace(/^\t+/, '') === delimiter) break;
+      if ((strip ? line.replace(/^\t+/, '') : line) === word) break;
     }
   }
   return at;
@@ -143,8 +162,10 @@ function closingParen(text, start) {
       i = newline;
     } else if (text.startsWith('<<', i) && !text.startsWith('<<<', i)) {
       const match = HEREDOC.exec(text.slice(i));
-      if (match) delimiters.push(match[2]);
+      if (match) delimiters.push(heredocOf(match));
       i += match ? match[0].length : 2;
+    } else if (text.startsWith('((', i) && arithmeticEnd(text, i) > 0) {
+      i = arithmeticEnd(text, i);
     } else if (c === '\n' && delimiters.length) {
       i = heredocEnd(text, i + 1, delimiters);
       if (i < 0) return -1;
@@ -209,7 +230,7 @@ function commandView(command, codeIsData = false, inlineSubs = true) {
       i += 3;
     } else if (command.startsWith('<<', i)) {
       const match = HEREDOC.exec(command.slice(i));
-      if (match) delimiters.push(match[2]);
+      if (match) delimiters.push(heredocOf(match));
       out += match ? match[0] : '<<';
       i += match ? match[0].length : 2;
     } else if (c === '\n' && delimiters.length) {
@@ -717,7 +738,7 @@ function simpleCommands(command) {
     } else if (command.startsWith('<<', i) && !command.startsWith('<<<', i)) {
       endWord();
       const match = HEREDOC.exec(command.slice(i));
-      if (match) delimiters.push(match[2]);
+      if (match) delimiters.push(heredocOf(match));
       i += match ? match[0].length : 2;
     } else if (c === '\n') {
       endCommand();
@@ -1037,7 +1058,7 @@ function bareBacktickLine(body) {
  * 引號、註解內的 `<<` 與加引號的分隔字不算；雙引號內 `$(…)` 裡的 here-doc 也看（`git commit -m "$(cat <<EOF … EOF⏎)"`）。
  * `$(…)` 不算：要命令替換的人寫 `$(…)`，反引號在本文幾乎都是 Markdown。
  * @param {string} command Bash tool 的完整指令
- * @returns {{delimiter: string, line: string}|null} 命中的分隔字與含反引號的那行；未命中為 null
+ * @returns {{delimiter: string, line: string, op: string}|null} 命中的分隔字、含反引號的那行與運算子（`<<` 或 `<<-`，改法提示要照抄）；未命中為 null
  */
 export function heredocBacktickReason(command) {
   let pending = [];
@@ -1046,7 +1067,13 @@ export function heredocBacktickReason(command) {
     if (c === '\\') i += 2;
     else if (c === "'" || c === '"') {
       const quoted = (c === "'" ? singleQuoted : doubleQuoted)(command, i);
-      if (!quoted) return null;
+      // here-doc 那行的引號不成對（`cat <<EOF it's`）：行尾之前的字略過，here-doc 照記，本文照掃（#939）；前面沒有 here-doc 時照舊放行。
+      if (!quoted) {
+        const newline = pending.length ? command.indexOf('\n', i) : -1;
+        if (newline < 0) return null;
+        i = newline;
+        continue;
+      }
       for (const sub of quoted.subs) {
         const found = heredocBacktickReason(sub);
         if (found) return found;
@@ -1055,19 +1082,20 @@ export function heredocBacktickReason(command) {
     } else if (c === '#' && /[\s;&|(]/.test(command[i - 1] ?? ' ')) {
       const newline = command.indexOf('\n', i);
       i = newline < 0 ? command.length : newline;
-    } else if (command.startsWith('<<<', i)) i += 3;
+    } else if (command.startsWith('((', i) && arithmeticEnd(command, i) > 0) i = arithmeticEnd(command, i);
+    else if (command.startsWith('<<<', i)) i += 3;
     else if (command.startsWith('<<', i)) {
       const match = HEREDOC_WORD.exec(command.slice(i));
-      if (match) pending.push({ delimiter: match[3] ?? match[4] ?? match[5], bare: Boolean(match[5]) });
+      if (match) pending.push({ delimiter: match[3] ?? match[4] ?? match[5], bare: Boolean(match[5]), strip: match[1] === '-' });
       i += match ? match[0].length : 2;
     } else if (c === '\n' && pending.length) {
       let at = i + 1;
-      for (const { delimiter, bare } of pending) {
-        const end = heredocEnd(command, at, [delimiter]);
+      for (const { delimiter, bare, strip } of pending) {
+        const end = heredocEnd(command, at, [{ word: delimiter, strip }]);
         if (end < 0) return null;
         const body = command.slice(at, end).replace(/[^\n]*\n?$/, '');
         const line = bare ? bareBacktickLine(body) : null;
-        if (line !== null) return { delimiter, line };
+        if (line !== null) return { delimiter, line, op: strip ? '<<-' : '<<' };
         at = end;
       }
       pending = [];
@@ -1100,8 +1128,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   }
   const backtick = heredocBacktickReason(command);
   if (backtick) {
-    deny(`拒絕：here-doc 分隔字沒加引號（<<${backtick.delimiter}），本文的反引號會被 shell 當成命令替換執行：${backtick.line}\n`
-      + `分隔字改加引號（<<'${backtick.delimiter}'），本文要用的 shell 變數改由環境變數或 argv 傳入（例：\`python3 - "$S" <<'${backtick.delimiter}'\` 讀 sys.argv[1]，或 \`export S\` 後讀 os.environ）；`
+    const { delimiter, op } = backtick;
+    deny(`拒絕：here-doc 分隔字沒加引號（${op}${delimiter}），本文的反引號會被 shell 當成命令替換執行：${backtick.line}\n`
+      + `分隔字改加引號（${op}'${delimiter}'），本文要用的 shell 變數改由環境變數或 argv 傳入（例：\`python3 - "$S" ${op}'${delimiter}'\` 讀 sys.argv[1]，或 \`export S\` 後讀 os.environ）；`
       + '真的要命令替換時改寫成 `$(…)`，字面反引號寫成 `\\``。\n');
   }
   if (wideGrepReason(command)) {
