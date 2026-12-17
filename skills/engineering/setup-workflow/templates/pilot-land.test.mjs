@@ -14,7 +14,7 @@ import { GH_SAMPLES } from './test/gh-samples.mjs';
 import { gateLoop, killGroup } from './test/gate-loop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { gateIssues } from './lib/pilot-store.mjs';
-import { needsMacos } from './pilot-land.mjs';
+import { needsMacos, workerAlive, workerStart } from './pilot-land.mjs';
 
 // 正本的通用路徑：沒有專案 resolver 時只自己解 workflow-templates.json 的 restamp，其他衝突一律 STOP conflict；
 // 專案值（regression 指令、整合分支、主分支、resolver）都從參數來。ron-skills 的條目解法另在 tests/pilot-land.test.mjs 測。
@@ -1382,6 +1382,96 @@ test('NODE_OPTIONS=--title：Regression 跑超過一秒時前景那支照樣等�
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.last, /^MERGED 1 [0-9a-f]{40}$/);
   assert.doesNotMatch(result.stderr, /沒留下 exit code/);
+});
+
+/**
+ * #965：PATH 最前面放一支假 ps，查 lstart 的呼叫才動手，其餘照轉真的 ps。
+ * `drift`：每次在 lstart 後面多接一個遞增的序號，模擬 WSL 牆鐘被調整（/proc/stat 的 btime 跟著變）時同一個行程的 lstart 字串改變；
+ * `flaky`：第 2、3 次查 lstart 時 exit 1、什麼都不印（重負載下 ps 暫時失敗）。
+ */
+function fakePs(t, mode) {
+  const dir = mkdtempSync(join(realTmpdir(), 'pilot-land-fake-ps-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const real = spawnSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim();
+  const count = join(dir, 'count');
+  writeFileSync(join(dir, 'ps'), `#!/bin/sh
+case " $* " in *lstart=*) ;; *) exec '${real}' "$@" ;; esac
+n=$(cat '${count}' 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > '${count}'
+${mode === 'drift'
+    ? `'${real}' "$@" | sed "s/\\$/ +$n/"`
+    : `[ "$n" = 2 ] || [ "$n" = 3 ] && exit 1\nexec '${real}' "$@"`}
+`);
+  chmodSync(join(dir, 'ps'), 0o755);
+  return { PATH: `${dir}:${env.PATH}`, calls: () => Number(existsSync(count) ? readFileSync(count, 'utf8') : 0) };
+}
+
+const hasProc = existsSync('/proc/self/stat'); // portability-ok: 只用來決定 skip，macOS 跳過
+
+// #965：batch 957、962 在 WSL 上 Regression 跑到一半，前景那支印「沒留下 exit code」、exit 1，工作行程其實還在跑：
+// ps 的 lstart 是 btime + starttime 算的，牆鐘被調整時同一個行程的 lstart 變了，被當成 pid 已被重用。
+// macOS 的 lstart 是行程起時存下的絕對時間，不會漂移，那裡 lstart 變了就是真的被重用：只在有 /proc 的平台驗。
+test('#965 lstart 在執行中改變（牆鐘被調整）：前景那支照樣等到工作行程的 MERGED，exit 0，不印沒留下 exit code', { skip: !hasProc && '沒有 /proc：lstart 不會因牆鐘漂移' }, t => {
+  const ps = fakePs(t, 'drift');
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { PATH: ps.PATH } });
+  const result = f.land(f.key, '--check-command', 'sleep 3; bin/check');
+  assert.doesNotMatch(result.stderr, /沒留下 exit code/);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.last, /^MERGED 1 [0-9a-f]{40}$/);
+});
+
+test('#965 lstart 在執行中改變、Regression 失敗：前景那支以工作行程的 exit 4 結束，轉印 STOP regression 1', { skip: !hasProc && '沒有 /proc：lstart 不會因牆鐘漂移' }, t => {
+  const ps = fakePs(t, 'drift');
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { PATH: ps.PATH, FAKE_CHECK_EXIT: '1' } });
+  const result = f.land(f.key, '--check-command', 'sleep 3; bin/check');
+  assert.doesNotMatch(result.stderr, /沒留下 exit code/);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(result.last, 'STOP regression 1');
+});
+
+test('#965 ps 暫時失敗（第 2、3 次 exit 1）：活著的工作行程不被判成已死，前景那支等到 MERGED、exit 0', t => {
+  const ps = fakePs(t, 'flaky');
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { PATH: ps.PATH } });
+  const result = f.land(f.key, '--check-command', 'sleep 4; bin/check');
+  assert.doesNotMatch(result.stderr, /沒留下 exit code/);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.last, /^MERGED 1 [0-9a-f]{40}$/);
+});
+
+test('#965 工作行程被 kill -9（不存在、沒寫 exit 檔）：前景那支照舊印沒留下 exit code、exit 1', t => {
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }] });
+  const lock = join(f.repo, '.scratch/pilot/landing.pid');
+  // Regression 從 landing.pid 讀工作行程的 pid、只殺它（不殺群組）：工作行程的 exit hook 不跑，不寫 exit 檔。
+  const result = spawnSync('node', [script, f.key, '--check-command', `kill -9 $(sed -n 's/^pid=\\([0-9]*\\) .*/\\1/p' "$LOCK_FILE")`],
+    { cwd: f.repo, encoding: 'utf8', env: { ...env, FAKE_CHECK_LOG: join(f.temp, 'check.log'), LOCK_FILE: lock } });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /^pilot-land: 工作行程 \d+ 沒留下 exit code 就結束（被 kill？）$/m);
+});
+
+test('#965 workerAlive：活著是 true；pid 上換成別的行程（身分不同）、被 kill、殭屍都是 false', async t => {
+  const own = workerStart(process.pid);
+  assert.ok(own);
+  assert.equal(workerAlive(process.pid, own), true);
+  const child = spawn('sleep', ['30'], { stdio: 'ignore' });
+  t.after(() => child.kill('SIGKILL'));
+  const exited = new Promise(resolve => child.on('exit', resolve));
+  const childStart = workerStart(child.pid);
+  assert.ok(childStart);
+  assert.equal(workerAlive(child.pid, childStart), true);
+  // 本測試行程比 child 早起：拿 child 的身分問本行程的 pid，就是 pid 被別的行程重用。
+  assert.equal(workerAlive(process.pid, childStart), false);
+  child.kill('SIGKILL');
+  await exited;
+  assert.equal(workerAlive(child.pid, childStart), false);
+  // 殭屍：sh 在背景起 sleep 1 後 exec 成 sleep 30，從不 wait，sleep 1 結束後留成殭屍（kill 0 仍成功）。
+  const holder = spawn('sh', ['-c', 'sleep 1 & echo $!; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => holder.kill('SIGKILL'));
+  const zombie = Number(await new Promise(resolve => holder.stdout.once('data', data => resolve(String(data).trim()))));
+  const zombieStart = workerStart(zombie);
+  assert.ok(zombieStart);
+  assert.equal(workerAlive(zombie, zombieStart), true);
+  for (let i = 0; i < 200 && workerAlive(zombie, zombieStart) !== false; i++) await sleep(25);
+  process.kill(zombie, 0);
+  assert.equal(workerAlive(zombie, zombieStart), false);
 });
 
 // 中介行程起了卻寫不出 pid 檔：工作行程可能已在跑，前景那支印 STOP detach（帶 pid 檔與輸出檔）、exit 1，不在本行程重跑。
