@@ -25,7 +25,9 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !ke
 // term_peer 在 TAB_STATE_DIR 另有記錄的標題 `處理中｜[維運] renamed-peer`（Orca 讀不回 rename 設的標題，見 tab-state.mjs）。
 // `screen` 是 `terminal read --screen` 回的畫面（沒給時同 `terminal read`：最後送出的文字）；`screenTakeover` 為 n 時第 n 次讀畫面那一刻新 session 才寫 pid 行
 // （等於在第一次 WAIT_MS 之後才登記，#819）；`readFails`／`readHangs` 讓讀畫面失敗或卡住。
-function fixture(t, { createError = false, tuiUnsatisfied = 0, sendRejected = false, takeover = true, lateTakeover = false, waitHangs = false, createDelayMs = 0, orphanLate = false, takeoverName = 'ron-skills-ac', waitTimeouts = 0, listHangs = false, screen = null, screenTakeover = 0, readFails = false, readHangs = false } = {}) {
+// 第二次 `terminal create` 開出 term_pilot2（重開的分頁）。分頁 status（不帶 `--screen` 的 `terminal read`）只在送出後的第二次讀起才套用下列設定
+// （第一次是 sendPrompt 的送達確認）：`exitedTabs` 列的分頁回 `status: exited`、送出時也不登記；`statusFails`／`statusHangs` 讓查 status 失敗或卡住；`closeDelayMs` 讓 `terminal close` 晚回，`closeTakeover` 為真時關分頁那一刻有別的 session 登記，`relistFails` 為真時關過分頁之後的 `terminal list` 失敗（#962）。
+function fixture(t, { createError = false, tuiUnsatisfied = 0, sendRejected = false, takeover = true, lateTakeover = false, waitHangs = false, createDelayMs = 0, orphanLate = false, takeoverName = 'ron-skills-ac', waitTimeouts = 0, listHangs = false, screen = null, screenTakeover = 0, readFails = false, readHangs = false, exitedTabs = [], statusFails = false, statusHangs = false, closeDelayMs = 0, closeTakeover = false, relistFails = false } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'pilot-handoff-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const repo = join(temp, 'repo');
@@ -47,18 +49,32 @@ const fs = require('fs'); const [, b] = process.argv.slice(2); const arg = k => 
 fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
 ${orcaReplySource()}
 if (b === 'create') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${createDelayMs});
-if (b === 'create') ${createError ? `fail('create_failed')` : `reply('create', { terminal: { handle: 'term_pilot' } })`};
+// 重開的分頁等 TUI 時睡到 FAKE_REOPEN_WAIT_UNTIL（epoch 毫秒），模擬重開吃掉預留的預算（#962 審查 r4）。
+if (b === 'wait' && arg('--terminal') === 'term_pilot2' && process.env.FAKE_REOPEN_WAIT_UNTIL) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, Number(process.env.FAKE_REOPEN_WAIT_UNTIL) - Date.now()));
+const exitedTabs = ${JSON.stringify(exitedTabs)};
+// 送出後第二次起查 status（不帶 --screen 的 read；log 已含這一次）。
+const afterSend = () => {
+  const calls = fs.readFileSync(${JSON.stringify(log)}, 'utf8'), h = arg('--terminal');
+  const since = calls.lastIndexOf('terminal send --terminal ' + h + ' ');
+  return since >= 0 && calls.slice(since).split('\\n').filter(line => line === 'terminal read --terminal ' + h + ' --json').length >= 2;
+};
+const statusRead = b === 'read' && !process.argv.includes('--screen') && afterSend();
+if (b === 'create') ${createError ? `fail('create_failed')` : `reply('create', { terminal: { handle: (fs.readFileSync(${JSON.stringify(log)}, 'utf8').match(/^terminal create /gm) || []).length > 1 ? 'term_pilot2' : 'term_pilot' } })`};
+else if (statusRead && ${statusFails}) fail('read_failed');
+else if (statusRead && ${statusHangs}) setInterval(() => {}, 1000);
+else if (statusRead && exitedTabs.includes(arg('--terminal'))) reply('read', { terminal: { status: 'exited', tail: [], draft: '' } });
 else if (b === 'wait' && ${waitHangs}) setInterval(() => {}, 1000);
 else if (b === 'wait' && (fs.readFileSync(${JSON.stringify(log)}, 'utf8').match(/terminal wait/g) || []).length <= ${waitTimeouts}) fail('timeout');
 else if (b === 'list' && ${listHangs}) setInterval(() => {}, 1000);
+else if (b === 'list' && ${relistFails} && /^terminal close /m.test(fs.readFileSync(${JSON.stringify(log)}, 'utf8'))) fail('list_failed');
 else if (b === 'wait') reply('wait', { wait: { satisfied: (fs.readFileSync(${JSON.stringify(log)}, 'utf8').match(/terminal wait/g) || []).length > ${tuiUnsatisfied} } });
 else if (b === 'send') {
   fs.appendFileSync(${JSON.stringify(log)} + '.sent', arg('--text') + '\\n');
   fs.writeFileSync(${JSON.stringify(log)} + '.coordinator', fs.readFileSync(${JSON.stringify(coordinator)}, 'utf8'));
-  if (${takeover && (!sendRejected || lateTakeover)}) fs.writeFileSync(${JSON.stringify(coordinator)}, ${JSON.stringify(`pid 99   loop yes   since 2026-10-30T15:00:00+08:00${takeoverName === null ? '' : `   name ${takeoverName}`}\n`)});
+  if (${takeover && (!sendRejected || lateTakeover)} && !exitedTabs.includes(arg('--terminal'))) fs.writeFileSync(${JSON.stringify(coordinator)}, ${JSON.stringify(`pid 99   loop yes   since 2026-10-30T15:00:00+08:00${takeoverName === null ? '' : `   name ${takeoverName}`}\n`)});
   reply('send', { send: { accepted: ${!sendRejected} } });
 }
-else if (b === 'close') reply('close', { close: { handle: arg('--terminal') } });
+else if (b === 'close') ${closeTakeover} && fs.writeFileSync(${JSON.stringify(coordinator)}, ${JSON.stringify('pid 77   loop yes   since 2026-10-30T15:00:00+08:00   name ron-skills-late\n')}), Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${closeDelayMs}), reply('close', { close: { handle: arg('--terminal') } });
 else if (b === 'list') {
   // 主 checkout 原有現任 coordinator 的分頁（標題同名，還沒被 Claude 改名）；create 開出分頁後，另有一個人剛開、標題不同的分頁。
   // 第一次 list 是 create 前的快照，之後的 list 都在 create 之後：不靠 create 行程寫進 log 判斷，高負載下它可能還沒啟動就被殺（#185）。
@@ -273,6 +289,182 @@ test('--to 對象沒寫入 pid 行：STOP pid-timeout、還原 coordinator 檔�
   assert.equal(readFileSync(coordinator, 'utf8'), original);
   assert.doesNotMatch(readFileSync(log, 'utf8'), /terminal close /);
 });
+
+// #962（investing#1001）：新分頁沒有任何輸出就結束（status: exited），舊碼仍等滿 WAIT_MS 才印 pid-timeout。
+// 每個輪詢週期查分頁 status：exited 就關掉、在同一次預算內重開一次，第二個也 exited 才 STOP tab-exited <handle>。
+const closes = calls => (calls.match(/^terminal close --terminal \S+ --json$/gm) || []).map(line => line.split(' ')[3]);
+
+test('新分頁 exited、重開的分頁正常登記：HANDED_OFF 重開的分頁，第一個 exited 分頁已關', t => {
+  const { coordinator, sessions, log, handoff } = fixture(t, { exitedTabs: ['term_pilot'] });
+  const result = handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.stdout.trim(), 'HANDED_OFF term_pilot2 name ron-skills-ac');
+  const calls = readFileSync(log, 'utf8');
+  assert.equal((calls.match(/^terminal create /gm) || []).length, 2, calls);
+  assert.deepEqual(closes(calls), ['term_pilot'], calls);
+  assert.ok(calls.indexOf('terminal close --terminal term_pilot ') < calls.lastIndexOf('terminal create '), calls);
+  assert.match(calls, /^terminal send --terminal term_pilot2 --text \/loop \/issue-pilot --enter --json$/m);
+  assert.match(readFileSync(coordinator, 'utf8'), /^pid 99 /);
+  assert.match(readFileSync(sessions, 'utf8'), /→ terminal term_pilot2 /);
+});
+
+test('兩個分頁都 exited：一個輪詢週期內 STOP tab-exited <第二個 handle>，還原 coordinator 檔、關掉分頁，不等到 WAIT_MS', t => {
+  const { coordinator, original, log, handoff } = fixture(t, { exitedTabs: ['term_pilot', 'term_pilot2'] });
+  const started = Date.now();
+  const result = handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000', PILOT_HANDOFF_POLL_MS: '10' });
+  const elapsed = Date.now() - started;
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  const last = result.stdout.trim().split('\n').pop();
+  assert.equal(last, 'STOP tab-exited term_pilot2');
+  assert.doesNotMatch(last, /pid-timeout/);
+  assert.ok(elapsed < 20000, `花了 ${elapsed}ms，應遠小於 WAIT_MS 60000ms`);
+  assert.equal(readFileSync(coordinator, 'utf8'), original);
+  const calls = readFileSync(log, 'utf8');
+  assert.equal((calls.match(/^terminal create /gm) || []).length, 2, calls);
+  assert.deepEqual(closes(calls), ['term_pilot', 'term_pilot2'], calls);
+  assert.doesNotMatch(calls, /--screen/, '分頁已結束，不讀畫面');
+});
+
+// 審查 r1 P2：等待期間別人可能開了同標題的分頁，重開前要重拍快照，create 失敗時 closeOrphans 才不會關到它。
+test('重開前重拍主 checkout 的分頁快照：關掉 exited 分頁之後、第二次 create 之前再 list 一次', t => {
+  const { repo, log, handoff } = fixture(t, { exitedTabs: ['term_pilot'] });
+  assert.equal(handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000' }).status, 0);
+  const calls = readFileSync(log, 'utf8');
+  const close = calls.indexOf('terminal close --terminal term_pilot ');
+  const relist = calls.indexOf(`terminal list --worktree path:${repo} `, close);
+  assert.ok(close >= 0 && relist > close && relist < calls.lastIndexOf('terminal create '), calls);
+});
+
+// 審查 r1 P2：查 status 卡到步驟上限時，等待不能被拉長到撞上總預算（原本印 pid-timeout，不能變成 timeout）。
+test('查 status 卡住、總預算接近：仍印 STOP pid-timeout，不變成 STOP timeout', t => {
+  const { coordinator, original, handoff } = fixture(t, { takeover: false, statusHangs: true });
+  const result = handoff('42', { PILOT_HANDOFF_STEP_MS: '1000', PILOT_HANDOFF_WAIT_MS: '1500', PILOT_HANDOFF_BUDGET_MS: '4000', PILOT_HANDOFF_POLL_MS: '3000' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.match(result.stdout.trim().split('\n').pop(), /^STOP pid-timeout term_pilot screen /);
+  assert.equal(readFileSync(coordinator, 'utf8'), original);
+});
+
+// 審查 r1 P2：create 不受總預算中止；關 exited 分頁期間收到 SIGTERM 就不能再開第二個分頁。
+test('關 exited 分頁時收到 SIGTERM：STOP signal SIGTERM，不重開', async t => {
+  const { coordinator, original, log, start } = fixture(t, { exitedTabs: ['term_pilot'], closeDelayMs: 1500 });
+  const child = start({ PILOT_HANDOFF_WAIT_MS: '60000' });
+  let stdout = '';
+  child.stdout.on('data', chunk => { stdout += chunk; });
+  const deadline = Date.now() + 15000;
+  while (!/^terminal close --terminal term_pilot /m.test(readFileSync(log, 'utf8'))) {
+    assert.ok(Date.now() < deadline, '15 秒內沒有關分頁');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  child.kill('SIGTERM');
+  const [status] = await once(child, 'exit');
+  assert.equal(status, 4);
+  assert.equal(stdout.trim().split('\n').pop(), 'STOP signal SIGTERM');
+  assert.equal(readFileSync(coordinator, 'utf8'), original);
+  assert.equal((readFileSync(log, 'utf8').match(/^terminal create /gm) || []).length, 1);
+});
+
+// 審查 r2 P2：關 exited 分頁、重拍快照期間已有別的 session 登記，就不再開第二個分頁。
+test('關 exited 分頁時已有別的 session 登記：不重開，照常 HANDED_OFF', t => {
+  const { log, handoff } = fixture(t, { exitedTabs: ['term_pilot'], closeTakeover: true });
+  const result = handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout.trim(), /^HANDED_OFF term_pilot name ron-skills-late$/);
+  assert.equal((readFileSync(log, 'utf8').match(/^terminal create /gm) || []).length, 1);
+});
+
+// 審查 r2 P2：重開的分頁活著卻沒登記時，重新等的時間要留讀畫面與關分頁的預算，仍印 pid-timeout 而不是 timeout。
+test('重開的分頁沒登記、總預算有限：STOP pid-timeout <重開的 handle>，不變成 STOP timeout', t => {
+  const { coordinator, original, log, handoff } = fixture(t, { exitedTabs: ['term_pilot'], takeover: false });
+  const result = handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000', PILOT_HANDOFF_CREATE_MS: '1000', PILOT_HANDOFF_STEP_MS: '1000', PILOT_HANDOFF_BUDGET_MS: '8000' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.match(result.stdout.trim().split('\n').pop(), /^STOP pid-timeout term_pilot2 screen /);
+  assert.equal(readFileSync(coordinator, 'utf8'), original);
+  assert.deepEqual(closes(readFileSync(log, 'utf8')), ['term_pilot', 'term_pilot2']);
+});
+
+// 審查 r3 P2：重拍快照失敗時，關分頁期間已完成的登記不能被 STOP 蓋掉。
+test('關 exited 分頁時已有人登記、重拍快照失敗：仍 HANDED_OFF，不 STOP', t => {
+  const { log, handoff } = fixture(t, { exitedTabs: ['term_pilot'], closeTakeover: true, relistFails: true });
+  const result = handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout.trim(), /^HANDED_OFF term_pilot name ron-skills-late$/);
+  assert.equal((readFileSync(log, 'utf8').match(/^terminal create /gm) || []).length, 1);
+});
+
+// 審查 r3 P2：關分頁、重拍快照要花時間，create 前用同一門檻重算剩餘預算，不夠就不重開。
+test('關 exited 分頁之後剩餘預算不夠重開：STOP tab-exited <第一個 handle>，不開第二個分頁', t => {
+  const { coordinator, original, log, handoff } = fixture(t, { exitedTabs: ['term_pilot', 'term_pilot2'], closeDelayMs: 2500 });
+  const result = handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000', PILOT_HANDOFF_CREATE_MS: '1000', PILOT_HANDOFF_STEP_MS: '3000', PILOT_HANDOFF_BUDGET_MS: '9000' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(result.stdout.trim().split('\n').pop(), 'STOP tab-exited term_pilot');
+  assert.equal(readFileSync(coordinator, 'utf8'), original);
+  assert.equal((readFileSync(log, 'utf8').match(/^terminal create /gm) || []).length, 1);
+});
+
+// 審查 r4 P2：等第一個分頁期間整合分支開始合併，就不開第二個分頁；結果行同第一次開分頁前被擋時。
+test('等 exited 分頁期間 --held-check 變成合併中：不重開、不 HANDED_OFF，STOP held-merge，還原 coordinator 檔', t => {
+  const { coordinator, original, log, handoff } = fixture(t, { exitedTabs: ['term_pilot'] });
+  const check = 'if [ -e held-once ]; then echo batch-4 合併中; exit 0; fi; touch held-once; exit 1';
+  const result = handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000' }, ['--held-check', check]);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(result.stdout.trim().split('\n').pop(), 'STOP held-merge batch-4 合併中');
+  assert.doesNotMatch(result.stdout, /HANDED_OFF/);
+  assert.equal(readFileSync(coordinator, 'utf8'), original);
+  const calls = readFileSync(log, 'utf8');
+  assert.equal((calls.match(/^terminal create /gm) || []).length, 1, calls);
+  assert.deepEqual(closes(calls), ['term_pilot'], calls);
+});
+
+// 審查 r4 P2：重開的 create 與送達吃掉預留、重新等的時間算成 0，第二個分頁 exited 時也要先查過 status，印 tab-exited 而不是 pid-timeout。
+test('重開吃掉預留、重新等的時間是 0：第二個分頁 exited 仍印 STOP tab-exited <第二個 handle>', t => {
+  const { coordinator, original, log, handoff } = fixture(t, { exitedTabs: ['term_pilot', 'term_pilot2'] });
+  const budget = 10000, step = 2000;
+  const result = handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000', PILOT_HANDOFF_CREATE_MS: '2000', PILOT_HANDOFF_STEP_MS: String(step), PILOT_HANDOFF_BUDGET_MS: String(budget),
+    FAKE_REOPEN_WAIT_UNTIL: String(Date.now() + budget - 2 * step + 1000) });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  const last = result.stdout.trim().split('\n').pop();
+  assert.equal(last, 'STOP tab-exited term_pilot2');
+  assert.equal(readFileSync(coordinator, 'utf8'), original);
+  const calls = readFileSync(log, 'utf8');
+  assert.equal((calls.match(/^terminal create /gm) || []).length, 2, calls);
+  assert.deepEqual(closes(calls), ['term_pilot', 'term_pilot2'], calls);
+});
+
+test('分頁 exited 但剩餘預算不夠再做一輪 create：不重開，直接 STOP tab-exited <handle>', t => {
+  const { coordinator, original, log, handoff } = fixture(t, { exitedTabs: ['term_pilot'] });
+  const result = handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000', PILOT_HANDOFF_CREATE_MS: '600000' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(result.stdout.trim().split('\n').pop(), 'STOP tab-exited term_pilot');
+  assert.equal(readFileSync(coordinator, 'utf8'), original);
+  const calls = readFileSync(log, 'utf8');
+  assert.equal((calls.match(/^terminal create /gm) || []).length, 1, calls);
+  assert.deepEqual(closes(calls), ['term_pilot'], calls);
+});
+
+test('--to 對象 exited：STOP tab-exited <handle>、還原 coordinator 檔，不關對象、不開新分頁', t => {
+  const { coordinator, original, log, handoff } = fixture(t, { exitedTabs: ['term_peer'] });
+  const result = handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000' }, ['--to', 'term_peer']);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(result.stdout.trim().split('\n').pop(), 'STOP tab-exited term_peer');
+  assert.equal(readFileSync(coordinator, 'utf8'), original);
+  assert.doesNotMatch(readFileSync(log, 'utf8'), /^terminal (create|close) /m);
+});
+
+for (const [name, options] of [['失敗', { statusFails: true }], ['逾時', { statusHangs: true }]]) {
+  test(`查分頁 status ${name}：視同還活著，照舊等滿 WAIT_MS 後 STOP pid-timeout`, t => {
+    const { coordinator, original, log, handoff } = fixture(t, { takeover: false, ...options });
+    const result = handoff('42', { PILOT_HANDOFF_STEP_MS: '300' });
+    assert.equal(result.status, 4, result.stdout + result.stderr);
+    assert.equal(result.stdout.trim().split('\n').pop(), 'STOP pid-timeout term_pilot screen /loop /issue-pilot');
+    assert.equal(readFileSync(coordinator, 'utf8'), original);
+    const calls = readFileSync(log, 'utf8');
+    assert.equal((calls.match(/^terminal create /gm) || []).length, 1, calls);
+    assert.match(calls, /^terminal close --terminal term_pilot --json$/m);
+    // 送達確認之後至少查過一次 status，失敗／逾時的分支確實跑到（審查 r3 P3）。
+    const afterSend = calls.slice(calls.lastIndexOf('terminal send --terminal term_pilot '));
+    assert.ok(afterSend.split('\n').filter(line => line === 'terminal read --terminal term_pilot --json').length >= 2, calls);
+  });
+}
 
 test('coordinator 檔有多行：STOP not-coordinator 仍是單獨的最後一行', t => {
   const { coordinator, handoff } = fixture(t);
