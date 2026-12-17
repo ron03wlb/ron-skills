@@ -1376,3 +1376,31 @@ test('shell 形狀語料：整支 hook 以每個形狀當指令都在逾時內�
   const failures = await unfinishedHookRuns(script, { input: command => ({ cwd: outsideRepo, tool_input: { command } }), args: [...ARGS, '--exit-gate', 'batch-merge.mjs'], cwd: outsideRepo });
   assert.deepEqual(failures, []);
 });
+
+// 包裝形狀表（#951，#939→#941/#950/#953/#955）：同一條 git bypass 指令放進各種 bash 真的會執行的包裝，hook 都必須攔下。
+// review 找到新的繞過形狀就在這裡加一列；改 parser 時整張表都要跑。每列先用 bash 證明該形狀真的會執行指令，再送進 hook。
+const bashAvailable = spawnSync('bash', ['-c', 'true']).status === 0;
+const WRAPPER_SHAPES = [
+  '$(CMD)', '`CMD`', '( CMD )', '{ CMD; }',
+  'echo "$((CMD) )"',
+  'echo "$(( 1 + $((CMD) ) ))"',
+  'echo "$(( 1 + $(CMD) ))"',
+  'echo "$((`CMD`))"',
+  'x="$( (( 1 )); CMD )"; echo "$x"',
+  'echo "$((CMD -m "x))") )"',
+  'cat <<EOF\n- `CMD`',
+].map(shape => shape.startsWith('$(') || shape.startsWith('`') ? `echo ${shape}` : shape);
+const hookStatus = command => hook(JSON.stringify({ tool_input: { command } })).status;
+
+for (const shape of WRAPPER_SHAPES) {
+  test(`包裝形狀表：${JSON.stringify(shape)} 內的 git commit --no-verify 被攔`, { skip: !bashAvailable && 'bash 不存在' }, () => {
+    // MARK 寫到 stderr：算術裡的 $(…) 輸出會被當運算式吃掉，stdout 看不到。
+    const ran = bash(shape.replaceAll('CMD', 'echo MARK >&2'));
+    assert.ok(`${ran.stdout}${ran.stderr}`.includes('MARK'), `bash 沒有執行這個形狀：${JSON.stringify(ran)}`);
+    assert.equal(hookStatus(shape.replaceAll('CMD', 'git commit --no-verify -m x')), 2, shape);
+  });
+}
+
+test('包裝形狀表：純算術沒有指令，不攔', () => {
+  for (const command of ['echo $((1+2))', 'echo "$(( (1+2)*3 ))"', 'x=$(( 1 << 2 ))']) assert.equal(hookStatus(command), 0, command);
+});
