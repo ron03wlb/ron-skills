@@ -112,6 +112,9 @@ export const SHELL_SHAPES = [
   `${'"'.repeat(51)}`,
   `${"'".repeat(51)}`,
   `${'\\'.repeat(51)}`,
+  `echo $(( ${'(( '.repeat(30)}1${' ))'.repeat(30)} ))`,
+  `echo $(( ${'((1+'.repeat(30)}1${')+1)'.repeat(30)} ))`,
+  `echo $(( ${'(( '.repeat(30)}1${' ) )'.repeat(30)} ))`,
 ];
 
 /**
