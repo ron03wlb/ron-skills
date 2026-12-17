@@ -14,6 +14,10 @@
 //     等滿 WAIT_MS 還沒登記時先讀接手分頁的畫面（`terminal read --screen`，步驟上限 ORCA_STEP_MS）：畫面顯示 Claude 還在跑（`esc to interrupt`
 //     或工作中的 spinner，同 orca-session-send.mjs 判斷送達的那組）就用同一個 WAIT_MS 再等一次（不超過總預算，留兩個步驟上限給讀畫面與關分頁），
 //     不關、不重開分頁；延長最多一次。高負載下新 session 跑到登記常超過 5 分鐘，舊碼直接 STOP 並關分頁，畫面跟著消失、看不出原因（#819，investing#823）。
+//     等待期間每個輪詢週期也查接手分頁的 status（`terminal read`，步驟上限同讀畫面；查詢失敗或逾時視同還活著）：已 exited 而還沒登記時，
+//     關掉這次開的分頁、在同一次總預算內重開一次（剩餘預算要夠 CREATE_MS 加兩個步驟上限；有 `--held-check` 時重開前再查一次，合併中就照它 STOP），重新等 WAIT_MS
+//     （重開吃掉預留、重新等的時間算成 0 時也先查一次 status）；重開的分頁也 exited、
+//     預算不夠或 `--to` 的既有 session exited（不重開、不關）就 STOP tab-exited，不等滿 WAIT_MS（#962，investing#1001）。
 // 任一步失敗就還原 coordinator 檔、關掉這次開的分頁（`--to` 的既有 session 不關）並 STOP，舊 session 照常繼續當 coordinator（新分頁若留著，`/loop` 之後仍可能接手，變成兩個 coordinator）。
 // 沒有 coordinator 檔也是 STOP not-coordinator。
 // 總時間有上限：Bash 工具最多等 600 秒，被殺就來不及還原，所以預算到了（STOP timeout）或收到 SIGTERM、SIGINT（STOP signal <名稱>）都中止進行中的步驟（terminal create 例外，見 BUDGET_MS）、走同一條還原路徑，
@@ -24,10 +28,11 @@
 //                 標題比對 Orca 的自動標題與 tab-state.mjs 記錄的標題（Orca 讀不回 rename 設的標題）。
 //   --held-check  adapter 指定的「整合分支合併進行中」檢查，在主 checkout 以 shell 執行：exit 0 合併中、1 沒有、其他無法判斷；沒帶就不檢查。
 // stdout 最後一行：HANDED_OFF <terminal handle> [name <name>]（name 是接手 session 經 pilot-register 寫進 coordinator 檔的 `name` 欄，沒有就省略），或 STOP <原因>（not-coordinator、held-merge、held-check、to-not-found、to-ambiguous、to-self、
-//   create、tui-timeout、send、orca、pid-timeout、timeout、signal）。
+//   create、tui-timeout、send、orca、pid-timeout、tab-exited、timeout、signal）。
 //   `orca` 逾時時帶出步驟與已花時間：`STOP orca timeout terminal list 10003ms`（#535）；單獨的 `STOP timeout` 是總預算。
 //   `tui-timeout` 時 stderr 先印新分頁關掉前的畫面尾巴 `SCREEN_TAIL <handle>`（或 `SCREEN_TAIL_UNAVAILABLE`，#536）。
 //   `pid-timeout` 的完整寫法是 `STOP pid-timeout <handle> screen <尾巴>`：<尾巴> 是關分頁前最後讀到的畫面（screenTail），讀不到時是 `unavailable`（#819）。
+//   `tab-exited` 的完整寫法是 `STOP tab-exited <handle>`：<handle> 是最後一個 exited 的接手分頁；新分頁 exited 時先重開一次，重開的也 exited、剩餘預算不夠重開或 `--to` 的對象 exited 時印（#962）。
 //   HANDED_OFF 行由 claude-hook-tab-state.mjs（旁邊的正本）的 DEFAULT_TRIGGERS['pilot-handoff'] 以 regex 逐行比對，把舊 coordinator 分頁切成待 Retro；
 //   改這行的格式時一起改那裡的 regex 與 claude-hook-tab-state.test.mjs（#440）。
 // stderr：交接完成時提醒停掉本 session 的 watcher；Coordinator model 宣告寫錯時的 WARN（見上）。
@@ -87,15 +92,47 @@ export function coordinatorModel(main) {
   return declaredModel([pilotSection(adapter), ...pilotFiles(adapter).map(read)].join('\n'));
 }
 
-/** 等 coordinator 檔出現別人的 `pid ` 行，最多 `ms`，傳回當時的檔案內容；逾時傳回 null，中止時丟出 AbortError。 */
-async function waitNewCoordinator(file, pid, signal, ms) {
+/** waitNewCoordinator 的結果：接手分頁已結束（status exited）而 coordinator 檔仍沒有新的 pid 行。 */
+const EXITED = Symbol('exited');
+
+/** coordinator 檔裡別人的 `pid ` 行；沒有時傳回 null。 */
+function newOwner(file, pid) {
+  const text = existsSync(file) ? readFileSync(file, 'utf8') : '';
+  const owner = text.match(/^pid (\d+)\b/m)?.[1];
+  return owner && owner !== pid ? text : null;
+}
+
+/**
+ * 等 coordinator 檔出現別人的 `pid ` 行，最多 `ms`，傳回當時的檔案內容；逾時傳回 null，中止時丟出 AbortError。
+ * 有 `exited`（查分頁 status 的函式，參數是這次查詢的時間上限）時每個輪詢週期也查一次（`ms` 是 0 也查一次）：分頁已結束、重讀 coordinator 檔仍沒登記就傳回 EXITED（#962）。
+ * 查詢與 sleep 都不超過這次等待剩下的時間：查 status 吃掉的時間不能把等待拉長到撞上總預算，否則 pid-timeout 會變成 timeout（#962 審查 r1）；
+ * 週期從讀 coordinator 檔算起，查詢花掉的時間從這一週期的 sleep 扣掉，不疊加在 POLL_MS 上（#962 審查 r2）。
+ */
+async function waitNewCoordinator(file, pid, signal, ms, exited) {
   const deadline = Date.now() + ms;
-  for (;;) {
-    const text = existsSync(file) ? readFileSync(file, 'utf8') : '';
-    const owner = text.match(/^pid (\d+)\b/m)?.[1];
-    if (owner && owner !== pid) return text;
+  for (let first = true; ; first = false) {
+    const cycle = Date.now();
+    const taken = newOwner(file, pid);
+    if (taken) return taken;
+    // 第一個週期一定查一次 status（上限至少 ORCA_STEP_MS，仍受總預算限制）：重開吃掉預留、`ms` 算成 0 時，exited 的分頁才不會報成 pid-timeout（#962 審查 r4）。
+    if (exited && (first || Date.now() < deadline) && await exited(Math.max(deadline - Date.now(), first ? ORCA_STEP_MS : 0))) return newOwner(file, pid) ?? EXITED;
     if (Date.now() >= deadline) return null;
-    await sleep(POLL_MS, undefined, { signal });
+    await sleep(Math.max(0, Math.min(cycle + POLL_MS, deadline) - Date.now()), undefined, { signal });
+  }
+}
+
+/**
+ * 分頁的 status 是 `exited`（`terminal read` 的 `terminal.status`，同 pilot-probe、pilot-watch 的判斷）；查詢失敗或逾時視同還活著，傳回 false（#962）。
+ * 上限同 readScreen，也不超過 `limit`（這次等待剩下的時間）；`signal` 中止時照樣丟出，STOP 原因才是 timeout／signal。
+ */
+async function tabExited(cli, handle, signal, deadline, limit) {
+  const ms = Math.min(ORCA_STEP_MS, deadline - Date.now() - 1000, limit);
+  if (ms <= 0) return false;
+  try {
+    return (await orca({ cli, signal: AbortSignal.any([signal, AbortSignal.timeout(ms)]) }, 'terminal', 'read', '--terminal', handle)).terminal?.status === 'exited';
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return false;
   }
 }
 
@@ -231,8 +268,9 @@ async function handoff(cli, paths, { session, pid, reason, heldCheck, to, deadli
     if (!existsSync(file) || readFileSync(file, 'utf8') === line) writeFileSync(file, original);
     return `STOP ${cause}`;
   };
+  // 開新 coordinator 分頁（交接時一次，接手分頁 exited 時再一次）：傳回 STOP 原因，成功傳回空字串。
+  let before, open;
   if (!target) {
-    let before;
     try {
       before = new Set((await listTerminals(cli, main)).map(terminal => terminal.handle));
     } catch (error) {
@@ -240,18 +278,78 @@ async function handoff(cli, paths, { session, pid, reason, heldCheck, to, deadli
     }
     const { model, warn } = coordinatorModel(main);
     if (warn) console.error(`WARN ${warn}`);
-    const opened = await openSession(ctx, { title: TITLE, prompt: LOOP_COMMAND, main, newTab: true, createSignal: AbortSignal.timeout(CREATE_MS), model });
-    handle = opened.handle;
-    if (opened.stop) return stop(handle ? opened.stop : opened.stop + await closeOrphans(cli, main, before, opened.aborted));
+    open = async () => {
+      const opened = await openSession(ctx, { title: TITLE, prompt: LOOP_COMMAND, main, newTab: true, createSignal: AbortSignal.timeout(CREATE_MS), model });
+      handle = opened.handle;
+      return opened.stop ? (handle ? opened.stop : opened.stop + await closeOrphans(cli, main, before, opened.aborted)) : '';
+    };
+    const failed = await open();
+    if (failed) return stop(failed);
   } else {
     const sent = await sendToSession(ctx, target.handle, LOOP_COMMAND);
     if (sent.stop) return stop(sent.stop);
     recordLaunchPrompt(target.handle, LOOP_COMMAND); // 新分頁由 openSession 記；Orca 的 draft 殘留這段時 tab-sweep 靠它分辨（#713）
   }
-  const receiver = target?.handle ?? handle;
+  let receiver = target?.handle ?? handle;
+  let reopened = false;
+  // 等新 session 登記，每個輪詢週期也查接手分頁的 status（#962）。分頁已 exited：這次開的分頁先關掉，剩餘預算還夠再做一輪 create
+  // （create 不受預算中止，扣掉 CREATE_MS 與兩個步驟上限）就在同一次預算內重開一次、重新等 WAIT_MS；`--to` 的既有 session、重開過、預算不夠時
+  // 丟出 `tab-exited <handle>`，由下面的 catch 走 stop() 還原。
+  const wait = async ms => {
+    for (;;) {
+      const taken = await waitNewCoordinator(file, pid, signal, ms, limit => tabExited(cli, receiver, signal, deadline, limit));
+      if (taken !== EXITED) return taken;
+      if (target || reopened || deadline - Date.now() - CREATE_MS - 2 * ORCA_STEP_MS <= 0) throw new Error(`tab-exited ${receiver}`);
+      reopened = true;
+      const note = await closeTerminal(cli, handle);
+      if (note) console.error(`tab-exited ${handle}${note}`);
+      handle = undefined;
+      // create 不受總預算中止：關分頁期間已中止（預算、SIGTERM）就不再開（#962 審查 r1）。
+      signal.throwIfAborted();
+      // 等第一個分頁期間整合分支可能開始合併：重開前重跑 `--held-check`，被擋時結果行同第一次開分頁前（held-merge／held-check），
+      // 但期間已有別人登記就照常交接，不蓋掉它（#962 審查 r4）。順序同第一次開分頁：先 held-check 再拍快照，快照是 create 前最後一步，
+      // closeOrphans 才不會拿 held-check 期間過期的快照關到別人剛開的分頁；held-check 前先重讀 coordinator 檔，慢的 held-check 不會把已完成的登記拖成 timeout（#962 審查 r5）。
+      const early = newOwner(file, pid);
+      if (early) return early;
+      if (heldCheck) {
+        let held;
+        try {
+          held = await heldMerge(heldCheck, main, signal);
+        } catch (error) {
+          if (signal.aborted) throw error;
+          held = `held-check ${error.message}`;
+        }
+        if (held) {
+          const late = newOwner(file, pid);
+          if (late) return late;
+          throw new Error(held);
+        }
+      }
+      // 等待期間別人可能開了同標題的分頁；重開前重拍快照，create 失敗時 closeOrphans 才不會關到它（#962 審查 r1）。
+      let listFailed = '';
+      try {
+        before = new Set((await listTerminals(cli, main)).map(terminal => terminal.handle));
+      } catch (error) {
+        if (signal.aborted) throw error;
+        listFailed = `orca ${error.message}`;
+      }
+      // 關分頁、held-check 與快照都要花時間：create 前再查一次中止，重讀 coordinator 檔（期間已有別人登記就不重開，快照失敗也照常交接），
+      // 再用同一個門檻重算剩餘預算，不夠就不重開（#962 審查 r2、r3）。
+      signal.throwIfAborted();
+      const late = newOwner(file, pid);
+      if (late) return late;
+      if (listFailed) throw new Error(listFailed);
+      if (deadline - Date.now() - CREATE_MS - 2 * ORCA_STEP_MS <= 0) throw new Error(`tab-exited ${receiver}`);
+      const failed = await open();
+      if (failed) throw new Error(failed);
+      receiver = handle;
+      // 重開的分頁重新等 WAIT_MS，但同延長那次一樣留兩個步驟上限給讀畫面與關分頁，pid-timeout 才不會變成 timeout（#962 審查 r2）。
+      ms = Math.max(0, Math.min(WAIT_MS, deadline - Date.now() - 2 * ORCA_STEP_MS));
+    }
+  };
   let taken;
   try {
-    taken = await waitNewCoordinator(file, pid, signal, WAIT_MS);
+    taken = await wait(WAIT_MS);
     if (taken === null) {
       // 關分頁前先讀畫面：還在跑就再等一次；STOP 時附上畫面尾巴，分頁關掉後才看得出當時卡在哪（#819）。
       // 讀畫面最多花一個步驟上限，新 session 可能在這段期間登記：每次讀完都重讀 coordinator 檔（等 0 毫秒），不拿讀畫面前的結果關分頁。
@@ -259,7 +357,7 @@ async function handoff(cli, paths, { session, pid, reason, heldCheck, to, deadli
       taken = await waitNewCoordinator(file, pid, signal, 0);
       const extra = Math.min(WAIT_MS, deadline - Date.now() - 2 * ORCA_STEP_MS);
       if (taken === null && screen && stillRunning(screen) && extra > 0) {
-        taken = await waitNewCoordinator(file, pid, signal, extra);
+        taken = await wait(extra);
         if (taken === null) {
           screen = await readScreen(cli, receiver, signal, deadline);
           taken = await waitNewCoordinator(file, pid, signal, 0);
