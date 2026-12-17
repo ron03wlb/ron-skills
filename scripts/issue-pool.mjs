@@ -798,12 +798,14 @@ export function slimIssue(issue) {
 
 /** 本文與留言以 `skills/engineering/setup-workflow/templates/<名稱>` 提到、卻不是 docs/agents/workflow-templates.json 任何 `template` 的範本名（#945）。
  * 沒有那份 json（consumer）或都有副本時回空陣列。 */
+const TEMPLATE_DIR = 'skills/engineering/setup-workflow/templates';
 export function templatesWithoutCopy(issue, checkout) {
   let listed;
   try { listed = new Set(Object.values(JSON.parse(readFileSync(join(checkout, 'docs/agents/workflow-templates.json'), 'utf8')).copies).map(({ template }) => template)); } catch { return []; }
   const text = [issue.body, ...issue.comments.map(({ body }) => body)].join('\n');
-  const mentioned = [...text.matchAll(/skills\/engineering\/setup-workflow\/templates\/([\w][\w.-]*\.(?:mjs|sh|json|md))/g)].map(match => match[0]);
-  return [...new Set(mentioned)].filter(path => !listed.has(path)).map(path => path.split('/').pop());
+  // 短寫 `templates/<名稱>` 也算（#848 的 brief 這樣寫），`lib/` 子目錄也收；別的 skill 的 `…/templates/` 前面接著目錄，不算。
+  const names = [...text.matchAll(/(?<![\w.\/-])(?:skills\/engineering\/setup-workflow\/)?templates\/((?:lib\/)?\w[\w.-]*\.(?:mjs|sh|json|md))(?![\w\/-])/g)].map(match => match[1]);
+  return [...new Set(names)].filter(name => !listed.has(`${TEMPLATE_DIR}/${name}`));
 }
 
 function viewIssue(n, tracker) {
