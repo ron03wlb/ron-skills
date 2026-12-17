@@ -1247,6 +1247,28 @@ test('heredocBacktickReason：算術位移、<< 不剝 tab 的結尾、here-doc 
   }
 });
 
+// #950（investing#976 推送審查）：#939 讓雙引號內的 `$((…))` 整段當字面文字，裡面的 `$(…)`、反引號沒進 subs，`--no-verify` 放行。
+test('hook：雙引號內算術展開裡的命令替換照樣攔，純算術放行（#950）', () => {
+  const status = command => hook(JSON.stringify({ tool_name: 'Bash', tool_input: { command } })).status;
+  for (const command of [
+    'echo "$(( $(git commit --no-verify -m x >/dev/null; echo 1) ))"',
+    'echo "$((`git push --no-verify`))"',
+    'echo "$(( 1 + $(( $(git commit --no-verify -m x; echo 1) )) ))"',
+    'git commit --no-verify -m x',
+    // bash 只在內層 `(` 的結尾緊接 `)` 時把 `$((` 當算術，否則是包著子殼的命令替換（review 第 1 輪）。
+    'echo "$((git commit --no-verify -m x) )"',
+    'echo "$((git commit --no-verify -m x)|cat)"',
+    // 內層結尾要略過引號與註解裡的 `)`（review 第 2 輪）。
+    'echo "$((git commit --no-verify -m "x))") )"',
+    "echo \"$((git commit --no-verify -m 'x))') )\"",
+    'echo "$((git commit --no-verify -m x # ))\n) )"',
+  ]) assert.equal(status(command), 2, command);
+  for (const command of ['echo "$((1<<2))"', 'echo "$(( (1+2) * 3 ))"', 'echo "$(( $(echo 1) + 1 ))"',
+    'echo "$(( (a+b) * (c+d) ))"', 'echo "$(( 2#101 ))"', 'echo "$(( $(( 1 )) ))"']) {
+    assert.equal(status(command), 0, command);
+  }
+});
+
 // #941（investing#973 推送審查）：漏寫結尾標記時 shell 把讀到字串結尾的內容都當本文，反引號照樣執行；#939 搬移後回 null 放行。
 test('heredocBacktickReason：沒有結尾標記的 here-doc 把剩下的文字當本文掃（#941）', () => {
   for (const [command, expected] of [
