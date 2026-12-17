@@ -1004,10 +1004,8 @@ export function workerAlive(pid, since) {
   }
   const proc = procStat(pid);
   if (proc === 'gone') return false;
-  if (proc) {
-    if (proc.state === 'Z') return false;
-    if (!since?.startsWith('ps ')) return since === undefined || since === `proc ${proc.start}`;
-  }
+  // /proc 讀得到時只信它：起它時只拿到 ps 身分（那次 /proc 讀不了）也不改比 lstart，寧可少認一次 pid 重用，也不讓牆鐘調整判它已死（#965 review）。
+  if (proc) return proc.state !== 'Z' && (!since?.startsWith('proc ') || since === `proc ${proc.start}`);
   const ps = spawnSync('ps', ['-p', String(pid), '-o', 'stat=', '-o', 'lstart='], { encoding: 'utf8', env: childEnv, stdio: ['ignore', 'pipe', 'ignore'] });
   if (ps.error) return true;
   const [, stat, start] = ps.stdout.trim().match(/^(\S+)\s+(.*)$/) ?? [];

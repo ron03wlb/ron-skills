@@ -1428,6 +1428,21 @@ test('#965 lstart 在執行中改變、Regression 失敗：前景那支以工作
   assert.equal(result.last, 'STOP regression 1');
 });
 
+test('#965 起工作行程時讀 /proc 失敗一次、之後 lstart 改變：/proc 讀得到後只看它，前景那支等到 MERGED、exit 0', { skip: !hasProc && '沒有 /proc：lstart 不會因牆鐘漂移' }, t => {
+  const preload = join(realTmpdir(), `pilot-land-procfail-${process.pid}.cjs`);
+  // 只在前景那支（不是 node -e 的中介行程，也還沒脫離）讓第一次讀 /proc/<pid>/stat 回 EIO：workerStart 只拿得到 ps 身分。
+  writeFileSync(preload, "if (!process.execArgv.includes('-e') && !process.env.PILOT_LAND_DETACHED) { const fs = require('node:fs'); const read = fs.readFileSync; let failed = false;\n"
+    + "  fs.readFileSync = (file, ...rest) => { if (!failed && /^\\/proc\\/\\d+\\/stat$/.test(String(file))) { failed = true; throw Object.assign(new Error('io'), { code: 'EIO' }); } return read(file, ...rest); }; require('node:module').syncBuiltinESMExports(); }\n");
+  t.after(() => rmSync(preload, { force: true }));
+  const ps = fakePs(t, 'drift');
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { PATH: ps.PATH, NODE_OPTIONS: `--require=${preload}` } });
+  const result = f.land(f.key, '--check-command', 'sleep 3; bin/check');
+  assert.doesNotMatch(result.stderr, /沒留下 exit code/);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.last, /^MERGED 1 [0-9a-f]{40}$/);
+  assert.ok(ps.calls() >= 1, '前景那支沒有退回 ps 取身分：preload 沒生效');
+});
+
 test('#965 ps 暫時失敗（連續六次 exit 1）：活著的工作行程不被判成已死，前景那支等到 MERGED、exit 0', t => {
   const ps = fakePs(t, 'flaky');
   const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { PATH: ps.PATH } });
