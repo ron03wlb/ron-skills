@@ -1213,80 +1213,87 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     command = hookInput?.tool_input?.command ?? '';
     runInBackground = hookInput?.tool_input?.run_in_background;
   } catch { process.exit(0); }
-  // 所有拒絕共用：指令含寫檔時補一句，寫檔也沒有執行（retro spay2 e9234021#4）。
-  const deny = message => {
-    process.stderr.write(message + (writesFile(command) ? '本指令中的寫檔也未執行；寫檔另開一個呼叫。\n' : '') + chainedNote(command));
+  // 分析丟例外（遞迴 parser 遇到極深的巢狀引號會 RangeError）時，行程會 exit 1；Claude Code 只在 exit 2 才拒絕，exit 1 等於放行。
+  // 所以分析的任何例外都改成拒絕（#959）。deny 的 process.exit(2) 不是例外，照舊結束。
+  try {
+    // 所有拒絕共用：指令含寫檔時補一句，寫檔也沒有執行（retro spay2 e9234021#4）。
+    const deny = message => {
+      process.stderr.write(message + (writesFile(command) ? '本指令中的寫檔也未執行；寫檔另開一個呼叫。\n' : '') + chainedNote(command));
+      process.exit(2);
+    };
+    const reason = bypassReason(command);
+    if (reason === AMBIGUOUS_QUOTE) {
+      deny('拒絕：雙引號內跨行的 `$((` 可讀成算術或命令替換，兩種讀法的收尾引號不同，hook 判斷不了哪些指令會執行（#957）。'
+        + '命令替換改寫成 `$( (`（中間加空白），算術寫成一行或先存進變數。\n');
+    }
+    if (reason) {
+      deny(`拒絕：指令以 ${reason} 繞過 git hook。整合分支 guard 與 push gate 都在 hook 內；照常執行 git，讓 hook 跑完。hook 失敗時修正原因或回報使用者。\n`);
+    }
+    const backtick = heredocBacktickReason(command);
+    if (backtick) {
+      const { delimiter, op } = backtick;
+      deny(`拒絕：here-doc 分隔字沒加引號（${op}${delimiter}），本文的反引號會被 shell 當成命令替換執行：${backtick.line}\n`
+        + `分隔字改加引號（${op}'${delimiter}'），本文要用的 shell 變數改由環境變數或 argv 傳入（例：\`python3 - "$S" ${op}'${delimiter}'\` 讀 sys.argv[1]，或 \`export S\` 後讀 os.environ）；`
+        + '真的要命令替換時改寫成 `$(…)`，字面反引號寫成 `\\``。\n');
+    }
+    if (wideGrepReason(command)) {
+      const excerpt = existsSync(join(process.env.CLAUDE_PROJECT_DIR || '.', 'scripts', 'doc-excerpt.mjs'));
+      deny('拒絕：grep -o 的 pattern 前後都有 `.{0,n}`，Claude Code 的 grep（ugrep）會報 `exceeds complexity limits`、exit 2。'
+        + (excerpt ? "改用 `node scripts/doc-excerpt.mjs '<詞>' <檔案>…`（前後各取 60 字，`--width <n>` 調整）。\n"
+          : '改用 Python 讀檔，以 `re.finditer` 取比對處前後的字。\n'));
+    }
+    const detach = detachFinding(command, hookInput?.cwd || process.cwd());
+    if (detach) {
+      deny(`拒絕：\`${detach.summary}\` 會讓 HEAD 離開分支（detached HEAD），之後的 commit 不在任務分支上。`
+        + (detach.prefix ? '在本來就 detached 的工作樹上切到本機分支時，`git checkout --detach` 只能單獨一個呼叫或只接在 `git fetch` 之後'
+          + '（前面可以有 `cd` 到目前目錄，fetch 可接 `| tail -N`／`| head -N`）：其他前段可能改變目錄或 HEAD，hook 無法判定；把前段拆到另一個呼叫。' : '')
+        + '只要讀舊版內容用 `git show <rev>:<path>`'
+        + '（整棵樹用 `git archive <rev> | tar -x -C <暫存目錄>`）；要把檔案還原成舊版用 `git checkout <rev> -- <path>`（帶路徑，HEAD 不動）。'
+        + '暫存 clone 用 `git switch -c <tmp> <rev>`。\n');
+    }
+    if (selfMatchLoopReason(command)) {
+      deny('拒絕：while／until 迴圈裡的 `pgrep -f` 會比對到執行這個迴圈的 shell 本身（它的命令列含同一段 pattern），迴圈永遠不會結束。'
+        + '等自己啟動的長指令：改用 Bash tool 的 run_in_background: true，等完成通知；等既有程序：先取 pid，改用 `while kill -0 <pid> 2>/dev/null; do sleep 30; done`。\n');
+    }
+    if (symlinkedSedReason(command, hookInput?.cwd || process.cwd())) {
+      deny('拒絕：sed 經 symlink 讀 tool-results 存檔，script 又不是純行號列印（`sed -n \'<N>,<M>p\'`）時，Claude Code 會停在權限提示，auto 模式也不會自動放行，分頁卡到有人回答為止。'
+        + "改用 Read 工具帶 offset／limit；或先 `grep -n '<字樣>' <檔>` 找行號，再 `sed -n '<N>,<M>p' <檔>`；或 `awk '/起/,/迄/' <檔>`。\n");
+    }
+    const args = process.argv.slice(2);
+    const job = backgroundJobReason(command, values(args, '--long-wait'));
+    if (job) {
+      deny(`拒絕：以 shell \`&\` 在前景 Bash 背景化 ${job}，結束時不會觸發 task notification。去掉 \`&\`，改用 Bash tool 的 run_in_background: true 執行同一指令。\n`);
+    }
+    const chainedWait = chainedLongWaitReason(command, values(args, '--long-wait'));
+    if (chainedWait) {
+      deny(`拒絕：${chainedWait} 前面串了其他指令（\`&&\`／\`;\`）。長等待指令（watcher）單獨一個背景呼叫：task notification 的摘要是整個呼叫的描述，串在一起就看不出是哪個 worker 交件。先跑前面的指令，再以 Bash tool 的 run_in_background: true 單獨執行 ${chainedWait}（前面可以有 \`cd\` 或變數指派）。\n`);
+    }
+    const found = filteredOutput(command, values(args, '--whole-output'));
+    if (found) {
+      const { spec, filter } = found;
+      deny(`拒絕：${spec} 的輸出以 ${filter} 過濾。這個輸出要整份讀：底下的縮排明細行會被濾掉，下一輪誤判為沒變。拿掉管線，把這個指令單獨放在一個 Bash 呼叫執行（不與其他讀檔或指令以 \`;\`／\`&&\` 串接，前面可有 \`cd\`；可能較久時設較長 timeout）。\n`);
+    }
+    const gate = exitGateReason(command, values(args, '--exit-gate'));
+    if (gate) {
+      const rewrite = exitGateRewrite(command, gate.script, scratchpadDir(hookInput));
+      deny(`拒絕：${gate.script} 接 ${gate.filter}，回報的 exit code 是 ${gate.filter} 的，gate 失敗也顯示成功。`
+        + (rewrite ? `\n改成以下這行重送（輸出寫進 scratchpad 的 log，回報的是 gate 的 exit code）：\n${rewrite}\n`
+          : '改成 `<指令> > <log> 2>&1; rc=$?; tail -n 20 <log>; exit $rc`。\n'));
+    }
+    const status = pipeStatusReason(command);
+    if (status) {
+      deny(`拒絕：管線最後一段是 ${status.filter}，之後讀的 \`$?\` 是 ${status.filter} 的結束碼（幾乎都是 0），不是前面指令的。`
+        + `\n改成以下這行重送（\`$?\` 換成管線第一支的結束碼；也可以先寫進 log：\`<指令> > <log> 2>&1; rc=$?; tail <log>\`）：\n${status.rewrite}\n`);
+    }
+    const foreground = foregroundReason(command, [...values(args, '--background-only'), ...BUILTIN_BACKGROUND_ONLY], runInBackground);
+    if (foreground) {
+      deny(`拒絕：${foreground} 在前景執行，會把這個 session 擋到它結束（最多 600 秒），期間 worker 的結果都不會被處理。改用 Bash tool 的 run_in_background: true 執行同一指令，結束時會收到通知；要過濾輸出時先寫進 log（\`> <log> 2>&1\`），通知後再 grep／tail（背景的管線輸出有緩衝，提早讀是空的）。\n`);
+    }
+    if (chainedHandoff(command)) {
+      deny('拒絕：pilot-handoff.mjs 與其他指令串在同一個 Bash 呼叫，前面的結果印出時已經交接，交接內容會漏掉它。先跑其他指令、讀完結果，再單獨執行 pilot-handoff.mjs（前面可以有 `cd` 或變數指派）。\n');
+    }
+  } catch (err) {
+    process.stderr.write(`拒絕：指令形狀超出 hook 能解析的範圍（${err?.name ?? 'Error'}）；拆成較短的指令或改寫巢狀引號後重送。（#959）\n`);
     process.exit(2);
-  };
-  const reason = bypassReason(command);
-  if (reason === AMBIGUOUS_QUOTE) {
-    deny('拒絕：雙引號內跨行的 `$((` 可讀成算術或命令替換，兩種讀法的收尾引號不同，hook 判斷不了哪些指令會執行（#957）。'
-      + '命令替換改寫成 `$( (`（中間加空白），算術寫成一行或先存進變數。\n');
-  }
-  if (reason) {
-    deny(`拒絕：指令以 ${reason} 繞過 git hook。整合分支 guard 與 push gate 都在 hook 內；照常執行 git，讓 hook 跑完。hook 失敗時修正原因或回報使用者。\n`);
-  }
-  const backtick = heredocBacktickReason(command);
-  if (backtick) {
-    const { delimiter, op } = backtick;
-    deny(`拒絕：here-doc 分隔字沒加引號（${op}${delimiter}），本文的反引號會被 shell 當成命令替換執行：${backtick.line}\n`
-      + `分隔字改加引號（${op}'${delimiter}'），本文要用的 shell 變數改由環境變數或 argv 傳入（例：\`python3 - "$S" ${op}'${delimiter}'\` 讀 sys.argv[1]，或 \`export S\` 後讀 os.environ）；`
-      + '真的要命令替換時改寫成 `$(…)`，字面反引號寫成 `\\``。\n');
-  }
-  if (wideGrepReason(command)) {
-    const excerpt = existsSync(join(process.env.CLAUDE_PROJECT_DIR || '.', 'scripts', 'doc-excerpt.mjs'));
-    deny('拒絕：grep -o 的 pattern 前後都有 `.{0,n}`，Claude Code 的 grep（ugrep）會報 `exceeds complexity limits`、exit 2。'
-      + (excerpt ? "改用 `node scripts/doc-excerpt.mjs '<詞>' <檔案>…`（前後各取 60 字，`--width <n>` 調整）。\n"
-        : '改用 Python 讀檔，以 `re.finditer` 取比對處前後的字。\n'));
-  }
-  const detach = detachFinding(command, hookInput?.cwd || process.cwd());
-  if (detach) {
-    deny(`拒絕：\`${detach.summary}\` 會讓 HEAD 離開分支（detached HEAD），之後的 commit 不在任務分支上。`
-      + (detach.prefix ? '在本來就 detached 的工作樹上切到本機分支時，`git checkout --detach` 只能單獨一個呼叫或只接在 `git fetch` 之後'
-        + '（前面可以有 `cd` 到目前目錄，fetch 可接 `| tail -N`／`| head -N`）：其他前段可能改變目錄或 HEAD，hook 無法判定；把前段拆到另一個呼叫。' : '')
-      + '只要讀舊版內容用 `git show <rev>:<path>`'
-      + '（整棵樹用 `git archive <rev> | tar -x -C <暫存目錄>`）；要把檔案還原成舊版用 `git checkout <rev> -- <path>`（帶路徑，HEAD 不動）。'
-      + '暫存 clone 用 `git switch -c <tmp> <rev>`。\n');
-  }
-  if (selfMatchLoopReason(command)) {
-    deny('拒絕：while／until 迴圈裡的 `pgrep -f` 會比對到執行這個迴圈的 shell 本身（它的命令列含同一段 pattern），迴圈永遠不會結束。'
-      + '等自己啟動的長指令：改用 Bash tool 的 run_in_background: true，等完成通知；等既有程序：先取 pid，改用 `while kill -0 <pid> 2>/dev/null; do sleep 30; done`。\n');
-  }
-  if (symlinkedSedReason(command, hookInput?.cwd || process.cwd())) {
-    deny('拒絕：sed 經 symlink 讀 tool-results 存檔，script 又不是純行號列印（`sed -n \'<N>,<M>p\'`）時，Claude Code 會停在權限提示，auto 模式也不會自動放行，分頁卡到有人回答為止。'
-      + "改用 Read 工具帶 offset／limit；或先 `grep -n '<字樣>' <檔>` 找行號，再 `sed -n '<N>,<M>p' <檔>`；或 `awk '/起/,/迄/' <檔>`。\n");
-  }
-  const args = process.argv.slice(2);
-  const job = backgroundJobReason(command, values(args, '--long-wait'));
-  if (job) {
-    deny(`拒絕：以 shell \`&\` 在前景 Bash 背景化 ${job}，結束時不會觸發 task notification。去掉 \`&\`，改用 Bash tool 的 run_in_background: true 執行同一指令。\n`);
-  }
-  const chainedWait = chainedLongWaitReason(command, values(args, '--long-wait'));
-  if (chainedWait) {
-    deny(`拒絕：${chainedWait} 前面串了其他指令（\`&&\`／\`;\`）。長等待指令（watcher）單獨一個背景呼叫：task notification 的摘要是整個呼叫的描述，串在一起就看不出是哪個 worker 交件。先跑前面的指令，再以 Bash tool 的 run_in_background: true 單獨執行 ${chainedWait}（前面可以有 \`cd\` 或變數指派）。\n`);
-  }
-  const found = filteredOutput(command, values(args, '--whole-output'));
-  if (found) {
-    const { spec, filter } = found;
-    deny(`拒絕：${spec} 的輸出以 ${filter} 過濾。這個輸出要整份讀：底下的縮排明細行會被濾掉，下一輪誤判為沒變。拿掉管線，把這個指令單獨放在一個 Bash 呼叫執行（不與其他讀檔或指令以 \`;\`／\`&&\` 串接，前面可有 \`cd\`；可能較久時設較長 timeout）。\n`);
-  }
-  const gate = exitGateReason(command, values(args, '--exit-gate'));
-  if (gate) {
-    const rewrite = exitGateRewrite(command, gate.script, scratchpadDir(hookInput));
-    deny(`拒絕：${gate.script} 接 ${gate.filter}，回報的 exit code 是 ${gate.filter} 的，gate 失敗也顯示成功。`
-      + (rewrite ? `\n改成以下這行重送（輸出寫進 scratchpad 的 log，回報的是 gate 的 exit code）：\n${rewrite}\n`
-        : '改成 `<指令> > <log> 2>&1; rc=$?; tail -n 20 <log>; exit $rc`。\n'));
-  }
-  const status = pipeStatusReason(command);
-  if (status) {
-    deny(`拒絕：管線最後一段是 ${status.filter}，之後讀的 \`$?\` 是 ${status.filter} 的結束碼（幾乎都是 0），不是前面指令的。`
-      + `\n改成以下這行重送（\`$?\` 換成管線第一支的結束碼；也可以先寫進 log：\`<指令> > <log> 2>&1; rc=$?; tail <log>\`）：\n${status.rewrite}\n`);
-  }
-  const foreground = foregroundReason(command, [...values(args, '--background-only'), ...BUILTIN_BACKGROUND_ONLY], runInBackground);
-  if (foreground) {
-    deny(`拒絕：${foreground} 在前景執行，會把這個 session 擋到它結束（最多 600 秒），期間 worker 的結果都不會被處理。改用 Bash tool 的 run_in_background: true 執行同一指令，結束時會收到通知；要過濾輸出時先寫進 log（\`> <log> 2>&1\`），通知後再 grep／tail（背景的管線輸出有緩衝，提早讀是空的）。\n`);
-  }
-  if (chainedHandoff(command)) {
-    deny('拒絕：pilot-handoff.mjs 與其他指令串在同一個 Bash 呼叫，前面的結果印出時已經交接，交接內容會漏掉它。先跑其他指令、讀完結果，再單獨執行 pilot-handoff.mjs（前面可以有 `cd` 或變數指派）。\n');
   }
 }

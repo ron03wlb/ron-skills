@@ -3,7 +3,7 @@ import { after, test } from 'node:test';
 import './test/isolate-git-env.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { spawnHook, unfinishedExports, unfinishedHookRuns } from './test/hook-timeout.mjs';
+import { spawnHook, unexpectedHookExits, unfinishedExports, unfinishedHookRuns } from './test/hook-timeout.mjs';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1410,6 +1410,13 @@ test('shell 形狀語料：每個切字的 export 都在逾時內結束', () => 
 
 test('shell 形狀語料：整支 hook 以每個形狀當指令都在逾時內結束', async () => {
   const failures = await unfinishedHookRuns(script, { input: command => ({ cwd: outsideRepo, tool_input: { command } }), args: [...ARGS, '--exit-gate', 'batch-merge.mjs'], cwd: outsideRepo });
+  assert.deepEqual(failures, []);
+});
+
+// #959：parser 遞迴過深丟 RangeError，行程 exit 1，Claude Code 只在 exit 2 才拒絕，等於放行。
+// 整支 hook 對語料與極深形狀的 exit code 只能是 0（放行）或 2（拒絕）。
+test('shell 形狀語料與極深形狀：整支 hook 的 exit code 只有 0 或 2', async () => {
+  const failures = await unexpectedHookExits(script, { input: command => ({ cwd: outsideRepo, tool_input: { command } }), args: [...ARGS, '--exit-gate', 'batch-merge.mjs'], cwd: outsideRepo });
   assert.deepEqual(failures, []);
 });
 
