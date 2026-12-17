@@ -57,6 +57,9 @@
 //   `<<'EOF'`／`<<"EOF"`／`<<\EOF`、本文只有 `$(…)` 或 `\``、引號與註解裡的 `<<EOF` 不攔。
 //   已知限制：不另外認算術（#955 退回 #939 起的算術特例），`$((1<<2))`、`((a<<2))` 的 `<<2` 也當成分隔字 2 的 here-doc；
 //   後面剛好有一行 `2` 時，那行之前的真 here-doc 會被當成它的本文而漏攔（investing#955 P3），寧可如此也不讓雙引號內的 `$((` 吞掉後面的指令。
+// 另攔雙引號內跨行的 `$((` 讀成算術與命令替換時收尾引號不同（內建規則，見 doubleQuoted 與 AMBIGUOUS_QUOTE；#957，investing#987：
+//   `echo "$((echo '"'⏎) )"; git push --no-verify; : '⏎'` 照文字讀法在 `'"'` 收尾，後面的單引號吞掉 `--no-verify`）：hook 判斷不了哪些指令會執行，整個拒絕，
+//   訊息「雙引號內跨行的 `$((` 可讀成算術或命令替換…」；actionable：命令替換改寫成 `$( (`，算術寫成一行或先存進變數。
 // `--background-only` 另有內建項目 BUILTIN_BACKGROUND_ONLY（`orca-session-send.mjs --when-idle`，retro spay2 1a01bf03#8），訊息同 `--background-only`。
 // 另攔 `sed` 經 symlink 讀 Claude Code 的 tool-results 存檔（內建規則，見 symlinkedSedReason；retro spay2 a8ac7c86#1：Orca profile 的設定目錄
 //   `projects` 是 symlink，`f=<…/projects/<專案>/<session>/tool-results/x.txt>; sed -n '/### C2:/,/### C19:/p' $f | cut -c1-700` 停在權限提示 11.5 小時，auto 模式也沒有自動放行）：
@@ -93,13 +96,33 @@ function singleQuoted(text, start) {
  *  `$((…))` 也走 `$(` 分支，整段進 subs，寧可多攔（#955：#939 起的算術特例三輪修正後仍能 `--no-verify` 繞過，整個退回）。
  *  closingParen 不認算術：`$((1<<E` 的 `<<E`、`$(( 1 #))` 的 `#` 會一路吞到換行之後，把收尾引號後面的指令當成 here-doc 本文或註解
  *  （investing#987 的五條反例）。所以 `$((` 開頭的替換跨行或找不到結尾時兩種讀法都留：命令替換讀法的內容照樣進 subs，
- *  另外把 `$((` 當文字繼續掃這個雙引號，結尾是之後第一個收尾引號；範圍內再出現的 `$((` 已在 subs 裡，只當文字（巢狀才不會各掃一遍）。 */
+ *  另外把 `$((` 當文字繼續掃這個雙引號，結尾是之後第一個收尾引號；範圍內再出現的 `$((` 已在 subs 裡，只當文字（巢狀才不會各掃一遍）。
+ *  命令替換讀法有結尾時，它之後的收尾引號要和文字讀法的同一個（#957：`"$((echo '"'⏎) )"` 的文字讀法在 `'"'` 收尾，
+ *  後面的 `'` 開出單引號吞掉 `git push --no-verify`）。不同時當成不成對（回 null），並記在 quoteAmbiguity，bypassReason 據此整個拒絕：
+ *  兩種讀法之後的文字各自比對都可能漏（原文比對被換行切開、`"git"` 不比對），hook 判斷不了哪些指令會執行。
+ *  命令替換讀法找不到結尾（`"$(( 1 #))"`）照舊只用文字讀法。 */
 function doubleQuoted(text, start) {
+  const quoted = memoized(text, 'quote', start + 1, quotedFrom);
+  if (quoted !== AMBIGUOUS) return quoted;
+  quoteAmbiguity.found = true;
+  return null;
+}
+
+/** quotedFrom 的結果：跨行 `$((` 的兩種讀法收尾引號不同。 */
+const AMBIGUOUS = Object.freeze({});
+
+/** 這次 bypassReason 掃描中是否遇過 AMBIGUOUS；bypassReason 開頭歸零。 */
+const quoteAmbiguity = { found: false };
+
+/** 從 text[from] 起掃到雙引號收尾（doubleQuoted 的本體；開頭引號在 from 之前）。 */
+function quotedFrom(text, from) {
   let literal = '';
   const subs = [];
   let arithmeticUntil = -1;
-  for (let i = start + 1; i < text.length;) {
-    if (text[i] === '"') return { literal, subs, end: i + 1 };
+  // 兩種讀法都留的 `$((` 各自在命令替換讀法下的收尾位置；文字讀法收尾時都要相同。
+  const ends = [];
+  for (let i = from; i < text.length;) {
+    if (text[i] === '"') return ends.every(end => end === i + 1) ? { literal, subs, end: i + 1 } : AMBIGUOUS;
     if (text[i] === '\\') {
       literal += /["\\$`]/.test(text[i + 1] ?? '') ? text[i + 1] : text.slice(i, i + 2);
       i += 2;
@@ -109,7 +132,11 @@ function doubleQuoted(text, start) {
     } else if (text.startsWith('$(', i)) {
       const end = closingParen(text, i + 2);
       if (text[i + 2] === '(' && (end < 0 || text.slice(i, end).includes('\n'))) {
-        if (end >= 0) subs.push(text.slice(i + 2, end));
+        if (end >= 0) {
+          subs.push(text.slice(i + 2, end));
+          // 命令替換讀法之後找不到收尾引號或本身不一致也算（-1 不會等於任何收尾位置）。
+          ends.push(memoized(text, 'quote', end + 1, quotedFrom)?.end ?? -1);
+        }
         arithmeticUntil = end < 0 ? text.length : end;
         literal += '$((';
         i += 3;
@@ -130,6 +157,25 @@ function doubleQuoted(text, start) {
   return null;
 }
 
+/** doubleQuoted 與 closingParen 依 (text, 種類, 起點) 記住結果：兩者只依 text 與起點而定。
+ *  closingParen 掃進後面的雙引號、雙引號又為 `$((` 呼叫 closingParen，同一個起點不記住會被各層重掃，每多一行 `"$(( 1 #))"` 耗時翻倍（#957）。
+ *  依 text 分開記（命令替換的內容會另外遞迴掃），超過 MEMO_TEXTS 份整份清掉重來。 */
+function memoized(text, kind, start, compute) {
+  let memo = memos.get(text);
+  if (!memo) {
+    if (memos.size >= MEMO_TEXTS) memos.clear();
+    memos.set(text, memo = new Map());
+  }
+  // 鍵是數字：起點乘 2，雙引號（'quote'）加 1。
+  const key = start * 2 + (kind === 'quote');
+  let result = memo.get(key);
+  if (result === undefined) memo.set(key, result = compute(text, start));
+  return result;
+}
+
+const memos = new Map();
+const MEMO_TEXTS = 64;
+
 /** 換行之後的 here-doc 內容（delimiters 是 heredocOf 的 { word, strip }，依出現順序）：回傳結束標記那行之後的位置；找不到標記為 -1。
  *  `<<` 的結尾標記要整行相符，只有 `<<-` 先剝行首 tab（bash、zsh 都是；#939：`<<EOF` 被 `<TAB>EOF` 提前結束）。 */
 function heredocEnd(text, lineStart, delimiters) {
@@ -149,6 +195,11 @@ function heredocEnd(text, lineStart, delimiters) {
 /** text[start] 在 `$(` 之後 → 對應 `)` 的位置（略過引號、註解與 here-doc）；找不到為 -1。
  *  不另外認算術（#955）：`$((1<<2))` 的 `<<2` 也當 here-doc、`#` 也當註解；雙引號內的 `$((` 怎麼補見 doubleQuoted。 */
 function closingParen(text, start) {
+  return memoized(text, 'paren', start, parenFrom);
+}
+
+/** closingParen 的本體。 */
+function parenFrom(text, start) {
   let depth = 1;
   let delimiters = [];
   for (let i = start; i < text.length;) {
@@ -285,14 +336,18 @@ const REDIRECT = /(?<![^\s;&|(])(?:\d+|&)?(?:>>?|<(?!<))[&|]?\s*[^\s;&|()<>]*/g;
  * @returns {string|null} 命中的繞過方式；未命中為 null
  */
 export function bypassReason(command) {
+  quoteAmbiguity.found = false;
   // 兩份視圖：替換內容插回原位（抓 `$(…)` 裡的 git），以及不插（雙引號內的 `$(…)`、反引號不切斷外層指令，
   // `git commit -m "$(cat <<'EOF' … EOF⏎)" --no-verify` 的旗標才和 git 同段；#339 之前與之後都放行，#412 的繞過語料找到）。
   for (const inlineSubs of [true, false]) {
     const view = commandView(command, false, inlineSubs).replace(CONTINUATION, ' ').replace(REDIRECT, ' ');
     for (const [pattern, reason] of BYPASS) if (pattern.test(view)) return reason;
   }
-  return null;
+  return quoteAmbiguity.found ? AMBIGUOUS_QUOTE : null;
 }
+
+/** bypassReason 的結果：雙引號內跨行的 `$((` 兩種讀法收尾引號不同（見 doubleQuoted），訊息另寫。 */
+export const AMBIGUOUS_QUOTE = '雙引號內跨行的 $(( 讀法不明';
 
 /** gate 類判定（exit-gate、串接交接、background-only）用的比對文字：見 commandView 的 codeIsData。 */
 const gateView = command => commandView(command, true);
@@ -1161,6 +1216,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     process.exit(2);
   };
   const reason = bypassReason(command);
+  if (reason === AMBIGUOUS_QUOTE) {
+    deny('拒絕：雙引號內跨行的 `$((` 可讀成算術或命令替換，兩種讀法的收尾引號不同，hook 判斷不了哪些指令會執行（#957）。'
+      + '命令替換改寫成 `$( (`（中間加空白），算術寫成一行或先存進變數。\n');
+  }
   if (reason) {
     deny(`拒絕：指令以 ${reason} 繞過 git hook。整合分支 guard 與 push gate 都在 hook 內；照常執行 git，讓 hook 跑完。hook 失敗時修正原因或回報使用者。\n`);
   }
