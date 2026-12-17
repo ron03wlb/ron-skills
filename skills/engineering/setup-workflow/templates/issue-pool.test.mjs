@@ -1491,6 +1491,13 @@ test('view：本文或留言提到、卻不在 workflow-templates.json 的範本
   assert.deepEqual({ ...out, noTemplateCopy: undefined }, { ...ISSUE_941, noTemplateCopy: undefined });
 });
 
+test('view：短寫 templates/<名稱> 與 lib/ 子目錄也收，別的 skill 的 templates/ 不收（#945 review，#848 的 brief 只寫短寫）', () => {
+  const issue = { ...ISSUE_941, body: '改 `templates/claude-hook-git-bypass.mjs`、`templates/lib/new-helper.mjs`，參考 `skills/other/templates/x.md`。', comments: [] };
+  const { run, repo } = fakeGh({ views: [issue] });
+  writeCopies(repo, { 'scripts/issue-pool.mjs': { template: 'skills/engineering/setup-workflow/templates/issue-pool.mjs' } });
+  assert.deepEqual(JSON.parse(run('view', '941').stdout).noTemplateCopy, ['claude-hook-git-bypass.mjs', 'lib/new-helper.mjs']);
+});
+
 test('view：沒有 workflow-templates.json（consumer）或全都有副本時不加 noTemplateCopy（#945）', () => {
   const none = fakeGh({ views: [ISSUE_941] });
   assert.equal('noTemplateCopy' in JSON.parse(none.run('view', '941').stdout), false);
