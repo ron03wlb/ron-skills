@@ -119,10 +119,14 @@ function quotedFrom(text, from) {
   let literal = '';
   const subs = [];
   let arithmeticUntil = -1;
-  // 兩種讀法都留的 `$((` 各自在命令替換讀法下的收尾位置；文字讀法收尾時都要相同。
-  const ends = [];
+  // 兩種讀法都留的 `$((` 在命令替換讀法下的 `)` 之後一格。文字讀法剛好掃到這格時，之後兩種讀法的掃法相同，收尾引號必然一樣；
+  // 在這格之前收尾或跳過它（範圍內的 `$(`、反引號、反斜線越過結尾）就是不一致。不另外遞迴掃命令替換讀法之後的部分：
+  // 依序的跨行 `$((` 各遞迴一次是平方級，3000 個就 stack overflow（#957 review 第 1 輪）。
+  let checkpoint = -1;
   for (let i = from; i < text.length;) {
-    if (text[i] === '"') return ends.every(end => end === i + 1) ? { literal, subs, end: i + 1 } : AMBIGUOUS;
+    if (i === checkpoint) checkpoint = -1;
+    else if (checkpoint >= 0 && i > checkpoint) return AMBIGUOUS;
+    if (text[i] === '"') return checkpoint < 0 ? { literal, subs, end: i + 1 } : AMBIGUOUS;
     if (text[i] === '\\') {
       literal += /["\\$`]/.test(text[i + 1] ?? '') ? text[i + 1] : text.slice(i, i + 2);
       i += 2;
@@ -134,8 +138,7 @@ function quotedFrom(text, from) {
       if (text[i + 2] === '(' && (end < 0 || text.slice(i, end).includes('\n'))) {
         if (end >= 0) {
           subs.push(text.slice(i + 2, end));
-          // 命令替換讀法之後找不到收尾引號或本身不一致也算（-1 不會等於任何收尾位置）。
-          ends.push(memoized(text, 'quote', end + 1, quotedFrom)?.end ?? -1);
+          checkpoint = end + 1;
         }
         arithmeticUntil = end < 0 ? text.length : end;
         literal += '$((';

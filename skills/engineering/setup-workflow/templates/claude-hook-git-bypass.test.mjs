@@ -1317,13 +1317,15 @@ test('hook：雙引號內跨行 $(( 兩種讀法結尾不一致時拒絕（#957�
 });
 
 // #957：`"$(( 1 #))"` 每行的 `#` 讓 closingParen 掃進下一行的引號，沒記住起點時每多一行耗時翻倍（26 行超過 70 秒，hook 逾時不擋）。
-test('hook：多行 "$(( 1 #))" 在 1 秒內結束（#957）', () => {
-  const command = '"$(( 1 #))"\n'.repeat(26);
-  const result = spawnSync(process.execPath, [script], {
-    cwd: outsideRepo, input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', timeout: 1000, killSignal: 'SIGKILL',
-  });
-  assert.equal(result.error?.code, undefined, '1 秒內沒有結束');
-  assert.equal(result.status, 0, result.stderr);
+// #957 review 第 1 輪：同一個雙引號裡依序的跨行 `$((`，各自遞迴掃命令替換讀法之後的部分是平方級，3000 個就 stack overflow（exit 1 不擋）。
+test('hook：多行 "$(( 1 #))" 與依序的跨行 $(( 在 1 秒內結束（#957）', () => {
+  for (const [command, status] of [['"$(( 1 #))"\n'.repeat(26), 0], [`echo "${'$((echo a\n) )'.repeat(3000)}"; git push --no-verify`, 2]]) {
+    const result = spawnSync(process.execPath, [script], {
+      cwd: outsideRepo, input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', timeout: 1000, killSignal: 'SIGKILL',
+    });
+    assert.equal(result.error?.code, undefined, '1 秒內沒有結束');
+    assert.equal(result.status, status, result.stderr);
+  }
 });
 
 // #955 review 第 1 輪：runs() 的路徑前綴為了效能排除 `(`、`)`，跳脫的 `\(`、`\)` 仍是路徑的一部分，gate 照攔。
