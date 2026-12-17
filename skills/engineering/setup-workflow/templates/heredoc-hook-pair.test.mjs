@@ -1,0 +1,38 @@
+// 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
+// claude-hook-git-bypass.mjs 與 claude-hook-zsh-equals.mjs 的合測（ron-skills #963）：同一批 #498 寫法各送進兩支 hook（process 層，
+// 不 import 被測的 export，下游任一份換成舊版也看得到），任一支 exit 2 就算擋下；兩份副本必須一起同步、一起退回，並一起跑這支。
+import { test } from 'node:test';
+import './test/isolate-git-env.mjs';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { ALLOWED, BLOCKED, pairVerdicts } from './heredoc-hook-pair.mjs';
+import { realTmpdir } from './test/real-tmpdir.mjs';
+
+const outsideRepo = mkdtempSync(join(realTmpdir(), 'heredoc-hook-pair-'));
+test.after(() => rmSync(outsideRepo, { recursive: true, force: true }));
+
+const verdicts = command => pairVerdicts(command, { cwd: outsideRepo });
+const describe = list => list.map(({ name, status, stderr }) => `${name} exit ${status}${stderr ? `：${stderr.trim().split('\n')[0]}` : ''}`).join('；');
+
+// 每條各自一個測試：共用迴圈裡的 assert 在第一條失敗就停，證明不了其餘幾條（#939）。
+for (const [label, command] of BLOCKED) {
+  test(`#498 寫法至少一支 hook exit 2：${label}`, () => {
+    const list = verdicts(command);
+    assert.ok(list.some(({ status }) => status === 2), `兩支 hook 都沒擋（${describe(list)}）：${JSON.stringify(command)}`);
+  });
+}
+
+for (const [label, command] of ALLOWED) {
+  test(`放行對照，兩支 hook 都 exit 0：${label}`, () => {
+    const list = verdicts(command);
+    assert.ok(list.every(({ status }) => status === 0), `有 hook 沒放行（${describe(list)}）：${JSON.stringify(command)}`);
+  });
+}
+
+test('Issue 列的三條寫法都在清單裡（investing#991）', () => {
+  const commands = BLOCKED.map(([, command]) => command);
+  for (const command of ['cat <<EOF\n\tEOF\n`x`\nEOF', 'cat > a.md <<EOF\n- 呼叫 `_no_session`', 'echo $((1<<2))\ncat <<EOF\n`x`\nEOF']) {
+    assert.ok(commands.includes(command), JSON.stringify(command));
+  }
+});
