@@ -945,12 +945,19 @@ async function detachAndRelay(detached) {
   };
   const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   // 工作行程結束時寫 exit 檔；沒寫就不在了（被 kill）時每秒查一次（workerAlive 也認得出殭屍與被重用的 pid）。
-  for (let i = 1; !existsSync(files.exit) && (i % 20 || workerAlive(pid, since)); i++) {
+  // 查不出結果（ps 暫時失敗）不算死：連續 5 次都查不出才放棄等候（#965）。
+  let unknown = 0;
+  const gone = () => {
+    const alive = workerAlive(pid, since);
+    unknown = alive === undefined ? unknown + 1 : 0;
+    return alive === false || unknown >= 5;
+  };
+  for (let i = 1; !existsSync(files.exit) && (i % 20 || !gone()); i++) {
     drain();
     pause(50);
   }
   // exit 檔寫在工作行程的 exit hook 最前面：等它真的結束（landing.pid 已移除）再返回，呼叫端緊接著重跑不會撞 STOP busy。
-  for (let i = 0; i < 100 && workerAlive(pid, since); i++) pause(20);
+  for (let i = 0; i < 100 && workerAlive(pid, since) !== false; i++) pause(20);
   drain();
   const exitText = existsSync(files.exit) ? readFileSync(files.exit, 'utf8').trim() : '';
   for (const fd of Object.values(fds)) closeSync(fd);
@@ -960,27 +967,59 @@ async function detachAndRelay(detached) {
   return 1;
 }
 
-/** 行程的開始時間（`ps -o lstart=`），讀不到時 undefined。 */
-function workerStart(pid) {
-  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', env: childEnv, stdio: ['ignore', 'pipe', 'ignore'] });
-  return ps.status === 0 ? ps.stdout.trim() || undefined : undefined;
+/**
+ * `/proc/<pid>/stat` 的狀態與開始時間（開機後的 clock ticks，不隨牆鐘調整而變）。
+ * 有 /proc 而 pid 不在時 'gone'；沒有 /proc（macOS）或讀不了時 undefined，改用 ps。
+ */
+function procStat(pid) {
+  let text;
+  try {
+    text = readFileSync(`/proc/${pid}/stat`, 'utf8'); // portability-ok: 沒有 /proc（macOS）時 procStat 回 undefined，改用 ps
+  } catch (error) {
+    return error.code === 'ENOENT' && existsSync('/proc/self/stat') ? 'gone' : undefined; // portability-ok: 只在有 /proc 時把 ENOENT 當成行程不在
+  }
+  // 命令名（第 2 欄）在括號裡、可能含空白與括號：從最後一個 ')' 之後數，第 3 欄是狀態、第 22 欄是 starttime。
+  const fields = text.slice(text.lastIndexOf(')') + 1).trim().split(/\s+/);
+  return /^\d+$/.test(fields[19] ?? '') ? { state: fields[0], start: fields[19] } : undefined;
 }
 
 /**
- * 自己起的工作行程還在：kill 0 成功（或 EPERM）、不是殭屍，而且開始時間還是起它時讀到的（pid 沒被重用）。
- * 不看命令列：`--title` 或 ps 的輸出寬度都會讓命令列裡沒有 `pilot-land`，活著的工作行程被當成已死（#844 review）。ps 跑不起來時只看 kill 0。
+ * 行程的身分：有 /proc 時 `proc <starttime ticks>`，否則 `ps <lstart>`；讀不到時 undefined。
+ * 只在沒有 /proc 時比 lstart：它是 btime + starttime 算出來的，WSL 牆鐘被調整時 btime 跟著變，同一個行程的 lstart 就變了（#965）。
  */
-function workerAlive(pid, since) {
+export function workerStart(pid) {
+  const proc = procStat(pid);
+  if (proc && proc !== 'gone') return `proc ${proc.start}`;
+  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', env: childEnv, stdio: ['ignore', 'pipe', 'ignore'] });
+  const start = ps.status === 0 ? ps.stdout.trim() : '';
+  return start ? `ps ${start}` : undefined;
+}
+
+/**
+ * 自己起的工作行程還在：true；確定不在了（kill 0 失敗、殭屍、或身分不是起它時讀到的，pid 被重用）：false；
+ * 查不出來（沒有 /proc 而 ps 非 0 結束或沒輸出）：undefined，由呼叫端重試。
+ * 不看命令列：`--title` 或 ps 的輸出寬度都會讓命令列裡沒有 `pilot-land`，活著的工作行程被當成已死（#844 review）。ps 跑不起來時只看 kill 0。
+ * @param {number} pid
+ * @param {string | undefined} since workerStart 在起它時讀到的身分
+ */
+export function workerAlive(pid, since) {
   try {
     process.kill(pid, 0);
   } catch (error) {
     if (error.code !== 'EPERM') return false;
   }
+  const proc = procStat(pid);
+  if (proc === 'gone') return false;
+  if (proc) {
+    if (proc.state === 'Z') return false;
+    if (!since?.startsWith('ps ')) return since === undefined || since === `proc ${proc.start}`;
+  }
   const ps = spawnSync('ps', ['-p', String(pid), '-o', 'stat=', '-o', 'lstart='], { encoding: 'utf8', env: childEnv, stdio: ['ignore', 'pipe', 'ignore'] });
   if (ps.error) return true;
   const [, stat, start] = ps.stdout.trim().match(/^(\S+)\s+(.*)$/) ?? [];
-  if (ps.status !== 0 || !stat || stat.startsWith('Z')) return false;
-  return since === undefined || start === since;
+  if (ps.status !== 0 || !stat) return undefined;
+  if (stat.startsWith('Z')) return false;
+  return !since?.startsWith('ps ') || `ps ${start}` === since;
 }
 
 /**
