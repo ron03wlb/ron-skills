@@ -81,37 +81,45 @@ const HEREDOC = /^<<(-?)\s*(['"]?)([\w.-]+)\2/;
 /** HEREDOC 的比對結果 → heredocEnd 要的 { word, strip }：只有 `<<-` 剝結尾標記行首的 tab（#939）。 */
 const heredocOf = match => ({ word: match[3], strip: match[1] === '-' });
 
-/** text[start] 是 `((` 的第一個 `(`（`((…))` 算術指令或 `$((…))` 算術展開）→ 對應 `))` 之後的位置；不成對為 -1。
+/** text[start] 是 `((` 的第一個 `(`（`((…))` 算術指令或 `$((…))` 算術展開）→ 對應 `))` 之後的位置；不是算術或不成對為 -1。
  *  裡面的 `<<` 是位移，不是 here-doc（#939：`echo $((1<<2))` 被當成分隔字 2 的 here-doc，找不到結尾就整段放行）。
- *  裡面的 `$(…)` 與反引號一樣會執行：略過它們的內容不數括號，有給 subs 時把內容推進去（#950：雙引號內的算術展開漏掉它們，`--no-verify` 放行）。 */
-function arithmeticEnd(text, start, subs = []) {
-  let depth = 0;
-  for (let i = start; i < text.length;) {
-    if (text.startsWith('$(', i) && text[i + 2] !== '(') {
-      const end = closingParen(text, i + 2);
-      if (end < 0) return -1;
-      subs.push(text.slice(i + 2, end));
-      i = end + 1;
-    } else if (text[i] === '`') {
-      const end = text.indexOf('`', i + 1);
-      if (end < 0) return -1;
-      subs.push(text.slice(i + 1, end));
-      i = end + 1;
-    } else {
-      if (text[i] === '(') depth++;
-      else if (text[i] === ')' && --depth === 0) return i + 1;
-      i++;
+ *  內層 `(` 的結尾用 closingParen 找（略過引號、反斜線與命令替換，不認註解），緊接 `)` 才算算術；`((cmd) )` 是包著子殼的子殼（#950）。
+ *  只數括號會把 `${x+"("}` 引號裡的 `(` 也算進去，結尾越過後面的指令或 here-doc（#953）；認不出時回 -1，呼叫端照一般文字掃（寧可多攔）。
+ *  算術裡的 `#` 不是註解（`$(( 1 # ))` 當成註解，結尾會延到後面的 `))`，跳過中間的 here-doc）。 */
+function arithmeticEnd(text, start) {
+  let memo = arithmeticMemos.get(text);
+  if (!memo) {
+    // 滿額時只逐出不在 heredocBacktickReason 遞迴堆疊上的 text：堆疊上的外層還沒掃完，清掉它的額度會歸零（#953 final review）。
+    // 門檻含堆疊上的份數，每次至少逐出 ARITHMETIC_MEMO_TEXTS 份；記憶體上限是 ARITHMETIC_MEMO_TEXTS 加遞迴深度。
+    if (arithmeticMemos.size >= ARITHMETIC_MEMO_TEXTS + scanningTexts.size) {
+      for (const key of arithmeticMemos.keys()) if (!scanningTexts.has(key)) arithmeticMemos.delete(key);
     }
+    arithmeticMemos.set(text, memo = { ends: new Map(), probes: 0 });
   }
-  return -1;
+  if (memo.ends.has(start)) return memo.ends.get(start);
+  // 探查次數用完就當認不出（不記住）：呼叫端照一般文字逐字掃（寧可多攔）。每次探查最多掃一遍 text，
+  // 總工作量因此是 O(ARITHMETIC_MAX_PROBES × 長度)，遞迴深度也不超過它（#953 review：4000 層 RangeError、認不出的層各掃一遍是 n²）。
+  if (memo.probes >= ARITHMETIC_MAX_PROBES) return -1;
+  memo.probes++;
+  const inner = closingParen(text, start + 2, false);
+  memo.ends.set(start, inner >= 0 && text[inner + 1] === ')' ? inner + 2 : -1);
+  return memo.ends.get(start);
 }
 
-/** text[start] 是 `$((` → bash 會不會把它當算術展開：內層 `(` 的結尾（略過引號、註解與命令替換）緊接 `)` 才是；
- *  `$((cmd) )`、`$((cmd)|cat)`、`$((cmd "x))") )` 是包著子殼的命令替換（#950）。 */
-function arithmeticInner(text, start) {
-  const inner = closingParen(text, start + 3);
-  return inner >= 0 && text[inner + 1] === ')';
-}
+/** 每份 text 每個 `((` 位置的 arithmeticEnd 結果與已用的探查次數：認不出的 `((` 逐字回退後，外層會再探同一批巢狀位置，
+ *  不記住的話深度 n 要 2^n 次（#953 final review：`echo $(( ((1+…1)+1) ))` 30 層逾時）。
+ *  記住的是 closingParen 的結果，它只依 text 與起點而定；探查次數用完後回的 -1 不記住，只讓結果偏向多攔。
+ *  依 text 分開記：heredocBacktickReason 掃外層途中會遞迴掃命令替換的內容，只留最近一份的話回到外層就整份重算、額度歸零（#953 final review）。 */
+const arithmeticMemos = new Map();
+
+/** heredocBacktickReason 遞迴堆疊上正在掃的 text → 層數；arithmeticMemos 滿額時不逐出它們。 */
+const scanningTexts = new Map();
+
+/** arithmeticMemos 最多記幾份不在掃描堆疊上的 text；滿了逐出這些重來（同一指令的命令替換很少超過這個數）。 */
+const ARITHMETIC_MEMO_TEXTS = 256;
+
+/** 每份 text 的算術探查上限；一般指令的 `((` 遠少於此。 */
+const ARITHMETIC_MAX_PROBES = 100;
 
 /** text[start] 是單引號開頭 → 結束位置與內容；不成對為 null。 */
 function singleQuoted(text, start) {
@@ -128,12 +136,8 @@ function doubleQuoted(text, start) {
     if (text[i] === '\\') {
       literal += /["\\$`]/.test(text[i + 1] ?? '') ? text[i + 1] : text.slice(i, i + 2);
       i += 2;
-    } else if (text.startsWith('$((', i) && arithmeticInner(text, i)) {
-      const end = arithmeticEnd(text, i + 1, subs);
-      if (end < 0) return null;
-      literal += text.slice(i, end);
-      i = end;
     } else if (text.startsWith('$(', i)) {
+      // `$((…))` 也走這裡，整段進 subs（#953：#939 起的字面化特例兩輪修正後仍吞掉收尾引號之後的指令）。
       const end = closingParen(text, i + 2);
       if (end < 0) return null;
       subs.push(text.slice(i + 2, end));
@@ -166,9 +170,10 @@ function heredocEnd(text, lineStart, delimiters) {
   return at;
 }
 
-/** text[start] 在 `$(` 之後 → 對應 `)` 的位置（略過引號、註解與 here-doc）；找不到為 -1。 */
-function closingParen(text, start) {
+/** text[start] 在 `$(` 之後 → 對應 `)` 的位置（略過引號、註解與 here-doc）；找不到為 -1。comments 為 false 時 `#` 是一般字元（算術裡）。 */
+function closingParen(text, start, comments = true) {
   let depth = 1;
+  let arithmetic;
   let delimiters = [];
   for (let i = start; i < text.length;) {
     const c = text[i];
@@ -177,7 +182,7 @@ function closingParen(text, start) {
       const quoted = (c === "'" ? singleQuoted : doubleQuoted)(text, i);
       if (!quoted) return -1;
       i = quoted.end;
-    } else if (c === '#' && /[\s;&|(]/.test(text[i - 1] ?? ' ')) {
+    } else if (comments && c === '#' && /[\s;&|(]/.test(text[i - 1] ?? ' ')) {
       const newline = text.indexOf('\n', i);
       if (newline < 0) return -1;
       i = newline;
@@ -185,8 +190,8 @@ function closingParen(text, start) {
       const match = HEREDOC.exec(text.slice(i));
       if (match) delimiters.push(heredocOf(match));
       i += match ? match[0].length : 2;
-    } else if (text.startsWith('((', i) && arithmeticEnd(text, i) > 0) {
-      i = arithmeticEnd(text, i);
+    } else if (text.startsWith('((', i) && (arithmetic = arithmeticEnd(text, i)) > 0) {
+      i = arithmetic;
     } else if (c === '\n' && delimiters.length) {
       i = heredocEnd(text, i + 1, delimiters);
       if (i < 0) return -1;
@@ -1105,7 +1110,21 @@ function bareBacktickLine(body) {
  * @returns {{delimiter: string, line: string, op: string}|null} 命中的分隔字、含反引號的那行與運算子（`<<` 或 `<<-`，改法提示要照抄）；未命中為 null
  */
 export function heredocBacktickReason(command) {
+  scanningTexts.set(command, (scanningTexts.get(command) ?? 0) + 1);
+  try {
+    return heredocScan(command);
+  } finally {
+    const depth = scanningTexts.get(command) - 1;
+    if (depth) scanningTexts.set(command, depth);
+    else scanningTexts.delete(command);
+  }
+}
+
+/** heredocBacktickReason 的本體；命令替換的內容遞迴回 heredocBacktickReason，掃描堆疊才記得到。 */
+function heredocScan(command) {
   let pending = [];
+  // 每個 `((` 只算一次結尾：arithmeticEnd 經 closingParen 處理巢狀算術，算兩次會讓深度 n 的巢狀要 2^n 次（#953）。
+  let arithmetic;
   for (let i = 0; i < command.length;) {
     const c = command[i];
     if (c === '\\') i += 2;
@@ -1126,7 +1145,7 @@ export function heredocBacktickReason(command) {
     } else if (c === '#' && /[\s;&|(]/.test(command[i - 1] ?? ' ')) {
       const newline = command.indexOf('\n', i);
       i = newline < 0 ? command.length : newline;
-    } else if (command.startsWith('((', i) && arithmeticEnd(command, i) > 0) i = arithmeticEnd(command, i);
+    } else if (command.startsWith('((', i) && (arithmetic = arithmeticEnd(command, i)) > 0) i = arithmetic;
     else if (command.startsWith('<<<', i)) i += 3;
     else if (command.startsWith('<<', i)) {
       const word = heredocWord(command, i);

@@ -1269,6 +1269,72 @@ test('hook：雙引號內算術展開裡的命令替換照樣攔，純算術放�
   }
 });
 
+// #953（investing#984 第二次推送審查）：#950 後雙引號內 `$((` 找結尾不理引號，`${x+"("}` 的 `(` 也數，結尾越過收尾的 `"` 吞掉後面的指令。
+// x 未設定時 `${x+"("}` 是空字串，bash／zsh 真的會跑 `git push --no-verify`。
+test('hook：雙引號內 $(( 裡引號中的括號不讓結尾越過收尾引號（#953）', () => {
+  const status = command => hook(JSON.stringify({ tool_name: 'Bash', tool_input: { command } })).status;
+  for (const command of [
+    'echo "$(( ${x+"("}1 ))"; git push --no-verify; echo ")"',
+    'echo "$(( $(git commit --no-verify -m x >/dev/null; echo 1) ))"',
+    'echo "$((`git push --no-verify`))"',
+    'echo $(( ${x+"("}1 )); git push --no-verify; echo ")"',
+  ]) assert.equal(status(command), 2, command);
+  assert.equal(status('echo "$((1<<2))"'), 0);
+});
+
+test('heredocBacktickReason：$(( 裡引號中的括號不讓算術結尾吞掉後面的 here-doc（#953）', () => {
+  for (const command of [
+    'echo $(( ${x+"("}1 ))\ncat <<EOF\n`x`\nEOF\necho ")"',
+    'echo "$(( ${x+"("}1 ))"\ncat <<EOF\n`x`\nEOF\necho ")"',
+    '(( y = ${x+"("}1 ))\ncat <<EOF\n`x`\nEOF\necho ")"',
+    'echo $((1<<2))\ncat <<EOF\n`x`\nEOF',
+    'echo "$((1<<2))"\ncat <<EOF\n`x`\nEOF',
+    // 算術裡的 `#` 不是註解：當成註解會把結尾延到後面的 `))`，整段 here-doc 被跳過（review 第 1 輪）。
+    'echo $(( 1 # ))\ncat <<EOF\n`x`\nEOF\n))',
+    '(( a = 1 # ))\ncat <<EOF\n`x`\nEOF\n))',
+  ]) assert.deepEqual(heredocBacktickReason(command), { delimiter: 'EOF', line: '`x`', op: '<<' }, command);
+  for (const command of ['echo $((1<<2))', 'echo "$((1<<2))"', 'echo $(( 1<<2 ))\necho ok']) assert.equal(heredocBacktickReason(command), null, command);
+});
+
+// 巢狀算術每層只掃一次：同一位置的 arithmeticEnd 算兩次，加上它改用 closingParen 互相遞迴，深度 n 要 2^n 次（#953 review 第 2 輪）；
+// 認不出的 `((`（內層結尾後不是 `)`）逐字回退後，外層又重探同一批巢狀位置，也是指數（#953 final review-only round）。
+test('hook：深層巢狀算術在時限內結束，認不出時仍把 << 當 here-doc（#953）', () => {
+  const run = command => hook(JSON.stringify({ tool_name: 'Bash', tool_input: { command } }));
+  for (const command of [
+    `echo $(( ${'(( '.repeat(30)}1${' ))'.repeat(30)} ))`,
+    `echo $(( ${'((1+'.repeat(30)}1${')+1)'.repeat(30)} ))`,
+    `echo $(( ${'(( '.repeat(30)}1${' ) )'.repeat(30)} ))`,
+    // 每層首次探查都多一層 arithmeticEnd ↔ closingParen 遞迴：4000 層會 RangeError（exit 1），bash 與 base 都是 0（#953 review 第 1 輪）。
+    `echo $(( ${'(( '.repeat(4000)}1${' ))'.repeat(4000)} ))`,
+  ]) {
+    const result = run(command);
+    assert.equal(result.status, 0, `${command}\n${result.stderr}`);
+  }
+  for (const command of [
+    `echo $(( ${'((1+'.repeat(30)}1${')+1)'.repeat(30)} ))\ncat <<EOF\n\`x\`\nEOF`,
+    `echo $(( ${'(( '.repeat(30)}1${' ) )'.repeat(30)} <<EOF\n\`x\`\nEOF`,
+  ]) assert.deepEqual(heredocBacktickReason(command), { delimiter: 'EOF', line: '`x`', op: '<<' }, command);
+});
+
+// 認不出的層各自掃一遍自己的內容，深度 n 是 n² 步：8000 層的 here-doc 掃描要 4 秒以上（#953 review 第 2 輪）。
+// 只量 heredocBacktickReason：整支 hook 在 base 7ea6a6a6 對上萬層也要數十秒，慢在別的既有解析器。語料經環境變數傳給子行程，單一字串上限約 128 KB。
+test('heredocBacktickReason：深層認不出的巢狀算術在 5 秒內結束（#953）', () => {
+  const shapes = [['((1+', ')+1)'], ['(( ', ' ) )']].map(([open, close]) => `echo $(( ${open.repeat(8000)}1${close.repeat(8000)} ))`);
+  const url = new URL('./claude-hook-git-bypass.mjs', import.meta.url);
+  assert.deepEqual(unfinishedExports(url, { heredocBacktickReason: [] }, { shapes, timeout: 5000 }), []);
+  // 每層夾一段含 `((` 的命令替換：掃它時快取若只留最近一份 text，回到外層就整份重算、額度歸零（#953 final review）。另開一次，語料才不超過上限。
+  const resets = [`echo ${'((1+"$( ((1)) )"+'.repeat(1000)}1${')+1)'.repeat(1000)}`];
+  assert.deepEqual(unfinishedExports(url, { heredocBacktickReason: [] }, { shapes: resets, timeout: 5000 }), []);
+});
+
+// 探查額度用完後認不出的 `((` 照一般文字掃，`<<2` 當 here-doc（寧可多攔）。掃外層途中遞迴掃了 256 份以上不同的命令替換時，
+// 快取滿額整份清掉會連外層一起清、額度歸零，之後的 `$((1<<2))` 又被認成算術而放行（#953 final review-only round P2）。
+test('heredocBacktickReason：命令替換再多，外層的算術探查額度也不歸零（#953）', () => {
+  const subs = Array.from({ length: 300 }, (_, k) => `"$( ((${k})) )"`).join(' ');
+  const command = `echo ${subs}\necho $((1<<2))\n\`x\`\n2`;
+  assert.deepEqual(heredocBacktickReason(command), { delimiter: '2', line: '`x`', op: '<<' });
+});
+
 // #941（investing#973 推送審查）：漏寫結尾標記時 shell 把讀到字串結尾的內容都當本文，反引號照樣執行；#939 搬移後回 null 放行。
 test('heredocBacktickReason：沒有結尾標記的 here-doc 把剩下的文字當本文掃（#941）', () => {
   for (const [command, expected] of [
