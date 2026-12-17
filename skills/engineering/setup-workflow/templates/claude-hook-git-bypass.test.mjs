@@ -1232,116 +1232,64 @@ test('heredocBacktickReason：加引號的分隔字、無反引號、$(…)、�
   ]) assert.equal(heredocBacktickReason(command), null, command);
 });
 
-// #939（investing#919）：三種舊碼回 null 漏攔的寫法——算術位移 `$((1<<2))` 被當成分隔字 2 的 here-doc、`<<EOF` 被 `<TAB>EOF` 提前結束、
-// here-doc 那行有不成對的引號。`<<-EOF` 配 tab 縮排的結尾與加引號的分隔字照舊放行。
-test('heredocBacktickReason：算術位移、<< 不剝 tab 的結尾、here-doc 行的不成對引號都不漏攔（#939）', () => {
+// #939（investing#919）：兩種舊碼回 null 漏攔的寫法——`<<EOF` 被 `<TAB>EOF` 提前結束、here-doc 那行有不成對的引號。
+// `<<-EOF` 配 tab 縮排的結尾與加引號的分隔字照舊放行。
+// 算術位移 `$((1<<2))` 的 `<<2` 自 #955 起又當成分隔字 2 的 here-doc（已知限制，見 hook 檔頭）：找不到結尾 `2` 時剩下的都當它的本文（#941），
+// 後面 here-doc 的反引號照樣攔，只是點名的分隔字是 2。
+test('heredocBacktickReason：<< 不剝 tab 的結尾、here-doc 行的不成對引號都不漏攔（#939）', () => {
   for (const [command, line] of [
     ['cat <<EOF\n\tEOF\n`x`\nEOF', '`x`'],
-    ['echo $((1<<2))\ncat <<EOF\n`x`\nEOF', '`x`'],
-    ['(( y = 1<<2 ))\ncat <<EOF\n`x`\nEOF', '`x`'],
     ["cat <<EOF it's\n`x`\nEOF", '`x`'],
     ['cat <<EOF "open\n`x`\nEOF', '`x`'],
   ]) assert.deepEqual(heredocBacktickReason(command), { delimiter: 'EOF', line, op: '<<' }, command);
+  for (const command of ['echo $((1<<2))\ncat <<EOF\n`x`\nEOF', '(( y = 1<<2 ))\ncat <<EOF\n`x`\nEOF']) {
+    assert.deepEqual(heredocBacktickReason(command), { delimiter: '2', line: '`x`', op: '<<' }, command);
+  }
   for (const command of ['cat <<-EOF\n\tok\n\tEOF\necho `date`', "cat <<'EOF'\n`x`\nEOF", 'echo $((1<<2))', "cat <<'EOF' it's\n`x`\nEOF"]) {
     assert.equal(heredocBacktickReason(command), null, command);
   }
 });
 
-// #950（investing#976 推送審查）：#939 讓雙引號內的 `$((…))` 整段當字面文字，裡面的 `$(…)`、反引號沒進 subs，`--no-verify` 放行。
-test('hook：雙引號內算術展開裡的命令替換照樣攔，純算術放行（#950）', () => {
-  const status = command => hook(JSON.stringify({ tool_name: 'Bash', tool_input: { command } })).status;
-  for (const command of [
-    'echo "$(( $(git commit --no-verify -m x >/dev/null; echo 1) ))"',
-    'echo "$((`git push --no-verify`))"',
-    'echo "$(( 1 + $(( $(git commit --no-verify -m x; echo 1) )) ))"',
-    'git commit --no-verify -m x',
-    // bash 只在內層 `(` 的結尾緊接 `)` 時把 `$((` 當算術，否則是包著子殼的命令替換（review 第 1 輪）。
-    'echo "$((git commit --no-verify -m x) )"',
-    'echo "$((git commit --no-verify -m x)|cat)"',
-    // 內層結尾要略過引號與註解裡的 `)`（review 第 2 輪）。
-    'echo "$((git commit --no-verify -m "x))") )"',
-    "echo \"$((git commit --no-verify -m 'x))') )\"",
-    'echo "$((git commit --no-verify -m x # ))\n) )"',
-  ]) assert.equal(status(command), 2, command);
-  for (const command of ['echo "$((1<<2))"', 'echo "$(( (1+2) * 3 ))"', 'echo "$(( $(echo 1) + 1 ))"',
-    'echo "$(( (a+b) * (c+d) ))"', 'echo "$(( 2#101 ))"', 'echo "$(( $(( 1 )) ))"']) {
-    assert.equal(status(command), 0, command);
-  }
-});
-
-// #953（investing#984 第二次推送審查）：#950 後雙引號內 `$((` 找結尾不理引號，`${x+"("}` 的 `(` 也數，結尾越過收尾的 `"` 吞掉後面的指令。
-// x 未設定時 `${x+"("}` 是空字串，bash／zsh 真的會跑 `git push --no-verify`。
-test('hook：雙引號內 $(( 裡引號中的括號不讓結尾越過收尾引號（#953）', () => {
+// #955（investing#987、G139 選 A）：#939 起雙引號內 `$((` 的算術特例三輪修正（#939、#950、#953）都還能 `--no-verify` 繞過，
+// 整個退回 #939 之前的寫法：`$((…))` 走 `$(` 分支，整段進 subs 檢查，寧可多攔。
+// 已知限制：here-doc 偵測不另外認算術，`$((1<<2))` 的 `<<2` 當成分隔字 2 的 here-doc（investing#955 P3 小漏攔：後面剛好有一行 `2` 時，
+// 那行之前的真 here-doc 被當成這段的本文）。
+test('hook：雙引號內 $(( 不另外認算術，整段當命令替換檢查（#955）', () => {
   const status = command => hook(JSON.stringify({ tool_name: 'Bash', tool_input: { command } })).status;
   for (const command of [
     'echo "$(( ${x+"("}1 ))"; git push --no-verify; echo ")"',
     'echo "$(( $(git commit --no-verify -m x >/dev/null; echo 1) ))"',
     'echo "$((`git push --no-verify`))"',
-    'echo $(( ${x+"("}1 )); git push --no-verify; echo ")"',
+    // investing#987 的五條反例：算術裡的 `<<E` 加換行、`#` 被當成 here-doc 與註解，結尾越過收尾引號。
+    'echo "$((1<<E\n))"; git push --no-verify; : \'\nE\n))"\'',
+    'git commit -m "$((1<<E\n))" --no-verify -m \'\nE\n))"\'',
+    'true || echo "$(( 1 #))"; git push --no-verify; : "\n))"',
+    'f() { echo "$(( 1 #))"; }; git push --no-verify; : "\n))"',
+    '(echo "$(( 1 #))"); git push --no-verify; : "\n))"',
+    // 跨行的 `$((` 兩種讀法都留：命令替換讀法的內容（子殼、here-doc 本文裡的 `$(…)`）照樣檢查。
+    'echo "$((git push --no-verify) <<E\nE\n)"',
+    'echo "$((1<<E\n $(git push --no-verify) \nE\n))"',
+    'git commit -m "$((1<<E\n))" --no-verify',
+    'echo "$((git commit --no-verify -m x) )"',
+    'git commit --no-verify',
   ]) assert.equal(status(command), 2, command);
-  assert.equal(status('echo "$((1<<2))"'), 0);
-});
-
-test('heredocBacktickReason：$(( 裡引號中的括號不讓算術結尾吞掉後面的 here-doc（#953）', () => {
-  for (const command of [
-    'echo $(( ${x+"("}1 ))\ncat <<EOF\n`x`\nEOF\necho ")"',
-    'echo "$(( ${x+"("}1 ))"\ncat <<EOF\n`x`\nEOF\necho ")"',
-    '(( y = ${x+"("}1 ))\ncat <<EOF\n`x`\nEOF\necho ")"',
-    'echo $((1<<2))\ncat <<EOF\n`x`\nEOF',
-    'echo "$((1<<2))"\ncat <<EOF\n`x`\nEOF',
-    // 算術裡的 `#` 不是註解：當成註解會把結尾延到後面的 `))`，整段 here-doc 被跳過（review 第 1 輪）。
-    'echo $(( 1 # ))\ncat <<EOF\n`x`\nEOF\n))',
-    '(( a = 1 # ))\ncat <<EOF\n`x`\nEOF\n))',
-  ]) assert.deepEqual(heredocBacktickReason(command), { delimiter: 'EOF', line: '`x`', op: '<<' }, command);
-  for (const command of ['echo $((1<<2))', 'echo "$((1<<2))"', 'echo $(( 1<<2 ))\necho ok']) assert.equal(heredocBacktickReason(command), null, command);
-});
-
-// 巢狀算術每層只掃一次：同一位置的 arithmeticEnd 算兩次，加上它改用 closingParen 互相遞迴，深度 n 要 2^n 次（#953 review 第 2 輪）；
-// 認不出的 `((`（內層結尾後不是 `)`）逐字回退後，外層又重探同一批巢狀位置，也是指數（#953 final review-only round）。
-test('hook：深層巢狀算術在時限內結束，認不出時仍把 << 當 here-doc（#953）', () => {
-  const run = command => hook(JSON.stringify({ tool_name: 'Bash', tool_input: { command } }));
-  for (const command of [
-    `echo $(( ${'(( '.repeat(30)}1${' ))'.repeat(30)} ))`,
-    `echo $(( ${'((1+'.repeat(30)}1${')+1)'.repeat(30)} ))`,
-    `echo $(( ${'(( '.repeat(30)}1${' ) )'.repeat(30)} ))`,
-    // 每層首次探查都多一層 arithmeticEnd ↔ closingParen 遞迴：4000 層會 RangeError（exit 1），bash 與 base 都是 0（#953 review 第 1 輪）。
-    `echo $(( ${'(( '.repeat(4000)}1${' ))'.repeat(4000)} ))`,
-  ]) {
-    const result = run(command);
-    assert.equal(result.status, 0, `${command}\n${result.stderr}`);
+  for (const command of ['echo "$((1<<2))"', 'echo "$(( (1+2) * 3 ))"', 'echo "$(( $(echo 1) + 1 ))"', 'echo $((1<<2))', 'echo "$((1+\n2))"',
+    'git commit -m "$(cat <<EOF\nmsg\nEOF\n)"']) {
+    assert.equal(status(command), 0, command);
   }
-  for (const command of [
-    `echo $(( ${'((1+'.repeat(30)}1${')+1)'.repeat(30)} ))\ncat <<EOF\n\`x\`\nEOF`,
-    `echo $(( ${'(( '.repeat(30)}1${' ) )'.repeat(30)} <<EOF\n\`x\`\nEOF`,
-  ]) assert.deepEqual(heredocBacktickReason(command), { delimiter: 'EOF', line: '`x`', op: '<<' }, command);
 });
 
-// 認不出的層各自掃一遍自己的內容，深度 n 是 n² 步：8000 層的 here-doc 掃描要 4 秒以上（#953 review 第 2 輪）。
-// 只量 heredocBacktickReason：整支 hook 在 base 7ea6a6a6 對上萬層也要數十秒，慢在別的既有解析器。語料經環境變數傳給子行程，單一字串上限約 128 KB。
-test('heredocBacktickReason：深層認不出的巢狀算術在 5 秒內結束（#953）', () => {
-  const shapes = [['((1+', ')+1)'], ['(( ', ' ) )']].map(([open, close]) => `echo $(( ${open.repeat(8000)}1${close.repeat(8000)} ))`);
-  const url = new URL('./claude-hook-git-bypass.mjs', import.meta.url);
-  assert.deepEqual(unfinishedExports(url, { heredocBacktickReason: [] }, { shapes, timeout: 5000 }), []);
-  // 每層夾一段含 `((` 的命令替換：掃它時快取若只留最近一份 text，回到外層就整份重算、額度歸零（#953 final review）。另開一次，語料才不超過上限。
-  const resets = [`echo ${'((1+"$( ((1)) )"+'.repeat(1000)}1${')+1)'.repeat(1000)}`];
-  assert.deepEqual(unfinishedExports(url, { heredocBacktickReason: [] }, { shapes: resets, timeout: 5000 }), []);
-});
-
-// 探查額度用完後認不出的 `((` 照一般文字掃，`<<2` 當 here-doc（寧可多攔）。掃外層途中遞迴掃了 256 份以上不同的命令替換時，
-// 快取滿額整份清掉會連外層一起清、額度歸零，之後的 `$((1<<2))` 又被認成算術而放行（#953 final review-only round P2）。
-test('heredocBacktickReason：命令替換再多，外層的算術探查額度也不歸零（#953）', () => {
-  const subs = Array.from({ length: 300 }, (_, k) => `"$( ((${k})) )"`).join(' ');
-  const command = `echo ${subs}\necho $((1<<2))\n\`x\`\n2`;
-  assert.deepEqual(heredocBacktickReason(command), { delimiter: '2', line: '`x`', op: '<<' });
-  // 額度是整次掃描共用的：各份 text 各算一份時，掃完離開堆疊的子字串被逐出，同一段再出現就從零開始（#953 review 第 1 輪，Codex 實測 200 次）。
-  // 共用額度在前面 100 個 `((` 用完，之後新出現的命令替換裡的 `$((1<<2))` 也不再探查，照一般文字掃。
-  const sub = '"$( ' + '((1)); '.repeat(100) + ')"';
-  const fillers = Array.from({ length: 257 }, (_, k) => `"$( ((${k + 2})) )"`).join(' ');
-  const again = `echo ${sub} ${fillers} ${sub}\necho "$( echo $((1<<2))\n\`x\`\n2\n)"`;
-  assert.deepEqual(heredocBacktickReason(again), { delimiter: '2', line: '`x`', op: '<<' });
-  // 每次呼叫額度重設、快取卻留著的話，同一份 text 每呼叫一次多記 100 個位置（記憶體無上限），結果也跟著變（#953 review 第 2 輪）。
-  const many = `echo ${'$((1)) '.repeat(350)}$((1<<2))\n\`x\`\n2`;
-  for (let call = 1; call <= 4; call++) assert.deepEqual(heredocBacktickReason(many), { delimiter: '2', line: '`x`', op: '<<' }, `call ${call}`);
+// investing#987 P3：巢狀 `"$((`×n `1` `))`×n`"` 平方成長，100 KB 約 7 秒：內容插回比對文字後，runs() 的路徑前綴在每個 `(` 起點掃到結尾，
+// pipedCompounds 在每個 `)` 也掃到結尾。跨行的巢狀（兩種讀法都留的那條路）一起量。
+test('hook：100 KB 巢狀雙引號 $(( 在 5 秒內結束（#955）', () => {
+  for (const command of [`echo "${'$(('.repeat(20000)}1${'))'.repeat(20000)}"`, `echo "${'$((\n'.repeat(16000)}1${'))'.repeat(16000)}"`]) {
+    assert.ok(command.length >= 90_000);
+    const result = spawnSync(process.execPath, [script], {
+      cwd: outsideRepo, input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', timeout: 5000, killSignal: 'SIGKILL',
+    });
+    assert.equal(result.error?.code, undefined, '5 秒內沒有結束');
+    assert.equal(result.status, 0, result.stderr);
+  }
 });
 
 // #941（investing#973 推送審查）：漏寫結尾標記時 shell 把讀到字串結尾的內容都當本文，反引號照樣執行；#939 搬移後回 null 放行。
