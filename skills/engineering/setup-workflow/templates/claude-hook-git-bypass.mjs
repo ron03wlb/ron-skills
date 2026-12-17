@@ -55,6 +55,8 @@
 // 另攔分隔字沒加引號的 here-doc（`<<EOF`、`<<-EOF`）本文含沒跳脫的反引號（內建規則，見 heredocBacktickReason）：訊息「here-doc 分隔字沒加引號（<<EOF），本文的反引號會被 shell 當成命令替換執行：<該行>」；
 //   actionable：分隔字改加引號（<<'EOF'；`<<-EOF` 的提示保留 `-`，#939），變數改由環境變數或 argv 傳入；真的要命令替換改寫 `$(…)`（retro spay2 8fe6c812#1：`python3 - <<EOF` 貼的 note 66411 路徑與 hash 全空）。
 //   `<<'EOF'`／`<<"EOF"`／`<<\EOF`、本文只有 `$(…)` 或 `\``、引號與註解裡的 `<<EOF` 不攔。
+//   已知限制：不另外認算術（#955 退回 #939 起的算術特例），`$((1<<2))`、`((a<<2))` 的 `<<2` 也當成分隔字 2 的 here-doc；
+//   後面剛好有一行 `2` 時，那行之前的真 here-doc 會被當成它的本文而漏攔（investing#955 P3），寧可如此也不讓雙引號內的 `$((` 吞掉後面的指令。
 // `--background-only` 另有內建項目 BUILTIN_BACKGROUND_ONLY（`orca-session-send.mjs --when-idle`，retro spay2 1a01bf03#8），訊息同 `--background-only`。
 // 另攔 `sed` 經 symlink 讀 Claude Code 的 tool-results 存檔（內建規則，見 symlinkedSedReason；retro spay2 a8ac7c86#1：Orca profile 的設定目錄
 //   `projects` 是 symlink，`f=<…/projects/<專案>/<session>/tool-results/x.txt>; sed -n '/### C2:/,/### C19:/p' $f | cut -c1-700` 停在權限提示 11.5 小時，auto 模式也沒有自動放行）：
@@ -81,66 +83,38 @@ const HEREDOC = /^<<(-?)\s*(['"]?)([\w.-]+)\2/;
 /** HEREDOC 的比對結果 → heredocEnd 要的 { word, strip }：只有 `<<-` 剝結尾標記行首的 tab（#939）。 */
 const heredocOf = match => ({ word: match[3], strip: match[1] === '-' });
 
-/** text[start] 是 `((` 的第一個 `(`（`((…))` 算術指令或 `$((…))` 算術展開）→ 對應 `))` 之後的位置；不是算術或不成對為 -1。
- *  裡面的 `<<` 是位移，不是 here-doc（#939：`echo $((1<<2))` 被當成分隔字 2 的 here-doc，找不到結尾就整段放行）。
- *  內層 `(` 的結尾用 closingParen 找（略過引號、反斜線與命令替換，不認註解），緊接 `)` 才算算術；`((cmd) )` 是包著子殼的子殼（#950）。
- *  只數括號會把 `${x+"("}` 引號裡的 `(` 也算進去，結尾越過後面的指令或 here-doc（#953）；認不出時回 -1，呼叫端照一般文字掃（寧可多攔）。
- *  算術裡的 `#` 不是註解（`$(( 1 # ))` 當成註解，結尾會延到後面的 `))`，跳過中間的 here-doc）。 */
-function arithmeticEnd(text, start) {
-  const cached = arithmeticMemos.get(text)?.ends;
-  if (cached?.has(start)) return cached.get(start);
-  // 探查次數用完就當認不出（不記住）：呼叫端照一般文字逐字掃（寧可多攔）。每次探查最多掃一遍 text，
-  // 總工作量因此是 O(ARITHMETIC_MAX_PROBES × 長度)，遞迴深度也不超過它（#953 review：4000 層 RangeError、認不出的層各掃一遍是 n²）。
-  // heredocBacktickReason 掃描中（含遞迴掃命令替換）所有 text 共用 arithmeticScan 一份額度，掃描中也不逐出快取：
-  // 各份 text 各算一份時，掃完的子字串被逐出後同一段再出現，額度從零開始（#953 review：同一段子字串探查 200 次）。
-  const budget = arithmeticScan.depth ? arithmeticScan : arithmeticMemos.get(text) ?? { probes: 0 };
-  if (budget.probes >= ARITHMETIC_MAX_PROBES) return -1;
-  budget.probes++;
-  let memo = arithmeticMemos.get(text);
-  if (!memo) {
-    // 只在掃描外滿額清空；掃描從空快取開始，新增的份數不超過共用額度。
-    if (!arithmeticScan.depth && arithmeticMemos.size >= ARITHMETIC_MEMO_TEXTS) arithmeticMemos.clear();
-    arithmeticMemos.set(text, memo = { ends: new Map(), probes: budget === arithmeticScan ? 0 : budget.probes });
-  }
-  const inner = closingParen(text, start + 2, false);
-  memo.ends.set(start, inner >= 0 && text[inner + 1] === ')' ? inner + 2 : -1);
-  return memo.ends.get(start);
-}
-
-/** 每份 text 每個 `((` 位置的 arithmeticEnd 結果與已用的探查次數：認不出的 `((` 逐字回退後，外層會再探同一批巢狀位置，
- *  不記住的話深度 n 要 2^n 次（#953 final review：`echo $(( ((1+…1)+1) ))` 30 層逾時）。
- *  記住的是 closingParen 的結果，它只依 text 與起點而定；探查次數用完後回的 -1 不記住，只讓結果偏向多攔。
- *  依 text 分開記：heredocBacktickReason 掃外層途中會遞迴掃命令替換的內容，只留最近一份的話回到外層就整份重算（#953 final review）。
- *  probes 是掃描外這份 text 已用的探查次數；掃描中改用 arithmeticScan 的共用額度。 */
-const arithmeticMemos = new Map();
-
-/** heredocBacktickReason 的遞迴層數與這次掃描已用的探查次數；depth 為 0 時各份 text 各用自己的額度。 */
-const arithmeticScan = { depth: 0, probes: 0 };
-
-/** arithmeticMemos 在掃描外最多記幾份 text；滿了整份清掉重來（同一指令的命令替換很少超過這個數）。 */
-const ARITHMETIC_MEMO_TEXTS = 256;
-
-/** 一次 heredocBacktickReason 掃描（掃描外則每份 text）的算術探查上限；一般指令的 `((` 遠少於此。 */
-const ARITHMETIC_MAX_PROBES = 100;
-
 /** text[start] 是單引號開頭 → 結束位置與內容；不成對為 null。 */
 function singleQuoted(text, start) {
   const end = text.indexOf("'", start + 1);
   return end < 0 ? null : { literal: text.slice(start + 1, end), subs: [], end: end + 1 };
 }
 
-/** text[start] 是雙引號開頭 → 結束位置、內容（去掉跳脫）與其中會執行的 `$(…)`、反引號；不成對為 null。 */
+/** text[start] 是雙引號開頭 → 結束位置、內容（去掉跳脫）與其中會執行的 `$(…)`、反引號；不成對為 null。
+ *  `$((…))` 也走 `$(` 分支，整段進 subs，寧可多攔（#955：#939 起的算術特例三輪修正後仍能 `--no-verify` 繞過，整個退回）。
+ *  closingParen 不認算術：`$((1<<E` 的 `<<E`、`$(( 1 #))` 的 `#` 會一路吞到換行之後，把收尾引號後面的指令當成 here-doc 本文或註解
+ *  （investing#987 的五條反例）。所以 `$((` 開頭的替換跨行或找不到結尾時兩種讀法都留：命令替換讀法的內容照樣進 subs，
+ *  另外把 `$((` 當文字繼續掃這個雙引號，結尾是之後第一個收尾引號；範圍內再出現的 `$((` 已在 subs 裡，只當文字（巢狀才不會各掃一遍）。 */
 function doubleQuoted(text, start) {
   let literal = '';
   const subs = [];
+  let arithmeticUntil = -1;
   for (let i = start + 1; i < text.length;) {
     if (text[i] === '"') return { literal, subs, end: i + 1 };
     if (text[i] === '\\') {
       literal += /["\\$`]/.test(text[i + 1] ?? '') ? text[i + 1] : text.slice(i, i + 2);
       i += 2;
+    } else if (text.startsWith('$((', i) && i < arithmeticUntil) {
+      literal += '$((';
+      i += 3;
     } else if (text.startsWith('$(', i)) {
-      // `$((…))` 也走這裡，整段進 subs（#953：#939 起的字面化特例兩輪修正後仍吞掉收尾引號之後的指令）。
       const end = closingParen(text, i + 2);
+      if (text[i + 2] === '(' && (end < 0 || text.slice(i, end).includes('\n'))) {
+        if (end >= 0) subs.push(text.slice(i + 2, end));
+        arithmeticUntil = end < 0 ? text.length : end;
+        literal += '$((';
+        i += 3;
+        continue;
+      }
       if (end < 0) return null;
       subs.push(text.slice(i + 2, end));
       literal += text.slice(i, end + 1);
@@ -172,10 +146,10 @@ function heredocEnd(text, lineStart, delimiters) {
   return at;
 }
 
-/** text[start] 在 `$(` 之後 → 對應 `)` 的位置（略過引號、註解與 here-doc）；找不到為 -1。comments 為 false 時 `#` 是一般字元（算術裡）。 */
-function closingParen(text, start, comments = true) {
+/** text[start] 在 `$(` 之後 → 對應 `)` 的位置（略過引號、註解與 here-doc）；找不到為 -1。
+ *  不另外認算術（#955）：`$((1<<2))` 的 `<<2` 也當 here-doc、`#` 也當註解；雙引號內的 `$((` 怎麼補見 doubleQuoted。 */
+function closingParen(text, start) {
   let depth = 1;
-  let arithmetic;
   let delimiters = [];
   for (let i = start; i < text.length;) {
     const c = text[i];
@@ -184,7 +158,7 @@ function closingParen(text, start, comments = true) {
       const quoted = (c === "'" ? singleQuoted : doubleQuoted)(text, i);
       if (!quoted) return -1;
       i = quoted.end;
-    } else if (comments && c === '#' && /[\s;&|(]/.test(text[i - 1] ?? ' ')) {
+    } else if (c === '#' && /[\s;&|(]/.test(text[i - 1] ?? ' ')) {
       const newline = text.indexOf('\n', i);
       if (newline < 0) return -1;
       i = newline;
@@ -192,8 +166,6 @@ function closingParen(text, start, comments = true) {
       const match = HEREDOC.exec(text.slice(i));
       if (match) delimiters.push(heredocOf(match));
       i += match ? match[0].length : 2;
-    } else if (text.startsWith('((', i) && (arithmetic = arithmeticEnd(text, i)) > 0) {
-      i = arithmetic;
     } else if (c === '\n' && delimiters.length) {
       i = heredocEnd(text, i + 1, delimiters);
       if (i < 0) return -1;
@@ -406,8 +378,9 @@ const runsWait = script => runs(script);
  * 「這一段指令在執行 script」的 regex 片段：段落開頭，可接 shell 關鍵字（`do`、`then`、`{` 等，retro spay2 6d21b9cc#3：for 迴圈內的管線原本看不到）、
  * 環境變數與 node／bash／sh，可帶路徑。`(?<!\\)`：沒加引號的 `grep a\|x.mjs f` 裡，`\|` 也不是分隔。
  * 不執行 script 的 node 旗標（NODE_OPTION）、變數指派的值（路徑前綴不含 `=`）與陣列指派（`X=(…`）不算（retro spay2 db0c0090#2）。
+ * 路徑前綴不含 `(`、`)`（沒加引號的路徑裡它們是 shell 語法）：含的話每個 `(` 起點都往後吃到結尾再回溯，巢狀 `$((` 是 n²（#955）。
  */
-const runs = script => String.raw`(?:^|(?<!\\)[;&|\n(])\s*(?:(?:do|then|else|elif|if|while|until|\{|!)\s+)*(?:\w+=(?!\()\S*\s+)*(?:node(?:\s+${NODE_OPTION})*(?:\s+[^\s;&|"'<>-][^\s;&|"'<>]*\.test\.m?js)*\s+|(?:bash|sh)\s+)?(?:[^\s;&|"'=]*\/)?${escape(script)}(?![\w.-])`;
+const runs = script => String.raw`(?:^|(?<!\\)[;&|\n(])\s*(?:(?:do|then|else|elif|if|while|until|\{|!)\s+)*(?:\w+=(?!\()\S*\s+)*(?:node(?:\s+${NODE_OPTION})*(?:\s+[^\s;&|"'<>-][^\s;&|"'<>]*\.test\.m?js)*\s+|(?:bash|sh)\s+)?(?:[^\s;&|"'=()]*\/)?${escape(script)}(?![\w.-])`;
 
 // 只印資料、不是 gate 的形式：script 之後的參數符合就不算 exit gate（retro spay2 4a22bbe7#3：`followups.mjs list | cut`、`issue-create.mjs --template | head`
 // 被拒，理由是「gate 失敗也顯示成功」，但它們不是 gate，整段多指令 Bash 卻要重送）。寫死在這裡而不是新增旗標：hook 的參數在 settings.json，只有使用者能改。
@@ -432,6 +405,8 @@ const KEEPS_COMMAND = new Set(['do', 'then', 'else', 'elif', '!']);
 // 管線之前的文字，同 exitGateReason：不跨 `;`、`&`、換行與 `||`，`2>&1` 等重導向不算，可經過 tee 等其他管線。
 const UNTIL_FILTER = String.raw`(?:[^;&|\n]|(?<=[<>])&|(?!${FILTER})\|(?!\|))*`;
 const PIPED_TO_FILTER = new RegExp(`^${UNTIL_FILTER}?(?<filter>${FILTER})`);
+// UNTIL_FILTER 一定停下的位置：`;` 與換行（`&`、`||` 另有例外，不在這裡算）。
+const STATEMENT_END = /[;\n]/g;
 
 /**
  * 管線接在整個迴圈或群組之後（`for …; done | tail`、`{ gate; } | tail`、`( gate ) | tail`，followups 394）：回傳各複合指令的內文與過濾指令。
@@ -441,10 +416,21 @@ function pipedCompounds(view) {
   const found = [];
   const open = [];
   let atCommand = true;
+  // end 之後第一個 `|` 與第一個 `;`、換行的位置：end 只往前，過了才從 end 起重找，整段合計各掃一遍。
+  let pipe = 0;
+  let stop = 0;
   const close = (start, end) => {
     const { bodyStart, substitution } = open.pop();
+    if (substitution) return;
+    if (pipe >= 0 && pipe < end) pipe = view.indexOf('|', end);
+    if (stop < end) {
+      STATEMENT_END.lastIndex = end;
+      stop = STATEMENT_END.exec(view)?.index ?? view.length;
+    }
+    // 同一段後面沒有 `|` 就接不到過濾指令，不必試 PIPED_TO_FILTER（#955：巢狀 `$((` 的每個 `)` 各從自己掃到結尾是 n²）。
+    if (pipe < 0 || pipe > stop) return;
     const filter = PIPED_TO_FILTER.exec(view.slice(end))?.groups.filter;
-    if (filter && !substitution) found.push({ body: view.slice(bodyStart, start), filter });
+    if (filter) found.push({ body: view.slice(bodyStart, start), filter });
   };
   for (const { 0: token, index } of view.matchAll(/\n|[;&|()]|[^\s;&|()]+/g)) {
     const end = index + token.length;
@@ -1112,24 +1098,7 @@ function bareBacktickLine(body) {
  * @returns {{delimiter: string, line: string, op: string}|null} 命中的分隔字、含反引號的那行與運算子（`<<` 或 `<<-`，改法提示要照抄）；未命中為 null
  */
 export function heredocBacktickReason(command) {
-  // 頂層呼叫額度重設，快取也一起清：只重設額度的話，同一份 text 每呼叫一次多記 ARITHMETIC_MAX_PROBES 個位置（#953 review 第 2 輪）。
-  if (!arithmeticScan.depth) {
-    arithmeticScan.probes = 0;
-    arithmeticMemos.clear();
-  }
-  arithmeticScan.depth++;
-  try {
-    return heredocScan(command);
-  } finally {
-    arithmeticScan.depth--;
-  }
-}
-
-/** heredocBacktickReason 的本體；命令替換的內容遞迴回 heredocBacktickReason，arithmeticScan 才記得到層數。 */
-function heredocScan(command) {
   let pending = [];
-  // 每個 `((` 只算一次結尾：arithmeticEnd 經 closingParen 處理巢狀算術，算兩次會讓深度 n 的巢狀要 2^n 次（#953）。
-  let arithmetic;
   for (let i = 0; i < command.length;) {
     const c = command[i];
     if (c === '\\') i += 2;
@@ -1150,8 +1119,7 @@ function heredocScan(command) {
     } else if (c === '#' && /[\s;&|(]/.test(command[i - 1] ?? ' ')) {
       const newline = command.indexOf('\n', i);
       i = newline < 0 ? command.length : newline;
-    } else if (command.startsWith('((', i) && (arithmetic = arithmeticEnd(command, i)) > 0) i = arithmetic;
-    else if (command.startsWith('<<<', i)) i += 3;
+    } else if (command.startsWith('<<<', i)) i += 3;
     else if (command.startsWith('<<', i)) {
       const word = heredocWord(command, i);
       if (word) pending.push(word);
