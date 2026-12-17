@@ -52,6 +52,9 @@ export const SHELL_SHAPES = [
   '((x++)); [[ -n x ]] && A=1 B=2 git status',
   'echo $(A=1 B=2 git rev-parse HEAD) `A=1 B=2 git status`',
   'echo $((1 + 2)) ${x:-y} ${x:h} $pipestatus',
+  // #957：closingParen 掃進下一行的雙引號、雙引號又為 `$((` 呼叫 closingParen，起點不記住時每多一行耗時翻倍。
+  '"$(( 1 #))"\n'.repeat(26),
+  'echo "$((echo \'"\'\n) )"; git push --no-verify; : \'\n\'',
   'git log | head -5',
   'f=projects/p/s/tool-results/x.txt; sed -n \'/a/,/b/p\' $f | cut -c1-700',
   'd=projects/p/s f=$d/tool-results/x.txt; export g=${f} h="$g"; sed -n -e 1p -e 2p -- "$h" ${g} $f',
