@@ -1339,6 +1339,9 @@ test('heredocBacktickReason：命令替換再多，外層的算術探查額度�
   const fillers = Array.from({ length: 257 }, (_, k) => `"$( ((${k + 2})) )"`).join(' ');
   const again = `echo ${sub} ${fillers} ${sub}\necho "$( echo $((1<<2))\n\`x\`\n2\n)"`;
   assert.deepEqual(heredocBacktickReason(again), { delimiter: '2', line: '`x`', op: '<<' });
+  // 每次呼叫額度重設、快取卻留著的話，同一份 text 每呼叫一次多記 100 個位置（記憶體無上限），結果也跟著變（#953 review 第 2 輪）。
+  const many = `echo ${'$((1)) '.repeat(350)}$((1<<2))\n\`x\`\n2`;
+  for (let call = 1; call <= 4; call++) assert.deepEqual(heredocBacktickReason(many), { delimiter: '2', line: '`x`', op: '<<' }, `call ${call}`);
 });
 
 // #941（investing#973 推送審查）：漏寫結尾標記時 shell 把讀到字串結尾的內容都當本文，反引號照樣執行；#939 搬移後回 null 放行。
