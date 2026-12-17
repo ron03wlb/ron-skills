@@ -1387,7 +1387,7 @@ test('NODE_OPTIONS=--title：Regression 跑超過一秒時前景那支照樣等�
 /**
  * #965：PATH 最前面放一支假 ps，查 lstart 的呼叫才動手，其餘照轉真的 ps。
  * `drift`：每次在 lstart 後面多接一個遞增的序號，模擬 WSL 牆鐘被調整（/proc/stat 的 btime 跟著變）時同一個行程的 lstart 字串改變；
- * `flaky`：第 2、3 次查 lstart 時 exit 1、什麼都不印（重負載下 ps 暫時失敗）。
+ * `flaky`：第 2 到第 7 次查 lstart 時 exit 1、什麼都不印（重負載下 ps 暫時失敗，連續六次）。
  */
 function fakePs(t, mode) {
   const dir = mkdtempSync(join(realTmpdir(), 'pilot-land-fake-ps-'));
@@ -1399,7 +1399,7 @@ case " $* " in *lstart=*) ;; *) exec '${real}' "$@" ;; esac
 n=$(cat '${count}' 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > '${count}'
 ${mode === 'drift'
     ? `'${real}' "$@" | sed "s/\\$/ +$n/"`
-    : `[ "$n" = 2 ] || [ "$n" = 3 ] && exit 1\nexec '${real}' "$@"`}
+    : `[ "$n" -ge 2 ] && [ "$n" -le 7 ] && exit 1\nexec '${real}' "$@"`}
 `);
   chmodSync(join(dir, 'ps'), 0o755);
   return { PATH: `${dir}:${env.PATH}`, calls: () => Number(existsSync(count) ? readFileSync(count, 'utf8') : 0) };
@@ -1428,10 +1428,10 @@ test('#965 lstart 在執行中改變、Regression 失敗：前景那支以工作
   assert.equal(result.last, 'STOP regression 1');
 });
 
-test('#965 ps 暫時失敗（第 2、3 次 exit 1）：活著的工作行程不被判成已死，前景那支等到 MERGED、exit 0', t => {
+test('#965 ps 暫時失敗（連續六次 exit 1）：活著的工作行程不被判成已死，前景那支等到 MERGED、exit 0', t => {
   const ps = fakePs(t, 'flaky');
   const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { PATH: ps.PATH } });
-  const result = f.land(f.key, '--check-command', 'sleep 4; bin/check');
+  const result = f.land(f.key, '--check-command', 'sleep 9; bin/check');
   assert.doesNotMatch(result.stderr, /沒留下 exit code/);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.last, /^MERGED 1 [0-9a-f]{40}$/);
