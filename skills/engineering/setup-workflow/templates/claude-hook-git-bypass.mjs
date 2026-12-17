@@ -106,6 +106,13 @@ function arithmeticEnd(text, start, subs = []) {
   return -1;
 }
 
+/** text[start] 是 `$((` → bash 會不會把它當算術展開：內層 `(` 的結尾（略過引號、註解與命令替換）緊接 `)` 才是；
+ *  `$((cmd) )`、`$((cmd)|cat)`、`$((cmd "x))") )` 是包著子殼的命令替換（#950）。 */
+function arithmeticInner(text, start) {
+  const inner = closingParen(text, start + 3);
+  return inner >= 0 && text[inner + 1] === ')';
+}
+
 /** text[start] 是單引號開頭 → 結束位置與內容；不成對為 null。 */
 function singleQuoted(text, start) {
   const end = text.indexOf("'", start + 1);
@@ -121,8 +128,7 @@ function doubleQuoted(text, start) {
     if (text[i] === '\\') {
       literal += /["\\$`]/.test(text[i + 1] ?? '') ? text[i + 1] : text.slice(i, i + 2);
       i += 2;
-    } else if (text.startsWith('$((', i) && text[arithmeticEnd(text, i + 2)] === ')') {
-      // 內層 `(` 的結尾緊接 `)` 才是算術；`$((cmd) )`、`$((cmd)|cat)` 是包著子殼的命令替換，交給下面的 `$(` 分支（#950）。
+    } else if (text.startsWith('$((', i) && arithmeticInner(text, i)) {
       const end = arithmeticEnd(text, i + 1, subs);
       if (end < 0) return null;
       literal += text.slice(i, end);
