@@ -257,8 +257,11 @@ const STRING_OPEN = /'''|"""|['"`]/y;
  * 切點是換行：-n／--no-verify 兩條只看同一行。core.hooksPath 兩條不看收窄的視圖（bypassReason）：切點插入的換行會讓 REDIRECT 提早停下（#972 review）。
  */
 const GIT_IN_STRING = /(?:;|(?<![<>])[&|])\s*git\b\s*\S/;
-/** 收尾引號後接這些（或已到結尾）才切：字串到此結束；相鄰字串、`+`、`.` 會串成同一個值，不切；join 的參數也不切（#972 review）。 */
-const STRING_DONE = /^\s*(?:[,\]};]|$)/;
+/**
+ * 收尾引號後（可先接幾個 `)`、`]`、`}` 收尾，tuple、dict 尾端的字串）接這些或已到結尾才切：字串到此結束；
+ * 相鄰字串、`+`、`.` 會串成同一個值，不切（`f('… git commit') + ' --no-verify'` 也不切）；join 的參數也不切（#972 review）。
+ */
+const STRING_DONE = /^(?:\s*[)\]}])*\s*(?:[,\]};]|$)/;
 
 /** text 在 end 之前（略過空白）是不是一個完整的 `join` 字。往回掃，不對前段文字跑 `$` 錨定的 regex（那會從頭試每個位置）。 */
 function joinBefore(text, end) {

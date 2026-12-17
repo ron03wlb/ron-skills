@@ -155,6 +155,9 @@ test('bypassReason：直譯器字串裡的 git 指令不跨到下一個字串（
     `python3 -c 'cases = ["echo hi && git status", "echo git push --no-verify"]'`,
     // 切點只截斷 -n／--no-verify，core.hooksPath 的 --get 照舊跨行看
     `python3 -c 'cases = ["cd x && git config core.hooksPath x", "--get"]'`,
+    // 字串在 tuple、dict 尾端：收尾引號後接 `)`、`}` 再接 `,`（#972 review）
+    `python3 - <<'EOF'\ncases = [(0, "echo hi && git status"), (1, "echo git push --no-verify")]\nEOF`,
+    `python3 - <<'EOF'\ncases = [{"c": "echo hi && git status"}, {"c": "echo git push --no-verify"}]\nEOF`,
   ]) assert.equal(bypassReason(command), null, command);
   for (const [command, reason] of [
     ["python3 - <<'EOF'\nos.system('cd x && git commit --no-verify')\nEOF", '--no-verify'],
@@ -180,6 +183,9 @@ test('bypassReason：直譯器字串裡的 git 指令不跨到下一個字串（
     ["python3 -c \"os.system(' '.join(['cd x && git commit', '--no-verify']))\"", '--no-verify'],
     ["node -e \"execSync(['cd x && git commit', '--no-verify'].join(' '))\"", '--no-verify'],
     ["perl -e \"system(join(' ', 'cd x && git commit', '--no-verify'))\"", '--no-verify'],
+    // 呼叫收尾後還串接（`) +`、`).`）時不切
+    ["node -e \"execSync(f('cd x && git commit') + ' --no-verify')\"", '--no-verify'],
+    ["python3 - <<'EOF'\nos.system(('cd x && git commit') + ' --no-verify')\nEOF", '--no-verify'],
     // 字串內的跳脫引號不結束字串
     ["python3 - <<'EOF'\nos.system(\"cd x && git commit -m \\\"a\\\" --no-verify\")\nEOF", '--no-verify'],
   ]) assert.equal(bypassReason(command), reason, command);
