@@ -323,7 +323,9 @@ test('bin/check --changed：沒有規則的路徑、CHECK_FULL=1、沒有 --chan
   const unmapped = f.run(['--changed', 'main']);
   assert.equal(unmapped.status, 0, unmapped.stdout + unmapped.stderr);
   assert.match(unmapped.stdout, /^CHECK_SUBSET full unmapped somewhere\/new\.txt$/m);
-  const full = ['guarded tests/a.test.mjs tests/adapter-entry-summaries.test.mjs tests/b.test.mjs tests/check-coordinator-permissions.test.mjs tests/gh-tracker.test.mjs tests/pilot-probe-adapter-entries.test.mjs tests/pilot-probe-lines.test.mjs tests/pilot-project-flags.test.mjs tests/pilot-push-gate-scripts.test.mjs tests/pilot-split.test.mjs tests/pilot-store-contract.test.mjs tests/pilot-store-usage.test.mjs tests/setup-workflow-stations.test.mjs tests/template-copies.test.mjs', 'guarded skills/engineering/setup-workflow/templates/t.test.mjs'];
+  // #960：docs_rules 清單從 bin/check 讀（再加 fixture 自己的 tests/a、b，docs_rules 迴圈會自動併入），不手寫；以前每加一筆就只在 CI 紅。
+  const docsRules = source.match(/^docs_rules=\((.*)\)$/m)[1].split(' ');
+  const full = [`guarded ${[...new Set([...docsRules, 'tests/a.test.mjs', 'tests/b.test.mjs'])].sort().join(' ')}`, 'guarded skills/engineering/setup-workflow/templates/t.test.mjs'];
   // template-tests 與 tests 兩條線同時跑（#918），兩組的呼叫先後不固定：比對排序後的集合。
   const guarded = result => result.steps.filter(step => step.startsWith('guarded')).sort();
   full.sort();
