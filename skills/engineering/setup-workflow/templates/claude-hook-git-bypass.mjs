@@ -121,7 +121,8 @@ function doubleQuoted(text, start) {
     if (text[i] === '\\') {
       literal += /["\\$`]/.test(text[i + 1] ?? '') ? text[i + 1] : text.slice(i, i + 2);
       i += 2;
-    } else if (text.startsWith('$((', i)) {
+    } else if (text.startsWith('$((', i) && text[arithmeticEnd(text, i + 2)] === ')') {
+      // 內層 `(` 的結尾緊接 `)` 才是算術；`$((cmd) )`、`$((cmd)|cat)` 是包著子殼的命令替換，交給下面的 `$(` 分支（#950）。
       const end = arithmeticEnd(text, i + 1, subs);
       if (end < 0) return null;
       literal += text.slice(i, end);

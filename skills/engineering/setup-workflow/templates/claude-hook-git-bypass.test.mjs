@@ -1255,6 +1255,9 @@ test('hook：雙引號內算術展開裡的命令替換照樣攔，純算術放�
     'echo "$((`git push --no-verify`))"',
     'echo "$(( 1 + $(( $(git commit --no-verify -m x; echo 1) )) ))"',
     'git commit --no-verify -m x',
+    // bash 只在內層 `(` 的結尾緊接 `)` 時把 `$((` 當算術，否則是包著子殼的命令替換（review 第 1 輪）。
+    'echo "$((git commit --no-verify -m x) )"',
+    'echo "$((git commit --no-verify -m x)|cat)"',
   ]) assert.equal(status(command), 2, command);
   for (const command of ['echo "$((1<<2))"', 'echo "$(( (1+2) * 3 ))"', 'echo "$(( $(echo 1) + 1 ))"']) {
     assert.equal(status(command), 0, command);
