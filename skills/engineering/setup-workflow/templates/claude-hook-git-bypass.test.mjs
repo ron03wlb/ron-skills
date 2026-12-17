@@ -1333,6 +1333,12 @@ test('heredocBacktickReason：命令替換再多，外層的算術探查額度�
   const subs = Array.from({ length: 300 }, (_, k) => `"$( ((${k})) )"`).join(' ');
   const command = `echo ${subs}\necho $((1<<2))\n\`x\`\n2`;
   assert.deepEqual(heredocBacktickReason(command), { delimiter: '2', line: '`x`', op: '<<' });
+  // 額度是整次掃描共用的：各份 text 各算一份時，掃完離開堆疊的子字串被逐出，同一段再出現就從零開始（#953 review 第 1 輪，Codex 實測 200 次）。
+  // 共用額度在前面 100 個 `((` 用完，之後新出現的命令替換裡的 `$((1<<2))` 也不再探查，照一般文字掃。
+  const sub = '"$( ' + '((1)); '.repeat(100) + ')"';
+  const fillers = Array.from({ length: 257 }, (_, k) => `"$( ((${k + 2})) )"`).join(' ');
+  const again = `echo ${sub} ${fillers} ${sub}\necho "$( echo $((1<<2))\n\`x\`\n2\n)"`;
+  assert.deepEqual(heredocBacktickReason(again), { delimiter: '2', line: '`x`', op: '<<' });
 });
 
 // #941（investing#973 推送審查）：漏寫結尾標記時 shell 把讀到字串結尾的內容都當本文，反引號照樣執行；#939 搬移後回 null 放行。
