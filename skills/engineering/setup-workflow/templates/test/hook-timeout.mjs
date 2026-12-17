@@ -5,6 +5,8 @@
 // spawnHook：spawnSync 帶 HOOK_TIMEOUT_MS，逾時丟出寫明指令的錯誤（測試失敗而不是掛住，也不是 `null !== 0` 這種看不懂的斷言）。
 // unfinishedExports：每個 export 開一個子行程跑過整份語料，逾時的回報「<export> 卡在 <形狀>」。
 // unfinishedHookRuns：整支 hook 以每個形狀當 Bash 指令跑一次，回報逾時的形狀。
+// unexpectedHookExits：同樣跑整支 hook，回報 exit code 不是 0 或 2 的形狀；DEEP_SHAPES 是會讓遞迴 parser 爆堆疊的極深形狀（ron-skills #959）：
+// 例外使行程 exit 1，Claude Code 只在 exit 2 才拒絕，exit 1 等於放行。
 import { execFile, spawnSync } from 'node:child_process';
 
 export const HOOK_TIMEOUT_MS = 10_000;
@@ -120,6 +122,12 @@ export const SHELL_SHAPES = [
   `echo $(( ${'(( '.repeat(30)}1${' ) )'.repeat(30)} ))`,
 ];
 
+/** 極深的巢狀：遞迴的 closingParen → doubleQuoted → closingParen 丟 RangeError（#959）；每個形狀只跑整支 hook，不併入 SHELL_SHAPES（每個 export 都會再跑一遍）。 */
+export const DEEP_SHAPES = [
+  '"$(( 1 #))"\n'.repeat(9000),
+  `echo ${'"$(( '.repeat(3000)}x${' ))"'.repeat(3000)}`,
+];
+
 /**
  * spawnSync 加上逾時；逾時時丟出寫明指令與 stdin 開頭的錯誤。
  * @param {string} command
@@ -187,6 +195,35 @@ export async function unfinishedHookRuns(script, { input = command => ({ tool_na
         child.stdin.end(JSON.stringify(input(shape)));
       });
       if (timedOut) failures.push(`${timeout}ms 內沒有結束：${JSON.stringify(shape)}`);
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, worker));
+  return failures;
+}
+
+/**
+ * 整支 hook 以每個形狀當 Bash 指令各跑一次，回報 exit code 不是 0（放行）或 2（拒絕）的形狀。
+ * 丟例外的行程 exit 1，Claude Code 視為放行（#959）。逾時的形狀另由 unfinishedHookRuns 回報，這裡不算。
+ * @param {string} script hook 路徑
+ * @param {{input?: (command: string) => object, args?: string[], timeout?: number, shapes?: string[], cwd?: string, env?: NodeJS.ProcessEnv}} [options]
+ * @returns {Promise<string[]>} 每個異常 exit 的形狀一行
+ */
+export async function unexpectedHookExits(script, { input = command => ({ tool_name: 'Bash', tool_input: { command } }), args = [], timeout = HOOK_TIMEOUT_MS, shapes = [...SHELL_SHAPES, ...DEEP_SHAPES], cwd, env = process.env } = {}) {
+  const failures = [];
+  const queue = [...shapes];
+  const worker = async () => {
+    for (let shape = queue.shift(); shape !== undefined; shape = queue.shift()) {
+      const outcome = await new Promise(resolve => {
+        const child = execFile(process.execPath, [script, ...args], { cwd, env, timeout, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024 }, (error, _out, stderr) => {
+          if (error?.killed) resolve(null);
+          else resolve({ code: error ? error.code : 0, stderr: String(stderr).split('\n')[0].slice(0, 200) });
+        });
+        child.stdin.on('error', () => {});
+        child.stdin.end(JSON.stringify(input(shape)));
+      });
+      if (outcome && outcome.code !== 0 && outcome.code !== 2) {
+        failures.push(`exit ${outcome.code}（只允許 0 或 2；${outcome.stderr}）：${JSON.stringify(shape.length > 80 ? `${shape.slice(0, 80)}…（共 ${shape.length} 字）` : shape)}`);
+      }
     }
   };
   await Promise.all(Array.from({ length: 8 }, worker));
