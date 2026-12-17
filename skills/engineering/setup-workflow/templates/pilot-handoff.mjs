@@ -306,7 +306,15 @@ async function handoff(cli, paths, { session, pid, reason, heldCheck, to, deadli
       handle = undefined;
       // create 不受總預算中止：關分頁期間已中止（預算、SIGTERM）就不再開（#962 審查 r1）。
       signal.throwIfAborted();
-      // 等第一個分頁期間整合分支可能開始合併：重開前重跑 `--held-check`，被擋時結果行同第一次開分頁前（held-merge／held-check），
+      // 等待期間別人可能開了同標題的分頁；重開前重拍快照，create 失敗時 closeOrphans 才不會關到它（#962 審查 r1）。
+      let listFailed = '';
+      try {
+        before = new Set((await listTerminals(cli, main)).map(terminal => terminal.handle));
+      } catch (error) {
+        if (signal.aborted) throw error;
+        listFailed = `orca ${error.message}`;
+      }
+      // 等第一個分頁期間整合分支可能開始合併：重開前（快照之後、create 前最後一個要等的步驟）重跑 `--held-check`，被擋時結果行同第一次開分頁前（held-merge／held-check），
       // 但期間已有別人登記就照常交接，不蓋掉它（#962 審查 r4）。
       if (heldCheck) {
         let held;
@@ -322,15 +330,7 @@ async function handoff(cli, paths, { session, pid, reason, heldCheck, to, deadli
           throw new Error(held);
         }
       }
-      // 等待期間別人可能開了同標題的分頁；重開前重拍快照，create 失敗時 closeOrphans 才不會關到它（#962 審查 r1）。
-      let listFailed = '';
-      try {
-        before = new Set((await listTerminals(cli, main)).map(terminal => terminal.handle));
-      } catch (error) {
-        if (signal.aborted) throw error;
-        listFailed = `orca ${error.message}`;
-      }
-      // 關分頁與快照都不受總預算中止、要花時間：create 前再查一次中止，重讀 coordinator 檔（期間已有別人登記就不重開，快照失敗也照常交接），
+      // 關分頁、快照與 held-check 都要花時間：create 前再查一次中止，重讀 coordinator 檔（期間已有別人登記就不重開，快照失敗也照常交接），
       // 再用同一個門檻重算剩餘預算，不夠就不重開（#962 審查 r2、r3）。
       signal.throwIfAborted();
       const late = newOwner(file, pid);
