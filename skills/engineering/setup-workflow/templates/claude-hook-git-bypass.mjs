@@ -98,7 +98,7 @@ function arithmeticEnd(text, start) {
   budget.probes++;
   let memo = arithmeticMemos.get(text);
   if (!memo) {
-    // 只在掃描外滿額清空；掃描中新增的份數不超過共用額度，記憶體上限是 ARITHMETIC_MEMO_TEXTS 加 ARITHMETIC_MAX_PROBES 份。
+    // 只在掃描外滿額清空；掃描從空快取開始，新增的份數不超過共用額度。
     if (!arithmeticScan.depth && arithmeticMemos.size >= ARITHMETIC_MEMO_TEXTS) arithmeticMemos.clear();
     arithmeticMemos.set(text, memo = { ends: new Map(), probes: budget === arithmeticScan ? 0 : budget.probes });
   }
@@ -1112,9 +1112,10 @@ function bareBacktickLine(body) {
  * @returns {{delimiter: string, line: string, op: string}|null} 命中的分隔字、含反引號的那行與運算子（`<<` 或 `<<-`，改法提示要照抄）；未命中為 null
  */
 export function heredocBacktickReason(command) {
+  // 頂層呼叫額度重設，快取也一起清：只重設額度的話，同一份 text 每呼叫一次多記 ARITHMETIC_MAX_PROBES 個位置（#953 review 第 2 輪）。
   if (!arithmeticScan.depth) {
     arithmeticScan.probes = 0;
-    if (arithmeticMemos.size >= ARITHMETIC_MEMO_TEXTS) arithmeticMemos.clear();
+    arithmeticMemos.clear();
   }
   arithmeticScan.depth++;
   try {
