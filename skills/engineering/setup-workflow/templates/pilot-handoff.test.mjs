@@ -26,8 +26,8 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !ke
 // `screen` 是 `terminal read --screen` 回的畫面（沒給時同 `terminal read`：最後送出的文字）；`screenTakeover` 為 n 時第 n 次讀畫面那一刻新 session 才寫 pid 行
 // （等於在第一次 WAIT_MS 之後才登記，#819）；`readFails`／`readHangs` 讓讀畫面失敗或卡住。
 // 第二次 `terminal create` 開出 term_pilot2（重開的分頁）。分頁 status（不帶 `--screen` 的 `terminal read`）只在送出後的第二次讀起才套用下列設定
-// （第一次是 sendPrompt 的送達確認）：`exitedTabs` 列的分頁回 `status: exited`、送出時也不登記；`statusFails`／`statusHangs` 讓查 status 失敗或卡住；`closeDelayMs` 讓 `terminal close` 晚回，`closeTakeover` 為真時關分頁那一刻有別的 session 登記，`relistFails` 為真時關過分頁之後的 `terminal list` 失敗（#962）。
-function fixture(t, { createError = false, tuiUnsatisfied = 0, sendRejected = false, takeover = true, lateTakeover = false, waitHangs = false, createDelayMs = 0, orphanLate = false, takeoverName = 'ron-skills-ac', waitTimeouts = 0, listHangs = false, screen = null, screenTakeover = 0, readFails = false, readHangs = false, exitedTabs = [], statusFails = false, statusHangs = false, closeDelayMs = 0, closeTakeover = false, relistFails = false } = {}) {
+// （第一次是 sendPrompt 的送達確認）：`exitedTabs` 列的分頁回 `status: exited`、送出時也不登記；`statusFails`／`statusHangs` 讓查 status 失敗或卡住；`closeDelayMs` 讓 `terminal close` 晚回，`relistMarks` 為真時關過分頁之後的 `terminal list` 在主 checkout 建 held-now（模擬重拍快照期間開始合併），`closeTakeover` 為真時關分頁那一刻有別的 session 登記，`relistFails` 為真時關過分頁之後的 `terminal list` 失敗（#962）。
+function fixture(t, { createError = false, tuiUnsatisfied = 0, sendRejected = false, takeover = true, lateTakeover = false, waitHangs = false, createDelayMs = 0, orphanLate = false, takeoverName = 'ron-skills-ac', waitTimeouts = 0, listHangs = false, screen = null, screenTakeover = 0, readFails = false, readHangs = false, exitedTabs = [], statusFails = false, statusHangs = false, closeDelayMs = 0, closeTakeover = false, relistFails = false, relistMarks = false } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'pilot-handoff-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const repo = join(temp, 'repo');
@@ -49,6 +49,7 @@ const fs = require('fs'); const [, b] = process.argv.slice(2); const arg = k => 
 fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
 ${orcaReplySource()}
 if (b === 'create') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${createDelayMs});
+if (b === 'list' && ${relistMarks} && /^terminal close /m.test(fs.readFileSync(${JSON.stringify(log)}, 'utf8'))) fs.writeFileSync(${JSON.stringify(join(repo, 'held-now'))}, '');
 // 重開的分頁等 TUI 時睡到 FAKE_REOPEN_WAIT_UNTIL（epoch 毫秒），模擬重開吃掉預留的預算（#962 審查 r4）。
 if (b === 'wait' && arg('--terminal') === 'term_pilot2' && process.env.FAKE_REOPEN_WAIT_UNTIL) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, Number(process.env.FAKE_REOPEN_WAIT_UNTIL) - Date.now()));
 const exitedTabs = ${JSON.stringify(exitedTabs)};
@@ -413,6 +414,16 @@ test('等 exited 分頁期間 --held-check 變成合併中：不重開、不 HAN
   const calls = readFileSync(log, 'utf8');
   assert.equal((calls.match(/^terminal create /gm) || []).length, 1, calls);
   assert.deepEqual(closes(calls), ['term_pilot'], calls);
+});
+
+// 審查 r5 P2：held-check 要排在重拍快照之後，快照期間才開始合併也不重開。
+test('重拍快照期間整合分支開始合併：不重開、不 HANDED_OFF，STOP held-merge', t => {
+  const { coordinator, original, log, handoff } = fixture(t, { exitedTabs: ['term_pilot'], relistMarks: true });
+  const result = handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000' }, ['--held-check', 'if [ -e held-now ]; then echo batch-5 合併中; exit 0; fi; exit 1']);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(result.stdout.trim().split('\n').pop(), 'STOP held-merge batch-5 合併中');
+  assert.equal(readFileSync(coordinator, 'utf8'), original);
+  assert.equal((readFileSync(log, 'utf8').match(/^terminal create /gm) || []).length, 1);
 });
 
 // 審查 r4 P2：重開的 create 與送達吃掉預留、重新等的時間算成 0，第二個分頁 exited 時也要先查過 status，印 tab-exited 而不是 pid-timeout。
