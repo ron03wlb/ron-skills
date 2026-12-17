@@ -82,12 +82,26 @@ const HEREDOC = /^<<(-?)\s*(['"]?)([\w.-]+)\2/;
 const heredocOf = match => ({ word: match[3], strip: match[1] === '-' });
 
 /** text[start] 是 `((` 的第一個 `(`（`((…))` 算術指令或 `$((…))` 算術展開）→ 對應 `))` 之後的位置；不成對為 -1。
- *  裡面的 `<<` 是位移，不是 here-doc（#939：`echo $((1<<2))` 被當成分隔字 2 的 here-doc，找不到結尾就整段放行）。 */
-function arithmeticEnd(text, start) {
+ *  裡面的 `<<` 是位移，不是 here-doc（#939：`echo $((1<<2))` 被當成分隔字 2 的 here-doc，找不到結尾就整段放行）。
+ *  裡面的 `$(…)` 與反引號一樣會執行：略過它們的內容不數括號，有給 subs 時把內容推進去（#950：雙引號內的算術展開漏掉它們，`--no-verify` 放行）。 */
+function arithmeticEnd(text, start, subs = []) {
   let depth = 0;
-  for (let i = start; i < text.length; i++) {
-    if (text[i] === '(') depth++;
-    else if (text[i] === ')' && --depth === 0) return i + 1;
+  for (let i = start; i < text.length;) {
+    if (text.startsWith('$(', i) && text[i + 2] !== '(') {
+      const end = closingParen(text, i + 2);
+      if (end < 0) return -1;
+      subs.push(text.slice(i + 2, end));
+      i = end + 1;
+    } else if (text[i] === '`') {
+      const end = text.indexOf('`', i + 1);
+      if (end < 0) return -1;
+      subs.push(text.slice(i + 1, end));
+      i = end + 1;
+    } else {
+      if (text[i] === '(') depth++;
+      else if (text[i] === ')' && --depth === 0) return i + 1;
+      i++;
+    }
   }
   return -1;
 }
@@ -108,7 +122,7 @@ function doubleQuoted(text, start) {
       literal += /["\\$`]/.test(text[i + 1] ?? '') ? text[i + 1] : text.slice(i, i + 2);
       i += 2;
     } else if (text.startsWith('$((', i)) {
-      const end = arithmeticEnd(text, i + 1);
+      const end = arithmeticEnd(text, i + 1, subs);
       if (end < 0) return null;
       literal += text.slice(i, end);
       i = end;
