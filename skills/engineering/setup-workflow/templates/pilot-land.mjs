@@ -945,14 +945,8 @@ async function detachAndRelay(detached) {
   };
   const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   // 工作行程結束時寫 exit 檔；沒寫就不在了（被 kill）時每秒查一次（workerAlive 也認得出殭屍與被重用的 pid）。
-  // 查不出結果（ps 暫時失敗）不算死：連續 5 次都查不出才放棄等候（#965）。
-  let unknown = 0;
-  const gone = () => {
-    const alive = workerAlive(pid, since);
-    unknown = alive === undefined ? unknown + 1 : 0;
-    return alive === false || unknown >= 5;
-  };
-  for (let i = 1; !existsSync(files.exit) && (i % 20 || !gone()); i++) {
+  // 查不出結果（ps 暫時失敗，kill 0 仍成功）不算死，繼續等（#965）。
+  for (let i = 1; !existsSync(files.exit) && (i % 20 || workerAlive(pid, since) !== false); i++) {
     drain();
     pause(50);
   }
@@ -997,7 +991,7 @@ export function workerStart(pid) {
 
 /**
  * 自己起的工作行程還在：true；確定不在了（kill 0 失敗、殭屍、或身分不是起它時讀到的，pid 被重用）：false；
- * 查不出來（沒有 /proc 而 ps 非 0 結束或沒輸出）：undefined，由呼叫端重試。
+ * 查不出來（沒有 /proc 而 ps 非 0 結束或沒輸出，kill 0 仍成功）：undefined，呼叫端當成還在、下一輪再查。
  * 不看命令列：`--title` 或 ps 的輸出寬度都會讓命令列裡沒有 `pilot-land`，活著的工作行程被當成已死（#844 review）。ps 跑不起來時只看 kill 0。
  * @param {number} pid
  * @param {string | undefined} since workerStart 在起它時讀到的身分

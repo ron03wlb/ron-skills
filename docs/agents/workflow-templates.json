@@ -257,8 +257,8 @@
     },
     "scripts/pilot-land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-land.mjs",
-      "commit": "0825c5c03a969fe8e4920e7df74fd2d37e4090c0",
-      "sha256": "9a9a5746a3600a9d5f363270d8c0db00d87d84a1d085f26e8001ea52cebe1600"
+      "commit": "32e247e995592bba23c08365c5c6b1f7fe83000b",
+      "sha256": "23fe33540629733094241b0b2ff918b697a6e54b6c30e7cf7decea48f4683ae5"
     },
     "scripts/pilot-pr-body.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-pr-body.mjs",
