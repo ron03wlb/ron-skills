@@ -1292,6 +1292,13 @@ test('hook：100 KB 巢狀雙引號 $(( 在 5 秒內結束（#955）', () => {
   }
 });
 
+// #955 review 第 1 輪：runs() 的路徑前綴為了效能排除 `(`、`)`，跳脫的 `\(`、`\)` 仍是路徑的一部分，gate 照攔。
+test('hook：路徑含跳脫括號的 exit gate 照攔（#955）', () => {
+  const input = command => JSON.stringify({ tool_name: 'Bash', tool_input: { command } });
+  assert.equal(hook(input('node a\\(b\\)/check-contracts.sh | tail -3'), ['--exit-gate', 'check-contracts.sh']).status, 2);
+  assert.equal(hook(input('node a/check-contracts.sh | tail -3'), ['--exit-gate', 'check-contracts.sh']).status, 2);
+});
+
 // #941（investing#973 推送審查）：漏寫結尾標記時 shell 把讀到字串結尾的內容都當本文，反引號照樣執行；#939 搬移後回 null 放行。
 test('heredocBacktickReason：沒有結尾標記的 here-doc 把剩下的文字當本文掃（#941）', () => {
   for (const [command, expected] of [
