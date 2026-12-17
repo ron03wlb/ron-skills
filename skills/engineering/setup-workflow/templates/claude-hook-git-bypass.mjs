@@ -238,18 +238,101 @@ function parenFrom(text, start) {
  * argv 串列與字串裡的多行訊息都會跨行（`subprocess.run([⏎'git', 'commit',⏎'-n'])`、`os.system('''git commit -m 'a⏎b' -n''')`，#339 PR review）。
  * 接成一行後，只有字串開頭（引號後）或 shell 分隔符（`;`、`&`、`|`、`$(` 後）的 git 才是指令，其餘改成 `git_` 不比對：
  * 函式名 `git(root, "show", …)`、字串裡敘述 hook 訊息的「以 git commit -n 繞過」不是指令，接成一行後卻會和別處的 commit、-n 湊成繞過（#564）。
+ * scoped（只給 -n／--no-verify 兩條用，core.hooksPath 兩條看未收窄的）：字串裡 shell 分隔符後的 git 指令只到該字串的收尾引號，收尾後切開，`["echo hi && git status", "echo --no-verify"]`
+ * 不會湊成 `git … --no-verify`（#972）。字串開頭的 git（`'git'` argv 元素、`"git status"`）照舊跨字串比對。認得的字串只有 `'…'`、`"…"`、`` `…` ``、
+ * `'''…'''`、`"""…"""`（反斜線跳脫下一字），不認註解與 `${…}` 巢狀；不成對時不切。切只會少攔，認不得的寫法維持原本的攔法。
  */
-const codeView = code => code.replace(/\n/g, ' ')
-  .replace(/\bgit\b/g, (word, at, text) => (/(?:['"`]|[;&|]\s*|\$\()$/.test(text.slice(Math.max(0, at - 8), at)) ? word : 'git_'));
+const codeView = (code, scoped = false) => {
+  let text = code.replace(/\n/g, ' ');
+  if (scoped) text = scopeGitStrings(text);
+  return text.replace(/\bgit\b/g, (word, at, view) => (/(?:['"`]|[;&|]\s*|\$\()$/.test(view.slice(Math.max(0, at - 8), at)) ? word : 'git_'));
+};
+
+const STRING_OPEN = /'''|"""|['"`]/y;
+/**
+ * 字串裡 shell 分隔符（`;`、`&`、`|`）後的 git 指令（後面還有字）：收尾引號後切開（換行）。分隔符本來就在比對文字裡，
+ * 更早的 git 比對到它就停，所以切點只截斷這個字串裡的 git；字串開頭或 `$(` 後的 git 不切，免得截斷
+ * `['git', 'commit', '-m', 'git is cool', '--no-verify']` 這種從前面 argv 元素起的指令（#972 review）。
+ * 重導的 `>&`、`>|`、`<&` 不算分隔符：REDIRECT 會拿掉它們，留下的切點就成了新的分隔。
+ * 切點是換行：-n／--no-verify 兩條只看同一行。core.hooksPath 兩條不看收窄的視圖（bypassReason）：切點插入的換行會讓 REDIRECT 提早停下（#972 review）。
+ */
+const GIT_IN_STRING = /(?:;|(?<![<>])[&|])\s*git\b\s*\S/;
+/**
+ * 收尾引號後（可先接幾個 `)`、`]`、`}` 收尾，tuple、dict 尾端的字串）接這些或已到結尾才切：字串到此結束；
+ * 相鄰字串、`+`、`.` 會串成同一個值，不切（`f('… git commit') + ' --no-verify'` 也不切）；join 的參數也不切（#972 review）。
+ */
+const STRING_DONE = /^(?:\s*[)\]}])*\s*(?:[,\]};]|$)/;
+
+/** text 在 end 之前（略過空白）是不是一個完整的 `join` 字。往回掃，不對前段文字跑 `$` 錨定的 regex（那會從頭試每個位置）。 */
+function joinBefore(text, end) {
+  let k = end;
+  while (k > 0 && /\s/.test(text[k - 1])) k--;
+  return text.slice(k - 4, k) === 'join' && !/\w/.test(text[k - 5] ?? '');
+}
+
+/** text 在 end 之前（略過空白）是 `(` 時回它的位置，否則 -1。 */
+function parenBefore(text, end) {
+  let k = end;
+  while (k > 0 && /\s/.test(text[k - 1])) k--;
+  return text[k - 1] === '(' ? k - 1 : -1;
+}
+
+function scopeGitStrings(text) {
+  // 切點是 text 的位置，由小到大（只在尾端加、尾端收回），最後依序接一次。不邊掃邊組字串再回頭讀它：
+  // 每個切點重切整份文字、或對 `+=` 組出的字串取索引，都會讓長度×切點次數的成本落到 16,000 個字串的 heredoc 上而逾時（#972 review）。
+  const cuts = [];
+  const brackets = [];
+  const finish = () => {
+    let view = '';
+    let from = 0;
+    for (const at of cuts) {
+      view += `${text.slice(from, at)} \n `;
+      from = at;
+    }
+    return view + text.slice(from);
+  };
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    if ('([{'.includes(c)) {
+      // join 的參數組成同一個值：`' '.join([…])`、`join(' ', …)` 裡的字串不切
+      const paren = parenBefore(text, i);
+      const joined = brackets.at(-1)?.joined || (c === '(' && joinBefore(text, i)) || (paren >= 0 && joinBefore(text, paren));
+      brackets.push({ at: i, joined });
+      i++;
+      continue;
+    }
+    if (')]}'.includes(c)) {
+      const closed = brackets.pop();
+      i++;
+      // `[…].join(' ')`：list 收尾後才看得到 join，收回 list 裡的切點
+      if (closed && /^\s*\.\s*join\b/.test(text.slice(i))) while (cuts.length && cuts.at(-1) >= closed.at) cuts.pop();
+      continue;
+    }
+    STRING_OPEN.lastIndex = i;
+    const open = STRING_OPEN.exec(text);
+    if (!open) {
+      i++;
+      continue;
+    }
+    const quote = open[0];
+    let j = i + quote.length;
+    while (j < text.length && !text.startsWith(quote, j)) j += text[j] === '\\' ? 2 : 1;
+    if (j >= text.length) return finish();
+    const end = j + quote.length;
+    if (!brackets.at(-1)?.joined && GIT_IN_STRING.test(text.slice(i + quote.length, j)) && STRING_DONE.test(text.slice(end))) cuts.push(end);
+    i = end;
+  }
+  return finish();
+}
 
 /** 一段引號內容在比對用文字裡的樣子：會被執行的展開比對；git 的參數（單一個字、core.hooksPath 設定）去引號；其他文字換成 `""`。 */
-function quotedView({ literal, subs }, segment, rest, codeIsData, inlineSubs) {
+function quotedView({ literal, subs }, segment, rest, codeIsData, inlineSubs, scoped) {
   if (/^\s*core\.hooks/i.test(literal)) return literal;
-  if (RUNS_SHELL.test(segment) || FEEDS_SHELL.test(rest)) return ` ; ${commandView(literal, codeIsData, inlineSubs)} ; `;
+  if (RUNS_SHELL.test(segment) || FEEDS_SHELL.test(rest)) return ` ; ${commandView(literal, codeIsData, inlineSubs, scoped)} ; `;
   // `import(…)`／`require(…)` 載入模組、不執行它的 CLI：去掉括號，免得 `(` 被當成段落開頭（retro spay2 db0c0090#2：
   // `node -e` 字串內以動態 import 載入 batch-watch 被當成執行 watcher）；`os.system('x.mjs | tail')` 照常比對。
-  if (RUNS_CODE.test(segment)) return ` ; ${codeView(literal).replace(/\b(?:import|require)\s*\(/g, 'import ').replace(/['"`]/g, ' ')} ; `;
-  const ran = inlineSubs ? subs.map(sub => ` ; ${commandView(sub, codeIsData)} ; `).join('') : '';
+  if (RUNS_CODE.test(segment)) return ` ; ${codeView(literal, scoped).replace(/\b(?:import|require)\s*\(/g, 'import ').replace(/['"`]/g, ' ')} ; `;
+  const ran = inlineSubs ? subs.map(sub => ` ; ${commandView(sub, codeIsData, true, scoped)} ; `).join('') : '';
   return (/^[\w./=:@%+,-]+$/.test(literal) ? literal : '""') + ran;
 }
 
@@ -260,8 +343,9 @@ function quotedView({ literal, subs }, segment, rest, codeIsData, inlineSubs) {
  * codeIsData：直譯器的 here-doc 內容也拿掉。git 繞過要看它（`os.system('cd x && git …')`）；gate 的判定不看：
  * 那是另一種語言，字串不是指令（retro spay2 86eda4c4#3：`s="['node x.mjs … | tail']"` 整行原樣比對，`s="['node ` 還被當成環境變數指派）。
  * 直譯器的 -c／-e 內容照常比對（`python3 -c "os.system('x.mjs | tail')"` 是一行寫完的真實呼叫，PR #314 的 review）。
+ * scoped：直譯器程式碼裡字串內的 git 指令收在該字串（見 codeView），只給 -n／--no-verify 兩條用（#972）。
  */
-function commandView(command, codeIsData = false, inlineSubs = true) {
+function commandView(command, codeIsData = false, inlineSubs = true, scoped = false) {
   let out = '';
   let segment = 0;
   let line = 0;
@@ -274,7 +358,7 @@ function commandView(command, codeIsData = false, inlineSubs = true) {
     } else if (c === "'" || c === '"') {
       const quoted = (c === "'" ? singleQuoted : doubleQuoted)(command, i);
       if (!quoted) return out + command.slice(i);
-      out += quotedView(quoted, out.slice(segment), command.slice(quoted.end), codeIsData, inlineSubs);
+      out += quotedView(quoted, out.slice(segment), command.slice(quoted.end), codeIsData, inlineSubs, scoped);
       i = quoted.end;
     } else if (c === '#' && /[\s;&|(]/.test(command[i - 1] ?? ' ')) {
       const newline = command.indexOf('\n', i);
@@ -294,8 +378,8 @@ function commandView(command, codeIsData = false, inlineSubs = true) {
       const head = command.slice(line, lineEnd);
       // 餵給 shell 的內文再跑一次 commandView：其中引號內的換行也要收掉（#339 PR review：`bash <<'E'` 內多行訊息的 commit -n）。
       const body = command.slice(i + 1, end).replace(/[^\n]*\n?$/, '');
-      if (HEREDOC_SHELL.test(head) || FEEDS_SHELL.test(head)) out += `\n${commandView(body, codeIsData, inlineSubs)}\n`;
-      else if (!codeIsData && HEREDOC_CODE.test(head)) out += `\n${codeView(body)}\n`;
+      if (HEREDOC_SHELL.test(head) || FEEDS_SHELL.test(head)) out += `\n${commandView(body, codeIsData, inlineSubs, scoped)}\n`;
+      else if (!codeIsData && HEREDOC_CODE.test(head)) out += `\n${codeView(body, scoped)}\n`;
       else out += '\n';
       delimiters = [];
       i = end;
@@ -317,13 +401,14 @@ function commandView(command, codeIsData = false, inlineSubs = true) {
 
 // 只比對 git 指令本身（前面是行首、空白或 shell 分隔符）；比對的是 commandView 的結果，字串、grep 與唯讀查詢不攔。
 const BYPASS = [
-  [/(^|[\s;&|(])git\b[^;&|]*\s-c\s*["']?core\.hooks[Pp]ath=/, '改寫 core.hooksPath'],
-  [/(^|[\s;&|(])git\b[^;&|]*\sconfig\b(?![^;&|]*\s--(get|get-all|list|unset)\b)[^;&|]*\score\.hooks[Pp]ath\s+[^\s;&|]/, '改寫 core.hooksPath'],
+  [/(^|[\s;&|(])git\b[^;&|]*\s-c\s*["']?core\.hooks[Pp]ath=/, '改寫 core.hooksPath', false],
+  [/(^|[\s;&|(])git\b[^;&|]*\sconfig\b(?![^;&|]*\s--(get|get-all|list|unset)\b)[^;&|]*\score\.hooks[Pp]ath\s+[^\s;&|]/, '改寫 core.hooksPath', false],
   // 這兩條只看同一行：換行後是另一個指令（#339：`git commit-tree …` 換行接 `zsh -n g` 被當成 `git commit -n`）；
   // -n 那條的 subcommand 要剛好是 commit，commit-tree、commit-graph 不算；--no-verify 照舊不限 subcommand（`git push --no-verify` 繞過 pre-push gate）。行尾反斜線接續在 bypassReason 先接成一行（CONTINUATION）。
   // core.hooksPath 兩條不在 #339 範圍，仍可跨行（寧可多攔）。
-  [/(^|[\s;&|(])git\b[^;&|\n]*\s--no-verify\b/, '--no-verify'],
-  [/(^|[\s;&|(])git\b[^;&|\n]*\bcommit(?![-\w])[^;&|\n]*\s-[a-zA-Z]*n[a-zA-Z]*(\s|$)/, 'git commit -n'],
+  // 第三欄 true：這兩條看收窄的視圖（直譯器字串裡的 git 指令不跨到下一個字串，#972）；core.hooksPath 兩條看未收窄的（同 #972 之前）。
+  [/(^|[\s;&|(])git\b[^;&|\n]*\s--no-verify\b/, '--no-verify', true],
+  [/(^|[\s;&|(])git\b[^;&|\n]*\bcommit(?![-\w])[^;&|\n]*\s-[a-zA-Z]*n[a-zA-Z]*(\s|$)/, 'git commit -n', true],
 ];
 
 // 行尾反斜線接續：shell 當成同一個指令，比對前接成一行，`git commit -m x \<換行> -n` 才不會因為 BYPASS 只看同一行而漏攔。
@@ -342,9 +427,12 @@ export function bypassReason(command) {
   quoteAmbiguity.found = false;
   // 兩份視圖：替換內容插回原位（抓 `$(…)` 裡的 git），以及不插（雙引號內的 `$(…)`、反引號不切斷外層指令，
   // `git commit -m "$(cat <<'EOF' … EOF⏎)" --no-verify` 的旗標才和 git 同段；#339 之前與之後都放行，#412 的繞過語料找到）。
+  // core.hooksPath 兩條看未收窄的視圖：收窄插入的換行會讓 REDIRECT 提早停下，留下的字被當成設定值（#972 review）。
   for (const inlineSubs of [true, false]) {
-    const view = commandView(command, false, inlineSubs).replace(CONTINUATION, ' ').replace(REDIRECT, ' ');
-    for (const [pattern, reason] of BYPASS) if (pattern.test(view)) return reason;
+    for (const scoped of [false, true]) {
+      const view = commandView(command, false, inlineSubs, scoped).replace(CONTINUATION, ' ').replace(REDIRECT, ' ');
+      for (const [pattern, reason, onlyScoped] of BYPASS) if (onlyScoped === scoped && pattern.test(view)) return reason;
+    }
   }
   return quoteAmbiguity.found ? AMBIGUOUS_QUOTE : null;
 }
