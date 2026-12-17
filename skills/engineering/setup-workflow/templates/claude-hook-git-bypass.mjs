@@ -87,20 +87,21 @@ const heredocOf = match => ({ word: match[3], strip: match[1] === '-' });
  *  只數括號會把 `${x+"("}` 引號裡的 `(` 也算進去，結尾越過後面的指令或 here-doc（#953）；認不出時回 -1，呼叫端照一般文字掃（寧可多攔）。
  *  算術裡的 `#` 不是註解（`$(( 1 # ))` 當成註解，結尾會延到後面的 `))`，跳過中間的 here-doc）。 */
 function arithmeticEnd(text, start) {
-  let memo = arithmeticMemos.get(text);
-  if (!memo) {
-    // 滿額時只逐出不在 heredocBacktickReason 遞迴堆疊上的 text：堆疊上的外層還沒掃完，清掉它的額度會歸零（#953 final review）。
-    // 門檻含堆疊上的份數，每次至少逐出 ARITHMETIC_MEMO_TEXTS 份；記憶體上限是 ARITHMETIC_MEMO_TEXTS 加遞迴深度。
-    if (arithmeticMemos.size >= ARITHMETIC_MEMO_TEXTS + scanningTexts.size) {
-      for (const key of arithmeticMemos.keys()) if (!scanningTexts.has(key)) arithmeticMemos.delete(key);
-    }
-    arithmeticMemos.set(text, memo = { ends: new Map(), probes: 0 });
-  }
-  if (memo.ends.has(start)) return memo.ends.get(start);
+  const cached = arithmeticMemos.get(text)?.ends;
+  if (cached?.has(start)) return cached.get(start);
   // 探查次數用完就當認不出（不記住）：呼叫端照一般文字逐字掃（寧可多攔）。每次探查最多掃一遍 text，
   // 總工作量因此是 O(ARITHMETIC_MAX_PROBES × 長度)，遞迴深度也不超過它（#953 review：4000 層 RangeError、認不出的層各掃一遍是 n²）。
-  if (memo.probes >= ARITHMETIC_MAX_PROBES) return -1;
-  memo.probes++;
+  // heredocBacktickReason 掃描中（含遞迴掃命令替換）所有 text 共用 arithmeticScan 一份額度，掃描中也不逐出快取：
+  // 各份 text 各算一份時，掃完的子字串被逐出後同一段再出現，額度從零開始（#953 review：同一段子字串探查 200 次）。
+  const budget = arithmeticScan.depth ? arithmeticScan : arithmeticMemos.get(text) ?? { probes: 0 };
+  if (budget.probes >= ARITHMETIC_MAX_PROBES) return -1;
+  budget.probes++;
+  let memo = arithmeticMemos.get(text);
+  if (!memo) {
+    // 只在掃描外滿額清空；掃描中新增的份數不超過共用額度，記憶體上限是 ARITHMETIC_MEMO_TEXTS 加 ARITHMETIC_MAX_PROBES 份。
+    if (!arithmeticScan.depth && arithmeticMemos.size >= ARITHMETIC_MEMO_TEXTS) arithmeticMemos.clear();
+    arithmeticMemos.set(text, memo = { ends: new Map(), probes: budget === arithmeticScan ? 0 : budget.probes });
+  }
   const inner = closingParen(text, start + 2, false);
   memo.ends.set(start, inner >= 0 && text[inner + 1] === ')' ? inner + 2 : -1);
   return memo.ends.get(start);
@@ -109,16 +110,17 @@ function arithmeticEnd(text, start) {
 /** 每份 text 每個 `((` 位置的 arithmeticEnd 結果與已用的探查次數：認不出的 `((` 逐字回退後，外層會再探同一批巢狀位置，
  *  不記住的話深度 n 要 2^n 次（#953 final review：`echo $(( ((1+…1)+1) ))` 30 層逾時）。
  *  記住的是 closingParen 的結果，它只依 text 與起點而定；探查次數用完後回的 -1 不記住，只讓結果偏向多攔。
- *  依 text 分開記：heredocBacktickReason 掃外層途中會遞迴掃命令替換的內容，只留最近一份的話回到外層就整份重算、額度歸零（#953 final review）。 */
+ *  依 text 分開記：heredocBacktickReason 掃外層途中會遞迴掃命令替換的內容，只留最近一份的話回到外層就整份重算（#953 final review）。
+ *  probes 是掃描外這份 text 已用的探查次數；掃描中改用 arithmeticScan 的共用額度。 */
 const arithmeticMemos = new Map();
 
-/** heredocBacktickReason 遞迴堆疊上正在掃的 text → 層數；arithmeticMemos 滿額時不逐出它們。 */
-const scanningTexts = new Map();
+/** heredocBacktickReason 的遞迴層數與這次掃描已用的探查次數；depth 為 0 時各份 text 各用自己的額度。 */
+const arithmeticScan = { depth: 0, probes: 0 };
 
-/** arithmeticMemos 最多記幾份不在掃描堆疊上的 text；滿了逐出這些重來（同一指令的命令替換很少超過這個數）。 */
+/** arithmeticMemos 在掃描外最多記幾份 text；滿了整份清掉重來（同一指令的命令替換很少超過這個數）。 */
 const ARITHMETIC_MEMO_TEXTS = 256;
 
-/** 每份 text 的算術探查上限；一般指令的 `((` 遠少於此。 */
+/** 一次 heredocBacktickReason 掃描（掃描外則每份 text）的算術探查上限；一般指令的 `((` 遠少於此。 */
 const ARITHMETIC_MAX_PROBES = 100;
 
 /** text[start] 是單引號開頭 → 結束位置與內容；不成對為 null。 */
@@ -1110,17 +1112,19 @@ function bareBacktickLine(body) {
  * @returns {{delimiter: string, line: string, op: string}|null} 命中的分隔字、含反引號的那行與運算子（`<<` 或 `<<-`，改法提示要照抄）；未命中為 null
  */
 export function heredocBacktickReason(command) {
-  scanningTexts.set(command, (scanningTexts.get(command) ?? 0) + 1);
+  if (!arithmeticScan.depth) {
+    arithmeticScan.probes = 0;
+    if (arithmeticMemos.size >= ARITHMETIC_MEMO_TEXTS) arithmeticMemos.clear();
+  }
+  arithmeticScan.depth++;
   try {
     return heredocScan(command);
   } finally {
-    const depth = scanningTexts.get(command) - 1;
-    if (depth) scanningTexts.set(command, depth);
-    else scanningTexts.delete(command);
+    arithmeticScan.depth--;
   }
 }
 
-/** heredocBacktickReason 的本體；命令替換的內容遞迴回 heredocBacktickReason，掃描堆疊才記得到。 */
+/** heredocBacktickReason 的本體；命令替換的內容遞迴回 heredocBacktickReason，arithmeticScan 才記得到層數。 */
 function heredocScan(command) {
   let pending = [];
   // 每個 `((` 只算一次結尾：arithmeticEnd 經 closingParen 處理巢狀算術，算兩次會讓深度 n 的巢狀要 2^n 次（#953）。
