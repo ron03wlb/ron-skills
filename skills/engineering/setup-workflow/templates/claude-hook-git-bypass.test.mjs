@@ -142,6 +142,73 @@ test('bypassReason：直譯器程式碼裡不是指令開頭的 git 不算（#56
   ]) assert.equal(bypassReason(command), reason, command);
 });
 
+// #972（investing retro-candidates #1020）：直譯器程式碼接成一行後，一個字串裡 `&& git status` 的 git 跨過收尾引號，
+// 和另一個字串（下一個 list 元素）裡的 `--no-verify` 湊成 `git … --no-verify`。git 指令只延伸到它所在字串的收尾引號。
+test('bypassReason：直譯器字串裡的 git 指令不跨到下一個字串（#972）', () => {
+  for (const command of [
+    // 本單最小形狀（investing session 854e14c2 jsonl 611 縮減）
+    `uv run python - <<'EOF'\n        "echo $'it\\\\\\\\'s' && git status",\n        "echo $'git push --no-verify'",\nEOF`,
+    // 去掉 $' 的同形
+    `python - <<'EOF'\n"echo hi && git status",\n"echo git push --no-verify",\nEOF`,
+    `node - <<'EOF'\nconst cases = ['echo hi && git status', 'echo git push --no-verify'];\nEOF`,
+    `python3 - <<'EOF'\ncases = [('cd x; git commit -m x', 0), ('echo -n hi', 1)]\nEOF`,
+    `python3 -c 'cases = ["echo hi && git status", "echo git push --no-verify"]'`,
+    // 切點只截斷 -n／--no-verify，core.hooksPath 的 --get 照舊跨行看
+    `python3 -c 'cases = ["cd x && git config core.hooksPath x", "--get"]'`,
+  ]) assert.equal(bypassReason(command), null, command);
+  for (const [command, reason] of [
+    ["python3 - <<'EOF'\nos.system('cd x && git commit --no-verify')\nEOF", '--no-verify'],
+    // 同一內文移出 heredoc、當成真指令
+    ['echo hi && git push --no-verify', '--no-verify'],
+    // heredoc 結束後同一呼叫裡的真指令
+    ["cat <<'EOF'\nx\nEOF\ngit push --no-verify", '--no-verify'],
+    ["python - <<'EOF'\n\"echo hi && git status\",\nEOF\ngit push --no-verify", '--no-verify'],
+    ["bash <<'EOF'\ngit push --no-verify\nEOF", '--no-verify'],
+    // 字串剛好是 git 的 argv 串列仍跨元素比對
+    ["python3 -c \"subprocess.run(['git', 'commit',\n  '--no-verify'])\"", '--no-verify'],
+    // 以 git 開頭的字串（commit 訊息）不切斷前面 argv 元素起的指令
+    ["python3 -c \"subprocess.run(['git', 'commit', '-m', 'git is cool', '--no-verify'])\"", '--no-verify'],
+    ["python3 -c \"subprocess.run(['git', 'commit', '-m', '$(git log -1)', '--no-verify'])\"", '--no-verify'],
+    // 重導的 `>&`、`>|` 不是分隔符
+    ["python3 -c \"subprocess.run(['git', 'commit', '-m', 'note >& git status', '--no-verify'])\"", '--no-verify'],
+    // 相鄰字串與 `+`、`.` 串接成同一個值
+    ["python3 - <<'EOF'\nos.system('cd x && git commit' ' --no-verify')\nEOF", '--no-verify'],
+    ["node -e \"execSync('cd x && git commit ' + '--no-verify')\"", '--no-verify'],
+    ["perl -e \"system('cd x && git commit ' . '--no-verify')\"", '--no-verify'],
+    // join 的參數或後接 .join 的 list 組成同一條指令，不切
+    ["python3 - <<'EOF'\nos.system(' '.join(['cd x && git commit', ' --no-verify']))\nEOF", '--no-verify'],
+    ["python3 -c \"os.system(' '.join(['cd x && git commit', '--no-verify']))\"", '--no-verify'],
+    ["node -e \"execSync(['cd x && git commit', '--no-verify'].join(' '))\"", '--no-verify'],
+    ["perl -e \"system(join(' ', 'cd x && git commit', '--no-verify'))\"", '--no-verify'],
+    // 字串內的跳脫引號不結束字串
+    ["python3 - <<'EOF'\nos.system(\"cd x && git commit -m \\\"a\\\" --no-verify\")\nEOF", '--no-verify'],
+  ]) assert.equal(bypassReason(command), reason, command);
+});
+
+// #972 review：字串收窄只作用在 -n／--no-verify 兩條，core.hooksPath 兩條的攔法與放行和收窄前相同。
+test('bypassReason：直譯器字串的收窄不改變 core.hooksPath 的判定（#972）', () => {
+  // 唯讀查詢：收窄插入的換行會讓 REDIRECT 提早停在 `>`，留下 `]` 被當成設定值
+  for (const command of [
+    `python3 - <<'EOF'\ncases = ["echo hi && git config core.hooksPath > /dev/null"]\nEOF`,
+  ]) assert.equal(bypassReason(command), null, command);
+  for (const command of [
+    `python3 - <<'EOF'\nos.system('cd x && git config core.hooksPath /dev/null')\nEOF`,
+    `python3 - <<'EOF'\ncases = ["echo hi && git config core.hooksPath /dev/null"]\nEOF`,
+    `python3 -c 'os.system("cd x && git -c core.hooksPath=/dev/null commit -m x")'`,
+  ]) assert.equal(bypassReason(command), '改寫 core.hooksPath', command);
+});
+
+// #972 review：收窄的切點每個都重切整份文字時，16,000 個字串的 heredoc 讓整支 hook 逾時（base 約 131 ms）。
+test('hook：大量字串的直譯器 heredoc 在逾時內放行（#972）', () => {
+  for (const item of ['"echo hi && git status",', '("echo hi && git status", 1),']) {
+    const body = Array.from({ length: 16_000 }, () => `    ${item}`).join('\n');
+    const command = `python3 - <<'EOF'\ncases = [\n${body}\n]\nEOF`;
+    const started = Date.now();
+    assert.equal(hook(JSON.stringify({ tool_input: { command } })).status, 0, item);
+    assert.ok(Date.now() - started < 5_000, `${item} took ${Date.now() - started} ms`);
+  }
+});
+
 test('bypassReason：同一個指令的 -n／--no-verify 照攔，含多行訊息與行尾接續', () => {
   for (const [command, reason] of [
     ['git commit -n -m x', 'git commit -n'],
