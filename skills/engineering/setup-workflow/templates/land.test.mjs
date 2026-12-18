@@ -39,7 +39,7 @@ const CHECK_POLL = /^gh pr view \S+ --json headRefOid,statusCheckRollup/gm;
  * conflictStderr：合併因衝突被拒時假 gh 印的 stderr（預設是 PR #168 的舊訊息；gh 2.101.0 改了字樣，#899）；mergeRefusal：`pr merge` 一律先印這段 stderr 並 exit 1，不合併（非衝突的拒絕：分支保護、必要檢查沒過）。
  * jobLogs：job id → `gh api …/actions/jobs/<id>/logs` 的全文（#859），沒列的 job 讀不到 log；prDiff：`gh pr diff <pr> --name-only` 印的檔，`'error'` 是查不到。
  */
-function fixture(t, { seed = {}, mainMovesAtMerge = null, checks = [PASS], orcaFails = false, selfHosted = false, branchSelectorMissing = false, notOrcaWorktree = false, localCheckExit = 0, unstartedJobs = [], jobAttempts = {}, runStatuses = ['completed'], missingJobs = [], annotations = GH_SAMPLES['check-run-annotations'], visibility = 'PUBLIC', base = 'main', jobLogs = {}, prDiff = [], conflictStderr = 'GraphQL: Pull Request has merge conflicts', mergeRefusal = null } = {}) {
+function fixture(t, { seed = {}, mainMovesAtMerge = null, checks = [PASS], orcaFails = false, selfHosted = false, branchSelectorMissing = false, notOrcaWorktree = false, localCheckExit = 0, unstartedJobs = [], jobAttempts = {}, runStatuses = ['completed'], missingJobs = [], annotations = GH_SAMPLES['check-run-annotations'], visibility = 'PUBLIC', base = 'main', jobLogs = {}, runJobs = {}, prDiff = [], conflictStderr = 'GraphQL: Pull Request has merge conflicts', mergeRefusal = null } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'land-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const sh = (cwd, ...args) => {
@@ -126,6 +126,12 @@ else if (cmd === 'api' && sub.includes('/actions/jobs/')) {
   if (${JSON.stringify(missingJobs)}.includes(id)) { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
   console.log(JSON.stringify(mergeSample(SAMPLES[${JSON.stringify(unstartedJobs)}.includes(id) ? 'actions-job-not-started' : 'actions-job'], { run_attempt: ${JSON.stringify(jobAttempts)}[id] ?? 1 }, 'job')));
 }
+// #973：重跑過的 run 最新 attempt 的 job；runJobs 沒指定時取最近一次 rollup 裡屬於這個 run 的 job。
+else if (cmd === 'api' && /\\/actions\\/runs\\/\\d+\\/jobs$/.test(sub)) {
+  const run = sub.split('/').at(-2);
+  const ids = ${JSON.stringify(runJobs)}[run] ?? (s.lastChecks ?? []).map(item => (item.detailsUrl ?? '').split('/actions/runs/' + run + '/job/')[1]).filter(Boolean).map(Number);
+  console.log(JSON.stringify(mergeSample(SAMPLES['actions-run-jobs'], { total_count: ids.length, jobs: ids.map(id => ({ id, run_id: Number(run) })) }, 'jobs')));
+}
 else if (cmd === 'api' && sub.includes('/actions/runs/')) {
   const status = s.justReran ? 'in_progress' : s.runStatuses.length > 1 ? s.runStatuses.shift() : s.runStatuses[0]; s.justReran = false; save();
   console.log(JSON.stringify(mergeSample(SAMPLES['actions-run'], { status, run_attempt: 1 + s.reran }, 'run')));
@@ -158,6 +164,7 @@ else if (sub === 'view' && arg('--json').includes('statusCheckRollup')) {
   const next = s.checks.length > 1 ? s.checks.shift() : s.checks[0]; save();
   const entry = next === 'none' ? { checks: [] } : Array.isArray(next) ? { checks: next } : next;
   const { head = pr.headRefOid, checks } = entry;
+  s.lastChecks = checks; save();
   console.log(JSON.stringify(mergeSample(SAMPLES['pr-view-checks'], { headRefOid: head, statusCheckRollup: checks }, 'pr')));
 }
 else if (sub === 'view') console.log(JSON.stringify(out(find(args[2]))));
@@ -644,14 +651,15 @@ test('runner 未取得、那個 run 還在跑：等它結束才重跑', t => {
 test('runner 未取得、重跑後 rollup 暫時沒有重跑 run 的 job（另一個 run 的 checks-macos skipping）：等它出現並通過才 CHECKS_PASSED（#973，PR #968）', t => {
   const url = (run, job) => `https://github.com/o/r/actions/runs/${run}/job/${job}`;
   const macosFail = { status: 'COMPLETED', conclusion: 'CANCELLED', name: 'checks-macos', detailsUrl: url(2, 2) };
+  // run 2 自己的 `checks` 先通過（真實的 run 50093938755 兩個 job 同屬一個 run）：只比 run id 會被它騙過（#973 review）。
   const others = [
-    { status: 'COMPLETED', conclusion: 'SUCCESS', name: 'checks', detailsUrl: url(7, 71) },
+    { status: 'COMPLETED', conclusion: 'SUCCESS', name: 'checks', detailsUrl: url(2, 21) },
     { status: 'COMPLETED', conclusion: 'SUCCESS', name: 'checks', detailsUrl: url(8, 81) },
     { status: 'COMPLETED', conclusion: 'SKIPPED', name: 'checks-macos', detailsUrl: url(5, 51) },
   ];
   const macosPass = { status: 'COMPLETED', conclusion: 'SUCCESS', name: 'checks-macos', detailsUrl: url(2, 9) };
   // 第 1 輪：失敗；重跑後 2、3 輪 rollup 沒有 run 2 的 checks-macos；第 4 輪才出現並通過。
-  const { body, land, prs, last } = fixture(t, { checks: [[macosFail, ...others], others, others, [macosPass, ...others]], unstartedJobs: [2], annotations: NOT_ACQUIRED_PLAIN });
+  const { body, land, prs, last } = fixture(t, { checks: [[macosFail, ...others], others, others, [macosPass, ...others]], unstartedJobs: [2], runJobs: { 2: [21, 9] }, annotations: NOT_ACQUIRED_PLAIN });
 
   const result = land(['feature', '--body-file', body]);
   assert.equal(result.status, 0, result.stdout + result.stderr);
