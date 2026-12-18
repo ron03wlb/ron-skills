@@ -176,9 +176,10 @@ function startProbe(options) {
   return handle;
 }
 
-/** 比對用的 key：去掉隨時間自己變動的數字（#673：`oldest=1.5h` → `oldest=1.6h` 不是新事件，卻約 5 分鐘就 WAKE 一次）。 */
+/** 比對用的 key：去掉隨時間自己變動的數字（#673：`oldest=1.5h` → `oldest=1.6h` 不是新事件，卻約 5 分鐘就 WAKE 一次；#975：`RETRO_RUNNING … stuck=4.9h` → `stuck=5.0h` 同理，也要遮掉）。 */
 export const stable = line => line
   .replace(/\boldest=\S+/g, 'oldest=*')
+  .replace(/\bstuck=\S+/g, 'stuck=*')
   .replace(/^(WORKER \S+ RUNNING) \d+/, '$1 *')
   .replace(/^(WORKER \S+ STUCK stuck-after) \d+/, '$1 *')
   .replace(/^(WORKER \S+ SLOT_(?:HELD|WAIT)) \d+/, '$1 *')

@@ -110,6 +110,16 @@ test('probe 行只差隨時間變動的欄位（oldest=、WORKER RUNNING 分鐘�
   assert.equal(wake.stdout, 'WAKE probe RETRO_DUE 5 oldest=1.6h → go\n');
 });
 
+// #975：`RETRO_RUNNING … stuck=<h>` 的 stuck 小時數也是隨時間自己變動的數字，不能讓 4.9h → 5.0h 每約 5 分鐘 WAKE 一次。
+test('RETRO_RUNNING 只差 stuck=<h>：不算新行；基準沒有 stuck= 而現在有仍 WAKE（#975）', t => {
+  const base = ['RETRO_RUNNING term_x 4 oldest=13.2h stuck=4.9h → 讀'];
+  const later = ['RETRO_RUNNING term_x 4 oldest=13.3h stuck=5.0h → 讀'];
+  const quiet = fixture(t, [{ lines: base }, { lines: later }]);
+  assert.match(quiet.run(['--max-wait', '0.2']).stdout, /^IDLE_TIMEOUT /);
+  const fresh = fixture(t, [{ lines: ['RETRO_RUNNING term_x 4 oldest=13.2h → 讀'] }, { lines: later }]);
+  assert.equal(fresh.run(['--max-wait', '30']).stdout, `WAKE probe ${later[0]}\n`);
+});
+
 // #864：唯一的 worker 依決策等排程時點時，probe 每輪印同一條 `WORKER <n> WAITING until <時間>`（#849，時間是 worker 寫下的固定值），
 // coordinator 視同閒置、起 idle wait；這一行重複出現不能喚醒，等待結束換成 RUNNING／STUCK 才喚醒。
 const waiting = { lines: ['WORKER 7 WAITING until 2026-12-09T09:00:00+08:00', 'POOL_EMPTY'] };

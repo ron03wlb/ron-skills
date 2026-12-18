@@ -641,6 +641,25 @@ test('runner 未取得、那個 run 還在跑：等它結束才重跑', t => {
   assert.equal(before[0].match(/^gh api \S+\/actions\/runs\/2$/gm).length, 3);
 });
 
+test('runner 未取得、重跑後 rollup 暫時沒有重跑 run 的 job（另一個 run 的 checks-macos skipping）：等它出現並通過才 CHECKS_PASSED（#973，PR #968）', t => {
+  const url = (run, job) => `https://github.com/o/r/actions/runs/${run}/job/${job}`;
+  const macosFail = { status: 'COMPLETED', conclusion: 'CANCELLED', name: 'checks-macos', detailsUrl: url(2, 2) };
+  const others = [
+    { status: 'COMPLETED', conclusion: 'SUCCESS', name: 'checks', detailsUrl: url(7, 71) },
+    { status: 'COMPLETED', conclusion: 'SUCCESS', name: 'checks', detailsUrl: url(8, 81) },
+    { status: 'COMPLETED', conclusion: 'SKIPPED', name: 'checks-macos', detailsUrl: url(5, 51) },
+  ];
+  const macosPass = { status: 'COMPLETED', conclusion: 'SUCCESS', name: 'checks-macos', detailsUrl: url(2, 9) };
+  // 第 1 輪：失敗；重跑後 2、3 輪 rollup 沒有 run 2 的 checks-macos；第 4 輪才出現並通過。
+  const { body, land, prs, last } = fixture(t, { checks: [[macosFail, ...others], others, others, [macosPass, ...others]], unstartedJobs: [2], annotations: NOT_ACQUIRED_PLAIN });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+  assert.match(result.stdout, /^CHECKS_RERUN 40 runner-not-acquired 2$/m);
+  assert.match(result.stdout, /^CHECKS_PASSED 40 4$/m);
+});
+
 test('runner 未取得、別的 run 還在跑：照樣重跑已結束的 run', t => {
   const other = { status: 'IN_PROGRESS', conclusion: '', detailsUrl: 'https://github.com/o/r/actions/runs/5/job/5', name: 'unrelated' };
   const { body, land, calls, prs, last } = fixture(t, { checks: [[...CANCELLED, other], RERUN_PASS], unstartedJobs: [2], annotations: NOT_ACQUIRED_PLAIN });

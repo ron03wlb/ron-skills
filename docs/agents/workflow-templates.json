@@ -132,8 +132,8 @@
     },
     "scripts/land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/land.mjs",
-      "commit": "284b5e260f222178e5b826ab38b6f338683d186d",
-      "sha256": "65c61d8bffe73cc7ea440d0edab78527512d87f63498ce4ed41b56ee25041bb2"
+      "commit": "b0427410e93ca5dc5b60dda36ccf9b8dd593e173",
+      "sha256": "3fc04750cfb63b1600a1d67a2f01139e26ad12c772392043364f8a61d9bd1faf"
     },
     "scripts/lib/changed-units.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/changed-units.mjs",
@@ -247,8 +247,8 @@
     },
     "scripts/pilot-idle-wait.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-idle-wait.mjs",
-      "commit": "a11830d2b800581943cf5f3385d2ad7ac3306473",
-      "sha256": "6e5604b953b849a22de2a5eda9ffddd9c96477f283b45f9c06a9228714e0cf14"
+      "commit": "b0427410e93ca5dc5b60dda36ccf9b8dd593e173",
+      "sha256": "6f70237d8dd971d0442206e83d6620878363b064b8267e2ac936fc4d7c2db107"
     },
     "scripts/pilot-land-main.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-land-main.mjs",
@@ -312,8 +312,8 @@
     },
     "scripts/run-codex-review.mjs": {
       "template": "skills/engineering/setup-workflow/templates/run-codex-review.mjs",
-      "commit": "949c8dbf5557b06105c13aa36ae67f7859f19263",
-      "sha256": "f0880799b5bea77a7b29a6c6ef0334bde4aca31e0ee02312cea90740997e3fdb"
+      "commit": "b0427410e93ca5dc5b60dda36ccf9b8dd593e173",
+      "sha256": "aff5711bb281f7788f20123bf790e261f8ad6d18bb226d1cb87ce6f70ad9219c"
     },
     "scripts/session-log.mjs": {
       "template": "skills/engineering/setup-workflow/templates/session-log.mjs",
