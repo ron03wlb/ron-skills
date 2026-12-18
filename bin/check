@@ -24,6 +24,9 @@
 #   修正多半已在整合分支，base 是整合分支的 pilot worker 合進它再重跑（#890；目標是 main 的分支平常就落後整合分支，不合，見 adapter 的 CI delegation）。漂移行的樣式同 scripts/ci-run.mjs 的 DRIFT_PATTERNS：`MISSING <上游> checkout：…`、`MISSING windows …` 不算。最後一行仍是 `CHECK_FAIL …`、exit 不變；其他情形（通過、沒有漂移行、沒有整合分支、沒落後、落後但沒動到這些路徑）不印；通過或沒有漂移行時也不為它多跑 git。
 # node 測試的併發上限：環境變數 NODE_TEST_CONCURRENCY（預設 6）。tests、template-tests、fake-orca-macos 分成同時跑的兩條線，各帶一半（--test-concurrency，見跑測試組那段的兩條線說明，#918）。
 # 單一測試逾時：環境變數 NODE_TEST_TIMEOUT_MS（預設 300000），每組 node 測試都帶 --test-timeout（#840）。
+# 等另一條線（lane B）時每隔 CHECK_LANE_WAIT_S 秒（預設 300；0 關閉）在 stderr 印一行 `CHECK_LANE_WAIT <已等秒數> <正在跑的組：tests|fake-orca-macos>`，
+#   接著是那條線的行程樹（pid、etime、完整 args）與該組輸出檔最後約 20 行（#967：CI 的 macOS job 在 template-tests 印完摘要後卡在 wait 35 分鐘被 timeout 取消，輸出只寫在 $tmp 檔，看不出哪支測試卡住）。
+#   只做診斷：不影響 exit 狀態與 CHECK_PASS／CHECK_FAIL 結果行；正常跑完（不到一個間隔）不印。
 # 環境變數 MATT_SKILLS、PSTACK_SKILLS 同 bin/sync-skills；--upstream 會覆寫它們。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -289,9 +292,28 @@ orca_tests=()
   fi
 ) &
 lane_b=$!
+# 等 lane B 時的診斷（#967）：每 CHECK_LANE_WAIT_S 秒把正在跑的組、行程樹與輸出尾段印到 stderr；只印不改結果，wait 回來就收掉。
+lane_wait_s=${CHECK_LANE_WAIT_S:-300}; [[ $lane_wait_s =~ ^[0-9]+$ ]] || lane_wait_s=300
+lane_wait_watch=
+if ((lane_wait_s > 0)); then
+  (
+    waited=0
+    while sleep "$lane_wait_s"; do
+      waited=$((waited + lane_wait_s))
+      if [[ -s "$tmp/fake-orca-macos.out" ]]; then group=fake-orca-macos; else group=tests; fi
+      pids=$(proc_tree "$lane_b" | tr '\n' ',' | sed 's/,$//')
+      {
+        echo "CHECK_LANE_WAIT $waited $group"
+        [[ -z $pids ]] || ps -o pid=,etime=,args= -p "$pids" 2>/dev/null || true
+        tail -n 20 "$tmp/$group.out" 2>/dev/null || true
+      } >&2
+    done
+  ) &
+  lane_wait_watch=$!
+fi
 # bin/check 中途結束（ERR、被收掉）時連另一條線的 node 測試一起收，不留著跑、不寫進已刪的 $tmp。
 # 等完之後清掉 lane_b，結束時不再對可能已被重用的 pid 送訊號。
-trap '[[ -z ${lane_b:-} ]] || kill $(proc_tree "$lane_b") 2>/dev/null || true; rm -rf "$tmp"; [[ $(lock_pid) != "$$" ]] || rm -f "$lock"' EXIT
+trap '[[ -z ${lane_wait_watch:-} ]] || kill $(proc_tree "$lane_wait_watch") 2>/dev/null || true; [[ -z ${lane_b:-} ]] || kill $(proc_tree "$lane_b") 2>/dev/null || true; rm -rf "$tmp"; [[ $(lock_pid) != "$$" ]] || rm -f "$lock"' EXIT
 # setup-workflow 的 script 正本與測試：先列出檔名（node --test 的輸出不帶檔名），再以正本的 node-test-guarded 跑，它會補跑靜默遺失的測試。
 template_status=0
 echo "TEMPLATE_TESTS ${#templates[@]}: ${templates[@]+${templates[*]##*/}}"
@@ -299,6 +321,8 @@ echo "TEMPLATE_TESTS ${#templates[@]}: ${templates[@]+${templates[*]##*/}}"
 lane_b_status=0
 wait "$lane_b" || lane_b_status=$?
 lane_b=
+[[ -z $lane_wait_watch ]] || kill $(proc_tree "$lane_wait_watch") 2>/dev/null || true
+lane_wait_watch=
 cat "$tmp/tests.out" "$tmp/fake-orca-macos.out"
 cat "$tmp/lane-b.err" >&2
 cat "$tmp/tests.out" "$tmp/template-tests.out" "$tmp/fake-orca-macos.out" > "$tmp/tests.log" 2>/dev/null || true

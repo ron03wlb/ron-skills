@@ -16,7 +16,7 @@
 // CI 失敗而失敗的 job 全都 0 個 step（帳務或 spending limit 擋下、沒有啟動，#132）時印 ci-not-started，帶 check-run annotation
 // 的第一句與 repo 可見性：log 讀不到，重跑也沒用；原因是帳務時 Push gate 才改用 `--local-checks`，有 step 的失敗照舊是 ci-failed。
 // 失敗的 job 全都是 runner 未取得（0 個 step，failure annotation 含 `not acquired by Runner`；conclusion 可能是 cancelled）時，
-// 等那個 run 結束後以 `gh run rerun <run> --failed` 自動重跑一次（以 API 的 run_attempt 判斷，接續執行也不重複）、印 `CHECKS_RERUN <pr> runner-not-acquired <run>` 後接著等；再發生或重跑失敗印
+// 等那個 run 結束後以 `gh run rerun <run> --failed` 自動重跑一次（以 API 的 run_attempt 判斷，接續執行也不重複）、印 `CHECKS_RERUN <pr> runner-not-acquired <run>` 後接著等（重跑的 run 還沒結束、或 rollup 還沒出現它的 job 時不判 CHECKS_PASSED，#973）；再發生或重跑失敗印
 // `STOP ci-not-started <pr> runner-not-acquired（…）`。annotation 另含 `capacity constraints`（GitHub 容量不足，PR #761、#781）時上限提高到共 3 次 attempt（RERUN_MAX_ATTEMPTS_CAPACITY，重跑兩次、各印一行 CHECKS_RERUN），
 // 超過才 STOP，原因寫 `GitHub 容量不足 capacity constraints，已自動重跑 2 次`。手動取消照舊是 ci-failed（spay2 retro 33b7296d#1，PR #738、#761）。
 // ci-failed 時，STOP 行之前先印各個失敗 job 的 log 裡的失敗行（#859），呼叫端不必自己找是哪個測試：以 `gh api --allow-escape-sequences repos/{owner}/{repo}/actions/jobs/<job id>/logs` 讀
@@ -356,6 +356,19 @@ function notStartedReason(cwd, failed) {
   return `${reason ?? 'unknown'} repo ${visibility}${hint}`;
 }
 
+/**
+ * 本次重跑過的 run 還沒結束，或 rollup 裡還看不到屬於它的 check（連結含 `/actions/runs/<id>/`）時回 true（#973，PR #968）：
+ * 重跑後 rollup 會暫時少了那個 job，剩下的 pass 與別的 run 的 skipping 讓 checksVerdict 誤判 pass，接著 merge 才被 branch protection 擋下。
+ * rerunDone 的 key 是 `run:attempt`；只看本次呼叫重跑過的 run，其他路徑不變。
+ */
+function rerunPending(cwd, checks, rerunDone) {
+  for (const runId of new Set([...rerunDone].map(key => key.split(':')[0]))) {
+    if (ghJson(cwd, 'api', `repos/{owner}/{repo}/actions/runs/${runId}`)?.status !== 'completed') return true;
+    if (!checks.some(check => check.link?.includes(`/actions/runs/${runId}/`))) return true;
+  }
+  return false;
+}
+
 async function waitChecks(cwd, number, head) {
   const deadline = Date.now() + CHECKS_TIMEOUT_MS;
   const rerunDone = new Set();
@@ -374,7 +387,7 @@ async function waitChecks(cwd, number, head) {
       }
       rerunUnacquired(cwd, number, unacquired, links, rerunDone);
     }
-    if (verdict === 'pass') return checks.length;
+    if (verdict === 'pass' && !rerunPending(cwd, checks, rerunDone)) return checks.length;
     if (Date.now() >= deadline) throw new Stop(checksTimeoutReason(number, checks, rerunCommand()));
     await sleep(CHECKS_POLL_MS);
   }

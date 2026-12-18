@@ -37,6 +37,10 @@
 // （retro fc336d0c#1：主 checkout 傳 `.scratch/retro/plan-1106a.md`，Spec 段整段沒審卻回 OK）。spec 不存在或為空時判 SPEC_MISSING；rulings 不存在判 RULINGS_MISSING，存在但為空判 RULINGS_EMPTY（actionable，JSON 帶 next：寫入裁定或刪檔後不帶 rulings 重跑），皆不呼叫 Codex
 // （retro spay2 followups #797：空的 rulings.md 回 RULINGS_MISSING 讀起來像檔案不存在，多跑一輪）。
 // review.md 寫出未完成需求（Spec）審查（如「未完成需求符合性審查」「Spec：缺少來源」）時判 SPEC_NOT_REVIEWED；反引號、「」、半形 "…" 與全形 “…” 內的引用不算。
+// review.md 來自 `-o`（--output-last-message），只留 Codex 最後一則訊息；完整報告後面若又跟一則短補充，P2 只剩在 codex.log（#965、#969）。
+// 成功後 review.md 缺 `## …Standards` 或 `## …Spec` 標題、而 codex.log 內有同時含兩者的 agent message（log 以單獨一行 `codex` 起頭，
+// 到下一個 `exec`／`codex`／`user`／`thinking`／`tokens used` 行止；取最後一則）時，把 review.md 改寫成「該完整報告 + 空行 + 原最後訊息」，
+// stdout 在 REVIEWER 行之後、JSON 之前多印一行 `REVIEW_PARTIAL <報告在 codex.log 的起始行號>`（1 起算）。SPEC_NOT_REVIEWED 評估改寫後的內容。
 // 產出 <out-dir>/review.md 與 <out-dir>/codex.log；成功 exit 0，任何失敗 exit 1 並於 stderr 輸出一行 JSON（串接 claude runner 時 JSON 照印，exit code 改跟隨它，見上）。
 // out-dir 已有 review.md 時，開跑前先改名為 review-r<n>.md（n 為 out-dir 內下一個未用的號，從 1 起），不刪：失敗輪後上一輪結論仍在（spay2 retro dfaa806f#2）。
 // baseline 先在 worktree 解析為完整 commit SHA 再交給 Codex：解析不到時 Codex 只會寫「無法開始 review」的報告，不能算 OK。
@@ -361,6 +365,25 @@ const { model, 'reasoning effort': effort } = header(log);
 if (model !== expectedModel || effort !== EFFORT) fallback('error:MODEL_MISMATCH', 'MODEL_MISMATCH', { expected: { model: expectedModel, effort: EFFORT }, actual: { model, effort }, log: logPath });
 if (SPAWN_FAILED.test(log)) fallback('error:SPAWN_FAILED', 'SPAWN_FAILED', { log: logPath });
 if (missing(report)) fallback('error:NO_REPORT', 'NO_REPORT', { log: logPath });
+// #969：`-o` 只留最後一則訊息；完整報告在較早的 agent message 時，補回 review.md 並回報起始行號。
+const REPORT_END = /^(?:exec|codex|user|thinking|tokens used)$/;
+const hasSections = text => /^##\s.*Standards/m.test(text) && /^##\s.*Spec/m.test(text);
+function fullReportFromLog(text) {
+  const lines = text.split('\n'); let found = null;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i] !== 'codex') continue;
+    let end = i + 1; while (end < lines.length && !REPORT_END.test(lines[end])) end++;
+    const body = lines.slice(i + 1, end).join('\n').replace(/\s+$/, '');
+    if (hasSections(body)) found = { line: i + 2, body };
+  }
+  return found;
+}
+const lastMessage = readFileSync(report, 'utf8'); let partialLine = null;
+if (!hasSections(lastMessage)) {
+  const full = fullReportFromLog(log);
+  if (full) { writeFileSync(report, `${full.body}\n\n${lastMessage}`); partialLine = full.line; }
+}
 if (specNotReviewed(readFileSync(report, 'utf8'))) fail('SPEC_NOT_REVIEWED', { spec, report, hint: '確認 spec 路徑在 worktree 可讀後重跑' });
 announce({ reviewer: 'codex', model, ...(fallbackFrom && { fallbackFrom }) });
+if (partialLine) process.stdout.write(`REVIEW_PARTIAL ${partialLine}\n`);
 process.stdout.write(JSON.stringify({ status: 'OK', reviewer: 'codex', model, ...(fallbackFrom && { fallbackFrom }), effort, report, log: logPath }) + '\n');
