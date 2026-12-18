@@ -11,7 +11,16 @@ const sync = join(root, 'bin/sync-skills');
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
 /** 主 checkout：沒帶 --dest 同步時，本 repo 的 skill 與 hooks/ 連到這裡；在 worktree 跑測試時不是 root。 */
 const mainRoot = join(spawnSync('git', ['-C', root, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8', env }).stdout.trim(), '..');
-const run = (args, extra = {}, cwd = root) => spawnSync(sync, args, { encoding: 'utf8', cwd, env: { ...env, ...extra } });
+/**
+ * 有上限的 spawnSync：卡住時 SIGKILL 並 throw，讓那支測試以 ✖ <測試名> 失敗，不必等到 CI job 逾時（#977：macOS 上 sort 卡住，整檔吃掉 45 分鐘）。
+ * 預設上限要比 sync-skills.mjs 自己的 sort 逾時（60 秒）長，sort 卡住時先看到它的 SORT_TIMEOUT。
+ */
+const bounded = (cmd, args, options, timeout = 120_000) => {
+  const result = spawnSync(cmd, args, { timeout, killSignal: 'SIGKILL', ...options });
+  if (result.error?.code === 'ETIMEDOUT') throw new Error(`${cmd} ${args.join(' ')} 超過 ${timeout} ms 沒結束，已 SIGKILL；stderr：${result.stderr}`);
+  return result;
+};
+const run = (args, extra = {}, cwd = root, timeout) => bounded(sync, args, { encoding: 'utf8', cwd, env: { ...env, ...extra } }, timeout);
 
 const scratch = t => {
   const dir = mkdtempSync(join(realTmpdir(), 'sync-skills-'));
@@ -29,6 +38,20 @@ test('PATH 上的 bash 是 /bin/bash 時 --check 照樣通過', { skip: !hasSyst
   const result = run(['--check'], { PATH: systemBashPath(t) });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^CHECK_OK \d+ skills$/m);
+});
+
+// #977：macOS CI 上 sync-skills 起的系統 sort 卡了 30 分鐘，整條同步呼叫鏈沒有逾時，--test-timeout 也不觸發。
+test('sort 不結束時在逾時內以 SORT_TIMEOUT 失敗並指名 sort、flags 與輸入行數', t => {
+  const tmp = scratch(t);
+  const bin = join(tmp, 'bin'), dest = join(tmp, 'dest');
+  mkdirSync(bin);
+  skill(join(dest, 'alpha'));
+  writeFileSync(join(bin, 'sort'), '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+  const started = Date.now();
+  const result = run(['--list'], { PATH: `${bin}:${env.PATH}`, SKILL_DIRS: dest, SYNC_SKILLS_SORT_TIMEOUT_MS: '500' }, tmp, 20_000);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /SORT_TIMEOUT sort -u 超過 500 ms 沒結束（1 行輸入，LC_ALL=\S*，LC_COLLATE=\S*，LANG=\S*）/);
+  assert.ok(Date.now() - started < 15_000, `花了 ${Date.now() - started} ms`);
 });
 
 // #287：連結目標消失時 --check 仍只印 CHECK_OK，依賴 repo 外來源也看不出來（~/Documents/Workspace/skills 四個連結）。
@@ -245,7 +268,7 @@ test('--dest <dir>：overlay build、skill 連結、hook 都放在 <dir> 底下�
   const dest = join(tmp, 'dest'), elsewhere = join(tmp, 'elsewhere');
   const { SKILL_DIRS, WIN_SKILL_DIR, ORCA_CLI_COMMAND, ...base } = env;
   const extra = { XDG_DATA_HOME: join(elsewhere, 'xdg'), HOOK_DIR: join(elsewhere, 'hooks'), GIT_HOOKS_DIR: join(tmp, 'git-hooks') };
-  const result = spawnSync(sync, ['--dest', dest], { encoding: 'utf8', cwd: root, env: { ...base, ...extra } });
+  const result = bounded(sync, ['--dest', dest], { encoding: 'utf8', cwd: root, env: { ...base, ...extra } });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, new RegExp(`^SYNCED \\d+ skills → ${join(dest, 'skills')}$`, 'm'));
   assert.match(result.stderr, /^WIN_SKIP 有 --dest/m);
@@ -255,7 +278,7 @@ test('--dest <dir>：overlay build、skill 連結、hook 都放在 <dir> 底下�
   assert.equal(readlinkSync(join(dest, 'hooks/orca-tab-title.sh')), join(root, 'hooks/orca-tab-title.sh'));
   assert.equal(existsSync(elsewhere), false, '--dest 優先於 XDG_DATA_HOME、HOOK_DIR');
 
-  const list = spawnSync(sync, ['--list', '--dest', dest], { encoding: 'utf8', cwd: tmp, env: { ...base, ...extra } });
+  const list = bounded(sync, ['--list', '--dest', dest], { encoding: 'utf8', cwd: tmp, env: { ...base, ...extra } });
   assert.equal(list.status, 0, list.stderr);
   assert.match(list.stdout, /^model\tcode-review\toverlay$/m);
   const missing = run(['--dest']);
@@ -281,7 +304,7 @@ test('worktree 裡沒帶 --dest 同步：hook 與本 repo skill 的連結指主 
   gitIn(main, 'worktree', 'add', '-q', '--detach', wt);
 
   const hooks = join(tmp, 'claude-hooks'), skills = join(tmp, 'skills');
-  const result = spawnSync('node', [join(wt, 'scripts/sync-skills.mjs')], {
+  const result = bounded('node', [join(wt, 'scripts/sync-skills.mjs')], {
     encoding: 'utf8', cwd: wt,
     env: { ...env, MATT_SKILLS: upstream, PSTACK_SKILLS: upstream, XDG_DATA_HOME: join(tmp, 'xdg'), SKILL_DIRS: skills, HOOK_DIR: hooks, WIN_SKILL_DIR: '', GIT_HOOKS_DIR: join(tmp, 'git-hooks') },
   });
