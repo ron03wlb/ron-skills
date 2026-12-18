@@ -12,6 +12,7 @@
 // 環境變數：MATT_SKILLS（預設 ~/code/skills）、PSTACK_SKILLS（預設 ~/code/pstack）、
 //           SKILL_DIRS（預設 ~/.claude/skills 與 ~/.agents/skills）、
 //           HOOK_DIR（預設 ~/.claude/hooks）
+//           SYNC_SKILLS_SORT_TIMEOUT_MS（系統 sort 的逾時，預設 60000；逾時 throw SORT_TIMEOUT，#977）
 //           WIN_SKILL_DIR（Windows 目標的 WSL 路徑；預設在 WSL 裡取 %USERPROFILE%\.claude\skills；設成空字串、或有設 SKILL_DIRS 而沒設它時不碰 Windows）
 // 清單檔：matt-skills.txt（相對 skills/，兩層 <類別>/<名稱>）、pstack-skills.txt（相對 skills/，一層 <名稱>）、
 //         windows-skills.txt（本 repo 的 skills/，兩層 <類別>/<名稱>；overlay/<名稱> 是 overlay build 的 skill；連到 Windows ~/.claude/skills，給 Windows 上的 Claude Code，例如 Orca bot）。
@@ -24,7 +25,7 @@
 //   從本機 checkout 的 origin（沒有 origin 才用內建的上游 URL）fetch pin，再 checkout --detach；之後讀上游（含匯出的 upstreamSkill）與傳給
 //   check-loop-invocable 的 MATT_SKILLS／PSTACK_SKILLS 都用快取。建不起來（離線等）時照舊用本機 HEAD，並印 UPSTREAM_PIN_UNAVAILABLE。
 // stdout：--list 每個 skill 一行；--check 成功時 `CHECK_OK <n> skills`；同步成功時先印內容有變的 overlay `SKILL_CHANGED <名稱>`（已安裝的全域行為變了，retro spay2 b949589b#2），再印 `SYNCED <n> skills → <dirs>`。
-// stderr：MISSING、DUPLICATE、OVERLAY_FAILED、WIN_LINK_FAILED（exit 1），NEW、SKIP、WARN、
+// stderr：MISSING、DUPLICATE、OVERLAY_FAILED、WIN_LINK_FAILED、SORT_TIMEOUT（系統 sort 逾時，throw）（exit 1），NEW、SKIP、WARN、
 //   UPSTREAM_PIN_CACHE <Matt|pstack> <pin12> <快取路徑>（改用 pin 版快取）、UPSTREAM_PIN_UNAVAILABLE <Matt|pstack> <pin12>：<原因與 git fetch 修法>（照舊用本機 HEAD）、
 //   DANGLING <連結> -> <目標>、EXTERNAL <連結> -> <真實路徑>、SKILLS_BEHIND <repo> <落後 commit 數>（只提示）。exit 0 成功、1 有任何 exit 1 的行或檢查失敗、2 參數錯誤（印用法）。
 //   Windows 目標：WIN_SKIP <原因>（不在 WSL 等，略過）；--check 回報 WIN_MISSING、WIN_WRONG <連結> -> <目前目標>（應為 …）、WIN_NOT_LINK、
@@ -117,9 +118,19 @@ const git = (dir, args, { fallback = '', stderr = 'ignore' } = {}) => {
   const result = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', stderr] });
   return ((result.stdout ?? '') + (result.status === 0 ? '' : fallback)).replace(/\n+$/, '');
 };
-/** 交給系統的 sort：排序跟著本機 locale，和 bash 的 glob 與 `sort` 一致，輸出才和 bash 版逐行相同。 */
+/** sort 的逾時（毫秒）；SYNC_SKILLS_SORT_TIMEOUT_MS 只給測試縮短。 */
+const SORT_TIMEOUT_MS = Number(process.env.SYNC_SKILLS_SORT_TIMEOUT_MS) || 60_000;
+/**
+ * 交給系統的 sort：排序跟著本機 locale，和 bash 的 glob 與 `sort` 一致，輸出才和 bash 版逐行相同。
+ * 帶逾時並 SIGKILL：macOS CI 上 sort 曾卡 30 分鐘，同步呼叫鏈沒有逾時，測試也不會指名是哪一支（#977、#840）。
+ * 逾時的錯誤帶 flags、輸入行數與 locale 變數，下次卡住時留下診斷。
+ */
 const localeSort = (lines, ...flags) => {
-  const result = spawnSync('sort', flags, { input: lines.map(line => `${line}\n`).join(''), encoding: 'utf8', stdio: ['pipe', 'pipe', 'inherit'] });
+  const result = spawnSync('sort', flags, { input: lines.map(line => `${line}\n`).join(''), encoding: 'utf8', stdio: ['pipe', 'pipe', 'inherit'], timeout: SORT_TIMEOUT_MS, killSignal: 'SIGKILL' });
+  if (result.error?.code === 'ETIMEDOUT') {
+    const locale = ['LC_ALL', 'LC_COLLATE', 'LANG'].map(key => `${key}=${process.env[key] ?? ''}`).join('，');
+    throw new Error(`SORT_TIMEOUT sort${flags.map(flag => ` ${flag}`).join('')} 超過 ${SORT_TIMEOUT_MS} ms 沒結束（${lines.length} 行輸入，${locale}），已 SIGKILL`);
+  }
   if (result.status !== 0) throw new Error(`sort 失敗（exit ${result.status}）`, { cause: result.error });
   return result.stdout.split('\n').filter(Boolean);
 };
