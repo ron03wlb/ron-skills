@@ -159,10 +159,10 @@ export async function sendPrompt(ctx, handle, text, { guard } = {}) {
   const readScreen = async () => {
     const { tail = [], draft = '' } = (await orca(ctx, 'terminal', 'read', '--terminal', handle)).terminal ?? {};
     const landed = tail.some(line => line.includes(promptHead(text)) || line.includes('esc to interrupt') || SPINNER.test(line));
-    return { draft: draft ?? '', landed: landed && resendInput(draft ?? '', text)[1] !== '' };
+    return { draft: draft ?? '', landed: landed && !draftHasPrompt(draft ?? '', text) };
   };
   let { draft } = await readScreen();
-  if (resendInput(draft, text)[1] === '') console.error(`DRAFT_SUBMIT ${handle}`);
+  if (draftHasPrompt(draft, text)) console.error(`DRAFT_SUBMIT ${handle}`);
   for (const delay of SEND_DELAYS) {
     if (delay) {
       await sleep(delay, undefined, { signal: ctx.signal });
@@ -209,7 +209,7 @@ export async function queuePrompt(ctx, handle, text) {
   if (typed) return typed;
   for (const delay of SEND_DELAYS) {
     if (delay) await sleep(delay, undefined, { signal: ctx.signal });
-    if (!(await orca(ctx, 'terminal', 'send', '--terminal', handle, '--text', '', '--enter')).send?.accepted) return 'send';
+    if (!(await orca(ctx, 'terminal', 'send', '--terminal', handle, '--enter')).send?.accepted) return 'send';
     const queued = await poll(draft => !draft.trim());
     if (queued !== 'send') return queued;
   }
@@ -221,9 +221,14 @@ export function promptHead(text) {
   return text.slice(0, 24);
 }
 
-/** 重送的輸入：文字已留在輸入框（`draft` 含 prompt 開頭）時只補 Enter，否則送文字加 Enter；避免黏成兩份。 */
+/** 重送的輸入：文字已留在輸入框（`draft` 含 prompt 開頭）時只補 Enter，否則送文字加 Enter；避免黏成兩份。只補 Enter 時不帶 `--text`：Orca 1.4.312 起拒絕空的 `--text`（#979）。 */
 export function resendInput(draft, text) {
-  return draft.includes(promptHead(text)) ? ['--text', '', '--enter'] : ['--text', text, '--enter'];
+  return draftHasPrompt(draft, text) ? ['--enter'] : ['--text', text, '--enter'];
+}
+
+/** 文字是否已留在輸入框：`draft` 含 prompt 開頭時重送只補 Enter。 */
+export function draftHasPrompt(draft, text) {
+  return draft.includes(promptHead(text));
 }
 
 /**
