@@ -9,7 +9,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFile
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_AGE_HOURS, DEFAULT_COUNT, declaredRoster, declaredThreshold, labelledRetro, retroDue, rosterItems, trackerItems } from './pilot-retro-due.mjs';
-import { FAST, orcaReplySource } from './test/fake-orca.mjs';
+import { FAST, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./pilot-retro-due.mjs', import.meta.url));
@@ -93,8 +93,8 @@ console.log(JSON.stringify(${JSON.stringify(issues)}.slice(0, limit)));
   const tab = join(temp, 'tab');
   const tuiStuck = join(temp, 'tui-stuck');
   writeFileSync(join(bin, 'orca'), `#!/usr/bin/env node
-const fs = require('fs'); const [, b] = process.argv.slice(2); const arg = k => process.argv[process.argv.indexOf(k) + 1];
-fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
+${fakeOrcaPrelude(log)}
+const [, b] = process.argv.slice(2);
 ${orcaReplySource()}
 if (b === 'create') reply('create', { terminal: { handle: 'term_new' } });
 else if (b === 'wait') reply('wait', { wait: { satisfied: !fs.existsSync(${JSON.stringify(tuiStuck)}) } });

@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, ut
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { FAST, orcaReplySource } from './test/fake-orca.mjs';
+import { FAST, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { copyScripts } from './test/script-deps.mjs';
 import { ALWAYS_LINES, applyResults, changedUnits, externalFixLines, parseBatch, resultMatch, savedResult, stageLines, stateResult, workerState } from './pilot-probe.mjs';
@@ -52,7 +52,7 @@ function fixture(t, { screens = {}, guard, issues = [], world, tracker } = {}) {
   writeFileSync(log, '');
   const cli = join(temp, 'orca');
   writeFileSync(cli, `#!/usr/bin/env node
-const fs = require('fs'); const arg = k => process.argv[process.argv.indexOf(k) + 1];
+${fakeOrcaPrelude()}
 const stdin = fs.readFileSync(0, 'utf8');
 fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + (stdin ? ' STDIN ' + JSON.stringify(stdin) : '') + '\\n');
 ${orcaReplySource()}

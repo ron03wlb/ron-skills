@@ -69,3 +69,15 @@ const mergeSample = ${mergeSample.toString()};
 const reply = (name, patch = {}) => console.log(JSON.stringify({ ok: true, result: mergeSample(ORCA_SAMPLES[name], patch, name) }));
 const fail = code => console.log(JSON.stringify({ ok: false, error: { code } }));`;
 }
+
+// 嵌進假 CLI（CommonJS）原始碼的共用檔頭：定義 `fs`、`has(k)`、`arg(k)`，（給 log 路徑時）先把呼叫記進 log，再套 Orca 的參數驗證。
+// 原始碼在 template literal 裡：反斜線寫兩次（換行寫 '\\n'），不寫反引號（註解也不行，否則測試報 SyntaxError，#429、#981）。
+// `arg(k)` 旗標不存在時回 undefined（舊的 `process.argv[process.argv.indexOf(k) + 1]` 會回 process.argv[0]，node 執行檔路徑）。
+// Orca 1.4.312 起 `terminal send` 拒絕空的 --text（印 invalid_argument、exit 1）：只送 Enter 要單獨帶 --enter（#979）；
+// 驗證在記 log 之後，被拒的呼叫仍留在 log 裡。用法：`${fakeOrcaPrelude(log)}`，測試自己不再宣告 fs、has、arg。
+export function fakeOrcaPrelude(log) {
+  return `const fs = require('fs'); const has = k => process.argv.includes(k); const arg = k => has(k) ? process.argv[process.argv.indexOf(k) + 1] : undefined;
+${log === undefined ? '' : `fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');\n`}if (process.argv[2] === 'terminal' && process.argv[3] === 'send' && has('--text') && !arg('--text')) {
+  console.log(JSON.stringify({ ok: false, error: { code: 'invalid_argument', message: 'Missing value for --text' } })); process.exit(1);
+}`;
+}

@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { lastResult, recheck, reserve, transcriptDir } from './pilot-stop-retro.mjs';
-import { FAST, orcaReplySource } from './test/fake-orca.mjs';
+import { FAST, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./pilot-stop-retro.mjs', import.meta.url));
@@ -64,8 +64,8 @@ console.log(JSON.stringify(${JSON.stringify(issues)}));
   chmodSync(join(bin, 'glab'), 0o755);
   const log = join(temp, 'orca.log');
   writeFileSync(join(bin, 'orca'), `#!/usr/bin/env node
-const fs = require('fs'); const [, b] = process.argv.slice(2); const arg = k => process.argv[process.argv.indexOf(k) + 1];
-fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
+${fakeOrcaPrelude(log)}
+const [, b] = process.argv.slice(2);
 ${orcaReplySource()}
 if (b === 'create') reply('create', { terminal: { handle: 'term_retro' } });
 else if (b === 'wait' && ${orcaLost}) fail('connection_lost');
