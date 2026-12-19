@@ -46,6 +46,8 @@
 //   RETRO_WAIT busy <key> <則數> oldest=<小時|->（到期，但宣告的 Retro safe point 印了 BUSY <key>）
 //   RETRO_WAIT paused <key> <則數> oldest=<小時|->（有暫停的收集，但 pilot 還在暫停；恢復後印 RETRO_RESUME）
 //   RETRO_RUNNING <handle> <則數> oldest=<小時|->（到期，但已有收集者在跑）
+//   RETRO_ASKING <handle> <問句，截 160 字> → 讀該分頁畫面，依規則在該分頁回答（#983：收集者在跑、畫面閒置在輸入框、輸入框上方最後一句助理文字以 ？ 或 ? 結尾；不看 2 小時 stuck 門檻，
+//     取代 RETRO_RUNNING；讀畫面失敗時退回 RETRO_RUNNING）
 //   RETRO_RESUME <key> <則數> oldest=<小時|-> → node scripts/pilot-retro-due.mjs <coordinator checkout> [--collect-in <checkout>] --start（暫停中的收集，接續它）
 //     收集者啟動滿 2 小時、啟動後沒有 plan-*.md 寫入時行尾加 ` stuck=<小時>h → 讀該分頁畫面…`（spay2 followups 1157：分頁停在自動完成選單，印了約 14 小時）；
 //     啟動後寫過計畫檔、但最新的一份超過 4 小時沒動時也加（#784：寫了計畫就死掉的收集者）。
@@ -74,7 +76,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSyn
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { trackerKind } from './lib/hosts.mjs';
-import { orca } from './orca-session-send.mjs';
+import { orca, SPINNER } from './orca-session-send.mjs';
 import { openCountedSession, recordFix } from './orca-session-split.mjs';
 import { WORKING, recordedTitle, tabTitleOf } from './tab-state.mjs';
 
@@ -235,7 +237,8 @@ export function dueLine(result, threshold, startCommand) {
   const tail = `${result.count} oldest=${hours(result.oldest)}`;
   if (result.state === 'IDLE') return `RETRO_IDLE ${tail} threshold count=${threshold.count} age=${threshold.ageHours}h`;
   if (result.state === 'WAIT') return `RETRO_WAIT ${result.waitReason ?? 'staged'} ${result.staged} ${tail}`;
-  if (result.state === 'RUNNING') return `RETRO_RUNNING ${result.running} ${tail}${result.stuck ? ` stuck=${hours(result.stuck)} → 讀該分頁畫面；/retro-collect 還停在輸入框或選單時請人在該分頁按 Enter（orca-session-send 等不到 tui-idle，會 STOP tui-timeout）` : ''}`;
+  if (result.state === 'RUNNING' && result.asking) return `RETRO_ASKING ${result.running} ${result.asking} → 讀該分頁畫面，依規則在該分頁回答`;
+  if (result.state === 'RUNNING') return `RETRO_RUNNING ${result.running} ${tail}${result.stuck ? ` stuck=${hours(result.stuck)} → 讀該分頁畫面；停在輸入框或選單就按 Enter（orca-session-send 等不到 tui-idle 會 STOP tui-timeout），在問問題就在該分頁回答` : ''}`;
   if (result.state === 'RESUME') return `RETRO_RESUME ${result.resume} ${tail} → ${startCommand}`;
   return `RETRO_DUE ${tail} → ${startCommand}`;
 }
@@ -274,6 +277,32 @@ export async function runningCollector(collectIn, cli) {
     if (!(list.terminals ?? []).some(terminal => terminal.handle === handle)) return null;
     const title = tabTitleOf(list.visualLayouts, handle) ?? recordedTitle(handle) ?? '';
     return title.startsWith(`${WORKING}｜`) ? handle : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 收集者分頁閒置在輸入框、輸入框上方最後一句助理文字以 `？`／`?` 結尾時回該句（去 `●`／`⏺` 前綴，截 160 字），否則 null（#983：收集者問「要我重跑 … 嗎？」後閒置約 4 小時）。
+ * 工作中（spinner、`esc to interrupt`）、讀畫面失敗、找不到輸入框都回 null，呼叫端照舊印 RETRO_RUNNING。
+ */
+export async function askingQuestion(handle, cli) {
+  if (!cli) return null;
+  try {
+    const { terminal } = await orca({ cli, signal: AbortSignal.timeout(15000) }, 'terminal', 'read', '--terminal', handle, '--screen');
+    const rows = (Array.isArray(terminal?.tail) ? terminal.tail : [terminal?.tail ?? '']).flatMap(line => String(line).split('\n'));
+    if (rows.some(row => row.includes('esc to interrupt') || SPINNER.test(row))) return null;
+    const border = row => /^[\s─━│┃╭╮╰╯╌╍┄┅┈┉═]*$/u.test(row);
+    let i = rows.length - 1;
+    while (i >= 0 && (border(rows[i]) || rows[i].trim().startsWith('⏵⏵'))) i--;
+    if (i < 0 || !/^❯\s*$/.test(rows[i].trim())) return null;
+    i--;
+    // 輸入框上方是回合結束的完成行 `✻ Cogitated for 48s · done 6:01 PM`（真實畫面，retro 1219b），略過它才是最後一句助理文字。
+    const finished = row => /^\s*[·✢✳✶✻✽*]\s+\S+ for \d/u.test(row);
+    while (i >= 0 && (border(rows[i]) || finished(rows[i]))) i--;
+    if (i < 0) return null;
+    const text = rows[i].trim().replace(/^[●⏺]\s*/, '');
+    return /[？?]$/.test(text) ? [...text].slice(0, 160).join('') : null;
   } catch {
     return null;
   }
@@ -414,7 +443,10 @@ export async function evaluate({ checkout, collectIn, cli, now, startCommand, is
     const running = wait ? null : await resumeTakeover(collectIn, cli, paused, now);
     const base = retroDue({ items, threshold, now });
     const result = { ...base, state: wait ? 'WAIT' : running ? 'RUNNING' : 'RESUME', staged: wait?.key ?? null, running, waitReason: wait?.reason, trigger: 'resume', resume: paused.key };
-    if (result.state === 'RUNNING' && !running.startsWith('plan-')) result.stuck = stuckSince(collectIn, now);
+    if (result.state === 'RUNNING' && !running.startsWith('plan-')) {
+      result.stuck = stuckSince(collectIn, now);
+      result.asking = await askingQuestion(running, cli);
+    }
     return { line: dueLine(result, threshold, startCommand), result, threshold };
   }
   // 安全點只在到期時判斷：宣告的指令可能要讀整個 pilot 狀態（spay2 #1227）。
@@ -430,7 +462,10 @@ export async function evaluate({ checkout, collectIn, cli, now, startCommand, is
   const probe = retroDue({ items, threshold, now, staged, waitReason: wait?.reason });
   const running = probe.state === 'DUE' ? (await runningCollector(collectIn, cli)) ?? planInProgress(collectIn, now) ?? emptyCollect(collectIn, now) : null;
   const result = retroDue({ items, threshold, now, staged, running, waitReason: wait?.reason });
-  if (result.state === 'RUNNING' && !/^(plan|empty)-/.test(running)) result.stuck = stuckSince(collectIn, now);
+  if (result.state === 'RUNNING' && !/^(plan|empty)-/.test(running)) {
+    result.stuck = stuckSince(collectIn, now);
+    result.asking = await askingQuestion(running, cli);
+  }
   return { line: dueLine(result, threshold, startCommand), result, threshold };
 }
 

@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
-import { orcaReplySource } from '../skills/engineering/setup-workflow/templates/test/fake-orca.mjs';
+import { fakeOrcaPrelude, orcaReplySource } from '../skills/engineering/setup-workflow/templates/test/fake-orca.mjs';
 import { botChatTarget, closesAfterTurn, stateFor } from '../scripts/claude-hook-bot-chat-state.mjs';
 
 const script = new URL('../scripts/claude-hook-bot-chat-state.mjs', import.meta.url).pathname;
@@ -54,8 +54,8 @@ function fixture(t, { home, title, lastAsked = null }) {
   writeFileSync(log, '');
   const cli = join(temp, 'orca');
   writeFileSync(cli, `#!/usr/bin/env node
-const fs = require('fs'); const [a, b] = process.argv.slice(2); const arg = k => process.argv[process.argv.indexOf(k) + 1];
-fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
+${fakeOrcaPrelude(log)}
+const [a, b] = process.argv.slice(2);
 ${orcaReplySource()}
 if (a === 'bot' && b === 'chats') reply('bot-chats', { chats: [{ id: ${JSON.stringify(ID)}, title: fs.readFileSync(${JSON.stringify(live)}, 'utf8'), home: ${home}, lastAsked: ${JSON.stringify(lastAsked)} }] });
 else if (a === 'chat' && b === 'rename') { fs.writeFileSync(${JSON.stringify(live)}, arg('--name')); reply('chat-rename', { name: arg('--name') }); }

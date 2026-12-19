@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { orcaReplySource } from './test/fake-orca.mjs';
+import { fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const script = new URL('./pilot-watch.mjs', import.meta.url).pathname;
@@ -22,7 +22,7 @@ function fixture(t, screens = {}, waitMs = {}) {
   writeFileSync(log, '');
   const cli = join(temp, 'orca');
   writeFileSync(cli, `#!/usr/bin/env node
-const fs = require('fs'); const arg = k => process.argv[process.argv.indexOf(k) + 1];
+${fakeOrcaPrelude()}
 ${orcaReplySource()}
 if (process.argv[3] === 'wait') {
   fs.appendFileSync(${JSON.stringify(join(temp, 'wait.log'))}, process.argv.slice(2).join(' ') + '\\n');

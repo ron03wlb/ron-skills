@@ -5,7 +5,7 @@ import { spawnHook, unfinishedExports } from './test/hook-timeout.mjs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { orcaReplySource } from './test/fake-orca.mjs';
+import { fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
 import { git } from './test/repo-fixture.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { isCoordinator, matchedTrigger, triggers } from './claude-hook-tab-state.mjs';
@@ -32,8 +32,8 @@ function fixture(t, { autoTitle = 'Claude 自動標題', failing = false, config
   const tab = join(temp, 'tab-title');
   if (tabTitle !== undefined) writeFileSync(tab, tabTitle);
   writeFileSync(cli, `#!/usr/bin/env node
-const fs = require('fs'); const [, b] = process.argv.slice(2); const arg = k => process.argv[process.argv.indexOf(k) + 1];
-fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
+${fakeOrcaPrelude(log)}
+const [, b] = process.argv.slice(2);
 ${orcaReplySource()}
 if (${markOnList} && b === 'list') { fs.mkdirSync(${JSON.stringify(dir)}, { recursive: true }); fs.writeFileSync(${JSON.stringify(join(dir, `${SELF}.unsupported`))}, 'x'); }
 if (${failing}) fail('runtime_unavailable');
@@ -574,8 +574,8 @@ test('Orca 聊天：LANDED 以 chat rename 轉成待 Retro；Stop 時標題沒�
   const cli = join(temp, 'orca');
   writeFileSync(log, '');
   writeFileSync(cli, `#!/usr/bin/env node
-const fs = require('fs'); const [a, b] = process.argv.slice(2); const arg = k => process.argv[process.argv.indexOf(k) + 1];
-fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
+${fakeOrcaPrelude(log)}
+const [a, b] = process.argv.slice(2);
 ${orcaReplySource()}
 if (a === 'chat' && b === 'rename') { fs.writeFileSync(${JSON.stringify(live)}, arg('--name')); reply('chat-rename', { name: arg('--name') }); }
 else if (a === 'agent' && b === 'list') reply('agent-list', { agents: [{ orcaSessionId: ${JSON.stringify(id)}, title: fs.readFileSync(${JSON.stringify(live)}, 'utf8') }] });

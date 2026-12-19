@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { mergeSample, orcaReplySource } from './test/fake-orca.mjs';
+import { mergeSample, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
 import { GH_SAMPLES } from './test/gh-samples.mjs';
 import { gateLoop, killGroup } from './test/gate-loop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
@@ -490,7 +490,7 @@ test('checkpoint 被活著的 pid 鎖住到逾時：印 CHECKPOINT_LOCKED、exit
 function fakeOrca(temp, screens) {
   const cli = join(temp, 'orca');
   writeFileSync(cli, `#!/usr/bin/env node
-const arg = k => process.argv[process.argv.indexOf(k) + 1];
+${fakeOrcaPrelude()}
 ${orcaReplySource()}
 const screen = ${JSON.stringify(screens)}[arg('--terminal')];
 if (!screen) { fail('terminal_handle_stale'); process.exit(1); }

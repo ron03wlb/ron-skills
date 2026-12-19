@@ -204,7 +204,7 @@ function loadBatch(file) {
       if (kind === 'text' && isText(value)) out.flags.push(`${flag}=${value}`);
       else if (kind === 'file' && isText(value)) {
         const path = resolve(dirname(file), value);
-        if (!existsSync(path) || !statSync(path).isFile()) where(i, `找不到 ${name}：${value}`);
+        if (!existsSync(path) || !statSync(path).isFile()) where(i, `找不到 ${name}：${value}${path === value ? '' : `（相對於批次檔目錄 → ${path}）`}`);
         out.flags.push(`${flag}=${path}`);
       } else if (kind === 'list' && Array.isArray(value) && value.every(isText)) out.flags.push(...value.map(item => `${flag}=${item}`));
       else if (kind === 'ref') out.parent = ref(value);
