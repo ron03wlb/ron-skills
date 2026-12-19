@@ -107,8 +107,8 @@
     },
     "scripts/gh-tracker.mjs": {
       "template": "skills/engineering/setup-workflow/templates/gh-tracker.mjs",
-      "commit": "b0aef82c3c8748bca540caf1d677b5152c1ee541",
-      "sha256": "154f66936f86f51cbfbf1240da33ff1966aab82e406c348c7d6695d01177ce20"
+      "commit": "c5ebd42e996247dcdcadc7c53f4478f9691447ec",
+      "sha256": "0e073b42a882c1f73cc57a3fd8ab51d1aee49222f8365952adf19bd2cddc34ac"
     },
     "scripts/git-env.mjs": {
       "template": "skills/engineering/setup-workflow/templates/git-env.mjs",
@@ -267,8 +267,8 @@
     },
     "scripts/pilot-probe.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-probe.mjs",
-      "commit": "571cca17981c0200c11189730b5aba577fd4a67c",
-      "sha256": "0892c5586d5a247db645969d8d1879104958f51c18032441991e6241f1e5c503"
+      "commit": "68116bfa45f6c535c6725b43407d4a559f257695",
+      "sha256": "4dbb392263f3e6fefa49e7b30082ee7292bcd3355c63846b97584dd0d782977e"
     },
     "scripts/pilot-register.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-register.mjs",
@@ -282,8 +282,8 @@
     },
     "scripts/pilot-retro-due.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-retro-due.mjs",
-      "commit": "33eb1a5b5ccb9475d21712cdd16f2b2f514b927e",
-      "sha256": "886d25a001de4509f31daeee872256e1b78c259e7e478a6af9419d73660f335a"
+      "commit": "c5ebd42e996247dcdcadc7c53f4478f9691447ec",
+      "sha256": "c6e4272e9ec5ecc3c1d8695059033e78bb61cecf4c1a3d6a5628d712211c61bc"
     },
     "scripts/pilot-sources.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-sources.mjs",

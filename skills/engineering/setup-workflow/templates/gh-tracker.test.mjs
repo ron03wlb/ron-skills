@@ -305,6 +305,18 @@ test('batch：不合白名單或引用不到的內容 exit 2、不呼叫 gh', t 
   assert.deepEqual(broken.calls, []);
 });
 
+test('batch：bodyFile 找不到時，錯誤訊息印出相對批次檔目錄的規則與解析後的絕對路徑', t => {
+  const rel = run(t, ['batch', 'tickets.json'], { files: { 'tickets.json': [{ op: 'comment', issue: '#1', bodyFile: 'sub/c.md' }] } });
+  assert.equal(rel.status, 2, rel.stderr);
+  assert.deepEqual(rel.calls, []);
+  assert.ok(rel.stderr.includes(`找不到 bodyFile：sub/c.md（相對於批次檔目錄 → ${join(rel.temp, 'sub', 'c.md')}）`), rel.stderr);
+  const abs = join(rel.temp, 'nope', 'abs.md');
+  const absolute = run(t, ['batch', 'tickets.json'], { files: { 'tickets.json': [{ op: 'comment', issue: '#1', bodyFile: abs }] } });
+  assert.equal(absolute.status, 2, absolute.stderr);
+  assert.ok(absolute.stderr.includes(`找不到 bodyFile：${abs}`), absolute.stderr);
+  assert.ok(!absolute.stderr.includes('相對於批次檔目錄'), absolute.stderr);
+});
+
 test('batch：狀態檔和批次檔對不上（改過步驟順序）時 exit 2、不呼叫 gh', t => {
   const steps = [{ op: 'create', code: 'a', title: 'A', body: 'x' }, { op: 'comment', issue: 'a', body: 'y' }];
   const first = run(t, ['batch', 'tickets.json'], { files: { 'tickets.json': steps }, fail: 'issue comment' });
