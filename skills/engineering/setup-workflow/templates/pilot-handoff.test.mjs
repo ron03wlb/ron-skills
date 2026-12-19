@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { FAST, orcaReplySource } from './test/fake-orca.mjs';
+import { FAST, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const script = new URL('./pilot-handoff.mjs', import.meta.url).pathname;
@@ -45,8 +45,8 @@ function fixture(t, { createError = false, tuiUnsatisfied = 0, sendRejected = fa
   writeFileSync(join(titles, 'term_peer'), '處理中｜[維運] renamed-peer');
   const cli = join(temp, 'orca');
   writeFileSync(cli, `#!/usr/bin/env node
-const fs = require('fs'); const [, b] = process.argv.slice(2); const arg = k => process.argv[process.argv.indexOf(k) + 1];
-fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
+${fakeOrcaPrelude(log)}
+const [, b] = process.argv.slice(2);
 ${orcaReplySource()}
 if (b === 'create') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${createDelayMs});
 if (b === 'close' && ${closeMarks}) fs.writeFileSync(${JSON.stringify(join(repo, 'held-now'))}, '');

@@ -10,7 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FAST, orcaReplySource } from './test/fake-orca.mjs';
+import { FAST, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./pilot-batch.mjs', import.meta.url));
@@ -287,8 +287,8 @@ function orcaFixture(t, batches, { screens = {}, reject = false } = {}) {
   writeFileSync(log, '');
   const cli = join(temp, 'orca');
   writeFileSync(cli, `#!/usr/bin/env node
-const fs = require('fs'); const [, b] = process.argv.slice(2); const arg = k => process.argv[process.argv.indexOf(k) + 1];
-fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
+${fakeOrcaPrelude(log)}
+const [, b] = process.argv.slice(2);
 ${orcaReplySource()}
 const screens = ${JSON.stringify(screens)};
 const sentFile = ${JSON.stringify(log)} + '.sent';

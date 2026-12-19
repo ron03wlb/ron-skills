@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { FAST, ORCA_SAMPLES, orcaReplySource } from './test/fake-orca.mjs';
+import { FAST, ORCA_SAMPLES, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const script = new URL('./orca-session-send.mjs', import.meta.url).pathname;
@@ -25,11 +25,9 @@ function fakeOrca(t, body) {
   writeFileSync(log, '');
   const cli = join(temp, 'orca');
   writeFileSync(cli, `#!/usr/bin/env node
-const fs = require('fs'); const [, b] = process.argv.slice(2); const has = k => process.argv.includes(k); const arg = k => has(k) ? process.argv[process.argv.indexOf(k) + 1] : undefined;
-fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
+${fakeOrcaPrelude(log)}
+const [, b] = process.argv.slice(2);
 ${orcaReplySource()}
-// Orca 1.4.312 起拒絕空的 --text（#979）：只送 Enter 要單獨帶 --enter。
-if (has('--text') && !arg('--text')) { console.log(JSON.stringify({ ok: false, error: { code: 'invalid_argument', message: 'Missing value for --text' } })); process.exit(1); }
 ${body(temp, log)}`);
   chmodSync(cli, 0o755);
   const send = args => spawnSync('node', [script, ...args], { cwd: temp, encoding: 'utf8', env: { ...process.env, ORCA_CLI_COMMAND: cli, ...FAST } });
