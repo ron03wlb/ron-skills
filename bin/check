@@ -318,6 +318,8 @@ if ((lane_wait_s > 0)); then
     done
   ) &
   lane_wait_watch=$!
+  # macOS 的 bash 3.2 收掉背景 job 時會在 stderr 印 `Terminated: 15` 與整段 subshell 原始碼（#967 PR #976 的 checks-macos）：移出 job 表就不回報，收的時候照舊以 pid kill。
+  disown "$lane_wait_watch" 2>/dev/null || true
 fi
 lane_b_status=0
 wait "$lane_b" || lane_b_status=$?
