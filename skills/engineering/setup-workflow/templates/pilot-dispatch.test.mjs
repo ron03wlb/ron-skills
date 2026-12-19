@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { FAST, orcaReplySource } from './test/fake-orca.mjs';
+import { FAST, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { copyScripts } from './test/script-deps.mjs';
 
@@ -72,8 +72,9 @@ function fixture(t, { modes = {}, waitHangs = false, guard, claims = {}, tracker
   const terminals = join(temp, 'terminals.json');
   const cli = join(temp, 'orca');
   writeFileSync(cli, `#!/usr/bin/env node
-const fs = require('fs'); const { execFileSync } = require('child_process');
-const args = process.argv.slice(2); const [a, b] = args; const arg = k => args[args.indexOf(k) + 1];
+${fakeOrcaPrelude()}
+const { execFileSync } = require('child_process');
+const args = process.argv.slice(2); const [a, b] = args;
 let stdin = 0; try { stdin = fs.readFileSync(0).length; } catch {}
 fs.appendFileSync(${JSON.stringify(log)}, args.join(' ') + '\\n');
 fs.appendFileSync(${JSON.stringify(log)} + '.stdin', stdin + '\\n');
@@ -128,7 +129,7 @@ else if (b === 'wait') {
   if (modes[arg('--terminal').replace(/^term_/, '')] === 'exits') fs.writeFileSync(${JSON.stringify(log)} + '.exited', '');
   reply('wait', { wait: { satisfied: true } });
 }
-else if (b === 'send') { fs.appendFileSync(${JSON.stringify(log)} + '.sent', arg('--text') + '\\n'); reply('send', { send: { accepted: true } }); }
+else if (b === 'send') { fs.appendFileSync(${JSON.stringify(log)} + '.sent', (arg('--text') ?? '') + '\\n'); reply('send', { send: { accepted: true } }); }
 else if (b === 'read') {
   const sent = ${JSON.stringify(log)} + '.sent';
   const mode = modes[arg('--terminal').replace(/^term_/, '')];
