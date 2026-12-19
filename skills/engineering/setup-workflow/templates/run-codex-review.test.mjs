@@ -9,6 +9,7 @@ import { realTmpdir } from './test/real-tmpdir.mjs';
 // 假 codex：記錄 argv／stdin（每次的 -m 另附加到 FAKE_ARGV.models），-m 屬於 FAKE_CAPACITY 時印容量不足、屬於 FAKE_NOTFOUND 時印 model_not_found 並 exit 1；否則輸出 FAKE_LOG，依 FAKE_WRITES 寫檔（相對路徑落在 -C worktree），必要時寫 -o 報告，以 FAKE_EXIT 結束。
 // `login status`：FAKE_LOGIN 為 fail 時印 Not logged in 並 exit 1；其餘 exit 0，且不記 argv。FAKE_SLEEP_MS：review 呼叫先睡這麼久（測 timeout）。
 // FAKE_CHECK_SPEC：像真 Codex 一樣以 -C worktree 解析 prompt 的 Spec 路徑，找不到時改寫 retro fc336d0c#1 的真實報告句。
+// FAKE_LAST：設定時 -o 只寫這則（模擬 --output-last-message 只留最後一則，#969），FAKE_REPORT 仍可由 log 內容表達。
 const FAKE = `#!/usr/bin/env node
 const fs = require('node:fs'); const path = require('node:path');
 const argv = process.argv.slice(2);
@@ -31,6 +32,7 @@ let report = process.env.FAKE_REPORT;
 const spec = /Spec: (\\S+)\\. /.exec(stdin)?.[1];
 if (process.env.FAKE_CHECK_SPEC && !fs.existsSync(path.resolve(argv[argv.indexOf('-C') + 1], spec)))
   report = '## 規範審查（Standards）\\n\\n- 無\\n\\n## 需求審查（Spec）\\n\\n找不到 \`' + spec + '\`，因此未完成需求符合性審查，不能判定通過。\\n\\n**Standards：0 項；Spec：缺少來源。**';
+if (process.env.FAKE_LAST) report = process.env.FAKE_LAST;
 if (report) fs.writeFileSync(argv[argv.indexOf('-o') + 1], report);
 process.exit(Number(process.env.FAKE_EXIT || 0));
 `;
@@ -114,6 +116,33 @@ function review(t, { log = header(), report = '**Standards**\n**Spec**\n', exit 
     claude: existsSync(claudeArgv) ? JSON.parse(readFileSync(claudeArgv, 'utf8')) : null };
 }
 const error = (result) => { assert.equal(result.status, 1); return JSON.parse(result.stderr.trim()).error; };
+
+// #969：codex.log 有完整報告 + 補充訊息，-o 只留補充：review.md 要補回完整報告（含 P2），並印 REVIEW_PARTIAL <起始行號>。
+const FULL = '## Standards\n\n- 無\n\n## Spec\n\n- **P2｜漏掉的要求。**\n';
+const FOLLOW = '補充一項已重現的 **Spec P3**：細節。';
+test('review.md 只剩最後的補充訊息時，從 codex.log 補回完整報告並印 REVIEW_PARTIAL 行號', t => {
+  const log = `${header()}codex\n先看 diff\nexec\n/bin/bash -lc 'git diff'\n succeeded in 9ms:\ncodex\n${FULL}exec\n/bin/bash -lc 'x'\ncodex\n${FOLLOW}\ntokens used\n123\n${FOLLOW}\n`;
+  const { result, out } = review(t, { log, report: FOLLOW });
+  assert.equal(result.status, 0, result.stderr);
+  const lines = result.stdout.trim().split('\n');
+  const start = log.split('\n').indexOf('## Standards') + 1;
+  assert.deepEqual(lines.slice(0, 2), ['REVIEWER=codex model=gpt-6.2-sol', `REVIEW_PARTIAL ${start}`]);
+  assert.equal(JSON.parse(lines.at(-1)).status, 'OK');
+  const text = readFileSync(join(out, 'review.md'), 'utf8');
+  assert.match(text, /\*\*P2｜漏掉的要求。\*\*/); assert.ok(text.endsWith(FOLLOW));
+});
+test('review.md 已有 Standards／Spec 標題時原樣保留，不印 REVIEW_PARTIAL', t => {
+  const log = `${header()}codex\n${FULL}exec\nx\ncodex\n${FOLLOW}\n`; const last = `${FULL}\n${FOLLOW}`;
+  const { result, out } = review(t, { log, report: last });
+  assert.equal(result.status, 0, result.stderr); assert.doesNotMatch(result.stdout, /REVIEW_PARTIAL/);
+  assert.equal(readFileSync(join(out, 'review.md'), 'utf8'), last);
+});
+test('log 內沒有完整報告時 review.md 不動、不印 REVIEW_PARTIAL；補回的報告仍會被 SPEC_NOT_REVIEWED 檢查', t => {
+  const plain = review(t, { log: `${header()}codex\n${FOLLOW}\n`, report: FOLLOW });
+  assert.doesNotMatch(plain.result.stdout, /REVIEW_PARTIAL/); assert.equal(readFileSync(join(plain.out, 'review.md'), 'utf8'), FOLLOW);
+  const bad = '## Standards\n\n- 無\n\n## Spec\n\n未完成需求符合性審查。\n';
+  assert.equal(error(review(t, { log: `${header()}codex\n${bad}exec\nx\n`, report: FOLLOW }).result), 'SPEC_NOT_REVIEWED');
+});
 
 test('主模型容量不足時改用 gpt-6.2-astra 重跑一次並以其比對 MODEL_MISMATCH；改名的失敗 log 不算 REVIEW_WROTE_REPO', t => {
   const { result, out, models } = review(t, { capacity: 'gpt-6.2-sol', log: header('gpt-6.2-astra'), outDir: 'reviews/r1' });
