@@ -98,8 +98,9 @@ const claudeCommand = ({ positional }) => `node scripts/run-claude-review.mjs ${
 const HOUR = 3600 * 1000;
 const WAIT_CAP = { weekly: 7 * 24 * HOUR }; const DEFAULT_CAP = 5 * HOUR; const ESTIMATE = 5 * HOUR;
 const LOGIN_TIMEOUT_MS = 20000;
-// `account list --json` 實測 3–5 秒；環境變數只給測試縮短用。
-const ORCA_TIMEOUT_MS = Number(process.env.CODEX_REVIEW_ORCA_TIMEOUT_MS) || 15000;
+// `account list --json` 實測 3–5 秒；環境變數只給測試縮短用，不是 1–15000 的整數時用預設值。
+const orcaTimeout = Number(process.env.CODEX_REVIEW_ORCA_TIMEOUT_MS);
+const ORCA_TIMEOUT_MS = Number.isInteger(orcaTimeout) && orcaTimeout >= 1 && orcaTimeout <= 15000 ? orcaTimeout : 15000;
 const TIMEOUT_MS = Number(process.env.CODEX_REVIEW_TIMEOUT_MS) || 40 * 60 * 1000;
 const EFFORT = 'medium';
 // 只認帶時間戳的 log 行；review diff 或 Codex 讀取的檔案引用這句時不會以時間戳開頭。
@@ -173,7 +174,7 @@ function orcaQuota(now) {
   let body; try { body = JSON.parse(result.stdout); } catch { return null; }
   const limits = body?.ok === true ? body.result?.rateLimits?.codex : null;
   const hits = [[limits?.session, false, DEFAULT_CAP], [limits?.weekly, true, WAIT_CAP.weekly]]
-    .filter(([window, , cap]) => window?.usedPercent >= 100 && Number.isFinite(window.resetsAt) && window.resetsAt > now && window.resetsAt - now <= cap)
+    .filter(([window, , cap]) => Number.isFinite(window?.usedPercent) && window.usedPercent >= 100 && Number.isFinite(window.resetsAt) && window.resetsAt > now && window.resetsAt - now <= cap)
     .map(([window, weekly]) => ({ weekly, reset: window.resetsAt }));
   return hits.sort((a, b) => b.reset - a.reset)[0] ?? null;
 }

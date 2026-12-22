@@ -607,6 +607,8 @@ test('Orca 未滿 100、已過期、格式不符、讀不到或逾時：照舊�
     ['已過期', accountList({ session: orcaWindow(100, 300, Date.now() - 1000), weekly: null })],
     ['resetsAt 是 epoch 秒', accountList({ session: orcaWindow(100, 300, Math.round(future / 1000)), weekly: null })],
     ['resetsAt 是字串', accountList({ session: orcaWindow(100, 300, new Date(future).toISOString()), weekly: null })],
+    ['usedPercent 是字串', accountList({ session: orcaWindow('100', 300, future), weekly: null })],
+    ['usedPercent 是物件', accountList({ session: orcaWindow({ valueOf: null, toString: null }, 300, future), weekly: null })],
     ['resetsAt 超過視窗長度', accountList({ session: orcaWindow(100, 300, Date.now() + 9 * 3600e3), weekly: null })],
     ['沒有 codex', JSON.stringify({ ok: true, result: { rateLimits: {} } })],
     ['ok 是 false', JSON.stringify({ ...JSON.parse(full), ok: false })],
@@ -616,6 +618,7 @@ test('Orca 未滿 100、已過期、格式不符、讀不到或逾時：照舊�
     ['找不到執行檔', full, { ORCA_CLI_COMMAND: '/nonexistent/orca' }],
     ['逾時', full, { FAKE_ORCA_SLEEP_MS: '60000', CODEX_REVIEW_ORCA_TIMEOUT_MS: '300' }],
   ]) estimated(orcaHit(t, out, { env }), name);
+  assert.equal(orcaHit(t, full, { env: { CODEX_REVIEW_ORCA_TIMEOUT_MS: '-1' } }).entry.resetAtSource, 'orca', '逾時設定無效時用預設值');
 });
 test('沒設 ORCA_CLI_COMMAND 時不讀 Orca；rollout 或訊息解析得到重置時間時也不呼叫它', t => {
   const full = accountList({ session: orcaWindow(100, 300, Date.now() + 2 * 3600e3), weekly: null });
