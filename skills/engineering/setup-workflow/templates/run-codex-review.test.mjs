@@ -552,6 +552,78 @@ test('錯誤訊息也能解析種類與重置時間：weekly／5-hour 字樣、t
   const gap = Date.parse(inside.resetAt) - Date.parse(inside.ts);
   assert.ok(Math.abs(gap - 2.5 * 3600e3) < 60e3, String(gap));
 });
+// spay2 retro 26cb1da2#2：rollout 與訊息都沒有重置時間時改讀 `$ORCA_CLI_COMMAND account list --json`（12-22：估 19:50Z，Orca 顯示 17:53Z）。
+// 假 Orca：只認 `account list --json`，把 argv 記到 FAKE_ORCA_CALLS，印 FAKE_ORCA_OUT（回應形狀取自真實輸出，帳號是假資料），以 FAKE_ORCA_EXIT 結束；FAKE_ORCA_SLEEP_MS 先睡（測逾時）。
+const FAKE_ORCA = `#!/usr/bin/env node
+const argv = process.argv.slice(2).join(' '); require('node:fs').appendFileSync(process.env.FAKE_ORCA_CALLS, argv + '\\n');
+if (process.env.FAKE_ORCA_SLEEP_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_ORCA_SLEEP_MS));
+if (argv === 'account list --json') process.stdout.write(process.env.FAKE_ORCA_OUT);
+process.exit(Number(process.env.FAKE_ORCA_EXIT || 0));
+`;
+const FAKE_ACCOUNT = 'nobody@example.invalid';
+const orcaWindow = (usedPercent, windowMinutes, resetsAt) => ({ usedPercent, windowMinutes, resetsAt, resetDescription: 'fake' });
+const accountList = codex => JSON.stringify({ id: 'fake', ok: true, result: {
+  codex: { accounts: [{ id: 'fake-account', email: FAKE_ACCOUNT }], activeAccountId: 'fake-account' },
+  rateLimits: { claude: null, codex: { provider: 'codex', monthly: null, planType: 'fake', updatedAt: Date.now(), error: null, status: 'ok', ...codex } },
+}, _meta: { runtimeId: 'fake' } });
+/** 撞到額度（預設是真實的 out of credits 字句、沒有 rollout）時以假 Orca 回 out；傳回 reviewer.json 的 entry、runner 輸出與 Orca 收到的 argv。 */
+function orcaHit(t, out, { log = header() + NO_CREDITS, sessions = [], env = {} } = {}) {
+  const dir = mkdtempSync(join(realTmpdir(), 'codex-orca-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cli = join(dir, 'orca'); const callsFile = join(dir, 'calls'); writeFileSync(cli, FAKE_ORCA); chmodSync(cli, 0o755);
+  const hit = review(t, { log, exit: 1, codexHome: sessionHome(t, sessions), env: { ORCA_CLI_COMMAND: cli, FAKE_ORCA_CALLS: callsFile, FAKE_ORCA_OUT: out, ...env } });
+  assert.equal(JSON.parse(hit.result.stderr.trim()).error, 'CODEX_NO_CREDITS', hit.result.stderr);
+  const logged = readFileSync(join(hit.repo, '.scratch', 'review-log.jsonl'), 'utf8');
+  assert.doesNotMatch(hit.result.stdout + hit.result.stderr + logged, /nobody@|fake-account/, '不輸出帳號資訊');
+  return { ...hit, entry: JSON.parse(readFileSync(join(hit.out, 'reviewer.json'), 'utf8')), calls: existsSync(callsFile) ? readFileSync(callsFile, 'utf8').trim().split('\n') : [] };
+}
+const estimated = ({ entry }, message) => {
+  const gap = Date.parse(entry.resetAt) - Date.parse(entry.ts);
+  assert.equal(entry.resetAtSource, 'estimated', message); assert.ok(gap <= 5 * 3600e3 && gap > 5 * 3600e3 - 60e3, `${message} ${gap}`);
+};
+test('解析不到重置時間而 Orca 顯示 session 用完：resetAt 取它的 resetsAt、resetAtSource=orca，quotaKind 保留 credits（判斷不出時記 5h）', t => {
+  const reset = Date.now() + 3 * 3600e3;
+  const out = accountList({ session: orcaWindow(100, 300, reset), weekly: orcaWindow(61, 10080, Date.now() + 90 * 3600e3) });
+  const { entry, result, calls } = orcaHit(t, out);
+  assert.equal(entry.resetAtSource, 'orca'); assert.equal(entry.resetAt, new Date(reset).toISOString()); assert.equal(entry.quotaKind, 'credits');
+  assert.equal(reviewerOf(result), `REVIEWER=claude reason=quota quotaKind=credits resetAt=${new Date(reset).toISOString()}`);
+  assert.deepEqual(calls, ['account list --json']);
+  assert.equal(review(t, { reviewLog: [entry] }).call, null, '重置前等待');
+  assert.equal(orcaHit(t, out, { log: QUOTA_LOG }).entry.quotaKind, '5h');
+});
+test('Orca 顯示週額度用完（或兩者都滿取較晚的）：quotaKind=weekly，等待不被 5 小時上限截掉', t => {
+  const week = Date.now() + 90 * 3600e3;
+  for (const used of [40, 100]) {
+    const { entry } = orcaHit(t, accountList({ session: orcaWindow(used, 300, Date.now() + 2 * 3600e3), weekly: orcaWindow(100, 10080, week) }));
+    assert.equal(entry.resetAtSource, 'orca'); assert.equal(entry.quotaKind, 'weekly'); assert.equal(entry.resetAt, new Date(week).toISOString());
+    const waiting = review(t, { reviewLog: [entry] });
+    assert.equal(waiting.call, null);
+    assert.equal(reviewerOf(waiting.result), `REVIEWER=claude reason=quota-wait quotaKind=weekly resetAt=${new Date(week).toISOString()}`);
+  }
+});
+test('Orca 未滿 100、已過期、格式不符、讀不到或逾時：照舊以撞到時間＋5 小時估計', t => {
+  const future = Date.now() + 2 * 3600e3; const full = accountList({ session: orcaWindow(100, 300, future), weekly: null });
+  for (const [name, out, env] of [
+    ['未滿 100', accountList({ session: orcaWindow(99, 300, future), weekly: orcaWindow(61, 10080, future) })],
+    ['已過期', accountList({ session: orcaWindow(100, 300, Date.now() - 1000), weekly: null })],
+    ['resetsAt 是 epoch 秒', accountList({ session: orcaWindow(100, 300, Math.round(future / 1000)), weekly: null })],
+    ['resetsAt 是字串', accountList({ session: orcaWindow(100, 300, new Date(future).toISOString()), weekly: null })],
+    ['resetsAt 超過視窗長度', accountList({ session: orcaWindow(100, 300, Date.now() + 9 * 3600e3), weekly: null })],
+    ['沒有 codex', JSON.stringify({ ok: true, result: { rateLimits: {} } })],
+    ['ok 是 false', JSON.stringify({ ...JSON.parse(full), ok: false })],
+    ['不是 JSON', 'runtime unavailable'],
+    ['null', 'null'],
+    ['exit 1', full, { FAKE_ORCA_EXIT: '1' }],
+    ['找不到執行檔', full, { ORCA_CLI_COMMAND: '/nonexistent/orca' }],
+    ['逾時', full, { FAKE_ORCA_SLEEP_MS: '60000', CODEX_REVIEW_ORCA_TIMEOUT_MS: '300' }],
+  ]) estimated(orcaHit(t, out, { env }), name);
+});
+test('沒設 ORCA_CLI_COMMAND 時不讀 Orca；rollout 或訊息解析得到重置時間時也不呼叫它', t => {
+  const full = accountList({ session: orcaWindow(100, 300, Date.now() + 2 * 3600e3), weekly: null });
+  const unset = orcaHit(t, full, { env: { ORCA_CLI_COMMAND: '' } });
+  estimated(unset, '沒設 ORCA_CLI_COMMAND'); assert.deepEqual(unset.calls, []);
+  const parsed = orcaHit(t, full, { log: QUOTA_LOG, sessions: [['01a1', FIVE_HOUR_HIT, 1000]] });
+  assert.equal(parsed.entry.resetAtSource, 'parsed'); assert.equal(parsed.entry.resetAt, FIVE_RESET); assert.deepEqual(parsed.calls, []);
+});
 const quotaEntry = (quotaKind, resetAt, extra = {}) => ({ ts: new Date().toISOString(), reviewer: 'claude', reason: 'quota', error: 'CODEX_NO_CREDITS', quotaKind, resetAt, resetAtSource: 'parsed', ...extra });
 const inHours = hours => new Date(Date.now() + hours * 3600e3).toISOString();
 test('等待中：最近一筆 quota 紀錄的 resetAt 還沒到，直接印 quota-wait 用 Claude，不呼叫 Codex', t => {
