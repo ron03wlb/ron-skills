@@ -1,0 +1,1 @@
+{"name":"main","protected":true,"protection":{"enabled":true,"required_status_checks":{"checks":[{"app_id":15368,"context":"checks"},{"app_id":15368,"context":"checks-macos"}],"contexts":["checks","checks-macos"],"enforcement_level":"everyone"}},"protection_url":"https://api.github.com/repos/ron03wlb/ron-skills/branches/main/protection"}
