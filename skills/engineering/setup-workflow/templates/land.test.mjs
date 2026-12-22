@@ -874,6 +874,15 @@ for (const [name, checks] of [
   });
 }
 
+test('查必要檢查的期間 PR 改了目標分支，重讀時已全部通過：這一輪不判通過，再讀一次才合併（#988 review）', t => {
+  const { body, land, calls } = fixture(t, { checks: [PUSH_RUN, RELEASE_PASSED], required: { main: [], release: REQUIRED } });
+
+  const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '1' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /^CHECKS_PASSED 40 4$/m);
+  assert.equal(calls().match(CHECK_POLL).length, 3);
+});
+
 test('已有失敗的檢查：不查必要檢查，直接 STOP ci-failed（#988 review）', t => {
   const { body, land, calls, last } = fixture(t, { checks: [[...PUSH_RUN, ...FAIL]], required: REQUIRED });
 
