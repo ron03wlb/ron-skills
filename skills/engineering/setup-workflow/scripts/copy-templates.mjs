@@ -32,6 +32,11 @@
 //     而那支副本不在這次的計畫裡（沒明列也沒被帶入）、沒被排除、也還落後（UPDATE／DIFF）：印在觸發它的 UPDATE 那幾行之後、diff 之前，
 //     每個（副本, commit）只印一次；只提示，不複製、不動清單。清單記的 commit 正本 repo 不認得時略過不印。
 //   --status-only：隱含 --dry-run（不寫檔、不寫清單、不查 SOURCE_BEHIND），輸出與 --dry-run 相同但 UPDATE、DIFF 與鏡像 UPDATE 後都不接 unified diff；最後一行仍是 PLANNED <n>。
+//   `LOCAL_EXPORT_MISSING <副本路徑> <本地檔> <名稱>`：計畫裡的 .mjs 副本具名 import（含 `export { … } from`）了被 localExceptions／--exclude 排除的 .mjs，
+//     而目標 repo 那份本地檔沒有這個匯出（或檔案不存在）：副本一載入就 SyntaxError。actionable：先在本地檔補上這個匯出（對照正本同名檔）。
+//     印在狀態行之後、最後一行之前，--dry-run 也印；只提示，照常複製、exit code 不變。`import * as`、預設 import、動態 import 不查；註解與字串裡的 import 不算；
+//     本地檔 `export *` 轉出讀不到的模組時無法判定、不印（spay2 retro 06a30398#1：重抄的 pilot-retro-due.mjs 要 SPINNER、測試要 fakeOrcaPrelude，
+//     兩支本地例外都沒有，COPIED 22 沒有任何提示）。
 // 最後一行：
 //   PLANNED <n>（--dry-run、--status-only）、COPIED <n>、CONFIRM_OVERWRITE <路徑...>（exit 3：既有檔內容不同且與清單記錄不一致，人確認後加 --yes 重跑；不是明列的範本時路徑緊接來源，例如 `scripts/b.mjs（a、c 的相依）`）、
 //   VERIFIED <n>（--verify 全部一致；有 MISMATCH／MISSING／NO_ORIGIN／EXCEPTION_LISTED 或沒有清單時 exit 1；--all 複製後也印，不一致時 exit 1）。
@@ -54,7 +59,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, 
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gitEnv } from '../templates/git-env.mjs';
-import { hasRefs, templateRefs } from '../templates/lib/template-refs.mjs';
+import { maskSource } from '../templates/check-shadowed-imports.mjs';
+import { COPY_SCOPE, hasRefs, templateRefs } from '../templates/lib/template-refs.mjs';
 
 const TEMPLATES = fileURLToPath(new URL('../templates/', import.meta.url));
 const MANIFEST = 'docs/agents/workflow-templates.json';
@@ -293,6 +299,82 @@ const mirrors = !selfTarget ? [] : MIRRORS.filter(([from]) => existsSync(join(TE
   return [{ file, dest, target, state: current ? 'UPDATE' : 'COPY' }];
 });
 
+/** `{ a, b as c }` 的內容 → [[來源名, 對外名]]。 */
+const specifiers = list => list.split(',').map(part => part.trim().split(/\s+as\s+/)).filter(([name]) => name).map(([name, alias = name]) => [name, alias]);
+/**
+ * templates/ 下的檔的具名 import 與 `export { … } from`：[{ path, names }]。引用了哪個檔由共用的 templateRefs 決定，這裡只從同一句讀大括號裡的名稱：
+ * 註解與字串先遮掉（長度不變），引號前要是 `import|export … { … } from`，引號裡要正是那個引用（templateRefs 的其他引用種類不符就略過）。
+ */
+function namedImports(file) {
+  const source = readFileSync(join(TEMPLATES, file), 'utf8');
+  const masked = maskSource(source);
+  return templateRefs(file, source, { ...COPY_SCOPE, parent: true }).files.flatMap(({ path, index }) => {
+    const quote = index + masked.slice(index).search(/['"]/);
+    const head = quote < index ? '' : masked.slice(0, quote).trimEnd();
+    const open = head.lastIndexOf('{');
+    const close = head.lastIndexOf('}');
+    if (open < 0 || head.slice(close + 1).trim() !== 'from' || !/(?<![\w$.])(?:import|export)\b[\w$\s,]*$/.test(head.slice(0, open))) return [];
+    if (join(dirname(file), source.slice(quote + 1, source.indexOf(source[quote], quote + 1))) !== path) return [];
+    return [{ path, names: specifiers(head.slice(open + 1, close)).map(([name]) => name) }];
+  });
+}
+/** `export const` 之後的宣告清單 → 名稱：頂層逗號分隔的每一項（含解構），到頂層的 `;` 或換行接行首程式碼為止。 */
+function declaredNames(masked, start) {
+  const items = [];
+  let depth = 0;
+  let from = start;
+  let i = start;
+  for (; i < masked.length; i++) {
+    const char = masked[i];
+    if ('([{'.includes(char)) depth++;
+    else if (')]}'.includes(char)) depth--;
+    else if (depth === 0 && char === ',') { items.push(masked.slice(from, i)); from = i + 1; }
+    else if (depth === 0 && (char === ';' || (char === '\n' && /\S/.test(masked[i + 1] ?? '') && !/,\s*$/.test(masked.slice(start, i))))) break;
+  }
+  items.push(masked.slice(from, i));
+  return items.flatMap(item => {
+    const pattern = item.match(/^\s*([{[][\s\S]*[}\]])\s*=/);
+    // 解構時取每個識別字（多收屬性名或預設值只會少報，不會誤報）。
+    return pattern ? pattern[1].match(/[\w$]+/g) ?? [] : item.match(/^\s*([\w$]+)/)?.slice(1) ?? [];
+  });
+}
+/** 目標 repo 的 .mjs（scripts/ 下的路徑）的匯出名稱；檔案不存在時是空集合，`export *` 轉出讀不到的模組時回傳 null（無法判定）。 */
+function exportNames(file, seen = new Set()) {
+  if (seen.has(file)) return new Set();
+  seen.add(file);
+  // 這次會寫入的檔看正本（複製後的內容），其餘看目標 repo 現有的檔。
+  const path = plan.some(entry => entry.file === file) ? join(TEMPLATES, file) : join(repo, 'scripts', file);
+  if (!existsSync(path)) return seen.size > 1 ? null : new Set();
+  const source = readFileSync(path, 'utf8');
+  const masked = maskSource(source);
+  const names = new Set();
+  for (const match of masked.matchAll(/(?<![\w$.])export\s+(?:async\s+)?(?:function\s*\*?|class)\s*([\w$]+)/g)) names.add(match[1]);
+  for (const match of masked.matchAll(/(?<![\w$.])export\s+(?:const|let|var)\b/g)) declaredNames(masked, match.index + match[0].length).forEach(name => names.add(name));
+  for (const match of masked.matchAll(/(?<![\w$.])export\s*\{([^}]*)\}/g)) specifiers(match[1]).forEach(([, name]) => names.add(name));
+  if (/(?<![\w$.])export\s+default\b/.test(masked)) names.add('default');
+  for (const match of masked.matchAll(/(?<![\w$.])export\s*\*\s*(?:as\s+([\w$]+)\s*)?from\s*(['"])/g)) {
+    if (match[1]) { names.add(match[1]); continue; }
+    const start = match.index + match[0].length;
+    const from = source.slice(start, source.indexOf(match[2], start));
+    const inner = /^\.\.?\/.*\.mjs$/.test(from) ? exportNames(join(dirname(file), from), seen) : null;
+    if (!inner) return null;
+    inner.forEach(name => names.add(name));
+  }
+  return names;
+}
+/** LOCAL_EXPORT_MISSING 的輸出行（契約見檔頭）。 */
+function localExportMissing(entries) {
+  const lines = new Set();
+  for (const { file, dest } of entries.filter(({ file }) => file.endsWith('.mjs'))) {
+    for (const { path: local, names } of namedImports(file)) {
+      if (!local.endsWith('.mjs') || !excluded(local)) continue;
+      const exported = exportNames(local);
+      if (exported) names.filter(name => !exported.has(name)).forEach(name => lines.add(`LOCAL_EXPORT_MISSING ${dest} ${join('scripts', local)} ${name}`));
+    }
+  }
+  return lines;
+}
+
 /** 權限位元的八進位字串（例如 755）。 */
 const modeOf = path => (statSync(path).mode & 0o777).toString(8);
 for (const file of [...skipped].sort()) console.log(`EXCLUDE ${join('scripts', file)}`);
@@ -341,6 +423,7 @@ for (const { file, dest, target, state } of mirrors) {
   console.log(`${state} ${dest}`);
   if (showDiff && state === 'UPDATE' && !flags.has('--staged')) process.stdout.write(spawnSync('git', ['diff', '--no-index', '--', target, join(TEMPLATES, file)], { encoding: 'utf8' }).stdout);
 }
+for (const line of localExportMissing(plan)) console.log(line);
 if (flags.has('--dry-run')) { console.log(`PLANNED ${plan.length + mirrors.length}`); await exit(0); }
 if (diffs.length && !flags.has('--yes')) { console.log(`CONFIRM_OVERWRITE ${diffs.join(' ')}`); await exit(3); }
 

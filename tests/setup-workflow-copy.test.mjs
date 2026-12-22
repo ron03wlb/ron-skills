@@ -1073,3 +1073,72 @@ test('ALSO_CHANGED：目標 repo 的兄弟副本路徑是目錄時不讀它，�
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim().split('\n').at(-1), 'PLANNED 1');
 });
+
+// spay2 retro 06a30398#1：重抄帶入的 pilot-retro-due.mjs 要 SPINNER、測試要 fakeOrcaPrelude，兩支都是 localExceptions 的本地檔、沒有這兩個匯出；
+// 只印 COPIED 22，副本一啟動就 SyntaxError。
+function localExportFixture(t, local) {
+  const { source, target, copier } = fixture(t);
+  write(join(source, 'skills/engineering/setup-workflow/templates'), {
+    'due.mjs': "import {\n  SPINNER, // 註解 { NOISE }\n  send as deliver,\n} from './session-send.mjs';\nimport { b } from './b.mjs';\n",
+    'due.test.mjs': "import { FAST, fakeOrcaPrelude } from \"./test/orca-fake.mjs\";\n",
+    'session-send.mjs': 'export const SPINNER = 1;\nexport function send() {}\n',
+    'test/orca-fake.mjs': 'export const FAST = {};\nexport function fakeOrcaPrelude() {}\n',
+  });
+  git(source, 'add', '.');
+  git(source, 'commit', '-qm', 'due');
+  write(target, {
+    [MANIFEST]: `${JSON.stringify({ source: 'ron03wlb/ron-skills', localExceptions: ['scripts/session-send.mjs', 'scripts/test/orca-fake.mjs'], copies: {} }, null, 2)}\n`,
+    ...local,
+  });
+  return { source, target, copier };
+}
+const missingExports = result => result.stdout.split('\n').filter(line => line.startsWith('LOCAL_EXPORT_MISSING'));
+
+test('LOCAL_EXPORT_MISSING：副本具名 import 的本地例外檔沒有那個匯出時逐名印出；--dry-run 也印；照常複製、exit 0', t => {
+  const { target, copier } = localExportFixture(t, {
+    // 名稱只出現在註解、字串或沒有匯出的宣告裡，仍算缺。
+    'scripts/session-send.mjs': "// export const SPINNER = 1;\nconst SPINNER = 'export const SPINNER';\nexport async function send() { return SPINNER; }\n",
+    'scripts/test/orca-fake.mjs': 'export const FAST = {};\n',
+  });
+  const expected = [
+    'LOCAL_EXPORT_MISSING scripts/due.mjs scripts/session-send.mjs SPINNER',
+    'LOCAL_EXPORT_MISSING scripts/due.test.mjs scripts/test/orca-fake.mjs fakeOrcaPrelude',
+  ];
+  const dry = run(copier, target, '--dry-run', 'due');
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.deepEqual(missingExports(dry), expected);
+  assert.deepEqual(dry.stdout.trim().split('\n').slice(-3), [...expected, 'PLANNED 3']);
+  assert.equal(existsSync(join(target, 'scripts/due.mjs')), false);
+  const copied = run(copier, target, 'due');
+  assert.equal(copied.status, 0, copied.stderr);
+  assert.deepEqual(copied.stdout.trim().split('\n').slice(-3), [...expected, 'COPIED 3']);
+  // 印出的正是載入會失敗的匯出。
+  assert.match(spawnSync('node', [join(target, 'scripts/due.mjs')], { encoding: 'utf8', env }).stderr, /does not provide an export named 'SPINNER'/);
+  // --exclude 帶進來的排除同一套；本地檔不存在時每個名稱都缺。
+  rmSync(join(target, MANIFEST));
+  rmSync(join(target, 'scripts/session-send.mjs'));
+  assert.deepEqual(missingExports(run(copier, target, '--dry-run', '--no-tests', '--exclude', 'session-send.mjs', 'due')), [
+    'LOCAL_EXPORT_MISSING scripts/due.mjs scripts/session-send.mjs SPINNER',
+    'LOCAL_EXPORT_MISSING scripts/due.mjs scripts/session-send.mjs send',
+  ]);
+});
+
+test('LOCAL_EXPORT_MISSING 負向：本地檔已有匯出（多重宣告、解構、as、export *）、import 只在註解或字串裡、namespace import、會一起寫入的檔都不印', t => {
+  const { source, target, copier } = localExportFixture(t, {
+    'scripts/session-send.mjs': 'const a = 1;\nfunction inner() {}\nexport { a as SPINNER, inner as send };\n',
+    'scripts/test/orca-fake.mjs': "export const other = { x: [1, 2] },\n  FAST = {};\nexport * from './prelude.mjs';\n",
+    'scripts/test/prelude.mjs': 'export const { fakeOrcaPrelude } = { fakeOrcaPrelude() {} };\n',
+  });
+  write(join(source, 'skills/engineering/setup-workflow/templates'), {
+    'near.mjs': "// import { GONE } from './session-send.mjs';\n/*\nimport { GONE } from './session-send.mjs';\n*/\n"
+      + "const text = `\nimport { GONE } from './session-send.mjs';\n`;\nconst line = \"import { GONE } from './session-send.mjs'\";\nimport * as all from './session-send.mjs';\n",
+  });
+  git(source, 'add', '.');
+  git(source, 'commit', '-qm', 'near');
+  const result = run(copier, target, 'due', 'near');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(missingExports(result), []);
+  // 本地檔轉出讀不到的模組：無法判定就不印。
+  write(target, { 'scripts/session-send.mjs': "export * from 'some-package';\n" });
+  assert.deepEqual(missingExports(run(copier, target, '--dry-run', '--no-tests', 'due')), []);
+});
