@@ -37,9 +37,10 @@ const CHECK_POLL = /^gh pr view \S+ --json headRefOid,statusCheckRollup/gm;
  * 其他 job 照有 step 的樣本；annotations 是那個 check run 的 annotations
  * （預設是 run 41164091250 的真實樣本，`'error'` 是讀不到）；visibility 是 `gh repo view --json visibility` 的值。
  * conflictStderr：合併因衝突被拒時假 gh 印的 stderr（預設是 PR #168 的舊訊息；gh 2.101.0 改了字樣，#899）；mergeRefusal：`pr merge` 一律先印這段 stderr 並 exit 1，不合併（非衝突的拒絕：分支保護、必要檢查沒過）。
+ * required：目標分支 branch protection 的必要檢查名稱（#988），`[]` 是沒有保護，`'error'` 是讀不到，`'malformed'` 是回應沒有 protection，`'hang'` 是 30 秒才回應，物件是分支名稱 → 上述的值；prBase：PR 的 baseRefName（預設是 base），`checks` 的 `{ base, checks }` 只改那次查詢。
  * jobLogs：job id → `gh api …/actions/jobs/<id>/logs` 的全文（#859），沒列的 job 讀不到 log；prDiff：`gh pr diff <pr> --name-only` 印的檔，`'error'` 是查不到。
  */
-function fixture(t, { seed = {}, mainMovesAtMerge = null, checks = [PASS], orcaFails = false, selfHosted = false, branchSelectorMissing = false, notOrcaWorktree = false, localCheckExit = 0, unstartedJobs = [], jobAttempts = {}, runStatuses = ['completed'], missingJobs = [], annotations = GH_SAMPLES['check-run-annotations'], visibility = 'PUBLIC', base = 'main', jobLogs = {}, runJobs = {}, prDiff = [], conflictStderr = 'GraphQL: Pull Request has merge conflicts', mergeRefusal = null } = {}) {
+function fixture(t, { seed = {}, mainMovesAtMerge = null, checks = [PASS], orcaFails = false, selfHosted = false, branchSelectorMissing = false, notOrcaWorktree = false, localCheckExit = 0, unstartedJobs = [], jobAttempts = {}, runStatuses = ['completed'], missingJobs = [], annotations = GH_SAMPLES['check-run-annotations'], visibility = 'PUBLIC', base = 'main', jobLogs = {}, runJobs = {}, prDiff = [], conflictStderr = 'GraphQL: Pull Request has merge conflicts', mergeRefusal = null, required = [], prBase = null } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'land-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const sh = (cwd, ...args) => {
@@ -120,6 +121,18 @@ if (cmd === 'api' && args.at(-1).endsWith('/logs')) {
   if (text.includes('\\x1b') && !args.includes('--allow-escape-sequences')) { console.error('the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway'); process.exit(1); }
   process.stdout.write(text);
 }
+// 目標分支的必要檢查（#988）；沒有保護的形狀取自 ron-skills 的 pilot/integration。
+else if (cmd === 'api' && sub.includes('/branches/')) {
+  const all = ${JSON.stringify(required)};
+  const name = decodeURIComponent(sub.split('/branches/')[1]);
+  const required = Array.isArray(all) || typeof all === 'string' ? all : all[name];
+  if (required === 'error') { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
+  if (required === 'hang') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+  const on = required.length > 0;
+  const branch = mergeSample(SAMPLES.branch, { name, protected: on, protection: { enabled: on, required_status_checks: { enforcement_level: on ? 'everyone' : 'off', contexts: required === 'malformed' ? [] : required, checks: [] } } }, 'branch');
+  if (required === 'malformed') delete branch.protection;
+  console.log(JSON.stringify(branch));
+}
 // 失敗 job 的 step 與 annotations（#132）。
 else if (cmd === 'api' && sub.includes('/actions/jobs/')) {
   const id = Number(sub.split('/').pop());
@@ -163,9 +176,9 @@ else if (sub === 'view' && arg('--json').includes('statusCheckRollup')) {
   const pr = find(args[2]);
   const next = s.checks.length > 1 ? s.checks.shift() : s.checks[0]; save();
   const entry = next === 'none' ? { checks: [] } : Array.isArray(next) ? { checks: next } : next;
-  const { head = pr.headRefOid, checks } = entry;
+  const { head = pr.headRefOid, base = ${JSON.stringify(prBase)} ?? pr.base, checks } = entry;
   s.lastChecks = checks; save();
-  console.log(JSON.stringify(mergeSample(SAMPLES['pr-view-checks'], { headRefOid: head, statusCheckRollup: checks }, 'pr')));
+  console.log(JSON.stringify(mergeSample(SAMPLES['pr-view-checks'], { baseRefName: base, headRefOid: head, statusCheckRollup: checks }, 'pr')));
 }
 else if (sub === 'view') console.log(JSON.stringify(out(find(args[2]))));
 // 真實 gh pr comment 只印新留言的網址（純文字，land.mjs 不解析）。
@@ -767,6 +780,127 @@ test('checks pass、checks-macos 還在跑時逾時：STOP checks-timeout 帶 pe
   assert.equal(prs()[0].state, 'OPEN');
 });
 
+// #988：`ci-run.mjs` 推 `ci/<sha>` 留下的 push run（`checks` 通過、`checks-macos` 略過，取自 PR #987 的 run 51087995951），PR 自己的 run 還沒登記。
+const PUSH_RUN = [
+  { status: 'COMPLETED', conclusion: 'SUCCESS', name: 'checks', detailsUrl: 'https://github.com/o/r/actions/runs/5/job/51' },
+  { status: 'COMPLETED', conclusion: 'SKIPPED', name: 'checks-macos', detailsUrl: 'https://github.com/o/r/actions/runs/5/job/52' },
+];
+const PR_RUN = [
+  { status: 'COMPLETED', conclusion: 'SUCCESS', name: 'checks', detailsUrl: 'https://github.com/o/r/actions/runs/6/job/61' },
+  { status: 'COMPLETED', conclusion: 'SUCCESS', name: 'checks-macos', detailsUrl: 'https://github.com/o/r/actions/runs/6/job/62' },
+];
+const REQUIRED = ['checks', 'checks-macos'];
+const BRANCH_QUERY = /^gh api repos\/\{owner\}\/\{repo\}\/branches\/(\S+)$/gm;
+
+for (const [name, required] of [['必要檢查只有 skipping', REQUIRED], ['讀不到必要檢查清單', 'error'], ['回應沒有 protection', 'malformed']]) {
+  test(`${name}：等到期限 STOP checks-timeout 列出 checks-macos，不合併（#988）`, t => {
+    const { body, land, calls, prs, last } = fixture(t, { checks: [PUSH_RUN], required });
+
+    const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' });
+    assert.equal(result.status, 4, result.stdout + result.stderr);
+    assert.match(last(result), /^STOP checks-timeout 40 → 重跑同一指令接著等（pending：checks-macos）：/);
+    assert.doesNotMatch(calls(), /^gh pr merge /m);
+    assert.equal(prs()[0].state, 'OPEN');
+  });
+}
+
+test('必要檢查只有 skipping，之後 PR run 的 checks-macos 通過：CHECKS_PASSED 並合併，必要檢查清單只讀一次（#988）', t => {
+  const { body, land, calls, prs, last } = fixture(t, { checks: [PUSH_RUN, PUSH_RUN, [...PUSH_RUN, ...PR_RUN]], required: REQUIRED });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /^CHECKS_PASSED 40 4$/m);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+  assert.equal(calls().match(CHECK_POLL).length, 3);
+  assert.deepEqual([...calls().matchAll(BRANCH_QUERY)].map(match => match[1]), ['main']);
+});
+
+for (const [name, required] of [['非必要檢查只有 skipping', ['checks']], ['目標分支沒有必要檢查', []]]) {
+  test(`${name}：照舊通過並合併（#988）`, t => {
+    const { body, land, calls, prs, last } = fixture(t, { checks: [PUSH_RUN], required });
+
+    const result = land(['feature', '--body-file', body]);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+    assert.equal(calls().match(CHECK_POLL).length, 2);
+  });
+}
+
+test('必要檢查讀的是 PR 的目標分支（名稱含 / 時編碼），不是 repo 的預設分支（#988）', t => {
+  const { body, land, calls } = fixture(t, { checks: [PUSH_RUN], required: REQUIRED, prBase: 'release/1' });
+
+  const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.deepEqual([...calls().matchAll(BRANCH_QUERY)].map(match => match[1]), ['release%2F1']);
+});
+
+for (const [name, timeout] of [['剩餘時間不到查詢時限', '500'], ['剩餘時間很長', '60000']]) {
+  test(`讀必要檢查卡住（${name}）：查詢有固定的短時限，之後以重讀的 rollup 判定，期間通過就合併（#988 review）`, t => {
+    const { body, land, prs, last } = fixture(t, { checks: [PUSH_RUN, [...PUSH_RUN, ...PR_RUN]], required: 'hang' });
+
+    const started = Date.now();
+    const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: timeout });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /^CHECKS_PASSED 40 4$/m);
+    assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+    assert.ok(Date.now() - started < 25000);
+  });
+}
+
+test('讀必要檢查卡住，重讀後仍只有 skipping：期限到 STOP checks-timeout，不合併（#988 review）', t => {
+  const { body, land, calls, last } = fixture(t, { checks: [PUSH_RUN], required: 'hang' });
+
+  const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.match(last(result), /^STOP checks-timeout 40 .*（pending：checks-macos）/);
+  assert.doesNotMatch(calls(), /^gh pr merge /m);
+  assert.equal(calls().match(CHECK_POLL).length, 2);
+});
+
+// 每列的 checks 依序是每次讀 PR 看到的結果；main 沒有必要檢查，release 要求 checks-macos，所以沿用 main 的清單會太早合併（CHECKS_PASSED 的數字不是 4）。
+const ON_RELEASE = { base: 'release', checks: PUSH_RUN };
+const RELEASE_PASSED = { base: 'release', checks: [...PUSH_RUN, ...PR_RUN] };
+for (const [name, checks] of [
+  ['查必要檢查的期間', [PUSH_RUN, ON_RELEASE, ON_RELEASE, ON_RELEASE, RELEASE_PASSED]],
+  ['讀到清單之後的輪次', [[...PUSH_RUN, ...PENDING], [...PUSH_RUN, ...PENDING], ON_RELEASE, ON_RELEASE, RELEASE_PASSED]],
+]) {
+  test(`${name} PR 改了目標分支：重讀新分支的必要檢查，不沿用舊的（#988 review）`, t => {
+    const { body, land, calls } = fixture(t, { checks, required: { main: [], release: REQUIRED } });
+
+    const result = land(['feature', '--body-file', body]);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /^CHECKS_PASSED 40 4$/m);
+    assert.deepEqual([...calls().matchAll(BRANCH_QUERY)].map(match => match[1]), ['main', 'release']);
+  });
+}
+
+test('查必要檢查的期間 PR 改了目標分支，重讀時已全部通過：這一輪不判通過，再讀一次才合併（#988 review）', t => {
+  const { body, land, calls } = fixture(t, { checks: [PUSH_RUN, RELEASE_PASSED], required: { main: [], release: REQUIRED } });
+
+  const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '1' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /^CHECKS_PASSED 40 4$/m);
+  assert.equal(calls().match(CHECK_POLL).length, 3);
+});
+
+test('已有失敗的檢查：不查必要檢查，直接 STOP ci-failed（#988 review）', t => {
+  const { body, land, calls, last } = fixture(t, { checks: [[...PUSH_RUN, ...FAIL]], required: REQUIRED });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.match(last(result), /^STOP ci-failed 40 /);
+  assert.doesNotMatch(calls(), BRANCH_QUERY);
+});
+
+test('沒有只被略過的檢查：不查必要檢查，讀一次就合併（#988）', t => {
+  const { body, land, calls } = fixture(t, { checks: [[...PUSH_RUN, ...PR_RUN]], required: 'error' });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.doesNotMatch(calls(), BRANCH_QUERY);
+  assert.equal(calls().match(CHECK_POLL).length, 1);
+});
+
 test('LAND_RERUN_COMMAND：呼叫端指定的重跑指令取代 land 自己的指令（pilot-land.mjs push）', t => {
   const { body, land, last } = fixture(t, { checks: [PENDING] });
   const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500', LAND_RERUN_COMMAND: "node scripts/pilot-land.mjs push --title 'batch 1'" });
@@ -1311,6 +1445,22 @@ test('checksVerdict：空的是 pending；有失敗或取消是 fail；全部通
   assert.equal(checksVerdict([{ bucket: 'pass' }, { bucket: 'pending' }]), 'pending');
   assert.equal(checksVerdict([{ bucket: 'pass' }, { bucket: 'cancel' }]), 'fail');
   assert.equal(checksVerdict([{ bucket: 'pass' }, { bucket: 'skipping' }]), 'pass');
+});
+
+test('checksVerdict：帶必要檢查時，只有 skipping 的必要檢查是 pending；null（讀不到清單）把每個只有 skipping 的都當成必要（#988）', () => {
+  const pass = name => ({ name, bucket: 'pass' });
+  const skip = name => ({ name, bucket: 'skipping' });
+  const only = [pass('checks'), skip('checks-macos')];
+  assert.equal(checksVerdict(only), 'pass');
+  assert.equal(checksVerdict(only, []), 'pass');
+  assert.equal(checksVerdict(only, ['checks']), 'pass');
+  assert.equal(checksVerdict(only, ['checks', 'checks-macos']), 'pending');
+  assert.equal(checksVerdict(only, null), 'pending');
+  for (const required of [['checks-macos'], null]) {
+    assert.equal(checksVerdict([...only, pass('checks-macos')], required), 'pass');
+    assert.equal(checksVerdict([...only, { name: 'checks', bucket: 'fail' }], required), 'fail');
+    assert.equal(checksVerdict([...only, { name: 'checks', bucket: 'cancel' }], required), 'fail');
+  }
 });
 
 test('rollupBucket：CheckRun 看 status 與 conclusion，StatusContext 看 state，分類同 gh pr checks', () => {

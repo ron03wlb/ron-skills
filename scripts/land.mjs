@@ -58,6 +58,8 @@
 //   呼叫端以環境變數 LAND_RERUN_COMMAND 指定要重跑的指令時改印它（pilot-land.mjs push 帶自己的指令）。等 CI 的期限是 LAND_CHECKS_TIMEOUT_MS
 //   （預設 480000：手動在 Bash 前景跑的 600 秒上限內），每次等 CI 各自起算；以背景執行的呼叫端帶更長的值（pilot-land.mjs push 帶 $PILOT_CI_TIMEOUT_S，#665 第 4 項）。retro spay2 1dce1925#2：checks pass、只剩 checks-macos pending 時
 //   原本只印 `STOP checks-timeout 682`，要另查 `gh pr checks` 才知道在等什麼、該重跑哪一行。
+// 只有 skipping、沒有任何一筆 pass 的必要檢查不算通過（#988：同一個 SHA 的舊 `ci/<sha>` push run 會留下 skipped 的 checks-macos）：照 pending 等到期限，也列在上面的 pending。
+//   必要檢查是 PR 目標分支 branch protection 的 required status check contexts（不含 repository rulesets）；讀不到時把每個只有 skipping 的檢查都當成必要。
 // exit：0 已合入；4 STOP；2 用法錯誤；1 其他失敗。
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -116,9 +118,10 @@ export function rerunCommand(argv = process.argv, cwd = process.cwd(), override 
   return ['node', script.startsWith('..') ? argv[1] : script, ...argv.slice(2)].map(shellQuote).join(' ');
 }
 
-/** 等 CI 逾時的 STOP 原因（不含 `STOP `）：帶還在等的 checks 與接續指令（retro spay2 1dce1925#2）。 */
-export function checksTimeoutReason(number, checks, command) {
-  const pending = checks.filter(check => check.bucket === 'pending').map(check => check.name);
+/** 等 CI 逾時的 STOP 原因（不含 `STOP `）：帶還在等的 checks（含只被略過的必要檢查，required 同 checksVerdict）與接續指令（retro spay2 1dce1925#2）。 */
+export function checksTimeoutReason(number, checks, command, required = []) {
+  const running = checks.filter(check => check.bucket === 'pending').map(check => check.name);
+  const pending = [...running, ...skippedRequired(checks, required).filter(name => !running.includes(name))];
   return `checks-timeout ${number} → 重跑同一指令接著等（pending：${pending.length ? pending.join(' ') : '尚無 checks'}）：${command}`;
 }
 
@@ -177,9 +180,17 @@ export function pickMergedPr(prs, tip) {
   return (tip && prs.find(pr => pr.state === 'MERGED' && pr.headRefOid === tip)) || null;
 }
 
-/** checks 的總結：fail（有失敗或取消）、pass（有檢查而且全部通過或略過）、pending（其他，含還沒登記）。 */
-export function checksVerdict(checks) {
+/** 有 skipping、沒有任何一筆 pass 的必要檢查名稱（#988）。required 是必要檢查的名稱；null 是讀不到清單，每個名稱都當成必要。 */
+function skippedRequired(checks, required) {
+  const passed = new Set(checks.filter(check => check.bucket === 'pass').map(check => check.name));
+  const skipped = new Set(checks.filter(check => check.bucket === 'skipping').map(check => check.name));
+  return [...skipped].filter(name => !passed.has(name) && (required === null || required.includes(name)));
+}
+
+/** checks 的總結：fail（有失敗或取消）、pass（有檢查而且全部通過或略過，必要檢查不能只有略過）、pending（其他，含還沒登記）。required 同 skippedRequired。 */
+export function checksVerdict(checks, required = []) {
   if (checks.some(check => check.bucket === 'fail' || check.bucket === 'cancel')) return 'fail';
+  if (skippedRequired(checks, required).length > 0) return 'pending';
   if (checks.length > 0 && checks.every(check => check.bucket === 'pass' || check.bucket === 'skipping')) return 'pass';
   return 'pending';
 }
@@ -372,12 +383,45 @@ function rerunPending(cwd, checks, rerunDone) {
   return false;
 }
 
+/** 每次讀必要檢查的時限，和等 CI 剩下的時間無關（正常約 1 秒）：卡住的查詢不能占滿等待時間。 */
+const REQUIRED_QUERY_TIMEOUT_MS = 5000;
+/**
+ * branch 的 branch protection 要求的 status check 名稱（#988）；沒有保護或沒有必要檢查時是空陣列（GitHub 回 `contexts: []`），
+ * API 失敗、超過時限沒回應或回應沒有這份清單時回 null。`branches/<branch>` 有讀取權限就能查，`branches/<branch>/protection` 要管理權限。
+ */
+function requiredChecks(cwd, branch) {
+  const result = spawnSync('gh', ['api', `repos/{owner}/{repo}/branches/${encodeURIComponent(branch)}`], { cwd, encoding: 'utf8', timeout: REQUIRED_QUERY_TIMEOUT_MS });
+  if (result.error || result.status !== 0) return null;
+  try {
+    const contexts = JSON.parse(result.stdout).protection?.required_status_checks?.contexts;
+    return Array.isArray(contexts) ? contexts : null;
+  } catch {
+    return null;
+  }
+}
+
 async function waitChecks(cwd, number, head) {
   const deadline = Date.now() + CHECKS_TIMEOUT_MS;
   const rerunDone = new Set();
+  let list = null;
+  let listOf = null;
+  const read = () => {
+    const view = JSON.parse(gh(cwd, 'pr', 'view', String(number), '--json', 'headRefOid,statusCheckRollup,baseRefName'));
+    // 等待期間 PR 可能改了目標分支：清單只對讀它時的分支有效，不同就當成不知道（null）。
+    return { base: view.baseRefName, checks: rollupChecks(view, head), required: view.baseRefName === listOf ? list : null };
+  };
   for (;;) {
-    const checks = rollupChecks(JSON.parse(gh(cwd, 'pr', 'view', String(number), '--json', 'headRefOid,statusCheckRollup')), head);
-    const verdict = checksVerdict(checks);
+    let { base, checks, required } = read();
+    const queriedFor = base;
+    // 沒有失敗、又有只被略過的檢查時才需要必要檢查清單；讀到就沿用，讀不到下一輪再試。查詢期間 checks 與目標分支都可能變，
+    // 所以查完重讀，判定通過與期限都只看重讀的那一份（#988）。
+    if (required === null && checksVerdict(checks) !== 'fail' && skippedRequired(checks, null).length > 0) {
+      [list, listOf] = [requiredChecks(cwd, base), base];
+      ({ base, checks, required } = read());
+      // 查詢期間改了目標分支：這份清單不適用，這一輪不判定，馬上從頭再讀（每次重來都要目標分支又改一次，不會無限重來）。
+      if (base !== queriedFor) continue;
+    }
+    const verdict = checksVerdict(checks, required);
     if (verdict === 'fail') {
       const failed = checks.filter(check => check.bucket === 'fail' || check.bucket === 'cancel');
       const links = failed.map(check => check.link || check.name).join(' ');
@@ -391,7 +435,7 @@ async function waitChecks(cwd, number, head) {
       rerunUnacquired(cwd, number, unacquired, links, rerunDone);
     }
     if (verdict === 'pass' && !rerunPending(cwd, checks, rerunDone)) return checks.length;
-    if (Date.now() >= deadline) throw new Stop(checksTimeoutReason(number, checks, rerunCommand()));
+    if (Date.now() >= deadline) throw new Stop(checksTimeoutReason(number, checks, rerunCommand(), required));
     await sleep(CHECKS_POLL_MS);
   }
 }
