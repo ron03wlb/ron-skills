@@ -412,11 +412,14 @@ async function waitChecks(cwd, number, head) {
   };
   for (;;) {
     let { base, checks, required } = read();
+    const queriedFor = base;
     // 沒有失敗、又有只被略過的檢查時才需要必要檢查清單；讀到就沿用，讀不到下一輪再試。查詢期間 checks 與目標分支都可能變，
     // 所以查完重讀，判定通過與期限都只看重讀的那一份（#988）。
     if (required === null && checksVerdict(checks) !== 'fail' && skippedRequired(checks, null).length > 0) {
       [list, listOf] = [requiredChecks(cwd, base), base];
-      ({ checks, required } = read());
+      ({ base, checks, required } = read());
+      // 查詢期間改了目標分支：這份清單不適用，這一輪不判定，馬上從頭再讀（每次重來都要目標分支又改一次，不會無限重來）。
+      if (base !== queriedFor) continue;
     }
     const verdict = checksVerdict(checks, required);
     if (verdict === 'fail') {
