@@ -84,7 +84,7 @@
 
 - **Project tick hooks.** 預設：沒有。
 
-- **Coordinator model.** `Coordinator model: claude-opus-5-5`：handoff 後繼 coordinator 用；11-25 改回 Opus 求判斷一致（CoS 134）。
+- **Coordinator model.** `Coordinator model: claude-opus-5-6`：handoff 後繼 coordinator 用；11-25 改回 Opus 求判斷一致（CoS 134），12-22 owner 改用 5.6。
 
 - **Unit cascade.** `Unit cascade: on`：只作用在 retro-collect 的群組（ADR 0005，owner 2026-12-10 核准試行，2026-12-14 決定 retro 保留、issue-run worker 關掉，只在 ron-skills）；還原刪這行。
 
