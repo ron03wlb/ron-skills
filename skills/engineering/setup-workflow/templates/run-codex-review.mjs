@@ -14,7 +14,10 @@
 // 11-21 20:51 一筆 workspace_member_credits_depleted 之後擋了 spay2 約三天、25 次 review，期間 credits 早已恢復。額度不足改由執行後的 log 判定。
 // 額度種類與重置時間（CoS item 67）：NO_CREDITS 時從這次呼叫的 rollout（codex.log 開頭 `session id:` 對應的 rollout-*-<id>.jsonl，不拿別份拼湊）
 // 與錯誤訊息判定 quotaKind：5h（primary 用完，resetAt 取 primary）、weekly（secondary 用完，取 secondary）、credits（credits 用完或 reached_type 含 credit）、
-// unknown（判斷不出）。resetAt 取不到時一律以撞到時間＋5 小時保守估計（resetAtSource=estimated，取得到為 parsed）。
+// unknown（判斷不出）。resetAt 從這兩處取得到時 resetAtSource=parsed；取不到時改讀 Orca 顯示的額度（spay2 retro 26cb1da2#2：估計值比 Orca 晚約兩小時）：
+// `$ORCA_CLI_COMMAND account list --json` 的 result.rateLimits.codex，session（5 小時）與 weekly 之中 usedPercent 滿 100、resetsAt（epoch 毫秒）在未來
+// 且不超過該視窗等待上限的，兩者都符合取較晚的，記 resetAtSource=orca。取自 weekly 時 quotaKind 記 weekly（等待上限才是 7 天），取自 session 時保留原本判定的種類，unknown 才記 5h。
+// 沒設 ORCA_CLI_COMMAND、讀不到、逾時（15 秒）、格式不符或沒有符合的視窗時，以撞到時間＋5 小時保守估計（resetAtSource=estimated）。Orca 的輸出含帳號資料，不印也不記。
 // 等待規則：呼叫前讀 review-log.jsonl 最近一筆 quota 紀錄（之後若有 Codex 成功則不算），它的 resetAt 還沒到、且距現在不超過上限
 // （weekly 7 天，其餘 5 小時）時，直接印 `REVIEWER=claude reason=quota-wait quotaKind=<…> resetAt=<ISO>` 不呼叫 Codex；時間一到就照常先試 Codex，
 // 上限讓一筆錯誤的 resetAt 不會無限期鎖死。`--force-codex` 或 CODEX_REVIEW_FORCE=1 略過等待規則（owner 確認額度已恢復時用）。
@@ -95,6 +98,9 @@ const claudeCommand = ({ positional }) => `node scripts/run-claude-review.mjs ${
 const HOUR = 3600 * 1000;
 const WAIT_CAP = { weekly: 7 * 24 * HOUR }; const DEFAULT_CAP = 5 * HOUR; const ESTIMATE = 5 * HOUR;
 const LOGIN_TIMEOUT_MS = 20000;
+// `account list --json` 實測 3–5 秒；環境變數只給測試縮短用，不是 1–15000 的整數時用預設值。
+const orcaTimeout = Number(process.env.CODEX_REVIEW_ORCA_TIMEOUT_MS);
+const ORCA_TIMEOUT_MS = Number.isInteger(orcaTimeout) && orcaTimeout >= 1 && orcaTimeout <= 15000 ? orcaTimeout : 15000;
 const TIMEOUT_MS = Number(process.env.CODEX_REVIEW_TIMEOUT_MS) || 40 * 60 * 1000;
 const EFFORT = 'medium';
 // 只認帶時間戳的 log 行；review diff 或 Codex 讀取的檔案引用這句時不會以時間戳開頭。
@@ -159,12 +165,28 @@ function messageQuota(log, now) {
   }
   return { quotaKind, resetAt: reset ? new Date(reset).toISOString() : null };
 }
-/** NO_CREDITS 的種類與重置時間：同一次呼叫的 rollout 優先，錯誤訊息補充；都取不到 resetAt 時以 now＋5 小時估計。 */
+/** Orca 顯示的 Codex 額度中已用完的視窗 → { weekly, reset }（reset 是 epoch 毫秒，取較晚的）；讀不到或沒有符合的視窗回 null（見檔頭）。 */
+function orcaQuota(now) {
+  const cli = process.env.ORCA_CLI_COMMAND;
+  if (!cli) return null;
+  const result = spawnSync(cli, ['account', 'list', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: ORCA_TIMEOUT_MS, killSignal: 'SIGKILL' });
+  if (result.error || result.status !== 0) return null;
+  let body; try { body = JSON.parse(result.stdout); } catch { return null; }
+  const limits = body?.ok === true ? body.result?.rateLimits?.codex : null;
+  const hits = [[limits?.session, false, DEFAULT_CAP], [limits?.weekly, true, WAIT_CAP.weekly]]
+    .filter(([window, , cap]) => Number.isFinite(window?.usedPercent) && window.usedPercent >= 100 && Number.isFinite(window.resetsAt) && window.resetsAt > now && window.resetsAt - now <= cap)
+    .map(([window, weekly]) => ({ weekly, reset: window.resetsAt }));
+  return hits.sort((a, b) => b.reset - a.reset)[0] ?? null;
+}
+/** NO_CREDITS 的種類與重置時間：同一次呼叫的 rollout 優先，錯誤訊息補充；都取不到 resetAt 時讀 Orca，再不行以 now＋5 小時估計。 */
 function quotaOf(log, now) {
   const fromRollout = sessionQuota(header(log)['session id']) ?? {}; const fromMessage = messageQuota(log, now);
   const quotaKind = fromRollout.quotaKind ?? fromMessage.quotaKind ?? 'unknown';
   const parsed = fromRollout.resetAt ?? fromMessage.resetAt;
-  return { quotaKind, resetAt: parsed ?? new Date(now + ESTIMATE).toISOString(), resetAtSource: parsed ? 'parsed' : 'estimated' };
+  if (parsed) return { quotaKind, resetAt: parsed, resetAtSource: 'parsed' };
+  const orca = orcaQuota(now);
+  if (!orca) return { quotaKind, resetAt: new Date(now + ESTIMATE).toISOString(), resetAtSource: 'estimated' };
+  return { quotaKind: orca.weekly ? 'weekly' : quotaKind === 'unknown' ? '5h' : quotaKind, resetAt: new Date(orca.reset).toISOString(), resetAtSource: 'orca' };
 }
 /** 等待規則：review-log 由新到舊，遇到 Codex 成功就不等；第一筆 quota 紀錄的 resetAt 在 (now, now＋上限] 內時回該紀錄。 */
 function pendingQuota(logFile, now) {
