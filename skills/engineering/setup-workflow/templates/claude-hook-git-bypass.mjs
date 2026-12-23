@@ -56,8 +56,9 @@
 //   actionable：分隔字改加引號（<<'EOF'；`<<-EOF` 的提示保留 `-`，#939），變數改由環境變數或 argv 傳入；真的要命令替換改寫 `$(…)`（retro spay2 8fe6c812#1：`python3 - <<EOF` 貼的 note 66411 路徑與 hash 全空）。
 //   `<<'EOF'`／`<<"EOF"`／`<<\EOF`、本文只有 `$(…)` 或 `\``、引號與註解裡的 `<<EOF` 不攔。
 //   不另外認算術（#955 退回 #939 起的算術特例）：`$((1<<2))`、`((a<<2))` 的 `<<2` 也當成分隔字 2 的 here-doc。
-// 讀法不確定時（算術或 `${…}` 裡的 `<<`／`#`、緊接在 `)` 後的 `#`、分隔字含 `$`、內容不只是單純算式的 `"$((`、不成對的引號）改看原文（#993，investing#987 第三次 review）：
-//   原文有 `--no-verify`、`core.hooksPath=` 或 `commit -n` 就拒絕（UNCERTAIN_SHAPE），here-doc 反引號同樣逐一看原文的 `<<`；不管它在不在引號裡，寧可多攔。
+// 讀法不確定時（算術或 `${…}` 裡的 `<<`／`#`、緊接在 `)` 或 `字\⏎` 後的 `#`、分隔字含 `$`、內容不只是單純算式的 `"$((`、不成對的引號、巢狀的反引號、
+//   `${…}` 裡提早出現的 `}`、反引號或另一層引號）改看原文（#993，investing#987 第三次 review）：
+//   原文有 `--no-verify`、改寫 `core.hooksPath` 或 `commit -n` 就拒絕（UNCERTAIN_SHAPE），here-doc 反引號同樣逐一看原文的 `<<`；不管它在不在引號裡，寧可多攔。
 //   差分測試在 heredoc-hook-pair.test.mjs：真的執行到繞過的形狀都要 exit 2。
 // 另攔雙引號內跨行的 `$((` 讀成算術與命令替換時收尾引號不同（內建規則，見 doubleQuoted 與 AMBIGUOUS_QUOTE；#957，investing#987：
 //   `echo "$((echo '"'⏎) )"; git push --no-verify; : '⏎'` 照文字讀法在 `'"'` 收尾，後面的單引號吞掉 `--no-verify`）：hook 判斷不了哪些指令會執行，整個拒絕，
@@ -125,12 +126,9 @@ function escaped(text, at) {
   return (at - k) % 2 === 1;
 }
 
-/** text[i] 是 `#` → 是不是註解開頭：在字的開頭才是。行尾接續要看接續之前的字元；跳脫過的空白、分隔符是字的一部分。 */
-function startsComment(text, i) {
-  let k = i;
-  while (k >= 2 && text[k - 1] === '\n' && escaped(text, k - 1)) k -= 2;
-  return k === 0 || (/[\s;&|()]/.test(text[k - 1]) && !escaped(text, k - 1));
-}
+/** text[i] 是 `#` → 是不是註解開頭：在字的開頭才是，跳脫過的空白、分隔符是字的一部分。
+ *  `\⏎#` 也算：前一行是註解時反斜線不接續；接在字後面時（`a\⏎#b`）其實不是註解，由 noteComment 標成不確定。 */
+const startsComment = (text, i) => i === 0 || (/[\s;&|()]/.test(text[i - 1]) && (text[i - 1] === '\n' || !escaped(text, i - 1)));
 
 /**
  * 追蹤目前是不是在還沒收尾的 `((`、`${`、`$[`、下標 `[` 裡：那裡的 `<<` 是位移、`#` 不是註解。
@@ -139,7 +137,7 @@ function startsComment(text, i) {
 function nesting() {
   let depth = 0;
   let arithmetic = -1;
-  let brace = 0;
+  const braces = []; // 各層 `${` 開頭時的括號層數
   let bracket = 0;
   return {
     feed(text, i) {
@@ -150,20 +148,22 @@ function nesting() {
       } else if (c === ')') {
         if (depth > 0) depth--;
         if (depth <= arithmetic) arithmetic = -1;
-      } else if (c === '{' && text[i - 1] === '$') brace++;
-      else if (c === '}' && brace > 0) brace--;
-      else if (c === '[' && /[\w$]/.test(text[i - 1] ?? ' ')) bracket++;
+      } else if (c === '{' && text[i - 1] === '$') braces.push(depth);
+      else if (c === '}' && braces.length) {
+        // `${x:-$(echo })}` 的第一個 `}` 不是收尾，之後的層數不可靠
+        if (depth > braces.at(-1)) uncertain.found = true;
+        else braces.pop();
+      } else if (c === '`' && braces.length) uncertain.found = true;
+      else if (c === '[') bracket++;
       else if (c === ']' && bracket > 0) bracket--;
-      // `${x:-$(echo })}` 的 `}` 會提早收尾，之後的層數不可靠
-      if (brace > 0 && (c === '(' || c === '`')) uncertain.found = true;
     },
-    inside: () => arithmetic >= 0 || brace > 0 || bracket > 0,
+    inside: () => arithmetic >= 0 || braces.length > 0 || bracket > 0,
   };
 }
 
-/** 註解藏住這一行其餘的文字；`)` 後的 `#` 可能是 `$(x)#y` 這種字的一部分，和 `${…}`、算術裡的 `#` 一樣不確定。 */
+/** 註解藏住這一行其餘的文字；`)` 後的 `#` 可能是 `$(x)#y` 這種字的一部分，`\⏎` 後的可能接著上一行的字，和 `${…}`、算術裡的 `#` 一樣不確定。 */
 function noteComment(text, i, inside) {
-  if (inside || text[i - 1] === ')') uncertain.found = true;
+  if (inside || text[i - 1] === ')' || (text[i - 1] === '\n' && escaped(text, i - 1) && !/\s/.test(text[i - 3] ?? ' '))) uncertain.found = true;
 }
 
 const ANSI_ESCAPES = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', v: '\v' };
@@ -426,6 +426,8 @@ const OWN_COMMAND = /^\s*(?:echo|printf|cd|cat|ls|grep|rg|sed|awk|head|tail|true
 const TAKES_VALUES = /\$[\w@*#{]|%[-\d.]*[sdrq(]|\{[\w!:]*\}/;
 /** 程式碼任一處有 shell 位置參數（`sh -c 'eval "$0 $1"' …`）：哪個字串接到哪裡看不出來，整份不切。 */
 const POSITIONAL = /\$\{?[\d@*]/;
+/** 程式碼任一處有格式化（`"%s %s" % (…)`、`.format(…)`）或取元素再串接（`x[0] + …`）：同樣看不出，整份不切。 */
+const COMPOSES = /%\s*[(\w]|\.\s*format\b|\]\s*\+|\+\s*\w+\s*\[/;
 /** 字串開頭就是 git：可能是 argv 的第一個元素，後面的字串都是它的參數，不切。 */
 const STARTS_GIT = /^\s*git\b/;
 
@@ -444,7 +446,7 @@ function parenBefore(text, end) {
 }
 
 function scopeGitStrings(text) {
-  if (POSITIONAL.test(text)) return text;
+  if (POSITIONAL.test(text) || COMPOSES.test(text)) return text;
   // armed：前面有一個 git 指令已在它的字串裡結束，下一個自成指令的字串之前可以切。
   let armed = false;
   // 切點是 text 的位置，由小到大（只在尾端加、尾端收回），最後依序接一次。不邊掃邊組字串再回頭讀它：
@@ -554,12 +556,14 @@ function commandView(command, codeIsData = false, inlineSubs = true, scoped = fa
   const newSegment = () => { segment = out.length; tail = ''; recent = ''; remote = false; };
   const before = () => {
     remote ||= REMOTE.test(tail.slice(-12) + recent);
-    tail = (tail + recent).slice(-80);
+    const text = tail + recent;
     recent = '';
-    let end = tail.length;
-    while (end > 0 && (tail[end - 1] === '=' || /\s/.test(tail[end - 1]))) end--;
-    // 尾端 80 字全是空白時看不到前面的字，照整段比對。
-    const runs = end === 0 ? tail.length === 80 : 'cel<'.includes(tail[end - 1]) && RUNS_TAIL.test(tail.slice(0, end));
+    let end = text.length;
+    while (end > 0 && (text[end - 1] === '=' || /\s/.test(text[end - 1]))) end--;
+    // 只留尾端 80 字；結尾的空白與 `=` 先縮成一個，免得把前面的 `-c` 擠出去。
+    const word = text.slice(Math.max(0, end - 80), end);
+    tail = word + text.slice(end, end + 1);
+    const runs = 'cel<'.includes(word.at(-1) ?? ' ') && (RUNS_TAIL.test(word) || /^[a-zA-Z]{80}$/.test(word));
     return remote || runs ? out.slice(segment) : '';
   };
   for (let i = 0; i < command.length;) {
@@ -670,17 +674,37 @@ export function bypassReason(command) {
 /** bypassReason 的結果：讀法不確定（uncertain），而原文有繞過 git hook 的字樣，訊息另寫。 */
 export const UNCERTAIN_SHAPE = '讀法不明的 shell 形狀裡有繞過 git hook 的字樣';
 
+// 段落以這些指令開頭時，裡面的 -n 是它自己的旗標。
+const OWN_DASH_N = /^\s*(?:\S*\/)?(?:head|tail|sed|grep|egrep|rg|sort|echo|cat|nl|xargs|zsh|bash|sh|ssh|sudo|journalctl|git\s+(?:log|show|branch|tag|diff|status|fetch|push|merge|rebase|clean|add|rm|mv)\b)/;
+const DASH_N = /\s-[a-zA-Z]*n[a-zA-Z]*(?![-\w=])/;
+
 /**
  * 原文裡有沒有繞過的字樣，不管它在引號、註解還是 here-doc 裡：只在讀法不確定時用，寧可多攔。
- * 引號與跳脫拿掉再比對（`"git" push '--no-verify'`）；-n 太常見，只看 `commit` 之後同一段指令，引號內的分隔符不算。
+ * 引號與跳脫拿掉再比對（`"git" push '--no-verify'`）；-n 太常見，只看 `git … commit` 之後、不是別的指令的段落（OWN_DASH_N）。
+ * 引號內的分隔符分不清，另外把成對的引號整個換掉再看一次（`commit -m "a; head x" -n`）。各步都只掃一遍，不寫 `git[\s\S]*…` 這種從每個 git 重掃的 regex。
  */
 function rawBypass(command) {
   const joined = command.replace(CONTINUATION, '');
-  const bare = joined.replace(/\$?["']|\\/g, '');
-  if (/\bgit\b[\s\S]*(?:--no-verify\b|core\.hookspath\s*=)/i.test(bare)) return true;
-  if (/\bgit\b[\s\S]*\bconfig\b[^;&|\n]*\score\.hookspath[ \t]+[^\s;&|<>()]/i.test(bare)) return true;
-  const collapsed = joined.replace(/"[^"]*"|'[^']*'/g, '_');
-  return [bare, collapsed].some(text => /\bgit\b[\s\S]*\bcommit(?![-\w])[^;&|\n]*\s-[a-zA-Z]*n[a-zA-Z]*(?![-\w=])/.test(text));
+  const collapsed = joined.replace(/"((?:\\[\s\S]|[^"\\])*)"|'([^']*)'/g, (_, double, single) => {
+    const text = double ?? single;
+    return /^[\w./=:@%+,-]*$/.test(text) ? text : '_';
+  });
+  return [joined, collapsed].some(text => {
+    const bare = text.replace(/\$?["']|\\/g, '');
+    const git = bare.search(/\bgit\b/);
+    if (git < 0) return false;
+    const rest = bare.slice(git);
+    if (/--no-verify\b|core\.hookspath\s*=/i.test(rest)) return true;
+    let commit = false;
+    for (const segment of rest.split(/[;&|()\n`]/)) {
+      const hooks = segment.search(/\score\.hookspath[ \t]+[^\s<>]/i);
+      if (hooks >= 0 && /\bconfig\b/.test(segment.slice(0, hooks))) return true;
+      const at = segment.search(/\bcommit(?![-\w])/);
+      if ((commit || at >= 0) && !OWN_DASH_N.test(segment) && DASH_N.test(commit ? segment : segment.slice(at))) return true;
+      commit ||= at >= 0;
+    }
+    return false;
+  });
 }
 
 /** bypassReason 的結果：雙引號內跨行的 `$((` 兩種讀法收尾引號不同（見 doubleQuoted），訊息另寫。 */
@@ -1638,7 +1662,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         + '命令替換改寫成 `$( (`（中間加空白），算術寫成一行或先存進變數。\n');
     }
     if (reason === UNCERTAIN_SHAPE) {
-      deny('拒絕：指令含 hook 讀法不確定的 shell 形狀（`((`／`${…}` 裡的 `<<` 或 `#`、`)` 後的 `#`、跨行或帶引號的 `"$((`、不成對的引號），'
+      deny('拒絕：指令含 hook 讀法不確定的 shell 形狀（`((`／`${…}` 裡的 `<<` 或 `#`、`)` 後的 `#`、跨行或帶引號的 `"$((`、不成對或巢狀的引號與反引號），'
         + '同一個指令又有 `--no-verify`、`core.hooksPath` 或 `commit -n` 的字樣，判斷不了會不會執行（#993）。'
         + '真的要執行 git 時拿掉繞過的旗標；只是文字時用 Write 寫進檔案（commit 訊息用 `git commit -F <檔>`），或把那段 shell 形狀拆到另一個呼叫。\n');
     }

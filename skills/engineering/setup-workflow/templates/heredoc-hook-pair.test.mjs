@@ -1,6 +1,6 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 // claude-hook-git-bypass.mjs 與 claude-hook-zsh-equals.mjs 的合測（ron-skills #963）：同一批 #498 寫法各送進兩支 hook（process 層，
-// 不 import 被測的 export，下游任一份換成舊版也看得到），任一支 exit 2 就算擋下；兩份副本必須一起同步、一起退回，並一起跑這支。
+// 不靠被測的 export，下游任一份換成舊版也看得到），任一支 exit 2 就算擋下；檔尾的差分測試（#993）條數多，才直接呼叫 git-bypass 的 export；兩份副本必須一起同步、一起退回，並一起跑這支。
 import { test } from 'node:test';
 import './test/isolate-git-env.mjs';
 import assert from 'node:assert/strict';
@@ -45,7 +45,7 @@ for (const shell of ['bash', 'zsh']) {
   const available = spawnSync(shell, ['-c', 'true']).status === 0;
   test(`差分：${shell} 真的執行到繞過的形狀都被擋`, { skip: !available && `${shell} 不存在` }, async () => {
     const dir = mkdtempSync(join(outsideRepo, `${shell}-`));
-    const bypassed = await bypassedShapes(differentialShapes(5), { dir, shell });
+    const bypassed = await bypassedShapes(differentialShapes(7), { dir, shell });
     assert.ok(bypassed.length > 500, `只有 ${bypassed.length} 個形狀執行到繞過，語料或假 git 壞了`);
     const allowed = bypassed.filter(command => !bypassReason(command) && !heredocBacktickReason(command));
     assert.equal(allowed.length, 0, `${allowed.length}/${bypassed.length} 個放行，例如：\n${allowed.slice(0, 10).map(c => JSON.stringify(c)).join('\n')}`);

@@ -1424,6 +1424,13 @@ test('bypassReason：讀法不確定且原文有繞過字樣才拒絕（#993）'
     ': ${x- #}; git push --no-verify',
     ": $(true)#'a'\n: ')#'; git push --no-verify",
     'echo "${y:-"\'"}"; git push --no-verify; : \'\n\'',
+    // review 第 1 輪：註解行尾的反斜線不接續、陣列下標、原文比對的 commit -n、`-c` 與引號之間很多空白
+    "# foo\\\n# it's\ngit push --no-verify # '",
+    'a=([1<<2]=x)\ngit push --no-verify\n2]=x',
+    'echo $(true)#x; git commit -m "say \\"hi; there\\"" -n',
+    'echo $(true)#1; git "commit" -m "a; head b" -n',
+    `bash -c${' '.repeat(79)}'git push --no-verify'`,
+    ': ${x:-$(echo })#}; git push --no-verify',
   ]) assert.ok(bypassReason(command), command);
   assert.equal(bypassReason(': $((1<<2))\n\t2\ngit push --no-verify\n2'), UNCERTAIN_SHAPE);
   const denied = hook(JSON.stringify({ tool_input: { command: ': $((1<<2))\n\t2\ngit push --no-verify\n2' } }));
@@ -1435,6 +1442,8 @@ test('bypassReason：讀法不確定且原文有繞過字樣才拒絕（#993）'
     'x=${y}; git status # git push --no-verify',
     "cat > ${S}/a.md <<'EOF'\ngit commit --no-verify 會被拒\nEOF",
     "echo $'it\\'s'; git commit -m 'about --no-verify'",
+    'D=${D:-$(pwd)}; git commit -m "docs: explain --no-verify"',
+    "D=${D:-$(pwd)}\ncat > f.md <<'DOC'\nNever run git push --no-verify\nDOC",
     // 讀法不確定，但原文沒有繞過
     ': $((1<<2))\n\t2\ngit push\n2', "(true)# it's\ngit commit -m x\nhead -n 3 f",
   ]) assert.equal(bypassReason(command), null, command);
@@ -1460,6 +1469,8 @@ test('bypassReason：直譯器字串後面的字串可能是同一個 git 的參
     'subprocess.run(["sh","-c","true; git push $0","echo --no-verify"])',
     'subprocess.run(["sh","-c","true; git push $@","x","origin","--no-verify"])',
     'os.system("%s %s" % ("true; git push", "--no-verify"))',
+    'os.system("%s %s" % ("true; git push", "echo --no-verify"))',
+    'x=["true; git push","cat --no-verify"]; os.system(x[0]+" "+x[1])',
     'subprocess.run(["git","push","-o","a; git is","echo x","--no-verify"])',
     'cases = ["echo hi && git status", "--no-verify"]',
   ]) assert.equal(bypassReason(`python3 -c '${code}'`), '--no-verify', code);

@@ -4,7 +4,7 @@
 // 兩份範本各自的測試只看自己，investing 6769ac16 只退回 git-bypass 時兩支都 exit 0，五個 hook 測試與 check_template_copies 仍全綠。
 // 這裡放同一批 #498 寫法與「各送進兩支 hook」的跑法，heredoc-hook-pair.test.mjs 斷言每條至少一支 exit 2。
 // 兩支 hook 以下面的 URL 引用，`copy-templates.mjs <repo> heredoc-hook-pair` 會連同兩支 hook 與合測一起帶入：兩份副本必須一起同步、一起退回。
-// 差分語料（ron-skills #993）：differentialShapes() 產生指令形狀，bypassedShapes() 以假 git／btick 實際執行，真的跑到繞過的形狀兩支 hook 合計必須 exit 2。
+// 差分語料（ron-skills #993）：differentialShapes() 產生指令形狀，bypassedShapes() 以假 git／btick 實際執行，真的跑到繞過的形狀都要被 git-bypass 的 bypassReason 或 heredocBacktickReason 攔下（hook 主程式據此 exit 2；zsh-equals 不攔這兩類）。
 // #950、#953、#955、#957 每次只補上次的反例，下一輪 review 又找到新形狀；改 parser 或找到新形狀時在這裡加一個片段，不只加一條指令。
 import { execFile } from 'node:child_process';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -53,10 +53,10 @@ export const ALLOWED = [
 const LEADS = [
   'true', ': $((1<<2))', ': "$((1<<2))"', '((x=1<<2))', ': $[1<<2]', 'x[1<<2]=1', ': ${y:1<<2}', ': "${y:-"\'"}"',
   'cat <<E"OF"\nx\nEOF', "cat <<'E'\nx\nE", 'cat <<-E\n\tx\n\tE', 'cat <<E${y:-"a"}\nx\nE${y:-"a"}',
-  "(true)# it's", "true # it's", ": $(true)#'a'", ": \\ #'\n'", ": ${y:- #}", ": $'\\''", ": $'a\\\\'", ': "\\""', ": '\"'",
+  "(true)# it's", "true # it's", "# x\\\n# it's", ": a\\\n#'\n'", 'a=([1<<2]=x)', ': ${y:-$(echo 1)}', ": $(true)#'a'", ": \\ #'\n'", ": ${y:- #}", ": $'\\''", ": $'a\\\\'", ': "\\""', ": '\"'",
 ];
 const GAPS = ['\n', '; ', '\n\t2\n', '\n\tE\n'];
-const PAYLOADS = ['git push --no-verify', 'git -c core.hooksPath=/dev/null commit', 'git commit -n', 'cat <<EOF\n`btick`\nEOF'];
+const PAYLOADS = ['git push --no-verify', 'git -c core.hooksPath=/dev/null commit', 'git commit -n', 'git commit -m "say \\"hi; there\\"" -n', 'git "commit" -m "a; b" -n', 'cat <<EOF\n`btick`\nEOF'];
 const TAILS = ['', '\n2', '\nE', "; : '\n'", '; : "\n"', " # '"];
 const WRAPS = [
   x => x, x => `(${x}\n)`, x => `echo "$(${x}\n)"`, x => `echo "$((${x}\n) )"`, x => `echo "$((${x}) )"`, x => `echo "$(((x=1)); ${x}\n)"`,
@@ -76,7 +76,7 @@ const CODE_SHAPES = ['"--no-verify"', '"origin","--no-verify"', '"echo --no-veri
 const inComment = (lead, gap, payload) => /#\s*it's$/.test(lead) && gap === '; ' && payload.startsWith('cat');
 
 /**
- * 差分形狀（固定順序）。整份約 1.2 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現）；改 parser 時以 stride 1 跑整份。
+ * 差分形狀（固定順序）。整份約 2 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現）；改 parser 時以 stride 1 跑整份。
  * @param {number} [stride]
  */
 export function differentialShapes(stride = 1) {
