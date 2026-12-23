@@ -1606,7 +1606,9 @@ function reusable(t, { extraEnv = {}, members = [{ n: 1, files: { 'a.txt': 'a\n'
   const ci = fakeCi(t);
   const slots = mkdtempSync(join(realTmpdir(), 'pilot-land-reuse-'));
   t.after(() => rmSync(slots, { recursive: true, force: true }));
-  const f = fixture(t, { members, extraEnv: { ...ci.env, HEAVY_CHECK_DIR: slots, ...extraEnv } });
+  // land() 每次呼叫才展開這個物件：測試改它就能換下一次執行的環境變數。
+  const landEnv = { ...ci.env, HEAVY_CHECK_DIR: slots, ...extraEnv };
+  const f = fixture(t, { members, extraEnv: landEnv });
   const bare = join(f.temp, 'o', 'r.git');
   git(f.repo, 'clone', '-q', '--bare', f.repo, bare);
   git(f.repo, 'remote', 'add', 'origin', bare);
@@ -1615,11 +1617,11 @@ function reusable(t, { extraEnv = {}, members = [{ n: 1, files: { 'a.txt': 'a\n'
   const head = git(f.repo, 'rev-parse', 'issue/1-x');
   const at = new Date(Date.now() - ageSec * 1000).toISOString().replace(/\.\d+/, '');
   const api = {
-    runs: { total_count: 1, workflow_runs: [{ id: 70, head_sha: head, event: 'push', path: '.github/workflows/checks.yml', status: 'completed', conclusion, html_url: REUSE_URL, repository: { full_name: 'o/r' }, head_repository: { full_name: 'o/r' } }] },
+    runs: { total_count: 1, workflow_runs: [{ id: 70, head_sha: head, event: 'push', path: '.github/workflows/checks.yml', status: 'completed', conclusion, run_attempt: 1, html_url: REUSE_URL, repository: { full_name: 'o/r' }, head_repository: { full_name: 'o/r' } }] },
     jobs: { total_count: 1, jobs: [{ name: 'checks', head_sha: head, status: 'completed', conclusion, started_at: at, steps: [{ name: 'Checks on upstream main', conclusion }] }] },
   };
   ci.set({ ...own, api });
-  return { ...f, ci, head, at, api };
+  return { ...f, ci, head, env: landEnv, at };
 }
 
 test('沿用：tree 與成員剛通過的 candidate 相同時不重跑，regression 行、輸出與 PR body 都看得出是沿用', t => {
@@ -1662,12 +1664,38 @@ test('沿用不成立（來源失敗、超過 PILOT_CI_REUSE_MAX_AGE_S、兩個�
   }
 });
 
-test('同一批、同一個 tree 的 Regression 沒過之後重跑：不拿成員較早的通過蓋掉它，照舊跑', t => {
-  const f = reusable(t);
-  const failed = git(f.repo, 'rev-parse', 'issue/1-x');
-  writeFileSync(f.file, `${f.read()}regression: ${failed} exit 1 CI_FAIL ${RUN_URL} Checks\n`);
-  const result = f.land(f.key);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.doesNotMatch(result.stdout, /REUSED/);
-  assert.equal(f.checks(), 'check \n');
+test('同一個 tree 的 Regression 沒過、或 stage 之後沒留下結論：不拿成員較早的通過蓋掉它，照舊跑', t => {
+  const cases = {
+    '這批記了沒過': (f, sha) => writeFileSync(f.file, `${f.read()}regression: ${sha} exit 1 CI_FAIL ${RUN_URL} Checks\n`),
+    '這批記了沒過、那個 SHA 已讀不到': f => writeFileSync(f.file, `${f.read()}regression: ${'9'.repeat(40)} exit 1\n`),
+    '別批記了沒過（成員移批）': (f, sha) => writeFileSync(join(dirname(f.file), 'batch-9.md'), `# batch 9\ncurrent: closed moved\nregression: ${sha} exit 1 CI_FAIL ${RUN_URL} Checks\n`),
+    '上次 stage 之後被中斷，沒寫 regression 行': (f, sha) => writeFileSync(f.file, f.read().replace(/^current: .*$/m, `current: staged ${sha} onto ${'8'.repeat(40)}\nregressing: ${sha} pid 999999999`)),
+  };
+  for (const [name, prepare] of Object.entries(cases)) {
+    const f = reusable(t);
+    prepare(f, f.head);
+    const result = f.land(f.key);
+    assert.equal(result.status, 0, `${name}\n${result.stdout}${result.stderr}`);
+    assert.doesNotMatch(result.stdout, /REUSED/, name);
+    assert.equal(f.checks(), 'check \n', name);
+  }
+});
+
+test('沿用後停在 hold：時限內重跑印 RESUME；關掉沿用或已超過時限時重新 stage、真的跑', t => {
+  for (const [name, change, real] of [
+    ['時限內', () => ({}), false],
+    ['關掉', () => ({ PILOT_CI_REUSE_MAX_AGE_S: '0' }), true],
+    ['超過時限', f => { writeFileSync(f.file, f.read().replace(/ checked \S+$/m, ' checked 2026-01-01T00:00:00Z')); f.ci.set({}); return {}; }, true],
+  ]) {
+    const f = reusable(t);
+    const hold = join(f.repo, '.scratch/pilot/hold');
+    writeFileSync(hold, '');
+    assert.equal(f.land(f.key).last, 'STOP hold', name);
+    rmSync(hold);
+    Object.assign(f.env, change(f));
+    const result = f.land(f.key);
+    assert.equal(result.status, 0, `${name}\n${result.stdout}${result.stderr}`);
+    assert.equal(result.lines[0].startsWith('RESUME '), !real, `${name}\n${result.stdout}`);
+    assert.equal(f.checks(), real ? 'check \n' : '', name);
+  }
 });

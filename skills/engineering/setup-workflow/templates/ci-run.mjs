@@ -27,7 +27,7 @@
 //                       來源那次全都看得到（以檢查開始時與現在的主分支各算一次）：檢查依變更檔挑步驟時，tree 相同也可能只跑了一部分。
 //                    2. run 屬於 origin 這個 repo（不是 fork）的 --workflow，事件是 push 或 workflow_dispatch（checkout 的就是 head SHA）。
 //                       pull_request 的 run 一律不沿用：它跑的是合併 ref，API 只給 head SHA，看不出實際的 tree；schedule 也不算。
-//                    3. 這些 commit 在該 workflow 上的每個 run（任何事件）都已結束而且 success：同樣內容有一個失敗、取消或還在跑，就不挑成功的那個來用。
+//                    3. 這些 commit 在該 workflow 上的每個 run（任何事件）都已結束、success，而且沒有重跑過（run_attempt 是 1）：同樣內容有一個失敗、取消、還在跑或重跑才過，就不挑成功的那個來用。
 //                    4. --job 列的每個 job 都 success、有 step、每個 step 都 success（被跳過的 step 代表只跑了一部分）。
 //                    5. 這些 job 最早的開始時間（檢查抓上游最新版的時間，不是結束時間）距今不超過 --reuse-max-age 秒。
 // 步驟：先找這個 SHA 上已有的 run（`gh run list --commit <sha> --workflow <檔名>`，含先前 push 的 worker 分支、PR）；沒有才 push <sha> 到 --ref。
@@ -213,7 +213,10 @@ export function reusableRun({ sha, since, base, workflow, names, maxAgeSec }, { 
     const found = same.flatMap(head => api(`workflows/${workflow}/runs?head_sha=${head}&per_page=100`, 'workflow_runs').map(run => ({ head, run })));
     if (!found.length) none('no-run');
     const bad = found.find(({ run }) => run.status !== 'completed' || run.conclusion !== 'success');
-    if (bad) none(`run-${bad.run.conclusion ?? bad.run.status} ${bad.run.html_url}`);
+    if (bad) none(`run-${bad.run.status === 'completed' ? bad.run.conclusion : bad.run.status} ${bad.run.html_url}`);
+    // API 只給最後一次 attempt 的結論：重跑過就不知道前一次是不是檢查沒過。
+    const retried = found.find(({ run }) => run.run_attempt !== 1);
+    if (retried) none(`run-retried ${retried.run.html_url}`);
     let reason = 'no-eligible-run';
     for (const { head, run } of found) {
       const repo = run.repository?.full_name?.toLowerCase();

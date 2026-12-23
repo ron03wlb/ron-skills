@@ -62,8 +62,8 @@
     },
     "scripts/ci-run.mjs": {
       "template": "skills/engineering/setup-workflow/templates/ci-run.mjs",
-      "commit": "d6de23865bfc6f1d75defc8cf89560b45c242003",
-      "sha256": "a744d238934db0d1bf83a4cb32100c1409d20a900768f6802915bb2881112d82"
+      "commit": "68804e97df63a1df4b258b98e33476f2c1d807a4",
+      "sha256": "dfa94122d72b0ee1d1e105ff17c0841eaae90ce84d68be07a9d2192b27a4d906"
     },
     "scripts/claude-hook-bang-space.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-bang-space.mjs",
@@ -257,8 +257,8 @@
     },
     "scripts/pilot-land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-land.mjs",
-      "commit": "d6de23865bfc6f1d75defc8cf89560b45c242003",
-      "sha256": "d2cbcf203e15c3beba43cdbb99626b1f37043982d04554ba2e13b883eb297191"
+      "commit": "68804e97df63a1df4b258b98e33476f2c1d807a4",
+      "sha256": "b5e598e63582582726036717f8b736986b856880355c8e4da24d9e2788eced33"
     },
     "scripts/pilot-pr-body.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-pr-body.mjs",
