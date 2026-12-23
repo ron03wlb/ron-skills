@@ -2,7 +2,7 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 // setup-workflow 正本。adapter 檔大小預算（#344）：worker 整份讀 docs/agents/issue-run.md、coordinator 整份讀 docs/agents/pilot.md，
 // 兩份是必讀核心，各 14000 bytes；只在部分情況才讀的拆出檔，以 Read 單次上限 58000 bytes 為預算。核心超過時，把只在某步驟或某情況才用到的條目
-// 搬到拆出檔，核心留一行 pointer 寫明何時讀，並以 `node scripts/adapter-line.mjs <條目名>` 取整條。
+// 搬到拆出檔，核心留一行 pointer 寫明何時讀，並以 `node scripts/adapter-line.mjs --full <條目名>` 取整條（有摘要的條目不帶 --full 只印摘要）。
 // 預算表在 scripts/adapter-size-budget.json（{ 路徑: bytes }），adapter-line.mjs 也以它的檔為範圍；拆出新檔時加一行 58000。
 // 只算本文的條目（#647）：鍵寫 `<路徑>#after:<標記>`，大小只算該檔第一個標記之後的位元組（例：範本的 `-->` 之後，開頭註解不算）；
 //   標記找不到時整檔都算。別的工具（adapter-line、pilot-probe）看到的是不存在的路徑而略過，所以不影響它們；顯示與錯誤訊息照寫整個鍵。
@@ -57,7 +57,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   const over = all.filter(({ bytes, budget }) => bytes > budget);
   if (over.length) {
     console.error(over.map(({ file, bytes, budget }) => `ADAPTER_SIZE_OVER ${file} ${bytes} > ${budget}`).join('\n'));
-    console.error('adapter 檔超過大小預算：把只在某步驟或某情況才用到的條目搬到拆出檔（預算表加一行 58000），核心留一行 pointer 寫明何時讀，以 `node scripts/adapter-line.mjs <條目名>` 取整條。');
+    console.error('adapter 檔超過大小預算：把只在某步驟或某情況才用到的條目搬到拆出檔（預算表加一行 58000），核心留一行 pointer 寫明何時讀，以 `node scripts/adapter-line.mjs --full <條目名>` 取整條。');
     process.exit(1);
   }
   for (const { file, bytes, budget } of all) console.log(`${file} ${bytes}／${budget}，餘裕 ${budget - bytes} bytes`);
