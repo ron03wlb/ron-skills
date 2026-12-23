@@ -130,6 +130,8 @@ if [[ -z ${CHECK_LOCK_PID:-} || $holder != "$CHECK_LOCK_PID" ]]; then
     fi
     echo "$$${my_tree:+ full $my_tree}" > "$lock"
   fi
+  # 上一個取代者中途被中止會留下通知檔；清掉，免得 pid 重用時誤認自己被取代。
+  rm -f "$notice"
   export CHECK_LOCK_PID=$$
 fi
 tmp= lane_b= lane_wait_watch=
