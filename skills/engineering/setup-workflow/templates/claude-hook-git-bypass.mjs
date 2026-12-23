@@ -66,6 +66,8 @@
 // 另攔證明不了 here-doc 本文是資料的指令（內建規則，見 unprovenHeredoc 與 UNPROVEN_HEREDOC；#1012，investing#987 第四次比對：`true;bash <<\E`、
 //   沒加引號本文的 `$(…)` 都被當成資料丟掉）：原文有繞過字樣時，以只認得小文法的 readStrictly 重讀整條指令，讀不懂、或本文可能流進不明的指令就擋。
 //   actionable：文字用 Write 寫進檔案，或把寫檔和執行拆成兩個呼叫。先寫成檔案、下一個呼叫才執行的不在範圍。
+// 會執行引數文字的指令（`eval`、`sh -c`、`<<<`、ssh、直譯器 -c）的引數由幾段引號與裸字接成時，照 shell 接起來再比對整個字（見 joinedArguments；#1034，investing#987 第五次比對：
+//   `eval ""git" push --no-verify"` 只有緊接在 `eval ` 後的那段引號被當成指令）；`eval`、ssh 的引數本來就以空白接起來執行，所以全部一起看。
 // 另攔雙引號內跨行的 `$((` 讀成算術與命令替換時收尾引號不同（內建規則，見 doubleQuoted 與 AMBIGUOUS_QUOTE；#957，investing#987：
 //   `echo "$((echo '"'⏎) )"; git push --no-verify; : '⏎'` 照文字讀法在 `'"'` 收尾，後面的單引號吞掉 `--no-verify`）：hook 判斷不了哪些指令會執行，整個拒絕，
 //   訊息「雙引號內跨行的 `$((` 可讀成算術或命令替換…」；actionable：命令替換改寫成 `$( (`，算術寫成一行或先存進變數。
@@ -86,17 +88,90 @@ import { fileURLToPath } from 'node:url';
 
 // 引號內會被執行的情形：shell 的 -c、eval、ssh、watch；另一支直譯器的 -c／-e；管線或 here-string 餵給 shell。
 const SHELL_NAME = String.raw`(?:ba|z|da|k|fi)?sh`;
-const RUNS_SHELL = new RegExp(String.raw`(?:^|[\s/])(?:(?:${SHELL_NAME}|su|flock|script)\b[^\n]*\s-[a-zA-Z]*c\s*$|${SHELL_NAME}\b[^\n]*<<<\s*$|eval\s+$|(?:ssh|watch|parallel)\s)`);
-const RUNS_CODE = /(?:^|[\s/])(?:python[\d.]*|node|perl|ruby)\b[^\n]*\s(?:-[a-zA-Z]*[ce]|--eval)[\s=]*$/;
 const FEEDS_SHELL = new RegExp(String.raw`^[^;\n]*?\|&?\s*(?:sudo\s+)?(?:\S*\/)?${SHELL_NAME}\b`);
 const PIPE_TO_SHELL = new RegExp(String.raw`\|&?\s*(?:sudo\s+)?(?:\S*\/)?${SHELL_NAME}\b`, 'g');
 const LINE_OR_LIST_END = /[;\n]/g;
-// RUNS_SHELL、RUNS_CODE 命中時引號前的文字一定長這樣；先看尾端，命中才以整段比對：每個引號都掃整段是平方級（#993）。
-const RUNS_TAIL = /(?:-[a-zA-Z]*[ce]|<<<|eval)$/;
-const REMOTE = /(?:^|[\s/])(?:ssh|watch|parallel)\s/;
 const HEREDOC_SHELL = new RegExp(String.raw`(?:^|[\s/])(?:${SHELL_NAME}(?:\s+-\S*)*\s*<<|ssh\s[^\n]*<<)`);
 const INTERPRETER = /python|node|perl|ruby/;
 const HEREDOC_CODE = /(?:^|[\s/])(?:python[\d.]*|node|perl|ruby)(?:\s+-\S*)*\s*<</;
+const SHELL_WORD = new RegExp(`^${SHELL_NAME}$`);
+const RUNNER_WORD = new RegExp(`^(?:${SHELL_NAME}|su|flock|script)$`);
+const CODE_WORD = /^(?:python|node|perl|ruby)$/;
+const REMOTE_WORD = /^(?:ssh|watch|parallel)$/;
+/**
+ * 目前段落讀到這裡，接著的引數會不會被執行。逐字累積固定大小的狀態，不留段落文字：每個 `-e`／`-c` 後都重掃整段是平方級（#993、#1034），
+ * 只留一截又會在切點落進長空白時認不出 `eval`、`-c`（#1034 重派）。判定等於拿整段文字比對：
+ *   shell：`eval` 或 ssh 這類在前，或同一行有 shell 名稱、結尾是 `-c`（可和別的字母併寫）或 `<<<`；code：同一行有直譯器名稱、結尾是 -c／-e／--eval（可接 `=`）。
+ */
+export function segmentTracker() {
+  const none = { shell: false, runner: false, code: false };
+  // names：這一行出現過的指令名稱；beforeBlank：最後一個空白之前的 names（那個空白可能就是換行）；flagNames：目前的旗標之前的。
+  let names = none;
+  let beforeBlank = none;
+  let flagNames = none;
+  // lead：空白或 `/` 之後連續的 \w（名稱最長 8 字，多的不留；python 後的數字也不留）；bare：這個字到目前為止只有 lead。
+  let lead = '';
+  let bare = true;
+  // flag：空白之後的旗標，`-` 加最後一個字母，或 `--eval` 的開頭；不是旗標為空字串。
+  let flag = '';
+  let blank = false;
+  let angles = 0;
+  // 結尾是哪一種會執行引數的寫法；接著的空白不影響。
+  let remote = false;
+  let evals = false;
+  let dashC = false;
+  let hereString = false;
+  let code = false;
+  const closeLead = () => {
+    if (lead) names = { shell: names.shell || SHELL_WORD.test(lead), runner: names.runner || RUNNER_WORD.test(lead), code: names.code || CODE_WORD.test(lead) };
+    lead = '';
+  };
+  const nextFlag = c => {
+    if (c === '-') return blank ? '-' : flag === '-' ? '--' : '';
+    if (flag.startsWith('--')) return '--eval'.startsWith(flag + c) ? flag + c : '';
+    return flag && /[a-zA-Z]/.test(c) ? `-${c}` : '';
+  };
+  const step = c => {
+    if (/\s/.test(c)) {
+      if (bare) {
+        remote ||= REMOTE_WORD.test(lead);
+        evals ||= lead === 'eval';
+      }
+      closeLead();
+      beforeBlank = names;
+      if (c === '\n') names = none;
+      bare = true;
+      flag = '';
+      angles = 0;
+      blank = true;
+      return;
+    }
+    if (c === '/') {
+      closeLead();
+      bare = true;
+    } else if (bare && /\w/.test(c)) {
+      if (lead.length <= 8 && !(lead === 'python' && /\d/.test(c))) lead += c;
+    } else {
+      closeLead();
+      bare = false;
+    }
+    if (blank) flagNames = beforeBlank;
+    flag = nextFlag(c);
+    blank = false;
+    angles = c === '<' ? angles + 1 : 0;
+    evals = false;
+    dashC = flag === '-c' && flagNames.runner;
+    hereString = angles >= 3 && names.shell;
+    code = c === '=' ? code : /^(?:-[ce]|--eval)$/.test(flag) && flagNames.code;
+  };
+  return {
+    add(text) { for (let i = 0; i < text.length; i++) step(text[i]); },
+    /** `eval`、ssh 這類指令把之後的引數全部以空白接起來執行；其他寫法只執行接著的那一個字。 */
+    runsAll: () => remote || evals,
+    runsShell: () => remote || evals || dashC || hereString,
+    runsCode: () => code,
+  };
+}
 /** heredocWord 的結果 → heredocEnd 要的 { word, strip }：只有 `<<-` 剝結尾標記行首的 tab（#939）。 */
 const heredocOf = ({ delimiter, strip }) => ({ word: delimiter, strip });
 
@@ -609,14 +684,91 @@ function pipeFinder(command) {
 /** inlineSubs 為 false 的視圖不把雙引號內的替換插回原位；內容收在這裡，由 bypassReason 另外比對。 */
 const detachedSubs = [];
 
-/** 一段引號內容在比對用文字裡的樣子：before() 是引號前同一段的文字（不可能執行引號內容時為空字串），feedsShell() 是後面有沒有接到 shell。會被執行的展開比對；git 的參數（單一個字、core.hooksPath 設定）去引號；其他文字換成 `""`。 */
-function quotedView({ literal, subs }, before, feedsShell, codeIsData, inlineSubs, scoped) {
+/** 直譯器 -c／-e 的程式碼在比對用文字裡的樣子。 */
+const inlineCodeView = (code, scoped) => codeView(code, scoped).replace(/\b(?:import|require)\s*\(/g, 'import ').replace(/['"`]/g, ' ');
+
+/**
+ * command[start] 起會被執行的引數，照 shell 去掉引號與跳脫接成文字（#1034：`eval ""git" push --no-verify"` 的後半段原本當成資料）。
+ * all 為 true 時一路讀到這個簡單指令結束，字之間留一個空白；否則只讀一個字。裡面的 `$(…)`、反引號由呼叫端的掃描另外看；這裡只照抄最內層的，還有替換的寫成 `$()`：每層都照抄，每多一層就多看一倍，8 層就逾時。
+ * 重導的目標不是引數：換成 `>_`，免得目標裡的分隔符切斷指令。
+ * 引號沒有收尾時把剩下的原文接上去：寧可多攔。
+ * @returns {{text: string, end: number, whole: boolean}} whole：整段只是一個引號字串，或沒有引號、跳脫與替換（原本的掃描已經看得到）
+ */
+function joinedArguments(command, start, all) {
+  let text = '';
+  let pieces = 0;
+  let quotes = 0;
+  let braces = 0;
+  let i = start;
+  const nested = sub => /\$\(|`/.test(sub);
+  const rest = () => ({ text: text + command.slice(i), end: command.length, whole: false });
+  const skipTarget = (at, from) => {
+    const { end } = joinedArguments(command, from, false);
+    // 前面緊貼別的字時補空白，REDIRECT 才拿得掉；`2>` 的數字是重導的一部分，不隔開。
+    text += /(?:^|\s)\d+$/.test(command.slice(Math.max(start, at - 20), at)) ? '>_' : ' >_';
+    pieces++;
+    return end;
+  };
+  while (i < command.length) {
+    const c = command[i];
+    const quoted = quotedAt(command, i);
+    if (quoted === null) return rest();
+    if (quoted) {
+      let from = 0;
+      for (const sub of quoted.subs) {
+        const at = quoted.literal.indexOf(sub, from);
+        if (at < 0 || !nested(sub)) continue;
+        // 去掉 `$(`、`)` 或前後的反引號
+        const open = quoted.literal[at - 1] === '`' ? at - 1 : at - 2;
+        text += `${quoted.literal.slice(from, open)}$()`;
+        from = at + sub.length + 1;
+      }
+      text += quoted.literal.slice(from);
+      pieces++;
+      quotes++;
+      i = quoted.end;
+    } else if (c === '\\') {
+      if (command[i + 1] !== '\n') text += command[i + 1] ?? '';
+      pieces++;
+      i += 2;
+    } else if (command.startsWith('$$', i)) {
+      text += '$$';
+      i += 2;
+    } else if (command.startsWith('$(', i) || c === '`') {
+      const close = c === '`' ? noteBackticks(command, i) : closingParen(command, i + 2);
+      // 沒有收尾：整個引數不會執行，內容也由呼叫端看。
+      if (close < 0 || close >= command.length) return { text: `${text}$()`, end: command.length, whole: false };
+      text += nested(command.slice(i + (c === '`' ? 1 : 2), close)) ? '$()' : command.slice(i, close + 1);
+      pieces++;
+      i = close + 1;
+    } else if (/[ \t]/.test(c) && !braces) {
+      if (!all && (text || quotes)) break;
+      text += all ? ' ' : '';
+      i++;
+    } else if (all && /[<>]/.test(c) && (!command.startsWith('<<', i) || command.startsWith('<<<', i))) {
+      const [operator] = /^[<>]+[&|]?/.exec(command.slice(i, i + 4));
+      i = skipTarget(i, i + operator.length);
+    } else if (all && command.startsWith('&>', i)) {
+      i = skipTarget(i, i + 2);
+    } else if (/[;&|()<>\n]/.test(c) || (c === '#' && startsComment(command, i))) break;
+    else {
+      if (c === '{' && command[i - 1] === '$') braces++;
+      else if (c === '}' && braces) braces--;
+      text += c;
+      i++;
+    }
+  }
+  const raw = command.slice(start, i);
+  return { text, end: i, whole: pieces === 0 || (pieces === 1 && /^(?:\$?"|\$?')/.test(raw) && quotedAt(command, start)?.end === i) };
+}
+
+/** 一段引號內容在比對用文字裡的樣子：segment 是引號前同一段的判定（segmentTracker），feedsShell() 是後面有沒有接到 shell。會被執行的展開比對；git 的參數（單一個字、core.hooksPath 設定）去引號；其他文字換成 `""`。 */
+function quotedView({ literal, subs }, segment, feedsShell, codeIsData, inlineSubs, scoped) {
   if (/^\s*core\.hooks/i.test(literal)) return literal;
-  const segment = before();
-  if ((segment && RUNS_SHELL.test(segment)) || feedsShell()) return ` ; ${commandView(literal, codeIsData, inlineSubs, scoped)} ; `;
+  if (segment.runsShell() || feedsShell()) return ` ; ${commandView(literal, codeIsData, inlineSubs, scoped)} ; `;
   // `import(…)`／`require(…)` 載入模組、不執行它的 CLI：去掉括號，免得 `(` 被當成段落開頭（retro spay2 db0c0090#2：
   // `node -e` 字串內以動態 import 載入 batch-watch 被當成執行 watcher）；`os.system('x.mjs | tail')` 照常比對。
-  if (segment && RUNS_CODE.test(segment)) return ` ; ${codeView(literal, scoped).replace(/\b(?:import|require)\s*\(/g, 'import ').replace(/['"`]/g, ' ')} ; `;
+  if (segment.runsCode()) return ` ; ${inlineCodeView(literal, scoped)} ; `;
   if (!inlineSubs) detachedSubs.push(...subs);
   const ran = inlineSubs ? subs.map(sub => ` ; ${commandView(sub, codeIsData, true, scoped)} ; `).join('') : '';
   return (/^[\w./=:@%+,-]+$/.test(literal) ? literal : '""') + ran;
@@ -633,33 +785,33 @@ function quotedView({ literal, subs }, before, feedsShell, codeIsData, inlineSub
  */
 function commandView(command, codeIsData = false, inlineSubs = true, scoped = false) {
   let out = '';
-  let segment = 0;
+  // 目前段落讀到這裡，接著的引數會不會被執行。
+  let segment = segmentTracker();
   let line = 0;
   let delimiters = [];
   let ticked = false;
   const nest = nesting();
   const feeds = pipeFinder(command);
-  // 目前段落的尾端、上次看過的位置，以及段落裡有沒有 ssh 這類不必緊接引號的指令。
-  let tail = '';
-  let recent = '';
-  let remote = false;
-  const add = text => { out += text; recent += text; };
-  const newSegment = () => { segment = out.length; tail = ''; recent = ''; remote = false; };
-  const before = () => {
-    remote ||= REMOTE.test(tail.slice(-12) + recent);
-    const text = tail + recent;
-    recent = '';
-    let end = text.length;
-    while (end > 0 && (text[end - 1] === '=' || /\s/.test(text[end - 1]))) end--;
-    // 只留尾端 80 字；結尾的空白與 `=` 先縮成一個，免得把前面的 `-c` 擠出去。
-    const word = text.slice(Math.max(0, end - 80), end);
-    tail = word + text.slice(end, end + 1);
-    const runs = 'cel<'.includes(word.at(-1) ?? ' ') && (RUNS_TAIL.test(word) || /^[a-zA-Z]{80}$/.test(word));
-    return remote || runs ? out.slice(segment) : '';
+  // 會被執行的引數接起來的文字（joinedArguments）：另外比對、接在最後，原本的掃描不變，只會多攔（#1034）。
+  // gate 類判定（codeIsData）不看。joinedUntil 之前的字已經讀過，巢狀的 eval 由接起來的文字處理；
+  // 引數裡的替換由外層先執行，不受接起來之後的引號影響（`eval echo \'$(…)\'`），所以進到替換（newSegment）就重新開始看。
+  let joined = '';
+  let joinedUntil = 0;
+  const noteArguments = at => {
+    const shell = segment.runsShell();
+    if (!shell && !segment.runsCode()) return;
+    const { text: ran, end, whole } = joinedArguments(command, at, segment.runsAll());
+    // 和 closingParen 共用步數上限：巢狀的 eval 每層都重讀後面的字，刻意堆疊時拒絕，不會拖到逾時。
+    if ((budget.steps -= end - at) < 0) throw new RangeError('引數的掃描步數超過上限');
+    joinedUntil = shell ? end : joinedUntil;
+    if (!whole) joined += `\n;\n${shell ? commandView(ran, false, inlineSubs, scoped) : inlineCodeView(ran, scoped)}`;
   };
+  const add = text => { out += text; segment.add(text); };
+  const newSegment = () => { segment = segmentTracker(); joinedUntil = 0; };
   for (let i = 0; i < command.length;) {
     const c = command[i];
     const quoted = quotedAt(command, i);
+    if (!codeIsData && i >= joinedUntil && !/\s/.test(c) && (quoted !== undefined || /[\s<=]/.test(command[i - 1] ?? '')) && (!command.startsWith('<<', i) || command.startsWith('<<<', i))) noteArguments(i);
     if (c === '\\') {
       add(command.slice(i, i + 2));
       i += 2;
@@ -669,9 +821,9 @@ function commandView(command, codeIsData = false, inlineSubs = true, scoped = fa
     } else if (quoted !== undefined) {
       if (!quoted) {
         uncertain.found = true;
-        return out + command.slice(i);
+        return out + command.slice(i) + joined;
       }
-      add(quotedView(quoted, before, () => feeds(quoted.end), codeIsData, inlineSubs, scoped));
+      add(quotedView(quoted, segment, () => feeds(quoted.end), codeIsData, inlineSubs, scoped));
       i = quoted.end;
     } else if (c === '#' && startsComment(command, i)) {
       noteComment(command, i, nest.inside());
@@ -692,7 +844,7 @@ function commandView(command, codeIsData = false, inlineSubs = true, scoped = fa
       // 沒有結尾標記：其餘原樣比對，引號內的分隔符會切斷旗標，另看原文。
       if (end < 0) {
         uncertain.found = true;
-        return out + command.slice(i);
+        return out + command.slice(i) + joined;
       }
       const lineEnd = command.indexOf('\n', i);
       const head = command.slice(line, lineEnd);
@@ -720,20 +872,43 @@ function commandView(command, codeIsData = false, inlineSubs = true, scoped = fa
       if (/[;|\n(]/.test(c) || (c === '&' && !/[<>]/.test(command[i - 2] ?? '') && command[i] !== '>')) newSegment();
     }
   }
-  return out;
+  return out + joined;
 }
 
 // 只比對 git 指令本身（前面是行首、空白或 shell 分隔符）；比對的是 commandView 的結果，字串、grep 與唯讀查詢不攔（讀法不確定時另由 rawBypass 看原文，字串也攔）。
+// 每條都是「git 之後依序出現某些字」，取最早的 git、commit 往後找就夠；寫成一條 `git[^;&|]*…` 的 regex 會從每個 git 重掃，
+// 接起來的引數裡重複的 `git config` 20 KB 就逾時（#1034）。各函式收到的是沒有 `;`、`&`、`|` 的一段。
+const GIT_WORD = /(?:^|[\s(])git\b/;
+/** text 裡第一個 pattern 之後的文字；沒有為空字串。 */
+const after = (text, pattern) => {
+  const found = pattern.exec(text);
+  return found ? text.slice(found.index + found[0].length) : '';
+};
+const setsHooksPath = part => /\s-c\s*["']?core\.hooks[Pp]ath=/.test(after(part, GIT_WORD));
+/** `git config … core.hooksPath <值>`，最後一個 --get 之類的唯讀旗標之後還要有 config。 */
+const configuresHooksPath = part => {
+  const rest = after(part, GIT_WORD);
+  const readOnly = [...rest.matchAll(/\s--(?:get|get-all|list|unset)\b/g)].at(-1);
+  return /\score\.hooks[Pp]ath\s+\S/.test(after(rest.slice(readOnly ? readOnly.index + 1 : 0), /\sconfig\b/));
+};
+/** 每一行，接上下一行開頭的字：旗標前的空白可以就是換行。 */
+const lines = part => part.split('\n').map((line, i, all) => (i + 1 < all.length ? `${line}\n${/^\S*/.exec(all[i + 1])[0]}` : line));
+const skipsVerify = part => lines(part).some(line => /\s--no-verify\b/.test(after(line, GIT_WORD)));
+const commitsWithDashN = part => lines(part).some(line => {
+  const flags = after(after(line, GIT_WORD), /\bcommit(?![-\w])/).matchAll(/\s-([a-zA-Z]+)(?=[\s()<>]|$)/g);
+  return [...flags].some(([, letters]) => letters.includes('n'));
+});
 const BYPASS = [
-  [/(^|[\s;&|(])git\b[^;&|]*\s-c\s*["']?core\.hooks[Pp]ath=/, '改寫 core.hooksPath', false],
-  [/(^|[\s;&|(])git\b[^;&|]*\sconfig\b(?![^;&|]*\s--(get|get-all|list|unset)\b)[^;&|]*\score\.hooks[Pp]ath\s+[^\s;&|]/, '改寫 core.hooksPath', false],
+  [setsHooksPath, '改寫 core.hooksPath', false],
+  [configuresHooksPath, '改寫 core.hooksPath', false],
   // 這兩條只看同一行：換行後是另一個指令（#339：`git commit-tree …` 換行接 `zsh -n g` 被當成 `git commit -n`）；
   // -n 那條的 subcommand 要剛好是 commit，commit-tree、commit-graph 不算；--no-verify 照舊不限 subcommand（`git push --no-verify` 繞過 pre-push gate）。行尾反斜線接續在 bypassReason 先接成一行（CONTINUATION）。
   // core.hooksPath 兩條不在 #339 範圍，仍可跨行（寧可多攔）。
   // 第三欄 true：這兩條看收窄的視圖（直譯器字串裡的 git 指令不跨到下一個字串，#972）；core.hooksPath 兩條看未收窄的（同 #972 之前）。
-  [/(^|[\s;&|(])git\b[^;&|\n]*\s--no-verify\b/, '--no-verify', true],
-  [/(^|[\s;&|(])git\b[^;&|\n]*\bcommit(?![-\w])[^;&|\n]*\s-[a-zA-Z]*n[a-zA-Z]*(?=[\s;&|()<>]|$)/, 'git commit -n', true],
+  [skipsVerify, '--no-verify', true],
+  [commitsWithDashN, 'git commit -n', true],
 ];
+const matches = (bypasses, view) => view.split(/[;&|]/).some(bypasses);
 
 // 行尾反斜線接續：shell 當成同一個指令，比對前接成一行，`git commit -m x \<換行> -n` 才不會因為 BYPASS 只看同一行而漏攔。
 const CONTINUATION = /\\\n/g;
@@ -761,8 +936,12 @@ function viewReason(command) {
   for (const inlineSubs of [true, false]) {
     let view;
     for (const scoped of [false, true]) {
-      if (interpreted || !scoped) view = views(inlineSubs, scoped).replace(CONTINUATION, ' ').replace(REDIRECT, ' ');
-      for (const [pattern, reason, onlyScoped] of BYPASS) if (onlyScoped === scoped && pattern.test(view)) return reason;
+      if (interpreted || !scoped) {
+        const seen = views(inlineSubs, scoped);
+        // shell 直接接起來，`--no-\⏎verify` 是一個旗標（#1034）；換成空白的那份是原本的寬鬆讀法，照舊擋。
+        view = [...new Set([' ', ''].map(joint => seen.replace(CONTINUATION, joint)))].map(text => text.replace(REDIRECT, ' '));
+      }
+      for (const [bypasses, reason, onlyScoped] of BYPASS) if (onlyScoped === scoped && view.some(text => matches(bypasses, text))) return reason;
     }
   }
   return null;
@@ -856,7 +1035,7 @@ function mentionsBypass(command) {
 }
 
 /** 比對用文字命中 BYPASS；scoped 有給時只看第三欄相同的那幾條（同 bypassReason）。 */
-const viewBypass = (view, scoped) => BYPASS.some(([pattern, , onlyScoped]) => (scoped === undefined || onlyScoped === scoped) && pattern.test(view));
+const viewBypass = (view, scoped) => BYPASS.some(([bypasses, , onlyScoped]) => (scoped === undefined || onlyScoped === scoped) && matches(bypasses, view));
 
 /** 會把文字當指令執行、或改變指令名稱意義的字：指令裡（here-doc 本文以外）有任何一個，就證明不了本文是資料。 */
 const EXECUTES = /(?:^|[^\w.-])(?:(?:ba|z|da|a|k|mk|pdk|c|tc|fi|r|y|o|p)?sh|eval|source|exec|command|builtin|env|sudo|doas|su|xargs|ssh|parallel|watch|script|flock|coproc|alias|busybox|nohup|trap|expect|function|setopt|enable|hash|BASH_ENV|ENV|let|mapfile|readarray|PS4|SHELL|BASH|chmod|install|nice|ionice|timeout|stdbuf|setsid|caffeinate|rebase|bisect|submodule|filter-branch)(?![\w.-])|\/time(?![\w.-])|alias\.|\s-(?:exec|ok)(?:dir)?\s|(?:EDITOR|PAGER|COMMAND|ASKPASS)=|\.(?:editor|pager|sshcommand|fsmonitor|askpass|helper|cmd|command|program|textconv|clean|smudge|process|driver)=|(?:^|[\s;&|({])\.[ \t]/im;
