@@ -564,6 +564,13 @@ test('repo 名額被 session 列占滿、之後那一列消失（全機未滿）
   assert.ok(argvs().every(argv => !argv.some(arg => /^--(capacity|repo-cap)/.test(arg))));
 });
 
+test('候選是被 repo 上限擋住的 retro（probe 印 RETRO_WAIT repo-cap 而非 RETRO_DUE）：名額空出也喚醒，其他原因的 RETRO_WAIT 不算（#1030）', t => {
+  const rounds = line => [{ lines: [line], ledger: sessions(['ron', 'fix', 'term_x']) }, { lines: [line], ledger: '' }];
+  const { result } = repo(t, rounds('RETRO_WAIT repo-cap 2/1 6 oldest=9.0h'));
+  assert.equal(result.stdout, 'WAKE repo-cap 0/1\n', result.stderr);
+  assertIdle(repo(t, rounds('RETRO_WAIT paused 6 oldest=9.0h'), { args: quietArgs }).result);
+});
+
 test('不帶 repo 旗標：同一個情境仍不喚醒（行為不變，#1030）', t => {
   const { result } = repo(t, [{ lines: pending, ledger: sessions(['ron', 'retro', 'term_x']) }, { lines: pending, ledger: '' }], { flags: [], args: quietArgs });
   assertIdle(result);

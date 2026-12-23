@@ -182,7 +182,7 @@ async function readCapacity(options, signal) {
     const total = running + repoSessions(copy, options.capacity, options.repoCapSessions ?? []);
     return { total: capacityCheck(copy, 0, { cap }).total, cap, repo: { total, cap: options.repoCap } };
   } catch { /* 讀不到帳本或 checkpoint：沒有 capacity 比較 */ } finally {
-    if (scratch) rmSync(scratch, { recursive: true, force: true });
+    try { if (scratch) rmSync(scratch, { recursive: true, force: true }); } catch { /* 暫存副本刪不掉不影響等待 */ }
   }
   return undefined;
 }
@@ -235,7 +235,8 @@ export const stable = line => line
   .replace(/^(SLOT_(?:HELD|WAIT)) \d+/, '$1 *')
   .replace(/^(HANDOFF_CONTEXT) \d+\//, '$1 */');
 
-const CANDIDATE = /^(?:RETRO_DUE|POOL_READY|POOL_TRIAGE)\b/;
+/** 有名額就能派的行；本 repo 滿時到期的 retro 印成 RETRO_WAIT repo-cap 而不是 RETRO_DUE（#1032），也算（#1030）。 */
+const CANDIDATE = /^(?:RETRO_DUE|RETRO_WAIT repo-cap|POOL_READY|POOL_TRIAGE)\b/;
 
 const full = ({ total, cap }) => total >= cap;
 /** 派不出工：全機滿，或本 repo 滿（帶 --repo-cap 時）。 */

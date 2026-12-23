@@ -101,6 +101,24 @@ describe('git-bypass-diff', { concurrency: 4 }, () => {
     });
   }
 
+  test('突變體和沒突變的現行版比：基準與現行本來就不同時，沒改到判定的突變體不算抓到', async () => {
+    const result = await run(...older, '--transcripts', transcripts('noop', [JOINED]), '--mutant', mutant('noop', 'export function writesFile(', 'export  function writesFile('));
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.equal(result.lines.at(-1), 'MUTANT_MISSED count=1');
+  });
+
+  test('每條結果都一樣的 export 印 EXPORT_UNEXERCISED，有變化的不印', async () => {
+    const result = await run(...same, '--mode', 'aim', '--count', '200');
+    assert.match(result.stdout, /^EXPORT_UNEXERCISED symlinkedSedReason$/m);
+    assert.doesNotMatch(result.stdout, /^EXPORT_UNEXERCISED bypassReason$/m);
+  });
+
+  test('shapes 打得到 symlinkedSedReason：關掉它抓得到', async () => {
+    const result = await run(...same, '--mode', 'symlink', '--mutant', mutant('sed', 'export function symlinkedSedReason(command, cwd = process.cwd()) {', 'export function symlinkedSedReason(command, cwd = process.cwd()) { return null;'));
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.lines.at(-1), /^MUTANT_CAUGHT /);
+  });
+
   test('語料打不到的突變體：MUTANT_MISSED、exit 1', async () => {
     const result = await run(...same, '--mode', 'real', '--transcripts', transcripts('plain', ['echo ok']),
       '--mutant', mutant('missed', '(inlineSubs || !first.subs)', 'true'));
