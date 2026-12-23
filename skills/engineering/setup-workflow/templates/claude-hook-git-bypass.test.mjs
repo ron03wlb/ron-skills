@@ -3,11 +3,11 @@ import { after, test } from 'node:test';
 import './test/isolate-git-env.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { spawnHook, unexpectedHookExits, unfinishedExports, unfinishedHookRuns } from './test/hook-timeout.mjs';
+import { LINEAR_SHAPES, spawnHook, unexpectedHookExits, unfinishedExports, unfinishedHookRuns } from './test/hook-timeout.mjs';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AMBIGUOUS_QUOTE, BUILTIN_BACKGROUND_ONLY, backgroundJobReason, bypassReason, chainedHandoff, chainedLongWaitReason, chainedNote, detachReason, exitGateReason, exitGateRewrite, foregroundReason, pipeStatusReason, heredocBacktickReason, probeFilterReason, scratchpadDir, selfMatchLoopReason, symlinkedSedReason, wideGrepReason, writesFile } from './claude-hook-git-bypass.mjs';
+import { AMBIGUOUS_QUOTE, UNCERTAIN_SHAPE, BUILTIN_BACKGROUND_ONLY, backgroundJobReason, bypassReason, chainedHandoff, chainedLongWaitReason, chainedNote, detachReason, exitGateReason, exitGateRewrite, foregroundReason, pipeStatusReason, heredocBacktickReason, probeFilterReason, scratchpadDir, selfMatchLoopReason, symlinkedSedReason, wideGrepReason, writesFile } from './claude-hook-git-bypass.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const script = fileURLToPath(new URL('./claude-hook-git-bypass.mjs', import.meta.url));
@@ -1399,6 +1399,124 @@ test('hook：多行 "$(( 1 #))" 與依序的跨行 $(( 在 1 秒內結束（#957
     assert.equal(result.error?.code, undefined, '1 秒內沒有結束');
     assert.equal(result.status, status, result.stderr);
   }
+});
+
+// #993：逾時不擋。量三次取最快的，免得機器忙時誤報。
+test('hook：100 KB 的重複片段在 1 秒內結束（#993）', () => {
+  for (const command of LINEAR_SHAPES) {
+    const times = [];
+    for (let run = 0; run < 3 && !(times.at(-1) < 1000); run++) {
+      const started = Date.now();
+      const result = hook(JSON.stringify({ tool_name: 'Bash', tool_input: { command } }));
+      times.push(Date.now() - started);
+      assert.ok(result.status === 0 || result.status === 2, result.stderr);
+    }
+    assert.ok(Math.min(...times) < 1000, `${JSON.stringify(command.slice(0, 20))} 花了 ${times.join('、')} ms`);
+  }
+  // here-doc 分隔字一直沒換行：掃描步數有上限，用完就拒絕
+  assert.equal(hook(JSON.stringify({ tool_input: { command: '"$((x<<a" '.repeat(10_000) } })).status, 2);
+});
+
+// #993（investing#987 第三次 review）：讀法不確定時改看原文。整批形狀的差分在 heredoc-hook-pair.test.mjs，這裡只列各規則的界線。
+test('bypassReason：讀法不確定且原文有繞過字樣才拒絕（#993）', () => {
+  for (const command of [
+    ': $((1<<2))\n\t2\ngit push --no-verify\n2',
+    ': ${x- #}; git push --no-verify',
+    ": $(true)#'a'\n: ')#'; git push --no-verify",
+    'echo "${y:-"\'"}"; git push --no-verify; : \'\n\'',
+    // review 第 1 輪：註解行尾的反斜線不接續、陣列下標、原文比對的 commit -n、`-c` 與引號之間很多空白
+    "# foo\\\n# it's\ngit push --no-verify # '",
+    'a=([1<<2]=x)\ngit push --no-verify\n2]=x',
+    'echo $(true)#x; git commit -m "say \\"hi; there\\"" -n',
+    'echo $(true)#1; git "commit" -m "a; head b" -n',
+    // review 第 2 輪：引號外的 `\'`、雙引號替換裡又帶一層替換
+    "echo $(true)#it\\'s; git commit -m 'fix; echo x' -n",
+    `echo $(true)#it\\'s; git commit -m "docs; head it's" -n`,
+    'echo "$(cat <<<x\ngit commit -m "$(echo a)" -n\n)"',
+    'echo "$(git commit -m "$(echo a)" -n)"',
+    'echo "$(: ${x:-)}\ngit push --no-verify)"',
+    'echo "$(case a in a) git push --no-verify;; esac)"',
+    // review 第 3 輪：反引號替換裡的跳脫、here-doc，沒有結尾標記的 here-doc
+    "x=`: \\ #'`\ngit push --no-verify #'",
+    "`<<`sh -c 'git push --no-verify'",
+    "echo `cat <<\\E\n'\nE\n: `; bash -c 'git push --no-verify'",
+    "bash <<'E'\ngit commit -m \"a; b\" -n\nX",
+    `bash -c${' '.repeat(79)}'git push --no-verify'`,
+    ': ${x:-$(echo })#}; git push --no-verify',
+  ]) assert.ok(bypassReason(command), command);
+  assert.equal(bypassReason(': $((1<<2))\n\t2\ngit push --no-verify\n2'), UNCERTAIN_SHAPE);
+  const denied = hook(JSON.stringify({ tool_input: { command: ': $((1<<2))\n\t2\ngit push --no-verify\n2' } }));
+  assert.equal(denied.status, 2);
+  assert.match(denied.stderr, /讀法不確定的 shell 形狀/);
+  for (const command of [
+    // 讀法確定：字樣在引號、註解或 here-doc 裡照舊放行
+    'echo "$((1<<2))"; git commit -m "docs: 說明 git push --no-verify"',
+    'x=${y}; git status # git push --no-verify',
+    "cat > ${S}/a.md <<'EOF'\ngit commit --no-verify 會被拒\nEOF",
+    "echo $'it\\'s'; git commit -m 'about --no-verify'",
+    'D=${D:-$(pwd)}; git commit -m "docs: explain --no-verify"',
+    "D=${D:-$(pwd)}\ncat > f.md <<'DOC'\nNever run git push --no-verify\nDOC",
+    'git config user.name "$(echo core.hooksPath x)"',
+    // 讀法不確定，但原文沒有繞過
+    ': $((1<<2))\n\t2\ngit push\n2', "(true)# it's\ngit commit -m x\nhead -n 3 f",
+  ]) assert.equal(bypassReason(command), null, command);
+});
+
+// #993 重派：雙引號 `$(…)` 裡的 `case` 只有可能是關鍵字時才算讀法不確定；形狀矩陣在 heredoc-hook-pair.mjs 的 CASE_SHAPES。
+test('bypassReason：替換內容的英文單字 case 放行，關鍵字 case 照擋（#993）', () => {
+  const message = (text, open = "'EOF'") => `git commit -m "$(cat <<${open}\n${text}\nEOF\n)"`;
+  for (const text of [
+    'fix: handle the case where --no-verify is passed', 'in case we pass it in --no-verify form', 'the case where it is used in --no-verify mode',
+    "don't use case x in --no-verify mode", 'case a in a) git push --no-verify;; esac',
+  ]) for (const command of [message(text), message(text, 'EOF'), message(`$(date) ${text}`, 'EOF')]) assert.equal(bypassReason(command), null, command);
+  assert.equal(bypassReason(`git commit -m "$(printf '%s' 'the case where --no-verify is passed')"`), null);
+  for (const command of [
+    'echo "$(case "a b" in *) git push --no-verify;; esac)"',
+    'echo "$(case a { *) git push --no-verify;; })"', // 只有 zsh 執行
+    'echo "$(if true; then case a in *) git push --no-verify;; esac; fi)"',
+    'echo "$((case a in *) git push --no-verify;; esac) )"',
+    'echo "$(ca\\\nse a in *) git push --no-verify;; esac)"',
+    'echo "$(case\\\n a in *) git push --no-verify;; esac)"',
+    'echo "$(cat <<EOF\n$(case a in *) git push --no-verify;; esac)\nEOF\n)"',
+  ]) assert.ok(bypassReason(command), command);
+});
+
+test("bypassReason：$'…'、部分加引號的分隔字與 `-n;` 照 shell 的讀法（#993）", () => {
+  for (const [command, reason] of [
+    ["echo $'\\''; git push --no-verify; echo ''", '--no-verify'],
+    ["git push $'--no-verify'", '--no-verify'],
+    ["git push $'\\x2d-no-verify'", '--no-verify'],
+    ["bash -c $'git push --no-verify'", '--no-verify'],
+    ['cat <<E"OF"\nx\nEOF\ngit push --no-verify', '--no-verify'],
+    ['git commit -n; true', 'git commit -n'],
+    ['(git commit -n)', 'git commit -n'],
+  ]) assert.equal(bypassReason(command), reason, command);
+  assert.equal(bypassReason('cat <<E"OF"\ngit push --no-verify\nEOF'), null);
+});
+
+// #993 C：後面的字串自成一條指令（指令名稱接參數）才算另一個指令；其餘分不開，照 #972 之前擋。
+test('bypassReason：直譯器字串後面的字串可能是同一個 git 的參數時照擋（#993）', () => {
+  for (const code of [
+    'subprocess.run(["sh","-c","true; git push $0","--no-verify"])',
+    'subprocess.run(["sh","-c","true; git push $0","echo --no-verify"])',
+    'subprocess.run(["sh","-c","true; git push $@","x","origin","--no-verify"])',
+    'os.system("%s %s" % ("true; git push", "--no-verify"))',
+    'os.system("%s %s" % ("true; git push", "echo --no-verify"))',
+    'x=["true; git push","cat --no-verify"]; os.system(x[0]+" "+x[1])',
+    'x=["true; git push","echo --no-verify"]; os.system(" ".join(x))',
+    'a,b="true; git push","echo --no-verify"; os.system(a+" "+b)',
+    'x=["true; git push","echo --no-verify"]; os.system(f"{x[0]} {x[1]}")',
+    'subprocess.run(["git","push","-o","a; git is","echo x","--no-verify"])',
+    'cases = ["echo hi && git status", "--no-verify"]',
+  ]) assert.equal(bypassReason(`python3 -c '${code}'`), '--no-verify', code);
+  assert.equal(bypassReason(`python3 -c 'cases = ["echo hi && git status", "echo --no-verify"]'`), null);
+});
+
+test('heredocBacktickReason：) 後的註解、含 $ 的分隔字與空分隔字（#993）', () => {
+  for (const command of ["(true)# it's\ncat <<EOF\n`x`\nEOF", 'cat <<E${x:-"a"}\n`x`', 'cat <<E\\\nF\n`x`\nEF', ': $((1<<2))\n\t2\ncat <<EOF\n`x`\nEOF\n2', ': $(true)#\'a\'\ncat <<EOF\n`x`\nEOF']) {
+    assert.ok(heredocBacktickReason(command), command);
+  }
+  for (const command of ["cat <<''\n`x`\n\necho ok", "echo $((1<<2)); echo `date`", ': ${#x} "$(( (1+2) * 3 ))"\necho `date`']) assert.equal(heredocBacktickReason(command), null, command);
 });
 
 // #955 review 第 1 輪：runs() 的路徑前綴為了效能排除 `(`、`)`，跳脫的 `\(`、`\)` 仍是路徑的一部分，gate 照攔。
