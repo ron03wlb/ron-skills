@@ -97,7 +97,7 @@
 //   解不了 abort 後印 `STOP conflict sync-main <檔>=main:<種類> …`（每個衝突檔一項，#589：來源欄固定是 `main`，合入的是 origin/<主分支>，
 //   衝突就是它與整合分支都改過這個檔；種類同 Stage 的 code／other／entry <名稱>）；在合併 SHA 跑 Regression（reg-sync-main.log），沒過印 `STOP regression sync-main <exit>`
 //   （log 有上游漂移行時改印 `STOP upstream-drift sync-main <名稱>…`，名稱同 Regression，#810）；
-//   通過且整合分支的 tip 沒變（變了 `STOP drift`）時，先對每個 `current: merged <sha>`（<sha> 在合併 SHA 裡，還沒推上 origin/<整合分支> 也不在 origin/<主分支>；已推的保留舊行，#523）的
+//   通過且整合分支的 tip、pilot/stage-sync-main 的 SHA 都沒變（變了 `STOP drift`，#1007）時，先對每個 `current: merged <sha>`（<sha> 在合併 SHA 裡，還沒推上 origin/<整合分支> 也不在 origin/<主分支>；已推的保留舊行，#523）的
 //   batch 追加 `regression: <sha> exit 0 sync-main <CHECK_PASS 行>`（印 `RECORDED <key>`；Probe 才認得新的 tip、印 RESUME_PUSH，pilot-pr-body.mjs
 //   認得 sync-main 標記、往前驗 staged SHA 那一行；寫不進去時 STOP checkpoint），再快轉整合分支、刪 stage 分支，
 //   最後印 `SYNCED <sha> <CHECK_PASS 行>`（Regression 沒印 CHECK_PASS 時只有 `SYNCED <sha>`）。
@@ -858,12 +858,13 @@ function syncMain(loadMax, main = mainCheckout(), getTree = () => stageWorktree(
   if (load) throw load;
   const { code, pass } = result;
   if (code !== 0) throw regressionStop(result, 'sync-main');
-  if (must(main, 'rev-parse', config.integration) !== tip) throw new Stop('drift');
+  // stage 分支也要還在驗過的 SHA：手動解的合併會被 `git commit --amend`，Regression（CI 最長 30 分鐘）期間改了就不能合入（#1007 review）。
+  if (must(main, 'rev-parse', config.integration) !== tip || must(tree, 'rev-parse', `refs/heads/${SYNC_BRANCH}`) !== sha) throw new Stop('drift');
   // 先寫 checkpoint 再快轉：寫到一半失敗時整合分支還沒動，重跑會重新合併、再寫一次（最後一行為準）；
   // 反過來的話重跑只看到「已包含」，補不回 regression 行，Probe 又印 NOT_IN_MAIN（#193 review）。
   recordSync(main, sha, `${sha} exit 0 sync-main${pass ? ` ${pass}` : ''}`, upstream);
   must(tree, 'switch', '-q', config.integration);
-  must(tree, 'merge', '--ff-only', '-q', SYNC_BRANCH);
+  must(tree, 'merge', '--ff-only', '-q', sha);
   must(tree, 'branch', '-d', SYNC_BRANCH);
   return { value: pass ? `${sha} ${pass}` : sha, moved: true };
 }

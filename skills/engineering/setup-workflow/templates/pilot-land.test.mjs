@@ -38,11 +38,12 @@ function write(root, files) {
 }
 
 // 假 regression 指令：每次呼叫在 $FAKE_CHECK_LOG 記下參數，以 $FAKE_CHECK_EXIT 結束（預設 0），通過時印 CHECK_PASS；有 $FAKE_CHECK_SLEEP 時先睡那麼多秒；
-// 有 $FAKE_CHECK_OUTPUT 時先印它（#810：上游漂移行）。
+// 有 $FAKE_CHECK_OUTPUT 時先印它（#810：上游漂移行）；有 $FAKE_CHECK_RUN 時先在工作樹執行它（#1007：Regression 期間改分支）。
 const FAKE_CHECK = `#!/bin/sh
 echo "check $*" >> "$FAKE_CHECK_LOG"
 [ -n "$FAKE_CHECK_OUTPUT" ] && printf '%s\\n' "$FAKE_CHECK_OUTPUT"
 [ -n "$FAKE_CHECK_SLEEP" ] && sleep "$FAKE_CHECK_SLEEP"
+[ -n "$FAKE_CHECK_RUN" ] && sh -c "$FAKE_CHECK_RUN"
 [ "\${FAKE_CHECK_EXIT:-0}" = 0 ] && echo "CHECK_PASS tests 1+2"
 exit "\${FAKE_CHECK_EXIT:-0}"
 `;
@@ -1172,6 +1173,20 @@ test('#1007 手動合併還留著衝突標記：STOP conflict-markers sync-main 
   write(f.stageTree, { 'same.txt': 'int\nup\n' });
   git(f.stageTree, 'commit', '-q', '-a', '--amend', '--no-edit');
   assertSynced(f, f.land('sync-main'), git(f.stageTree, 'rev-parse', 'HEAD'));
+});
+
+test('#1007 Regression 期間手動合併被 amend：STOP drift，整合分支不動；重跑在新的 SHA 上驗過才快轉', t => {
+  const { f, extraEnv, tip, resolve } = conflictedSync(t);
+  const sha = resolve('int\nup\n');
+  extraEnv.FAKE_CHECK_RUN = 'echo unverified > same.txt && git commit -q -a --amend --no-edit';
+  const moved = f.land('sync-main');
+  assert.equal(moved.status, 4, moved.stdout + moved.stderr);
+  assert.deepEqual(moved.lines, [`RESUME sync-main ${sha} merge`, 'STOP drift']);
+  assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), tip);
+  delete extraEnv.FAKE_CHECK_RUN;
+  const amended = git(f.stageTree, 'rev-parse', 'HEAD');
+  assert.notEqual(amended, sha);
+  assertSynced(f, f.land('sync-main'), amended);
 });
 
 test('#1007 pilot-land 自己合出的 sync-main 合併 Regression 沒過：重跑照舊重新合併，不印 RESUME', t => {
