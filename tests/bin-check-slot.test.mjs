@@ -151,6 +151,31 @@ test('名額 0：CI 不可用、工作樹不乾淨、CHECK_FULL=1 時以 heavy-s
   assert.equal(fx.read('slot-calls'), 'run --fallback --label ron-skills:bin-check -- bin/check --changed\n');
 });
 
+test('名額 0：checks 通過、checks-macos 沒取得 runner（#989）：不在本機重跑，exit 0、結果行註明 macOS 未驗，不記 stamp', t => {
+  const fx = fixture(t);
+  writeFileSync(join(fx.repo, 'scripts/check-stamp.mjs'), "import { appendFileSync } from 'node:fs';\nif (process.argv[2] === 'record') appendFileSync('runs', 'stamp\\n'); else console.log('tree1');\n");
+  fx.commit();
+  const result = fx.run([], { SLOT_QUOTA: '0', CI_RESULT: 'CI_UNAVAILABLE abc123 checks-macos:runner-not-acquired https://x/runs/5', CI_EXIT: '76' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.stdout.trim().split('\n').at(-1), 'CHECK_PASS_NO_MACOS ci abc123 https://x/runs/5 checks-macos:runner-not-acquired');
+  assert.equal(fx.read('slot-calls'), '', '不在本機重跑');
+  assert.equal(fx.read('runs'), '', '不跑檢查、不記 stamp');
+  assert.equal(existsSync(fx.lock), false);
+  // 對照：完整通過時同一個替身記得到 stamp。
+  assert.equal(fx.run([], { SLOT_QUOTA: '0' }).status, 0);
+  assert.equal(fx.read('runs'), 'stamp\n');
+});
+
+test('名額 0：checks-macos 被取消、checks 自己沒取得 runner 時照舊退回本機（#989）', t => {
+  for (const reason of ['checks-macos:cancelled', 'checks:runner-not-acquired', 'cancelled']) {
+    const fx = fixture(t);
+    fx.commit();
+    const result = fx.run([], { SLOT_QUOTA: '0', CI_RESULT: `CI_UNAVAILABLE abc123 ${reason} https://x/runs/5`, CI_EXIT: '76' });
+    assert.ok(result.stdout.split('\n').includes(`CHECK_CI_FALLBACK CI_UNAVAILABLE abc123 ${reason} https://x/runs/5`), result.stdout);
+    assert.equal(fx.read('slot-calls'), 'run --fallback --label ron-skills:bin-check -- bin/check\n');
+  }
+});
+
 test('沒設名額（quota 印 -）：和以前一樣直接經 slot，不呼叫 ci-run', t => {
   const fx = fixture(t);
   fx.commit();
