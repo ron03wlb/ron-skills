@@ -26,7 +26,7 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !ke
 // `screen` 是 `terminal read --screen` 回的畫面（沒給時同 `terminal read`：最後送出的文字）；`screenTakeover` 為 n 時第 n 次讀畫面那一刻新 session 才寫 pid 行
 // （等於在第一次 WAIT_MS 之後才登記，#819）；`readFails`／`readHangs` 讓讀畫面失敗或卡住。
 // 第二次 `terminal create` 開出 term_pilot2（重開的分頁）。分頁 status（不帶 `--screen` 的 `terminal read`）只在送出後的第二次讀起才套用下列設定
-// （第一次是 sendPrompt 的送達確認）：`exitedTabs` 列的分頁回 `status: exited`、送出時也不登記；`statusFails`／`statusHangs` 讓查 status 失敗或卡住；`closeDelayMs` 讓 `terminal close` 晚回，`closeMarks` 為真時 `terminal close` 在主 checkout 建 held-now（模擬關 exited 分頁時開始合併），`closeTakeover` 為真時關分頁那一刻有別的 session 登記，`relistFails` 為真時關過分頁之後的 `terminal list` 失敗（#962）。
+// （第一次是 sendPrompt 的送達確認）：`exitedTabs` 列的分頁回 `status: exited`、送出時也不登記；`statusFails`／`statusHangs` 讓查 status 失敗或卡住（卡住時先建 `<log>.status-hung`，證明真的進過這個分支，#1003）；`closeDelayMs` 讓 `terminal close` 晚回，`closeMarks` 為真時 `terminal close` 在主 checkout 建 held-now（模擬關 exited 分頁時開始合併），`closeTakeover` 為真時關分頁那一刻有別的 session 登記，`relistFails` 為真時關過分頁之後的 `terminal list` 失敗（#962）。
 function fixture(t, { createError = false, tuiUnsatisfied = 0, sendRejected = false, takeover = true, lateTakeover = false, waitHangs = false, createDelayMs = 0, orphanLate = false, takeoverName = 'ron-skills-ac', waitTimeouts = 0, listHangs = false, screen = null, screenTakeover = 0, readFails = false, readHangs = false, exitedTabs = [], statusFails = false, statusHangs = false, closeDelayMs = 0, closeTakeover = false, relistFails = false, closeMarks = false } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'pilot-handoff-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
@@ -62,7 +62,7 @@ const afterSend = () => {
 const statusRead = b === 'read' && !process.argv.includes('--screen') && afterSend();
 if (b === 'create') ${createError ? `fail('create_failed')` : `reply('create', { terminal: { handle: (fs.readFileSync(${JSON.stringify(log)}, 'utf8').match(/^terminal create /gm) || []).length > 1 ? 'term_pilot2' : 'term_pilot' } })`};
 else if (statusRead && ${statusFails}) fail('read_failed');
-else if (statusRead && ${statusHangs}) setInterval(() => {}, 1000);
+else if (statusRead && ${statusHangs}) fs.writeFileSync(${JSON.stringify(log)} + '.status-hung', ''), setInterval(() => {}, 1000);
 else if (statusRead && exitedTabs.includes(arg('--terminal'))) reply('read', { terminal: { status: 'exited', tail: [], draft: '' } });
 else if (b === 'wait' && ${waitHangs}) setInterval(() => {}, 1000);
 else if (b === 'wait' && (fs.readFileSync(${JSON.stringify(log)}, 'utf8').match(/terminal wait/g) || []).length <= ${waitTimeouts}) fail('timeout');
@@ -489,7 +489,8 @@ test('--to 對象 exited：STOP tab-exited <handle>、還原 coordinator 檔，�
 for (const [name, options] of [['失敗', { statusFails: true }], ['逾時', { statusHangs: true }]]) {
   test(`查分頁 status ${name}：視同還活著，照舊等滿 WAIT_MS 後 STOP pid-timeout`, t => {
     const { coordinator, original, log, handoff } = fixture(t, { takeover: false, ...options });
-    const result = handoff('42', { PILOT_HANDOFF_STEP_MS: '300' });
+    // 步驟上限也套在前面的 terminal list：太小時高負載下光啟動假 orca 就逾時，走不到查 status（#1003）。
+    const result = handoff('42', { PILOT_HANDOFF_STEP_MS: '3000' });
     assert.equal(result.status, 4, result.stdout + result.stderr);
     assert.equal(result.stdout.trim().split('\n').pop(), 'STOP pid-timeout term_pilot screen /loop /issue-pilot');
     assert.equal(readFileSync(coordinator, 'utf8'), original);
@@ -499,6 +500,7 @@ for (const [name, options] of [['失敗', { statusFails: true }], ['逾時', { s
     // 送達確認之後至少查過一次 status，失敗／逾時的分支確實跑到（審查 r3 P3）。
     const afterSend = calls.slice(calls.lastIndexOf('terminal send --terminal term_pilot '));
     assert.ok(afterSend.split('\n').filter(line => line === 'terminal read --terminal term_pilot --json').length >= 2, calls);
+    if (name === '逾時') assert.ok(existsSync(`${log}.status-hung`), `假 orca 沒有進過 statusHangs 分支\n${calls}`);
   });
 }
 
