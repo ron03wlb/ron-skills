@@ -945,6 +945,7 @@ test('push：沒有 --title 是用法錯誤 exit 2', t => {
  * set() 換狀態（重跑之間 CI 有了結論）；calls() 是 gh 的參數，一行一次。env 另帶 repo 名額 0（fixture 的主 checkout 目錄名是 repo）與 ci-run 時限 0（沒結論就 CI_PENDING）。
  * #857：狀態另可帶 `runs`（`gh run list` 回整個陣列）、`views`（`gh run view <id>` 依 run id 回）、`afterDispatch`（`gh workflow run` 之後換成這個狀態：dispatch 的 run 才出現）
  * 與 `afterCancel`（`gh run cancel` 之後換成這個狀態：run 結束，`--log-failed` 才讀得到）。
+ * `api` 是沿用查詢的回應 `{ runs, jobs }`（`gh api …/runs?…`、`gh api …/jobs?…`），缺的那個 exit 1。
  */
 function fakeCi(t, quota = 'repo=0') {
   const dir = mkdtempSync(join(realTmpdir(), 'pilot-land-ci-'));
@@ -960,11 +961,12 @@ const s = JSON.parse(fs.readFileSync(${JSON.stringify(state)}, 'utf8'));
 if (args.includes('--log-failed')) { if (s.failedLog === undefined) process.exit(1); process.stdout.write(s.failedLog); }
 else if (args[0] === 'workflow') { if (s.afterDispatch) fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify(s.afterDispatch)); }
 else if (args[1] === 'cancel') { if (s.afterCancel) fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify(s.afterCancel)); }
+else if (args[0] === 'api' && s.api) { const jobs = args[1].includes('/jobs?'); if (!s.api[jobs ? 'jobs' : 'runs']) process.exit(1); console.log(JSON.stringify(s.api[jobs ? 'jobs' : 'runs'])); }
 else if (args[1] === 'list') console.log(JSON.stringify(s.runs ?? (s.run ? [s.run] : [])));
 else console.log(JSON.stringify(s.views?.[args[2]] ?? s.view));
 `);
   chmodSync(join(dir, 'bin/gh'), 0o755);
-  const set = ({ run = null, view = {}, failedLog, runs, views, afterDispatch, afterCancel }) => writeFileSync(state, JSON.stringify({ run, view, failedLog, runs, views, afterDispatch, afterCancel }));
+  const set = ({ run = null, view = {}, failedLog, runs, views, afterDispatch, afterCancel, api }) => writeFileSync(state, JSON.stringify({ run, view, failedLog, runs, views, afterDispatch, afterCancel, api }));
   set({});
   return { set, calls: () => readFileSync(log, 'utf8'), env: { PATH: `${join(dir, 'bin')}:${process.env.PATH}`, HEAVY_CHECK_REPO_SLOTS: quota, PILOT_CI_TIMEOUT_S: '0' } };
 }
@@ -1595,4 +1597,105 @@ test('sync-main 的 Regression 沒過而 log 有上游漂移行（#810）：STOP
   assert.equal(result.status, 4, result.stdout + result.stderr);
   assert.equal(result.last, 'STOP upstream-drift sync-main grilling.patch pstack:no-prose');
   assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), tip);
+});
+
+// 沿用 worker 剛通過的 CI：staged SHA 只比成員多一個 merge commit、tree 相同時，不在 Stage 再跑一次。
+const REUSE_URL = 'https://github.com/o/r/actions/runs/70';
+/** 成員 1 的 candidate 在 CI 通過的狀態；本身（staged SHA）的 run 由 own 給，預設沒有（ci-run 會去 push，origin 拒收 pilot/stage-*，就退回本機跑 FAKE_CHECK）。 */
+function reusable(t, { extraEnv = {}, members = [{ n: 1, files: { 'a.txt': 'a\n' } }], own = {}, conclusion = 'success', ageSec = 0 } = {}) {
+  const ci = fakeCi(t);
+  const slots = mkdtempSync(join(realTmpdir(), 'pilot-land-reuse-'));
+  t.after(() => rmSync(slots, { recursive: true, force: true }));
+  // land() 每次呼叫才展開這個物件：測試改它就能換下一次執行的環境變數。
+  const landEnv = { ...ci.env, HEAVY_CHECK_DIR: slots, ...extraEnv };
+  const f = fixture(t, { members, extraEnv: landEnv });
+  const bare = join(f.temp, 'o', 'r.git');
+  git(f.repo, 'clone', '-q', '--bare', f.repo, bare);
+  git(f.repo, 'remote', 'add', 'origin', bare);
+  writeFileSync(join(bare, 'hooks/pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  git(f.repo, 'fetch', '-q', 'origin');
+  const head = git(f.repo, 'rev-parse', 'issue/1-x');
+  const at = new Date(Date.now() - ageSec * 1000).toISOString().replace(/\.\d+/, '');
+  const api = {
+    runs: { total_count: 1, workflow_runs: [{ id: 70, head_sha: head, event: 'push', path: '.github/workflows/checks.yml', status: 'completed', conclusion, run_attempt: 1, html_url: REUSE_URL, repository: { full_name: 'o/r' }, head_repository: { full_name: 'o/r' } }] },
+    jobs: { total_count: 1, jobs: [{ name: 'checks', head_sha: head, status: 'completed', conclusion, started_at: at, steps: [{ name: 'Checks on upstream main', conclusion }] }] },
+  };
+  ci.set({ ...own, api });
+  return { ...f, ci, head, env: landEnv, at };
+}
+
+test('沿用：tree 與成員剛通過的 candidate 相同時不重跑，regression 行、輸出與 PR body 都看得出是沿用', t => {
+  const f = reusable(t);
+  const result = f.land(f.key);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const sha = result.last.match(/^MERGED 1 ([0-9a-f]{40})$/)?.[1];
+  const tree = git(f.repo, 'rev-parse', `${sha}^{tree}`);
+  const note = `CI_REUSED ${REUSE_URL} tree ${tree} from ${f.head} checked ${f.at}`;
+  assert.ok(result.lines.includes(`REUSED 1 ${sha} ${note.slice('CI_REUSED '.length)}`), result.stdout);
+  assert.ok(f.read().includes(`\nregression: ${sha} exit 0 ${note}\n`), f.read());
+  assert.doesNotMatch(f.read(), /CI_PASS|CHECK_PASS/);
+  assert.equal(f.checks(), '');
+  const body = spawnSync('node', [storeScript('pilot-pr-body.mjs'), f.repo], { cwd: f.repo, encoding: 'utf8', env });
+  assert.ok(body.stdout.includes(`exit 0 ${note}`), body.stdout + body.stderr);
+});
+
+test('沿用關閉（PILOT_CI_REUSE_MAX_AGE_S=0）：不查來源，照舊等自己的 run；值不是數字是用法錯誤', t => {
+  const f = reusable(t, { extraEnv: { PILOT_CI_REUSE_MAX_AGE_S: '0' }, own: ciPass });
+  const result = f.land(f.key);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(f.read(), /^regression: [0-9a-f]{40} exit 0 CI_PASS /m);
+  assert.doesNotMatch(f.ci.calls(), /^api /m);
+  const bad = reusable(t, { extraEnv: { PILOT_CI_REUSE_MAX_AGE_S: 'off' } });
+  assert.equal(bad.land(bad.key).status, 2);
+});
+
+test('沿用不成立（來源失敗、超過 PILOT_CI_REUSE_MAX_AGE_S、兩個成員合起來 tree 不同）：照舊跑 Regression', t => {
+  for (const [reason, options] of [
+    ['run-failure', { conclusion: 'failure' }],
+    ['too-old', { ageSec: 600, extraEnv: { PILOT_CI_REUSE_MAX_AGE_S: '60' } }],
+    ['no-same-tree', { members: [{ n: 1, files: { 'a.txt': 'a\n' } }, { n: 2, files: { 'b.txt': 'b\n' } }] }],
+  ]) {
+    const f = reusable(t, options);
+    const result = f.land(f.key);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.doesNotMatch(result.stdout + f.read(), /REUSED/);
+    assert.match(readFileSync(join(f.repo, `.scratch/pilot/reg-${f.key}.log`), 'utf8'), new RegExp(`^CI_REUSE_NONE ${reason}`, 'm'));
+    assert.equal(f.checks(), 'check \n');
+  }
+});
+
+test('同一個 tree 的 Regression 沒過、或 stage 之後沒留下結論：不拿成員較早的通過蓋掉它，照舊跑', t => {
+  const cases = {
+    '這批記了沒過': (f, sha) => writeFileSync(f.file, `${f.read()}regression: ${sha} exit 1 CI_FAIL ${RUN_URL} Checks\n`),
+    '這批記了沒過、那個 SHA 已讀不到': f => writeFileSync(f.file, `${f.read()}regression: ${'9'.repeat(40)} exit 1\n`),
+    '別批記了沒過（成員移批）': (f, sha) => writeFileSync(join(dirname(f.file), 'batch-9.md'), `# batch 9\ncurrent: closed moved\nregression: ${sha} exit 1 CI_FAIL ${RUN_URL} Checks\n`),
+    '上次 stage 之後被中斷，沒寫 regression 行': (f, sha) => writeFileSync(f.file, f.read().replace(/^current: .*$/m, `current: staged ${sha} onto ${'8'.repeat(40)}\nregressing: ${sha} pid 999999999`)),
+  };
+  for (const [name, prepare] of Object.entries(cases)) {
+    const f = reusable(t);
+    prepare(f, f.head);
+    const result = f.land(f.key);
+    assert.equal(result.status, 0, `${name}\n${result.stdout}${result.stderr}`);
+    assert.doesNotMatch(result.stdout, /REUSED/, name);
+    assert.equal(f.checks(), 'check \n', name);
+  }
+});
+
+test('沿用後停在 hold：時限內重跑印 RESUME；關掉沿用或已超過時限時重新 stage、真的跑', t => {
+  for (const [name, change, real] of [
+    ['時限內', () => ({}), false],
+    ['關掉', () => ({ PILOT_CI_REUSE_MAX_AGE_S: '0' }), true],
+    ['超過時限', f => { writeFileSync(f.file, f.read().replace(/ checked \S+$/m, ' checked 2026-01-01T00:00:00Z')); f.ci.set({}); return {}; }, true],
+  ]) {
+    const f = reusable(t);
+    const hold = join(f.repo, '.scratch/pilot/hold');
+    writeFileSync(hold, '');
+    assert.equal(f.land(f.key).last, 'STOP hold', name);
+    rmSync(hold);
+    Object.assign(f.env, change(f));
+    const result = f.land(f.key);
+    assert.equal(result.status, 0, `${name}\n${result.stdout}${result.stderr}`);
+    assert.equal(result.lines[0].startsWith('RESUME '), !real, `${name}\n${result.stdout}`);
+    assert.equal(f.checks(), real ? 'check \n' : '', name);
+  }
 });
