@@ -116,7 +116,10 @@
 //                 整輪只印一行（第一個讀到的訊息），這些成員不印 WORKER 行、不算 STUCK、--apply 不寫，照 running 算容量；下一輪重試）｜
 //                 WORKER <n> SLOT_WAIT <秒>｜WORKER <n> SLOT_HELD <秒>（#644 第 3 項：超過 stuck-after、但旁邊的 heavy-slot.mjs 有排隊者或持有者的 cwd
 //                 是成員 worktree（或它底下）：worker 的 pre-commit、bin/check 在等全機重型檢查 slot 或正在跑，不是卡住；秒數是已等或已持有的秒數，
-//                 都有時印 SLOT_HELD，多個時取最久的；算 running、--apply 不寫。heavy-slot.mjs 不在旁邊、沒有 perl 時照舊印 STUCK stuck-after）｜
+//                 都有時印 SLOT_HELD，多個時取最久的；算 running、--apply 不寫。heavy-slot.mjs 不在旁邊、沒有 perl 時照舊往下判 SLOW／STUCK）｜
+//                 WORKER <n> SLOW <分鐘> <checkpoint|commit|check>（#1001：超過 stuck-after、上面 WAITING／SLOT_* 都不是，但仍在前進：worker checkpoint 或成員分支
+//                 最新 commit 在 30 分鐘內（commit 還要晚於 started），或成員 worktree 裡有還活著的 `bin/check`、`scripts/check.sh`；算 running、--apply 不寫。
+//                 已跑超過 stuck-after 的 2 倍、都沒有進展或讀不到時照舊印 STUCK stuck-after）｜
 //                 WORKER <n> PROMPT <要確認的檔或指令摘要>（#719：畫面底部是 Claude Code 的權限確認框（`Do you want …?`、`1.` 起的選項、`Esc to cancel`），
 //                 不等 stuck-after、不印 STUCK；摘要是 sensitive file 那行的動作與路徑、`Bash command` 的指令或問句；算 running、--apply 不寫；
 //                 只在畫面上方或累積輸出裡出現過的確認框不算。coordinator 通知人，不代按）
@@ -196,14 +199,14 @@
 // exit：0 印完；2 用法錯誤；4 `STOP retro-collect-in <path> missing`（只印這一行）；3 `--apply` 的 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，該 batch 沒寫、其他行照印，#345）；1 其他失敗（Bare guard 或 git status 失敗、APPLY_MISS、PARENT_APPLY_FAILED 等）。
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { changedUnits } from './lib/changed-units.mjs';
 import { mergeConflicts } from './lib/merge-tree.mjs';
 import { hasRefs, templateRefs } from './lib/template-refs.mjs';
-import { batchMembers, CheckpointLocked, checkpointCandidate, gateIssues, gateLines, gateSections, heldIssues, heldLine, isResolvedSection, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, pidAlive, readWorkerCheckpoint, regressingMark, requestBatchKey, tableCells, unaskedConfirms, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
+import { batchMembers, CheckpointLocked, checkpointCandidate, gateIssues, gateLines, gateSections, heldIssues, heldLine, isResolvedSection, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, pidAlive, readWorkerCheckpoint, regressingMark, requestBatchKey, tableCells, unaskedConfirms, updateCheckpoint, workerCheckpointPath, WORKER_STATE } from './lib/pilot-store.mjs';
 import { SPINNER, orca } from './orca-session-send.mjs';
 import { PENDING, check as capacityCheck, closeSession, envMissingLines, ledgerPath, machineCap, readLedger, report, sessionRows, touchSessions, validRepo } from './pilot-capacity.mjs';
 import { POOL_FIELDS, blockerOpenScope, landedOn, mainPause, pool, prerequisiteOf } from './issue-pool.mjs';
@@ -1341,7 +1344,81 @@ export async function workerState(ctx, member, now = Date.now(), saved = null) {
   if (waiting) return waiting;
   // 再看全機重型檢查 slot（#644 第 3 項）：worker 的 pre-commit、bin/check 在排隊或正在跑時不是卡住。
   const slot = await heavySlotState(member.worktree, now);
-  return slot ?? `STUCK stuck-after ${minutes}`;
+  if (slot) return slot;
+  // 仍在前進（#1001）只是慢；進展不能無限期延後 STUCK，超過上限就不再看。
+  const source = minutes <= Number(limit) * SLOW_LIMIT_FACTOR ? progressSource(ctx, member, started, now) : undefined;
+  return source ? `SLOW ${minutes} ${source}` : `STUCK stuck-after ${minutes}`;
+}
+
+/** checkpoint 或 commit 在這段時間內更新過才算進展（#1001）。 */
+const PROGRESS_WINDOW_MS = 30 * 60_000;
+/** 已跑時間超過 stuck-after 的這個倍數後，有進展也印 STUCK（#1001）。 */
+const SLOW_LIMIT_FACTOR = 2;
+
+/** 超過 stuck-after 的成員最近的進展來源：`checkpoint`、`commit`、`check`，依序取第一個；讀不到的來源當沒有進展，都沒有時 undefined（#1001）。 */
+function progressSource(ctx, member, started, now) {
+  const recent = time => now - time <= PROGRESS_WINDOW_MS;
+  if (recent(checkpointTime(member, ctx.workerState))) return 'checkpoint';
+  // 剛從新的 base 開出、還沒有自己的 commit 時，tip 早於 started，不算。
+  const committed = commitTime(ctx.checkout ?? member.worktree, member.branch);
+  if (committed > started && recent(committed)) return 'commit';
+  return checkRunning(member.worktree) ? 'check' : undefined;
+}
+
+/** worker checkpoint 的修改時間（毫秒）；讀不到時 NaN。 */
+function checkpointTime(member, pattern) {
+  try {
+    return statSync(workerCheckpointPath(member, pattern)).mtimeMs;
+  } catch {
+    return NaN;
+  }
+}
+
+/** 本機分支最新 commit 的時間（毫秒，committer date）；讀不到時 NaN。 */
+function commitTime(repo, branch) {
+  if (!repo || !branch) return NaN;
+  const result = git(repo, 'log', '-1', '--format=%ct', `refs/heads/${branch}`, '--');
+  return result.status === 0 && result.stdout.trim() ? Number(result.stdout) * 1000 : NaN;
+}
+
+/**
+ * ps 的命令列是不是專案的完整檢查：直接執行、或由 shell 執行 `bin/check`、`scripts/check.sh`（前面可有路徑，後面可有參數）。
+ * 檢查指令要在執行檔或 shell 腳本的位置：agent、language server 的參數與 `bash -c '…bin/check…'` 只是提到它，不算，否則停住的 worker 永遠有進展。
+ */
+const CHECK_COMMAND = /^(?:(?:\S*\/)?(?:ba|z|da|k)?sh\s+(?:-(?!\S*c)\S+\s+)*)?(?:\S*\/)?(?:bin\/check|scripts\/check\.sh)(?:\s|$)/;
+const PROCESS_READ = { encoding: 'utf8', timeout: 10_000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] };
+
+/** 成員 worktree（或它底下）有還活著的完整檢查；行程清單或 cwd 讀不到時 false。 */
+function checkRunning(worktree) {
+  if (!worktree || !isAbsolute(worktree)) return false;
+  let root;
+  try {
+    // 行程的 cwd 是解開 symlink 的路徑（macOS 的 /tmp、/var）。
+    root = realpathSync(worktree);
+  } catch {
+    return false;
+  }
+  const ps = spawnSync('ps', ['-A', '-ww', '-o', 'pid=', '-o', 'args='], PROCESS_READ);
+  if (ps.status !== 0) return false;
+  const pids = ps.stdout.split('\n').map(line => line.match(/^\s*(\d+)\s+(.*)$/)).filter(match => match && CHECK_COMMAND.test(match[2])).map(match => match[1]);
+  return processCwds(pids).some(cwd => cwd === root || cwd.startsWith(`${root}${sep}`));
+}
+
+/** 這些行程的 cwd：有 /proc 時讀它，讀不到的（macOS 沒有 /proc）改用 lsof；都讀不到的略過。 */
+function processCwds(pids) {
+  const cwds = [];
+  const rest = [];
+  for (const pid of pids) {
+    try {
+      cwds.push(readlinkSync(`/proc/${pid}/cwd`)); // portability-ok: 沒有 /proc（macOS）時改用 lsof
+    } catch {
+      rest.push(pid);
+    }
+  }
+  if (!rest.length) return cwds;
+  // 其中一個 pid 已結束時 lsof 也 exit 1，但其餘的照印：只看輸出。
+  const lsof = spawnSync('lsof', ['-a', '-d', 'cwd', '-p', rest.join(','), '-Fpn'], PROCESS_READ);
+  return [...cwds, ...(lsof.stdout ?? '').split('\n').filter(line => line.startsWith('n')).map(line => line.slice(1))];
 }
 
 /**
