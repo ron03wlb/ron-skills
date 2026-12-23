@@ -29,6 +29,15 @@ for (const [file, text] of Object.entries(step.write ?? {})) writeFileSync(file,
 if (step.first) process.stdout.write(step.first + '\\n');
 // 等 release 檔出現才往下；暫存目錄被清掉（測試中途失敗）時也結束，不留孤兒迴圈。
 if (step.wait) while (!existsSync(step.wait) && existsSync(dir)) await new Promise(done => setTimeout(done, 25));
+// 等檔案的行數夠了才往下；到上限就印 STOP 失敗，不卡住測試。
+if (step.waitLines) {
+  const { file, atLeast, capMs } = step.waitLines;
+  const count = () => (existsSync(file) ? readFileSync(file, 'utf8').split('\\n').length - 1 : 0);
+  for (const end = performance.now() + capMs; count() < atLeast && existsSync(dir);) {
+    if (performance.now() > end) { process.stdout.write('STOP wait-lines ' + count() + '\\n'); process.exit(4); }
+    await new Promise(done => setTimeout(done, 25));
+  }
+}
 if (step.delay) await new Promise(done => setTimeout(done, step.delay));
 // 只殺工作行程（本 stub 的父行程），不殺群組：它的 exit hook 不跑，不寫 exit 檔。
 if (step.killWorker) { process.kill(process.ppid, 'SIGKILL'); process.exit(1); }
@@ -296,22 +305,26 @@ test('鏈自己出錯（batch checkpoint 讀不了）：照樣印 STOP push erro
  * #1008（同 #965）：PATH 最前面放一支假 ps，查 lstart 的呼叫才動手，其餘照轉真的 ps。
  * `drift`：每次在 lstart 後面多接一個遞增的序號，模擬 WSL 牆鐘被調整時同一個行程的 lstart 字串改變；
  * `flaky`：第 2 到第 7 次查 lstart 時 exit 1、什麼都不印（重負載下 ps 暫時失敗，連續六次）。
+ * 每次查都記進 trace；前一筆是 slowForeground 記的暫停時，另在 polls 加一行：等待迴圈裡查的次數，不含 exit 檔出現後（或誤判已死後）收尾等待連續查的那些。
  */
 function fakePs(f, mode) {
   const dir = join(f.temp, 'fake-ps');
   mkdirSync(dir);
   const real = spawnSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim();
   const count = join(dir, 'count');
+  const trace = join(dir, 'trace');
+  const polls = join(dir, 'polls');
   writeFileSync(join(dir, 'ps'), `#!/bin/sh
 case " $* " in *lstart=*) ;; *) exec '${real}' "$@" ;; esac
 n=$(cat '${count}' 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > '${count}'
+[ "$(tail -n 1 '${trace}' 2>/dev/null)" = pause ] && echo x >> '${polls}'; echo ps >> '${trace}'
 ${mode === 'drift'
     ? `'${real}' "$@" | sed "s/\\$/ +$n/"`
     : `[ "$n" -ge 2 ] && [ "$n" -le 7 ] && exit 1\nexec '${real}' "$@"`}
 `);
   chmodSync(join(dir, 'ps'), 0o755);
   f.env = { ...f.env, PATH: `${dir}:${f.env.PATH}` };
-  return () => Number(existsSync(count) ? readFileSync(count, 'utf8') : 0);
+  return { polls, trace, calls: () => Number(existsSync(count) ? readFileSync(count, 'utf8') : 0) };
 }
 
 /** 讓前景那支看不到 /proc（macOS 的樣子）：讀 /proc 一律 ENOENT，existsSync 也說沒有。 */
@@ -346,17 +359,42 @@ test('#1008 lstart 在執行中改變、push 印 STOP：前景那支以工作行
   assert.equal(result.last, 'STOP push checks 12');
 });
 
-test('#1008 沒有 /proc、ps 暫時失敗（連續六次 exit 1）：改用 ps，查不出結果時繼續等到 LANDED_MAIN、exit 0', t => {
-  const f = fixture(t);
-  f.plan({ land: { delay: 9000, lines: [f.landed], code: 0 } });
-  const calls = fakePs(f, 'flaky');
-  hideProc(f);
-  const result = f.run('--title', 'x', ...REPO);
-  assert.doesNotMatch(result.stderr, /沒留下 exit code/);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.equal(result.last, `LANDED_MAIN 12 ${f.merge} closed 7-42,req-12`);
-  assert.ok(calls() > 7, `沒有 /proc 時要以 ps 判斷：只查了 ${calls()} 次`);
-});
+/** trace 裡兩次查 ps 之間最多隔幾圈暫停。 */
+const longestGap = trace => Math.max(...readFileSync(trace, 'utf8').split('ps\n').slice(0, -1).map(part => part.split('\n').length - 1));
+
+/**
+ * 只對前景那支生效的 preload：讓它看不到 /proc（macOS 的樣子），並把等待迴圈的每圈暫停（50 ms）記進 trace；
+ * `slowMs` 是每圈實際暫停的毫秒數，模擬計時較慢的機器（#1040：由 log 推算 macOS runner 約 150 ms）。
+ */
+function slowForeground(f, trace, slowMs) {
+  const preload = join(f.temp, 'slow-foreground.cjs');
+  writeFileSync(preload, `if (!process.env.PILOT_LAND_MAIN_DETACHED && /pilot-land-main\\.mjs$/.test(process.argv[1] ?? '')) {
+  const fs = require('node:fs'); const { readFileSync, existsSync } = fs; const proc = file => /^\\/proc\\//.test(String(file));
+  fs.readFileSync = (file, ...rest) => { if (proc(file)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return readFileSync(file, ...rest); };
+  fs.existsSync = file => !proc(file) && existsSync(file); require('node:module').syncBuiltinESMExports();
+  const wait = Atomics.wait;
+  Atomics.wait = (array, index, value, ms) => { if (ms === 50) fs.appendFileSync(${JSON.stringify(trace)}, 'pause\\n'); return wait(array, index, value, ms === 50 ? ${slowMs} : ms); };
+}
+`);
+  f.env = { ...f.env, NODE_OPTIONS: `--require=${preload}` };
+}
+
+for (const [name, slowMs] of [['', 50], ['，每圈暫停慢成 150 ms（#1040）', 150]]) {
+  test(`#1008 沒有 /proc、ps 暫時失敗（連續六次 exit 1）：改用 ps，查不出結果時繼續等到 LANDED_MAIN、exit 0${name}`, t => {
+    const f = fixture(t);
+    const ps = fakePs(f, 'flaky');
+    // 工作行程等到等待迴圈查滿 7 次（失敗六次、恢復一次；之前另有一次取身分）才往下；到上限仍不夠就失敗，不會卡住。
+    f.plan({ land: { waitLines: { file: ps.polls, atLeast: 7, capMs: 120000 }, lines: [f.landed], code: 0 } });
+    slowForeground(f, ps.trace, slowMs);
+    const result = f.run('--title', 'x', ...REPO);
+    assert.doesNotMatch(result.stderr, /沒留下 exit code/);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(result.last, `LANDED_MAIN 12 ${f.merge} closed 7-42,req-12`);
+    assert.ok(ps.calls() > 7, `沒有 /proc 時要以 ps 判斷：只查了 ${ps.calls()} 次`);
+    // 每圈至少 150 ms 時一秒最多約 7 圈；機器忙時每圈更久、圈數更少。以圈數計時的寫法固定隔 20 圈（實際 3 秒）。
+    if (slowMs === 150) assert.ok(longestGap(ps.trace) <= 10, `約每秒要查一次存活：兩次之間隔了 ${longestGap(ps.trace)} 圈暫停`);
+  });
+}
 
 for (const [name, hide] of [['', false], ['（沒有 /proc，改用 ps）', true]]) {
   test(`#1008 工作行程被 kill -9、沒寫 exit code${name}：照舊印沒留下 exit code、exit 1`, t => {
