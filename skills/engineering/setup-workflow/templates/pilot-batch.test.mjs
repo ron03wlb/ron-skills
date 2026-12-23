@@ -7,11 +7,12 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FAST, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
+import { parseBatch } from './pilot-probe.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./pilot-batch.mjs', import.meta.url));
 const A = 'a'.repeat(40);
@@ -661,4 +662,341 @@ test('accept 與 resume 讓成員離開 stop 時移除它的 held 行', t => {
   const orca = orcaFixture(t, { 234: `${batchText('234', 'dispatched 2026-12-02T09:00:00+08:00', [row(234, 'stop')])}${HELD(234, '暫緩')}` }, { screens: { term_234: [OLD_STOP, '❯'] } });
   assert.equal(orca.run('resume', '234', '234', '--note', '繼續').stdout, 'RESUMED 234 234\n');
   assert.doesNotMatch(orca.read('234'), /^held: /m);
+});
+
+// rehandle、gone（#994，investing#1048）：重開機後分頁 handle 全部換掉，只能手改 checkpoint 的 handle 與 state，帳本也沒跟著改。
+// `tabs` 是 handle → `{ tail, status, at }`（at 是分頁所在的 worktree，給了才列進 terminal list），不在表裡的 handle 回 terminal_handle_stale；
+// tail 是 null 時讀取失敗（Orca 暫時不能用）。checkout 是有一個 commit 的 git repo，目錄名（帳本的 repo 名稱）是 `app`。
+// 選用檔用 join 組路徑：`new URL` 的引數會被當成相依帶進 consumer（lib/template-refs.mjs，#870）。
+const PILOT_DISPATCH = join(import.meta.dirname, 'pilot-dispatch.mjs');
+const AGENT = ['❯', '  ⏵⏵ bypass permissions on (shift+tab to cycle)'];
+const SHELL = ['ron@NB:~/w$ '];
+function staleFixture(t, batches, tabs, ledgerRows = [], { hooks = [], extraEnv = {} } = {}) {
+  const temp = mkdtempSync(join(realTmpdir(), 'pilot-batch-stale-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const dir = join(temp, 'app');
+  const tree = join(temp, 'tree');
+  const pilot = join(dir, '.scratch/pilot');
+  mkdirSync(pilot, { recursive: true });
+  mkdirSync(tree);
+  for (const args of [['init', '-q', '-b', 'main'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'base'], ['branch', 'pilot/integration']]) {
+    assert.equal(spawnSync('git', ['-C', dir, ...args]).status, 0);
+  }
+  for (const [key, text] of Object.entries(batches)) writeFileSync(join(pilot, `batch-${key}.md`), text.replaceAll('<tree>', tree));
+  const ledger = join(temp, 'workers.tsv');
+  writeFileSync(ledger, ledgerRows.map(([repo, n]) => `${repo}\t${n}\t${new Date().toISOString()}\n`).join(''));
+  const cli = join(temp, 'orca');
+  writeFileSync(cli, `#!/usr/bin/env node
+${fakeOrcaPrelude()}
+const [a, b] = process.argv.slice(2);
+${orcaReplySource()}
+const tabs = ${JSON.stringify(tabs).replaceAll('<tree>', tree)};
+const sentFile = ${JSON.stringify(join(temp, 'sent'))};
+if (a === 'worktree') { reply('worktree-list'); process.exit(0); }
+if (b === 'list') { const terminals = Object.entries(tabs).filter(([, tab]) => tab.at).map(([handle, tab]) => ({ handle, worktreePath: tab.at })); reply('list', { terminals, totalCount: terminals.length }); process.exit(0); }
+// on 的第 at 次讀取（從 1 起）先把 text 寫進 file，或建出目錄 dir：模擬等 Orca 期間別人改了狀態。hang 時不回應。 tail 是該次起的畫面，fail 是該次起回的錯誤碼。
+const hooks = ${JSON.stringify(hooks).replaceAll('<tree>', tree).replaceAll('<pilot>', pilot)};
+if (b === 'read') {
+  const countFile = ${JSON.stringify(join(temp, 'reads-'))} + arg('--terminal');
+  const at = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) : 0) + 1;
+  fs.writeFileSync(countFile, String(at));
+  for (const hook of hooks.filter(hook => hook.on === arg('--terminal') && hook.at === at)) {
+    if (hook.dir) fs.mkdirSync(hook.dir, { recursive: true });
+    if (hook.file) { fs.mkdirSync(require('path').dirname(hook.file), { recursive: true }); fs.writeFileSync(hook.file, hook.text ?? fs.readFileSync(hook.file, 'utf8').replace(...hook.replace)); }
+  }
+}
+const tab = tabs[arg('--terminal')];
+if (b === 'read') {
+  const at = Number(fs.readFileSync(${JSON.stringify(join(temp, 'reads-'))} + arg('--terminal'), 'utf8'));
+  for (const hook of hooks.filter(hook => hook.on === arg('--terminal') && at >= hook.at)) {
+    if (hook.tail) tab.tail = hook.tail;
+    if (hook.fail) { fail(hook.fail); process.exit(1); }
+  }
+}
+if (tab?.hang) { setInterval(() => {}, 1000); return; }
+if (!tab) { fail('terminal_handle_stale'); process.exit(1); }
+if (tab.tail === null) { process.stderr.write('Unable to locate Orca.exe\\n'); process.exit(1); }
+if (b === 'wait') reply('wait', { wait: { satisfied: true } });
+else if (b === 'send') { fs.appendFileSync(sentFile, arg('--text') + '\\n'); reply('send'); }
+else reply('read', { terminal: { status: tab.status ?? 'running', tail: [...(fs.existsSync(sentFile) ? fs.readFileSync(sentFile, 'utf8').split('\\n').filter(Boolean).map(text => '> ' + text) : []), ...tab.tail], draft: '' } });
+`);
+  chmodSync(cli, 0o755);
+  // 假 gh 一律失敗：接著派工只看容量那幾行，不碰真的 tracker。
+  mkdirSync(join(temp, 'bin'));
+  writeFileSync(join(temp, 'bin/gh'), '#!/bin/sh\nexit 1\n');
+  chmodSync(join(temp, 'bin/gh'), 0o755);
+  const env = { ...process.env, ...FAST, PATH: `${join(temp, 'bin')}:${process.env.PATH}`, ORCA_CLI_COMMAND: cli, PILOT_BATCH_ORCA_MS: '60000', PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '3', CLAUDE_CONFIG_DIR: join(temp, 'claude'), ...extraEnv };
+  const run = (...args) => spawnSync('node', [SCRIPT, dir, ...args], { encoding: 'utf8', env, timeout: 30000 });
+  const dispatch = (...args) => spawnSync('node', [PILOT_DISPATCH, ...args], { encoding: 'utf8', env, cwd: dir });
+  const read = key => readFileSync(join(pilot, `batch-${key}.md`), 'utf8');
+  const counts = () => readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map(line => line.split('\t').slice(0, 2).join('='));
+  return { run, dispatch, read, counts, dir, tree, pilot };
+}
+const staleRow = (n, { worktree = `/nonexistent/issue-${n}`, state = 'running', handle = `term_${n}` } = {}) => row(n, state).replace(`/w/issue-${n}`, worktree).replace(`term_${n}`, handle);
+const AT = 'dispatched 2026-12-23T10:00:00+08:00';
+/** #996 換了 handle（旁邊有空 shell），#997 照常在跑，#998 的分頁已結束；帳本記的是舊數字。 */
+const moved = (state = 'running') => [
+  { 996: batchText('996', AT, [staleRow(996, { worktree: '<tree>', state })]), '997-998': batchText('997-998', AT, [row(997, 'running'), row(998, 'running')]) },
+  { term_shell: { tail: SHELL, at: '<tree>' }, term_new: { tail: AGENT, at: '<tree>' }, term_997: { tail: AGENT }, term_998: { tail: ['Bye!'], status: 'exited' } },
+  [['app', 3], ['other', 1]],
+];
+
+test('rehandle：同一 worktree 的 agent 分頁換進該列、記 rehandled 行、帳本是整個 repo 的在跑數；接著 resume 送得到新分頁', t => {
+  const { run, read, counts } = staleFixture(t, ...moved());
+  const result = run('rehandle', '996', '996', 'term_new');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.stdout, 'REHANDLED 996 996 term_996 -> term_new\nREPORTED app 2 3/3\n');
+  assert.match(read('996'), /\| term_new \| 2026-10-31T11:29:04\+08:00 \| 90m \| running \|/);
+  assert.match(read('996'), /\nrehandled: #996 \S+ term_996 -> term_new\n$/);
+  assert.deepEqual(counts(), ['app=2', 'other=1']);
+  assert.equal(run('resume', '996', '996', '--note', '重開機，請繼續').stdout, 'RESUMED 996 996\n');
+  assert.ok(!read('996').includes('rehandled:'), read('996'));
+  assert.equal(run('resume', '996', '996', '--note', '再一次').stdout, 'STOP 996 state running\n');
+});
+
+test('rehandle：stop 列不帶 handle 時取唯一的 agent 分頁，state 不變', t => {
+  const { run, read } = staleFixture(t, ...moved('stop'));
+  assert.match(run('rehandle', '996', '996').stdout, /^REHANDLED 996 996 term_996 -> term_new\n/);
+  assert.match(read('996'), /\| term_new \|.*\| stop \|/);
+});
+
+test('rehandle 後的 running 列：move 帶走 rehandled 行；新分頁已有結果行時 resume 停下，不把它記成舊結果', t => {
+  const [batches, tabs, ledger] = moved();
+  tabs.term_new.tail = ['STOP 996 decision x', ...AGENT];
+  const { run, read } = staleFixture(t, { '995-996': batches[996].replace('# batch 996', '# batch 995-996') }, tabs, ledger);
+  assert.equal(run('rehandle', '995-996', '996').status, 0);
+  assert.equal(run('resume', '995-996', '996', '--note', 'x').stdout, 'STOP 996 unapplied-result STOP 996 decision x\n');
+  run('move', '995-996', '996');
+  assert.match(read('996'), /\nrehandled: #996 /);
+});
+
+test('rehandle 分不出來或條件不成立時 STOP，checkpoint 與帳本都不變', t => {
+  const cases = [
+    [{ term_a: { tail: AGENT, at: '<tree>' }, term_b: { tail: AGENT, at: '<tree>' } }, [], 'STOP 996 many-agents term_a=agent term_b=agent'],
+    [{ term_a: { tail: AGENT, at: '<tree>' }, term_b: { tail: AGENT, at: '<tree>' } }, ['term_a'], 'STOP 996 many-agents term_a=agent term_b=agent'],
+    [{ term_shell: { tail: SHELL, at: '<tree>' } }, ['term_shell'], 'STOP 996 no-agent term_shell=shell'],
+    [{ term_shell: { tail: SHELL, at: '<tree>' }, term_new: { tail: AGENT, at: '<tree>' } }, ['term_shell'], 'STOP 996 agent term_new'],
+    [{ term_996: { tail: AGENT, at: '<tree>' } }, [], 'STOP 996 handle-live term_996'],
+    [{ term_996: { tail: null } }, [], 'STOP 996 orca Unable to locate Orca.exe'],
+  ];
+  for (const [tabs, args, stop] of cases) {
+    const { run, read, counts } = staleFixture(t, { 996: moved()[0][996] }, tabs, [['app', 3]]);
+    const before = read('996');
+    const result = run('rehandle', '996', '996', ...args);
+    assert.equal(result.stdout, `${stop}\n`);
+    assert.equal(result.status, 4, result.stderr);
+    assert.equal(read('996'), before);
+    assert.deepEqual(counts(), ['app=3']);
+  }
+  const gone = staleFixture(t, { 946: batchText('946', AT, [staleRow(946)]) }, {});
+  assert.equal(gone.run('rehandle', '946', '946').stdout, 'STOP 946 worktree gone /nonexistent/issue-946\n');
+});
+
+/** #946 的 worktree 已不在、#997 在跑；帳本連別的 repo 剛好滿。 */
+const goneFixture = t => staleFixture(t,
+  { 946: batchText('946', AT, [staleRow(946)]), 997: batchText('997', AT, [row(997, 'running')]) },
+  { term_997: { tail: AGENT } }, [['app', 2], ['other', 1]]);
+
+test('gone：worktree 已不在的列改成 stop、帳本是其餘在跑的成員數', t => {
+  const { run, read, counts } = goneFixture(t);
+  const result = run('gone', '946', '946');
+  assert.equal(result.stdout, 'GONE 946 946\nREPORTED app 1 2/3\n', result.stderr);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(read('946'), batchText('946', AT, [staleRow(946, { state: 'stop' })]));
+  assert.deepEqual(counts(), ['app=1', 'other=1']);
+});
+
+// pilot-dispatch.mjs 是選用檔：宣告成 requires 會把它的相依帶進只要 pilot-probe 的 repo（#870），所以缺檔時跳過；正本目錄（templates/）不跳過，缺了就是紅。
+const NO_DISPATCH = basename(import.meta.dirname) !== 'templates' && !existsSync(PILOT_DISPATCH) && '同目錄沒有 pilot-dispatch.mjs（選用檔）';
+test('gone 之後緊接著 pilot-dispatch.mjs --capacity 不印 STOP capacity，中間不必跑 Probe', { skip: NO_DISPATCH }, t => {
+  const { run, dispatch } = goneFixture(t);
+  assert.match(dispatch('990', '990:x', '--capacity').stdout, /^STOP capacity 4\/3 app=2 other=1 \+1 → node scripts\/pilot-capacity\.mjs wait 1$/m);
+  assert.equal(run('gone', '946', '946').status, 0);
+  const next = dispatch('990', '990:x', '--capacity').stdout;
+  assert.doesNotMatch(next, /STOP capacity/);
+  assert.match(next, /^CAPACITY ok 3\/3$/m);
+});
+
+test('gone：req-<n> 的 `-` 列也收', t => {
+  const text = batchText('req-5', AT, [staleRow(5)]).replace('| 5 |', '| - |');
+  const { run, read } = staleFixture(t, { 'req-5': text }, {});
+  assert.match(run('gone', 'req-5', 'req-5').stdout, /^GONE req-5 req-5\n/);
+  assert.match(read('req-5'), /^\| - \|.*\| stop \|/m);
+});
+
+test('gone：worktree 還在、handle 仍有效、讀不到、已存下結果、不是 running 時 STOP，checkpoint 與帳本都不變', t => {
+  const cases = [
+    [{ worktree: '<tree>' }, {}, 'STOP 946 worktree present <tree>'],
+    [{}, { term_946: { tail: AGENT } }, 'STOP 946 handle-live term_946'],
+    [{}, { term_946: { tail: null } }, 'STOP 946 orca Unable to locate Orca.exe'],
+    [{ state: 'done' }, {}, 'STOP 946 state done'],
+    [{ worktree: 'issue-946' }, {}, 'STOP 946 worktree unknown issue-946'],
+    [{}, {}, 'STOP 946 unapplied-result STOP decision x', 'STOP 946 decision x'],
+  ];
+  for (const [cells, tabs, stop, saved] of cases) {
+    const { run, read, counts, tree, pilot } = staleFixture(t, { 946: batchText('946', AT, [staleRow(946, cells)]) }, tabs, [['app', 3]]);
+    if (saved) {
+      mkdirSync(join(pilot, 'results'));
+      writeFileSync(join(pilot, 'results/term_946'), `${new Date().toISOString()} ${saved}\n`);
+    }
+    const before = read('946');
+    const result = run('gone', '946', '946');
+    assert.equal(result.stdout, `${stop.replace('<tree>', tree)}\n`);
+    assert.equal(result.status, 4, result.stderr);
+    assert.equal(read('946'), before);
+    assert.deepEqual(counts(), ['app=3']);
+  }
+});
+
+// review 1（#994）：等 Orca 期間 watch 存下結果、worktree 被重建、列被改寫時，要在最後一次讀取之後重驗，不能照等待前的值寫。
+test('gone、rehandle：最後一次讀 Orca 期間出現結果、worktree 重建或列的 state 改變時 STOP，不改檔', t => {
+  const at = new Date().toISOString();
+  const back = join(realTmpdir(), `pilot-batch-back-${process.pid}`);
+  t.after(() => rmSync(back, { recursive: true, force: true }));
+  const text = batchText('946', AT, [staleRow(946, { worktree: back })]);
+  const result = staleFixture(t, { 946: text }, {}, [], { hooks: [{ on: 'term_946', at: 1, file: '<pilot>/results/term_946', text: `${at} DONE 946 ${A}\n` }] });
+  assert.equal(result.run('gone', '946', '946').stdout, `STOP 946 unapplied-result DONE ${A}\n`);
+  assert.equal(result.read('946'), text);
+  const rebuilt = staleFixture(t, { 946: text }, {}, [], { hooks: [{ on: 'term_946', at: 1, dir: back }] });
+  assert.equal(rebuilt.run('gone', '946', '946').stdout, `STOP 946 worktree present ${back}\n`);
+  assert.equal(rebuilt.read('946'), text);
+  const [batches, tabs, ledger] = moved();
+  const late = staleFixture(t, batches, tabs, ledger, { hooks: [{ on: 'term_new', at: 2, file: '<pilot>/results/term_996', text: `${at} DONE 996 ${A}\n` }] });
+  assert.equal(late.run('rehandle', '996', '996').stdout, `STOP 996 unapplied-result DONE ${A}\n`);
+  const changed = staleFixture(t, batches, tabs, ledger, { hooks: [{ on: 'term_new', at: 1, file: '<pilot>/batch-996.md', replace: ['| running |', '| done |'] }] });
+  assert.equal(changed.run('rehandle', '996', '996').stdout, 'STOP 996 changed\n');
+  assert.ok(!changed.read('996').includes('term_new'));
+});
+
+// review 2（#994）：剛換過 handle 的 running 列 resume 時，watch 存下或 Probe 寫回的結果不能被蓋掉。
+test('resume 剛換過 handle 的 running 列：已存下的結果 STOP、不送；送出期間列變成 done 或存下結果時 STOP delivered，不改檔', t => {
+  const at = () => new Date().toISOString();
+  const [batches, tabs, ledger] = moved();
+  const rehandled = hooks => {
+    const fx = staleFixture(t, { 996: batches[996].replace('term_996', 'term_new') + 'rehandled: #996 2026-12-23T10:00:00+08:00 term_996 -> term_new\n' }, tabs, ledger, { hooks });
+    return { ...fx, resume: () => fx.run('resume', '996', '996', '--note', '繼續').stdout, sent: () => existsSync(join(fx.dir, '../sent')) };
+  };
+  const saved = rehandled([]);
+  mkdirSync(join(saved.pilot, 'results'));
+  writeFileSync(join(saved.pilot, 'results/term_new'), `${at()} DONE 996 ${A}\n`);
+  assert.equal(saved.resume(), `STOP 996 unapplied-result DONE ${A}\n`);
+  assert.equal(saved.sent(), false);
+  // resume 讀畫面、累積輸出各一次，送出前讀一次輸出與 draft；第 4 次讀取起 note 已送出、在確認送達。
+  const applied = rehandled([{ on: 'term_new', at: 4, file: '<pilot>/batch-996.md', replace: ['| running | |', `| done | ${A} |`] }]);
+  assert.equal(applied.resume(), 'STOP 996 delivered state done\n');
+  assert.match(applied.read('996'), new RegExp(`\\| done \\| ${A} \\|`));
+  const late = rehandled([{ on: 'term_new', at: 4, file: '<pilot>/results/term_new', text: `${at()} DONE 996 ${A}\n` }]);
+  assert.equal(late.resume(), `STOP 996 delivered unapplied-result DONE ${A}\n`);
+  assert.ok(late.read('996').includes('rehandled:'));
+});
+
+// fresh-994：resume 等 Orca 期間（讀畫面、讀累積輸出、等 TUI 就緒、讀 draft）列變成別的 state 或換了 handle 時 note 不送；送出後才變時 STOP delivered。
+test('resume 等待期間列被改寫：送出前 STOP、不送；送出後 STOP delivered；都不改列、不清 rehandled 行', t => {
+  const [, tabs, ledger] = moved();
+  const cases = [
+    ['running', ['| running |', '| done |'], 'state done'],
+    ['running', ['| term_new |', '| term_newer |'], 'state running'],
+    ['stop', ['| stop |', '| done |'], 'state done'],
+    ['stop', ['| term_new |', '| term_newer |'], 'changed'],
+    ['done', ['| done |', '| stop |'], 'state stop'],
+    ['done', ['| term_new |', '| term_newer |'], 'changed'],
+  ];
+  const seen = [];
+  for (const [state, replace, cause] of cases) {
+    // 1 讀畫面、2 讀累積輸出、3 送出前讀輸出與 draft（在等 TUI 就緒之後）、4 確認送達：第 3 次之後直接送，中間不再等 Orca，draft 才不會過期。
+    for (const at of [1, 2, 3, 4]) {
+      const text = moved(state)[0][996].replace('term_996', 'term_new') + 'rehandled: #996 2026-12-23T10:00:00+08:00 term_996 -> term_new\n';
+      const fx = staleFixture(t, { 996: text }, tabs, ledger, { hooks: [{ on: 'term_new', at, file: '<pilot>/batch-996.md', replace }] });
+      const { stdout, status } = fx.run('resume', '996', '996', '--note', '繼續');
+      const sent = existsSync(join(fx.dir, '../sent'));
+      seen.push([state, replace[1], at, stdout, status, sent, fx.read('996') === text.replace('<tree>', fx.tree).replace(...replace)]);
+      assert.deepEqual(seen.at(-1), [state, replace[1], at, `STOP 996 ${at === 4 ? 'delivered ' : ''}${cause}\n`, 4, at === 4, true]);
+    }
+  }
+});
+
+test('resume：note 已送出、確認送達失敗時列已換 handle，仍印 STOP delivered', t => {
+  const [, tabs, ledger] = moved();
+  const text = moved('stop')[0][996].replace('term_996', 'term_new');
+  const { run, read } = staleFixture(t, { 996: text }, tabs, ledger, { hooks: [{ on: 'term_new', at: 4, file: '<pilot>/batch-996.md', replace: ['term_new', 'term_newer'], fail: 'terminal_handle_stale' }] });
+  assert.equal(run('resume', '996', '996', '--note', '繼續').stdout, 'STOP 996 delivered changed\n');
+  assert.ok(read('996').includes('term_newer'));
+});
+
+test('resume 剛換過 handle 的 running 列：等 TUI 就緒期間畫面出現結果行時 STOP unapplied-result，不送', t => {
+  const [batches, tabs, ledger] = moved();
+  const text = batches[996].replace('term_996', 'term_new') + 'rehandled: #996 2026-12-23T10:00:00+08:00 term_996 -> term_new\n';
+  const fx = staleFixture(t, { 996: text }, tabs, ledger, { hooks: [{ on: 'term_new', at: 3, tail: [`DONE 996 ${A}`, ...AGENT] }] });
+  assert.equal(fx.run('resume', '996', '996', '--note', '繼續').stdout, `STOP 996 unapplied-result DONE 996 ${A}\n`);
+  assert.equal(existsSync(join(fx.dir, '../sent')), false);
+});
+
+// 換 handle 兩次（第二次在別的 checkpoint 行之後）：重跑只看最後一筆 rehandled，和 resume 同一個解析。
+test('rehandle 重跑：有多筆 rehandled 行時取最後一筆', t => {
+  const [batches, tabs, ledger] = moved();
+  const text = batches[996].replace('term_996', 'term_new') + ['term_a -> term_b', 'term_b -> term_new'].map(pair => `rehandled: #996 2026-12-23T10:00:00+08:00 ${pair}\n`).join('');
+  const { run } = staleFixture(t, { 996: text }, tabs, ledger);
+  assert.match(run('rehandle', '996', '996').stdout, /^REHANDLED 996 996 term_b -> term_new\n/);
+});
+
+test('gone、rehandle：帳本寫不進去時 exit 1，修好後重跑同一行補寫帳本、不再改列', t => {
+  for (const [args, first] of [[['gone', '946', '946'], 'GONE 946 946\n'], [['rehandle', '996', '996', 'term_new'], 'REHANDLED 996 996 term_996 -> term_new\n']]) {
+    const [batches, tabs] = moved();
+    const { run, read, counts, dir } = staleFixture(t, { ...batches, 946: batchText('946', AT, [staleRow(946)]) }, tabs, [['app', 9]]);
+    const lock = join(dir, '../workers.tsv');
+    renameSync(lock, `${lock}.aside`);
+    mkdirSync(lock);
+    const failed = run(...args);
+    assert.equal(failed.stdout, first);
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /^WARN capacity-report /m);
+    rmSync(lock, { recursive: true });
+    renameSync(`${lock}.aside`, lock);
+    const key = args[1];
+    const before = read(key);
+    const again = run(...args);
+    assert.equal(again.status, 0, again.stderr);
+    assert.ok(again.stdout.startsWith(`${first}REPORTED app `), again.stdout);
+    assert.equal(read(key), before);
+    assert.notDeepEqual(counts(), ['app=9']);
+  }
+});
+
+test('重數帳本期間別的成員以同一個 handle 被 resume：照新的一輪算在跑', t => {
+  const text = batchText('997', AT, [row(997, 'running')]);
+  const { run, counts } = staleFixture(t, { 946: batchText('946', AT, [staleRow(946)]), 997: text }, { term_997: { tail: ['STOP 997 decision x', ...AGENT] } }, [['app', 2]],
+    { hooks: [{ on: 'term_997', at: 1, file: '<pilot>/batch-997.md', text: text.replace('2026-10-31T11:29:04+08:00', '2026-12-23T11:00:00+08:00') + 'resumed: #997 2026-12-23T11:00:00+08:00 STOP 997 decision x\n' }] });
+  run('gone', '946', '946');
+  assert.deepEqual(counts(), ['app=1']);
+});
+
+test('gone：重數帳本期間 watch 存下別的成員的結果，不算在跑', t => {
+  const { run, counts } = staleFixture(t, { 946: batchText('946', AT, [staleRow(946)]), 997: batchText('997', AT, [row(997, 'running')]) }, {}, [['app', 2]],
+    { hooks: [{ on: 'term_997', at: 1, file: '<pilot>/results/term_997', text: `${new Date().toISOString()} STOP 997 decision x\n` }] });
+  run('gone', '946', '946');
+  assert.deepEqual(counts(), ['app=0']);
+});
+
+test('gone：重數帳本時別的成員的分頁讀不回來，到上限就照在跑計入，帳本照樣更新', t => {
+  const { run, counts } = staleFixture(t, { 946: batchText('946', AT, [staleRow(946)]), 997: batchText('997', AT, [row(997, 'running')]) },
+    { term_997: { hang: true } }, [['app', 2]], { extraEnv: { PILOT_BATCH_COUNT_MS: '1500' } });
+  assert.equal(run('gone', '946', '946').stdout, 'GONE 946 946\nREPORTED app 1 1/3\n');
+  assert.deepEqual(counts(), ['app=1']);
+});
+
+test('req-<n>：rehandle 之後 resume 送得到，resumed 行記下舊結果', t => {
+  const text = batchText('req-5', AT, [staleRow(5, { worktree: '<tree>', state: 'stop' })]).replace('| 5 |', '| - |');
+  const { run, read } = staleFixture(t, { 'req-5': text }, { term_new: { tail: ['STOP req-5 decision x', ...AGENT], at: '<tree>' } });
+  assert.match(run('rehandle', 'req-5', 'req-5').stdout, /^REHANDLED req-5 req-5 term_5 -> term_new\n/);
+  assert.equal(run('resume', 'req-5', 'req-5', '--note', '繼續').stdout, 'RESUMED req-5 req-5\n');
+  assert.match(read('req-5'), /\nresumed: #req-5 \S+ STOP req-5 decision x\n$/);
+  assert.equal(parseBatch(read('req-5')).members[0].resumed, 'STOP req-5 decision x');
+});
+
+test('rehandle、gone 用法錯誤 exit 2：缺參數、多參數、沒有 ORCA_CLI_COMMAND', t => {
+  const { run } = staleFixture(t, {}, {});
+  for (const args of [['gone', '946'], ['gone', '946', '946', 'x'], ['rehandle', '996'], ['rehandle', '996', '996', 'a', 'b'], ['rehandle', '996', '996', 'a|b']]) assert.equal(run(...args).status, 2, args.join(' '));
+  const plain = fixture(t, {});
+  assert.equal(plain.run('gone', '946', '946').status, 2);
+  assert.equal(plain.run('rehandle', '996', '996').status, 2);
 });

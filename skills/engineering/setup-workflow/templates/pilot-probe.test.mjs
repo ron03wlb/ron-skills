@@ -4,7 +4,7 @@
 import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -28,7 +28,8 @@ const SHA = 'a'.repeat(40);
 // PATH 上的假 gh：`repo view` 回 acme/app，`api graphql` 回一頁 `issues`（GraphQL 的 issue 節點），`issues` 是 null 時 gh 失敗；每次呼叫記進 gh.log。
 // `world` 是 tracker 上的 Issue（{ number, state, labels, parent, body }）：給了它時假 gh 從它算出 GraphQL 節點（parent、subIssuesSummary），
 // 並把 `issue edit <n> --add-label/--remove-label`、`issue reopen <n>` 寫回同一份檔，所以 --apply 之後再跑會看到改過的狀態。
-function fixture(t, { screens = {}, guard, issues = [], world, tracker } = {}) {
+// `onOrca` 是 `[{ call, batch, replace: [from, to] }]`（或 `{ call, result: [handle, 結果行] }`：存下 watch 的結果）：第一次以 call 開頭的 orca 呼叫（例如 `terminal list`）時改 batch 檔，模擬等 Orca 期間別的指令改了列。
+function fixture(t, { screens = {}, terminals, onOrca = [], guard, issues = [], world, tracker } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'pilot-probe-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const origin = join(temp, 'origin.git');
@@ -57,6 +58,24 @@ const stdin = fs.readFileSync(0, 'utf8');
 fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + (stdin ? ' STDIN ' + JSON.stringify(stdin) : '') + '\\n');
 ${orcaReplySource()}
 const screens = ${JSON.stringify(screens)};
+for (const [i, hook] of ${JSON.stringify(onOrca)}.entries()) {
+  const mark = ${JSON.stringify(log)} + '.hook' + i;
+  if (!process.argv.slice(2).join(' ').startsWith(hook.call) || fs.existsSync(mark)) continue;
+  fs.writeFileSync(mark, '');
+  if (hook.result) {
+    fs.mkdirSync(${JSON.stringify(pilot)} + '/results', { recursive: true });
+    fs.writeFileSync(${JSON.stringify(pilot)} + '/results/' + hook.result[0], new Date().toISOString() + ' ' + hook.result[1] + '\\n');
+    continue;
+  }
+  const file = ${JSON.stringify(pilot)} + '/batch-' + hook.batch + '.md';
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(...hook.replace));
+}
+// \`terminal list --worktree path:<p>\`：terminals 是全部分頁 \`{ handle, worktreePath }\`；沒給時清單讀不到（同沒登記的 worktree）。
+if (process.argv[3] === 'list') {
+  const terminals = ${JSON.stringify(terminals ?? null)};
+  if (!terminals) { fail('selector_not_found'); process.exit(1); }
+  reply('list', { terminals, totalCount: terminals.length }); process.exit(0);
+}
 const { scrollback, ...screen } = screens[arg('--terminal')] ?? {};
 if (!screens[arg('--terminal')]) { fail('terminal_handle_stale'); process.exit(1); }
 // pilot-batch resume 送 note（orca-session-send）：wait 一律就緒，send 收下的文字之後以 \`> <text>\` 接在畫面最後。
@@ -141,8 +160,8 @@ ${members.map(m => `| ${m.n} | issue/${m.n}-x | ${m.worktree ?? `/w/issue-${m.n}
     }
     probeScript = join(scripts, 'pilot-probe.mjs');
   }
-  const probe = ({ input = 'stdin 不該被 orca 讀到\n', args = [], extraEnv = {} } = {}) =>
-    spawnSync('node', [probeScript, repo, ...args], { encoding: 'utf8', input, env: { ...probeEnv, ORCA_CLI_COMMAND: cli, ...extraEnv } });
+  const probe = ({ input = 'stdin 不該被 orca 讀到\n', args = [], extraEnv = {}, checkout = repo } = {}) =>
+    spawnSync('node', [probeScript, checkout, ...args], { encoding: 'utf8', input, env: { ...probeEnv, ORCA_CLI_COMMAND: cli, ...extraEnv } });
   const pilotBatch = (...args) => spawnSync('node', [new URL('./pilot-batch.mjs', import.meta.url).pathname, repo, ...args], { encoding: 'utf8', env: { ...probeEnv, ORCA_CLI_COMMAND: cli, ...FAST, CLAUDE_CONFIG_DIR: join(repo, '.no-claude') } });
   return { repo, pilot, origin, git, log, batch, probe, probeEnv, cli, temp, pilotBatch, ghLog: join(temp, 'gh.log') };
 }
@@ -310,7 +329,7 @@ test('stateResult：沒有 State 行時讀表格列的 candidate／done 欄；HE
 });
 
 test('超過 stuck-after 印 STUCK，還沒超過印 RUNNING <分鐘>；讀不到 terminal 也算 STUCK', t => {
-  const { batch, probe } = fixture(t, { screens: {
+  const { batch, probe, repo } = fixture(t, { screens: {
     term_1: { status: 'running', tail: ['❯'] },
     term_2: { status: 'running', tail: ['❯'] },
   } });
@@ -319,7 +338,123 @@ test('超過 stuck-after 印 STUCK，還沒超過印 RUNNING <分鐘>；讀不�
   const out = lines(probe());
   assert.ok(out.some(line => /^WORKER 1 STUCK stuck-after 1[12]\d$/.test(line)), out.join('\n'));
   assert.ok(out.some(line => /^WORKER 2 RUNNING [78]$/.test(line)), out.join('\n'));
-  assert.ok(out.includes('WORKER 3 STUCK orca terminal_handle_stale'), out.join('\n'));
+  assert.ok(out.includes(`WORKER 3 STUCK worktree-gone /w/issue-3 → node scripts/pilot-batch.mjs ${repo} gone 3 3`), out.join('\n'));
+});
+
+// #994（investing#1048）：重開機後 handle 全部換掉，「session 還在、換了 handle」與「worktree 已不在」都印 STUCK orca terminal_handle_stale。
+const AGENT = { status: 'running', tail: ['❯', '  ⏵⏵ bypass permissions on (shift+tab to cycle)'] };
+const SHELL = { status: 'running', tail: ['ron@NB:~/w$ '] };
+const PROMPTING = { status: 'running', tail: ['Bash command', '  ls', 'Do you want to proceed?', '❯ 1. Yes', '  2. No', 'Esc to cancel'] };
+const unc = path => `\\\\wsl.localhost\\Ubuntu${path.replaceAll('/', '\\')}`;
+/** #996 的 worktree 在、舊 handle 失效；`tabs` 是 handle → 畫面，分頁路徑用 `spell` 寫，另有一個別的 worktree 的 agent 分頁。 */
+function staleFixture(t, tabs, { spell = path => path, list = true } = {}) {
+  const tree = mkdtempSync(join(realTmpdir(), 'pilot-stale-'));
+  t.after(() => rmSync(tree, { recursive: true, force: true }));
+  const fx = fixture(t, {
+    screens: { ...Object.fromEntries(Object.entries(tabs).filter(([, screen]) => screen)), term_far: AGENT },
+    terminals: list ? [...Object.keys(tabs).map(handle => ({ handle, worktreePath: spell(tree) })), { handle: 'term_far', worktreePath: spell('/elsewhere') }] : undefined,
+  });
+  fx.batch('996', 'dispatched 2026-10-30T17:31:36+08:00', [{ n: 996, worktree: tree, handle: 'term_old' }]);
+  const file = join(fx.pilot, 'batch-996.md');
+  const before = readFileSync(file, 'utf8');
+  const line = () => {
+    const result = fx.probe({ args: ['--apply'] });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(file, 'utf8'), before);
+    return lines(result).find(line => line.startsWith('WORKER 996 '));
+  };
+  return { ...fx, tree, line };
+}
+
+for (const [name, spell] of [['POSIX', path => path], ['WSL UNC', unc]]) {
+  test(`handle 失效、worktree 還在（${name} 路徑）：空 shell 旁剛好一個 agent 分頁時印新 handle 與 rehandle 指令，--apply 不改列`, t => {
+    const { line, repo } = staleFixture(t, { term_shell: SHELL, term_new: AGENT }, { spell });
+    assert.equal(line(), `WORKER 996 STUCK stale-handle term_new → node scripts/pilot-batch.mjs ${repo} rehandle 996 996 term_new`);
+  });
+}
+
+test('handle 失效：checkout 路徑含空格時，箭頭後的指令引用後仍是同一組參數', t => {
+  const { batch, probe, repo } = fixture(t);
+  batch('946', 'dispatched 2026-10-30T17:31:36+08:00', [{ n: 946 }]);
+  const spaced = join(repo, '..', "main check'out");
+  renameSync(repo, spaced);
+  const line = lines(probe({ checkout: spaced })).find(line => line.startsWith('WORKER 946 '));
+  const printed = spawnSync('sh', ['-c', `printf '%s\\n' ${line.split('→ ')[1]}`], { encoding: 'utf8' }).stdout.split('\n');
+  assert.deepEqual(printed.slice(0, 6), ['node', 'scripts/pilot-batch.mjs', spaced, 'gone', '946', '946']);
+});
+
+test('handle 失效、分不出是哪個分頁：印原因與候選，不印指令', t => {
+  const at = (tabs, options) => staleFixture(t, tabs, options).line();
+  const head = 'WORKER 996 STUCK orca terminal_handle_stale';
+  assert.equal(at({ term_a: AGENT, term_b: AGENT }), `${head} many-agents term_a=agent term_b=agent`);
+  assert.equal(at({ term_a: AGENT, term_b: PROMPTING }), `${head} many-agents term_a=agent term_b=agent`);
+  assert.equal(at({ term_shell: SHELL, term_done: { ...AGENT, status: 'exited' } }), `${head} no-agent term_shell=shell term_done=exited`);
+  assert.equal(at({ term_a: AGENT, term_b: { stderr: 'boom\n' } }), `${head} unreadable-tab term_a=agent term_b=unreadable`);
+  assert.equal(at({}), `${head} no-agent`);
+  assert.equal(at({}, { list: false }), `${head} list selector_not_found`);
+});
+
+test('handle 失效但 watch 已存下結果：照舊印結果，不印 stale 判斷', t => {
+  const fx = fixture(t);
+  fx.batch('946', 'dispatched 2026-10-30T17:31:36+08:00', [{ n: 946 }]);
+  mkdirSync(join(fx.pilot, 'results'), { recursive: true });
+  writeFileSync(join(fx.pilot, 'results/term_946'), `${new Date().toISOString()} STOP 946 decision x\n`);
+  const out = lines(fx.probe());
+  assert.ok(out.includes('WORKER 946 STOP decision x'), out.join('\n'));
+  assert.ok(!out.some(line => line.includes('worktree-gone')), out.join('\n'));
+});
+
+// fresh-994：Probe 讀分頁、讀畫面的等待期間，`gone` 等指令已改列並更新帳本時，不能以等待前讀到的 running 把舊值寫回去，也不能再印舊的下一步指令。
+test('--capacity：等 Orca 期間列被改成 stop、換了 handle 或派了新的，帳本照最新的列數，那一列改印 CHANGED、不印舊指令', t => {
+  const tree = mkdtempSync(join(realTmpdir(), 'pilot-stale-'));
+  t.after(() => rmSync(tree, { recursive: true, force: true }));
+  const at = '2026-10-30T17:31:36+08:00';
+  const cases = [
+    // 列分頁期間 #996 自己被改。
+    { call: 'terminal list', replace: ['| running |', '| stop |'], line: 'WORKER 996 CHANGED stop', running: 1 },
+    { call: 'terminal list', replace: ['term_old', 'term_newer'], line: 'WORKER 996 CHANGED running', running: 2 },
+    // 逐一讀分頁畫面、讀後面成員的畫面期間，前面已判好的 #996 被改。
+    { call: 'terminal read --terminal term_new', replace: ['| running |', '| stop |'], line: 'WORKER 996 CHANGED stop', running: 1 },
+    { call: 'terminal read --terminal term_997', replace: ['| running |', '| done |'], line: 'WORKER 996 CHANGED done', running: 1 },
+    { call: 'terminal read --terminal term_997', replace: [/^\| 996 .*\n/m, ''], line: 'WORKER 996 CHANGED missing', running: 1 },
+  ];
+  for (const { call, replace, line, running } of cases) {
+    const [from, to] = replace;
+    const fx = fixture(t, {
+      screens: { term_new: AGENT, term_997: SHELL },
+      terminals: [{ handle: 'term_new', worktreePath: tree }],
+      onOrca: [{ call, batch: '996', replace: from instanceof RegExp ? [`| 996 | issue/996-x | ${tree} | term_old | ${at} | 90m | running |  |\n`, to] : replace }],
+    });
+    fx.batch('996', `dispatched ${at}`, [{ n: 996, worktree: tree, handle: 'term_old', started: at }]);
+    fx.batch('997', `dispatched ${at}`, [{ n: 997 }]);
+    const ledger = join(fx.temp, 'workers.tsv');
+    const result = fx.probe({ args: ['--apply', '--capacity', 'acme'], extraEnv: { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '9' } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(lines(result).filter(row => row.startsWith('WORKER 996 ')), [line], call);
+    assert.match(readFileSync(ledger, 'utf8'), new RegExp(`^acme\\t${running}\\t`), `${call} → ${line}`);
+  }
+});
+
+test('--capacity：讀後面成員期間 watch 存下前面成員的結果：不算容量，那一列印 CHANGED result，下一輪才寫回', t => {
+  const fx = fixture(t, { screens: { term_996: SHELL, term_997: SHELL }, onOrca: [{ call: 'terminal read --terminal term_997', result: ['term_996', `DONE 996 ${SHA}`] }] });
+  for (const n of [996, 997]) fx.batch(String(n), 'dispatched 2026-10-30T17:31:36+08:00', [{ n }]);
+  const ledger = join(fx.temp, 'workers.tsv');
+  const probe = () => lines(fx.probe({ args: ['--apply', '--capacity', 'acme'], extraEnv: { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '9' } }));
+  assert.ok(probe().includes('WORKER 996 CHANGED result'));
+  assert.match(readFileSync(ledger, 'utf8'), /^acme\t1\t/);
+  assert.ok(probe().includes(`WORKER 996 DONE ${SHA}`));
+});
+
+test('handle 失效、列分頁期間 watch 存下結果：同一輪就印結果、寫回列、不算容量', t => {
+  const tree = mkdtempSync(join(realTmpdir(), 'pilot-stale-'));
+  t.after(() => rmSync(tree, { recursive: true, force: true }));
+  const fx = fixture(t, { screens: { term_new: AGENT }, terminals: [{ handle: 'term_new', worktreePath: tree }], onOrca: [{ call: 'terminal list', result: ['term_old', `DONE 996 ${SHA}`] }] });
+  fx.batch('996', 'dispatched 2026-10-30T17:31:36+08:00', [{ n: 996, worktree: tree, handle: 'term_old' }]);
+  const ledger = join(fx.temp, 'workers.tsv');
+  const out = lines(fx.probe({ args: ['--apply', '--capacity', 'acme'], extraEnv: { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '9' } }));
+  assert.ok(out.includes(`WORKER 996 DONE ${SHA}`), out.join('\n'));
+  assert.match(readFileSync(join(fx.pilot, 'batch-996.md'), 'utf8'), /\| done \|/);
+  assert.match(readFileSync(ledger, 'utf8'), /^acme\t0\t/);
 });
 
 // 全機上限（#178）：--capacity <repo> 把這一輪還在跑的成員數（running 列扣掉這一輪讀到 DONE、STOP 的）寫進全機帳本自己那一列，

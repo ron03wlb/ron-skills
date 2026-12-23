@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-// #87：macOS runner 在 private repo 以 10 倍計費，所以 macOS job 只在 PR、每週與手動觸發時跑，push 照舊只跑 ubuntu。
+// #87：macOS runner 排隊久，所以 macOS job 只在 PR、每天的排程與手動觸發時跑，push 只跑 ubuntu。
 const workflow = readFileSync(new URL('../.github/workflows/checks.yml', import.meta.url), 'utf8');
 
 // 依 `jobs:` 底下兩格縮排的 key 切出每個 job 的文字。
@@ -21,6 +21,14 @@ const byRunner = runner => {
 };
 // 兩個 job 只該差在 if 與 runs-on。
 const shared = block => block.replace(/^ {4}(?:if|runs-on):.*\n/gm, '');
+
+// 觸發清單少一條，等那個 run 的流程就會等到逾時：ci-run 等 ci/<sha>，pilot-land 等 pilot/stage-<key>，合入前的必要檢查等 pull_request。
+test('checks.yml：push 只列 main、ci/**、pilot/stage-*；pull_request、schedule、workflow_dispatch 都在，而且不限分支或路徑', () => {
+  const on = workflow.slice(workflow.indexOf('\non:\n'), workflow.indexOf('\npermissions:\n'));
+  assert.match(on, /^ {2}push:\n {4}branches: \[main, 'ci\/\*\*', 'pilot\/stage-\*'\]\n {2}pull_request:\n {2}schedule:\n/m);
+  assert.match(on, /^ {2}workflow_dispatch:$/m);
+  assert.doesNotMatch(on, /paths(?:-ignore)?:/);
+});
 
 test('ubuntu job 沒有 if，每種觸發都跑', () => {
   assert.doesNotMatch(byRunner('ubuntu-latest'), /^ {4}if:/m);
