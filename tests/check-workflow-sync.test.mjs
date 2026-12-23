@@ -12,6 +12,7 @@ const SOURCES = [
   'skills/engineering/retro-collect/SKILL.md',
   'skills/engineering/setup-workflow/SKILL.md',
   'skills/engineering/issue-run/ADAPTER.md',
+  'skills/engineering/issue-run/POOL.md',
 ];
 
 // docs/workflow/ 轉述這些規範；規範改了而沒對照，導讀會默默說法不一（#8，R3-Q5）。
