@@ -6,7 +6,7 @@
 // 兩支 hook 以下面的 URL 引用，`copy-templates.mjs <repo> heredoc-hook-pair` 會連同兩支 hook 與合測一起帶入：兩份副本必須一起同步、一起退回。
 // 差分語料（ron-skills #993）：differentialShapes() 產生指令形狀，bypassedShapes() 以假 git／btick 實際執行，真的跑到繞過的形狀都要被 git-bypass 的 bypassReason 或 heredocBacktickReason 攔下（hook 主程式據此 exit 2；zsh-equals 不攔這兩類）。
 // #950、#953、#955、#957 每次只補上次的反例，下一輪 review 又找到新形狀；改 parser 或找到新形狀時在這裡加一個片段，不只加一條指令。
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -138,10 +138,18 @@ const sandboxProfile = bin => `(version 1)
 (allow process-exec (subpath ${JSON.stringify(bin)}))`;
 
 /**
- * 包好的執行檔與參數。macOS 一定要有沙箱：sandbox-exec 起不來（不存在、設定檔不收、外層已有沙箱）就讓呼叫端失敗，不退回沒有保護的執行。
+ * 包好的執行檔與參數。macOS 一定要有沙箱，起不來就丟錯說明原因，不退回沒有保護的執行，也不略過：外層沙箱較嚴時（例如 Codex 的）系統不准再套一層。
  * 其他系統沒有 sandbox-exec，只靠 PATH 最前面的假程式；這裡的形狀都不寫桌面程式的絕對路徑。
  */
-const guarded = (bin, command, args) => (process.platform === 'darwin' ? ['/usr/bin/sandbox-exec', ['-p', sandboxProfile(bin), command, ...args]] : [command, args]);
+function guarded(bin, command, args) {
+  if (process.platform !== 'darwin') return [command, args];
+  const sandbox = ['-p', sandboxProfile(bin)];
+  const probe = spawnSync('/usr/bin/sandbox-exec', [...sandbox, '/usr/bin/true'], { encoding: 'utf8' });
+  if (probe.status !== 0) {
+    throw new Error(`sandbox-exec 起不來，沒有執行任何形狀：${(probe.error?.message ?? probe.stderr).trim()}。這支測試會真的執行 shell 指令，沒有沙箱不跑；如果目前就在別的沙箱裡（例如 Codex），改到沙箱外執行。`);
+  }
+  return ['/usr/bin/sandbox-exec', [...sandbox, command, ...args]];
+}
 
 /**
  * 以假 git、btick 實際執行每個形狀，回傳真的跑到繞過（或 btick）的那些，與 shell 自己報語法錯誤的那些。
@@ -167,6 +175,7 @@ export async function bypassedShapes(shapes, { dir, shell = 'bash', jobs = 4 }) 
     writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
     chmodSync(join(bin, name), 0o755);
   }
+  const [file, prefix] = guarded(bin, shell, []);
   const functions = Object.entries(bodies).map(([name, body]) => `${name}() { ${body}; }`).join('\n');
   // WSL 的 PATH 帶著 /mnt/c 的目錄，每個找不到的指令都要逐一查過 9p，一條形狀慢上數十毫秒。
   const path = [bin, ...(process.env.PATH ?? '').split(':').filter(entry => !entry.startsWith('/mnt/'))].join(':');
@@ -177,7 +186,7 @@ export async function bypassedShapes(shapes, { dir, shell = 'bash', jobs = 4 }) 
     const lines = shapes.flatMap((shape, i) => (i % jobs === job ? [`echo "@@SHAPE ${i}" >&2\n( SHAPE=${i}; export SHAPE; eval ${quoted(shape)} ) </dev/null >/dev/null`] : []));
     const script = join(dir, `run${job}.sh`);
     writeFileSync(script, `${functions}\nexec 2>${quoted(errors)}\n${lines.join('\n')}\necho done >> "$SHAPE_LOG"\n`);
-    execFile(...guarded(bin, shell, [script]), { cwd: dir, env: { ...process.env, PATH: path, SHAPE_LOG: log, LC_ALL: 'C' }, timeout: 120_000, killSignal: 'SIGKILL' }, (error, _out, stderr) => {
+    execFile(file, [...prefix, script], { cwd: dir, env: { ...process.env, PATH: path, SHAPE_LOG: log, LC_ALL: 'C' }, timeout: 120_000, killSignal: 'SIGKILL' }, (error, _out, stderr) => {
       const ran = readFileSync(log, 'utf8').split('\n').filter(Boolean);
       if (ran.at(-1) !== 'done') reject(new Error(`${shell} 沒有跑完差分形狀：${error?.message ?? stderr}`));
       else {

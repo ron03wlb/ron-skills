@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import './test/isolate-git-env.mjs';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { bypassReason, heredocBacktickReason } from './claude-hook-git-bypass.mjs';
@@ -73,6 +73,17 @@ test('執行形狀時碰不到桌面程式與真 git', async () => {
   const started = shape => `${shape}; case $? in 126|127) ;; *) btick;; esac`;
   assert.deepEqual((await run([...real.slice(0, -1).map(started), `${real.at(-1)} && btick`])).bypassed, [], '真的程式被執行或被讀走');
   assert.equal((await run(['/bin/cat /dev/null && btick'])).bypassed.length, 1, '沙箱連一般程式都擋了');
+});
+
+test('沙箱起不來時說明原因並失敗，不執行形狀', { skip: process.platform !== 'darwin' && '只有 macOS 用 sandbox-exec' }, () => {
+  const dir = mkdtempSync(join(outsideRepo, 'nested-'));
+  // 較嚴的外層沙箱裡，系統不准再套一層
+  const outer = '(version 1)(deny default)(allow process*)(allow file-read*)(allow file-write*)(allow sysctl-read)(allow mach-lookup)(allow ipc-posix*)';
+  const code = `const { bypassedShapes } = await import(${JSON.stringify(new URL('./heredoc-hook-pair.mjs', import.meta.url).href)});
+    await bypassedShapes(['echo ran > ran'], { dir: ${JSON.stringify(dir)} }).then(() => console.log('跑完'), error => console.log(error.message));`;
+  const { stdout, stderr } = spawnSync('/usr/bin/sandbox-exec', ['-p', outer, process.execPath, '--input-type=module', '-e', code], { encoding: 'utf8' });
+  assert.match(stdout, /^sandbox-exec 起不來，沒有執行任何形狀：.*Operation not permitted.*改到沙箱外執行/s, stderr);
+  assert.equal(existsSync(join(dir, 'ran')), false, '形狀被執行了');
 });
 
 // 直譯器形狀靠 python3 執行，下游機器不一定有：另立一支，沒裝時明白標成略過；裝了就每一條都要真的執行到。
