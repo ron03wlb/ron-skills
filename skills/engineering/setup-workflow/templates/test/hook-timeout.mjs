@@ -90,6 +90,11 @@ export const SHELL_SHAPES = [
   'cat <<EOF\n\tEOF\n`x`\nEOF',
   'echo $((1<<2))\ncat <<EOF\n`x`\nEOF',
   'echo $((1<<2',
+  'echo "$(((x=1<<2)); git status\n)"',
+  "echo $'\\'' $'open",
+  "(true)# it's\ncat <<E\"OF\"\nx\nEOF",
+  'cat <<E${x:-"a"}\nx',
+  '"$((x<<a" '.repeat(50),
   '((',
   "cat <<EOF it's\n`x`\nEOF",
   'echo "$((1<<2))"\ncat <<EOF "\nx',
@@ -127,6 +132,12 @@ export const DEEP_SHAPES = [
   '"$(( 1 #))"\n'.repeat(9000),
   `echo ${'"$(( '.repeat(3000)}x${' ))"'.repeat(3000)}`,
 ];
+
+/**
+ * 約 100 KB 的重複片段，整支 hook 要在 1 秒內結束（ron-skills #993）：逾時不擋，平方成長等於放行。
+ * 掃描步數用完時以 exit 2 拒絕也算結束（here-doc 分隔字一直沒換行的那個形狀）。
+ */
+export const LINEAR_SHAPES = ['"$((" ', '$(( ', "$'\\'' ", '(")" ', '<<a '].map(unit => unit.repeat(Math.ceil(100_000 / unit.length)));
 
 /**
  * spawnSync 加上逾時；逾時時丟出寫明指令與 stdin 開頭的錯誤。

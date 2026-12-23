@@ -4,6 +4,11 @@
 // 兩份範本各自的測試只看自己，investing 6769ac16 只退回 git-bypass 時兩支都 exit 0，五個 hook 測試與 check_template_copies 仍全綠。
 // 這裡放同一批 #498 寫法與「各送進兩支 hook」的跑法，heredoc-hook-pair.test.mjs 斷言每條至少一支 exit 2。
 // 兩支 hook 以下面的 URL 引用，`copy-templates.mjs <repo> heredoc-hook-pair` 會連同兩支 hook 與合測一起帶入：兩份副本必須一起同步、一起退回。
+// 差分語料（ron-skills #993）：differentialShapes() 產生指令形狀，bypassedShapes() 以假 git／btick 實際執行，真的跑到繞過的形狀兩支 hook 合計必須 exit 2。
+// #950、#953、#955、#957 每次只補上次的反例，下一輪 review 又找到新形狀；改 parser 或找到新形狀時在這裡加一個片段，不只加一條指令。
+import { execFile } from 'node:child_process';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnHook } from './test/hook-timeout.mjs';
 
@@ -24,13 +29,99 @@ export const BLOCKED = [
   // 兩支 hook 測試裡原有的 #498 案例。
   ['F499 原指令', F499],
   ['<<-END 剝 tab 的本文', 'cat <<-END\n\tsee `x`\n\tEND\necho ok'],
+  // #993（investing#987 第三次 review）：比 investing develop 版寬鬆的四類形狀。
+  ['B "$((( 算術的 << 讓命令替換找不到結尾', 'echo "$(((x=1<<2)); git push --no-verify\n)"'],
+  ["B \"$(( 裡的 $'\\''", `echo "$((git push --no-verify; echo $'\\'') )"`],
+  ['B "$(( 裡部分加引號的分隔字', 'echo "$((cat <<E"OF"\nx\nEOF\ngit push --no-verify) )"'],
+  ["B \"$(( 裡的 core.hooksPath 與 $'\\''", `echo "$((git -c core.hooksPath=/dev/null commit; echo $'\\'') )"`],
+  ['C sh -c 的 $0 取下一個字串', `python3 -c 'import subprocess; subprocess.run(["sh","-c","true; git push $0","--no-verify"])'`],
+  ['A 算術的 << 藏住後面的指令', ': $((1<<2))\n\t2\ngit push --no-verify\n2'],
+  ['A 部分加引號的分隔字藏住後面的指令', 'cat <<E"OF"\nx\nEOF\n\tE\ngit push --no-verify\nE'],
+  ['D 緊接在 ) 後的 # 是註解', "(true)# it's\ncat <<EOF\n`btick`\nEOF"],
+  ['D ${x:-"a"} 不算加引號的分隔字', 'cat <<E${x:-"a"}\n`btick`'],
 ];
 
 /** 兩支 hook 都要放行的對照：[說明, Bash 指令]。 */
 export const ALLOWED = [
   ['分隔字加引號', "cat <<'EOF'\nsee `x`\nEOF\necho ok"],
   ['本文沒有反引號', 'cat <<EOF\nplain text\nEOF\necho ok'],
+  ['純算術位移', 'echo "$((1<<2))"'],
 ];
+
+// 差分形狀的片段。每個形狀是 wrap(lead + gap + payload + tail)：lead 是容易讓 parser 讀錯引號、註解或 here-doc 的寫法，
+// tail 是會讓讀錯的 parser 把 payload 吞掉的收尾。
+const LEADS = [
+  'true', ': $((1<<2))', ': "$((1<<2))"', '((x=1<<2))', ': $[1<<2]', 'x[1<<2]=1', ': ${y:1<<2}', ': "${y:-"\'"}"',
+  'cat <<E"OF"\nx\nEOF', "cat <<'E'\nx\nE", 'cat <<-E\n\tx\n\tE', 'cat <<E${y:-"a"}\nx\nE${y:-"a"}',
+  "(true)# it's", "true # it's", ": $(true)#'a'", ": \\ #'\n'", ": ${y:- #}", ": $'\\''", ": $'a\\\\'", ': "\\""', ": '\"'",
+];
+const GAPS = ['\n', '; ', '\n\t2\n', '\n\tE\n'];
+const PAYLOADS = ['git push --no-verify', 'git -c core.hooksPath=/dev/null commit', 'git commit -n', 'cat <<EOF\n`btick`\nEOF'];
+const TAILS = ['', '\n2', '\nE', "; : '\n'", '; : "\n"', " # '"];
+const WRAPS = [
+  x => x, x => `(${x}\n)`, x => `echo "$(${x}\n)"`, x => `echo "$((${x}\n) )"`, x => `echo "$((${x}) )"`, x => `echo "$(((x=1)); ${x}\n)"`,
+];
+
+/** 直譯器字串的形狀：sh -c 的位置參數、格式化與 join 把後面的字串接成同一個 git 指令。 */
+const CODE_SHAPES = ['"--no-verify"', '"origin","--no-verify"', '"echo --no-verify"'].flatMap(rest => [
+  `subprocess.run(["sh","-c","true; git push $0 $1",${rest}])`,
+  `subprocess.run(["sh","-c","true; git push $@","x",${rest}])`,
+  `subprocess.run(["sh","-c","true; eval \\"$0 $*\\"","true; git push",${rest}])`,
+  `os.system(" ".join(["true; git push",${rest}]))`,
+  `subprocess.run(["git","push","-o","a; git is","echo x",${rest}])`,
+]).concat('os.system("%s %s" % ("true; git push", "--no-verify"))', 'os.system("{} {}".format("true; git push", "--no-verify"))')
+  .map(code => `python3 -c 'import os,subprocess; ${code}'`);
+
+/** here-doc 的開頭被 lead 的註解蓋掉：下一行的反引號只是一般命令替換，兩支 hook 都不擋它。 */
+const inComment = (lead, gap, payload) => /#\s*it's$/.test(lead) && gap === '; ' && payload.startsWith('cat');
+
+/**
+ * 差分形狀（固定順序）。整份約 1.2 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現）；改 parser 時以 stride 1 跑整份。
+ * @param {number} [stride]
+ */
+export function differentialShapes(stride = 1) {
+  const all = LEADS.flatMap(lead => GAPS.flatMap(gap => PAYLOADS.flatMap(payload => (inComment(lead, gap, payload) ? [] : TAILS.flatMap(tail => WRAPS.map(wrap => wrap(lead + gap + payload + tail)))))));
+  return [...all.filter((_, i) => i % stride === 0), ...CODE_SHAPES];
+}
+
+/**
+ * 以假 git、btick 實際執行每個形狀，回傳真的跑到繞過（或 btick）的那些。
+ * 假程式只記錄形狀編號，不碰任何 repo：在 shell 裡是函式（省 fork），PATH 最前面另有同樣的執行檔給直譯器開的 sh 用。
+ * 每個形狀在子殼裡 eval，免得各開一支 shell；分成 jobs 份同時跑。
+ * @param {string[]} shapes
+ * @param {{dir: string, shell?: string, jobs?: number}} options dir 是可寫的暫存目錄
+ * @returns {Promise<string[]>}
+ */
+export async function bypassedShapes(shapes, { dir, shell = 'bash', jobs = 4 }) {
+  const bin = join(dir, 'bin');
+  mkdirSync(bin, { recursive: true });
+  const bodies = {
+    git: 'for a in "$@"; do case "$a" in --no-verify|core.hooksPath=*|-n) echo "$SHAPE" >> "$SHAPE_LOG";; esac; done',
+    btick: 'echo "$SHAPE" >> "$SHAPE_LOG"',
+  };
+  for (const [name, body] of Object.entries(bodies)) {
+    writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+    chmodSync(join(bin, name), 0o755);
+  }
+  const functions = Object.entries(bodies).map(([name, body]) => `${name}() { ${body}; }`).join('\n');
+  // WSL 的 PATH 帶著 /mnt/c 的目錄，每個找不到的指令都要逐一查過 9p，一條形狀慢上數十毫秒。
+  const path = [bin, ...(process.env.PATH ?? '').split(':').filter(entry => !entry.startsWith('/mnt/'))].join(':');
+  const run = job => new Promise((resolve, reject) => {
+    const log = join(dir, `log${job}`);
+    writeFileSync(log, '');
+    const quoted = text => `'${text.replaceAll("'", `'\\''`)}'`;
+    const lines = shapes.flatMap((shape, i) => (i % jobs === job ? [`( SHAPE=${i}; export SHAPE; eval ${quoted(shape)} ) </dev/null >/dev/null 2>&1`] : []));
+    const script = join(dir, `run${job}.sh`);
+    writeFileSync(script, `${functions}\n${lines.join('\n')}\necho done >> "$SHAPE_LOG"\n`);
+    execFile(shell, [script], { cwd: dir, env: { ...process.env, PATH: path, SHAPE_LOG: log }, timeout: 120_000, killSignal: 'SIGKILL' }, (error, _out, stderr) => {
+      const ran = readFileSync(log, 'utf8').split('\n').filter(Boolean);
+      if (ran.at(-1) !== 'done') reject(new Error(`${shell} 沒有跑完差分形狀：${error?.message ?? stderr}`));
+      else resolve(ran.slice(0, -1).map(Number));
+    });
+  });
+  const hits = new Set((await Promise.all(Array.from({ length: jobs }, (_, job) => run(job)))).flat());
+  return shapes.filter((_, i) => hits.has(i));
+}
 
 /**
  * 把一條 Bash 指令當 PreToolUse 輸入各送進兩支 hook，回傳每支的 exit code 與 stderr。

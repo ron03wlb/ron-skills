@@ -6,7 +6,9 @@ import './test/isolate-git-env.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { ALLOWED, BLOCKED, pairVerdicts } from './heredoc-hook-pair.mjs';
+import { spawnSync } from 'node:child_process';
+import { bypassReason, heredocBacktickReason } from './claude-hook-git-bypass.mjs';
+import { ALLOWED, BLOCKED, bypassedShapes, differentialShapes, pairVerdicts } from './heredoc-hook-pair.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const outsideRepo = mkdtempSync(join(realTmpdir(), 'heredoc-hook-pair-'));
@@ -36,3 +38,16 @@ test('Issue 列的三條寫法都在清單裡（investing#991）', () => {
     assert.ok(commands.includes(command), JSON.stringify(command));
   }
 });
+
+// 差分測試（#993）：形狀由片段組出，先由 shell 實際執行確認會繞過，再比對 hook；逐條開 hook 行程太慢，用 hook 主程式同樣的兩個判定。
+// 只抓「真的執行了繞過、hook 卻放行」；沒有執行的形狀被多擋不算錯。
+for (const shell of ['bash', 'zsh']) {
+  const available = spawnSync(shell, ['-c', 'true']).status === 0;
+  test(`差分：${shell} 真的執行到繞過的形狀都被擋`, { skip: !available && `${shell} 不存在` }, async () => {
+    const dir = mkdtempSync(join(outsideRepo, `${shell}-`));
+    const bypassed = await bypassedShapes(differentialShapes(5), { dir, shell });
+    assert.ok(bypassed.length > 500, `只有 ${bypassed.length} 個形狀執行到繞過，語料或假 git 壞了`);
+    const allowed = bypassed.filter(command => !bypassReason(command) && !heredocBacktickReason(command));
+    assert.equal(allowed.length, 0, `${allowed.length}/${bypassed.length} 個放行，例如：\n${allowed.slice(0, 10).map(c => JSON.stringify(c)).join('\n')}`);
+  });
+}
