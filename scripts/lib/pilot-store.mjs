@@ -311,14 +311,16 @@ export const tableCells = line => line.split('|').slice(1, -1).map(cell => cell.
 /** worker checkpoint 的預設路徑（issue-run ADAPTER.md 的預設 checkpoint）；`--worker-state` 可換，`<worktree>`、`<n>` 是成員列的 worktree 與號碼。 */
 export const WORKER_STATE = '<worktree>/.scratch/issue-run-<n>/state.md';
 
-/**
- * 成員的 worker checkpoint 內容（pilot-probe 的 stateResult 與下面的 unaskedConfirms 共用，#743）：路徑是 pattern
- * 的 `<worktree>`、`<n>` 換成成員列的 worktree 與號碼；成員沒有 worktree 或檔案讀不到時 undefined。
- */
+/** 成員的 worker checkpoint 路徑：pattern 的 `<worktree>`、`<n>` 換成成員列的 worktree 與號碼；成員沒有 worktree 時 undefined。 */
+export const workerCheckpointPath = (member, pattern = WORKER_STATE) =>
+  (member.worktree ? pattern.replaceAll('<worktree>', member.worktree).replaceAll('<n>', member.n) : undefined);
+
+/** 成員的 worker checkpoint 內容（pilot-probe 的 stateResult 與下面的 unaskedConfirms 共用，#743）；成員沒有 worktree 或檔案讀不到時 undefined。 */
 export function readWorkerCheckpoint(member, pattern = WORKER_STATE) {
-  if (!member.worktree) return undefined;
+  const path = workerCheckpointPath(member, pattern);
+  if (!path) return undefined;
   try {
-    return readFileSync(pattern.replaceAll('<worktree>', member.worktree).replaceAll('<n>', member.n), 'utf8');
+    return readFileSync(path, 'utf8');
   } catch {
     return undefined;
   }
