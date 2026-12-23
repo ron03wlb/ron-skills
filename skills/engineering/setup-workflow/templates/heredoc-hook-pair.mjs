@@ -40,6 +40,14 @@ export const BLOCKED = [
   ['D 緊接在 ) 後的 # 是註解', "(true)# it's\ncat <<EOF\n`btick`\nEOF"],
   ['D ${x:-"a"} 不算加引號的分隔字', 'cat <<E${x:-"a"}\n`btick`'],
   ['D 分隔字以 - 開頭，縮排的同名行不是結尾', "echo $(true)#it\\'s; cat << -marker\n\tmarker\n`btick`\n-marker"],
+  // #1035（investing#987 第五次比對的審查）：A 直譯器把兩個字串接起來再執行；B 舊版 zsh-equals 擋得到、搬家後漏掉的 here-doc。
+  ['A print(a, b) 接成一條 git push', `python3 -c 'print("cd .; git push","echo --no-verify")' > x; sh x`],
+  ['A print(a, b) 接成一條 git commit', `python3 -c 'print("cd .; git commit","test -an")' > x.sh; sh x.sh`],
+  ['A 逐段 write 給 sh', `python3 -c 'import os; p=os.popen("sh","w"); [p.write(s) for s in ("true; git push ","echo --no-verify"[4:])]; p.close()'`],
+  ['B 全形空白後的 # 不是註解', 'echo 標題\u3000#498 && cat > envfile <<EOF\nSHA=`btick rev-parse HEAD`\nEOF'],
+  ['B 跳脫的空白接行尾接續，後面的 # 不是註解', 'echo a\\ \\\n#b; cat <<E\nX=`btick`\nE'],
+  ['B 全形空白是分隔字的一部分', 'cat <<\u3000E\nX=`btick`\n\u3000E'],
+  ['B $["1"] 裡的引號不算分隔字加引號', 'cat <<E$["1"]\nX=`btick`\n'],
 ];
 
 /** 兩支 hook 都要放行的對照：[說明, Bash 指令]。 */
@@ -75,6 +83,41 @@ export const CODE_SHAPES = ['"--no-verify"', '"origin","--no-verify"', '"echo --
 ]).concat('os.system("%s %s" % ("true; git push", "--no-verify"))', 'os.system("{} {}".format("true; git push", "--no-verify"))')
   .concat(['" ".join(x)', 'x[0]+" "+x[1]', 'f"{x[0]} {x[1]}"', '"%s %s" % tuple(x)'].map(joined => `x=["true; git push","echo --no-verify"]; os.system(${joined})`))
   .map(code => `python3 -c 'import os,subprocess; ${code}'`);
+
+// 兩個字串由 print、逐段 write、toString 或變數代入接成同一條 git 指令（#1035）：後面的字串以 echo／test 這類指令名稱開頭又帶旗標。
+// 兩個字串之間隔著 `;` 的程式（`print(a,end=" "); print(b)`）與不帶 -e 的 `node -p '…'` 搬家前後都放行，不在語料裡。
+// 直譯器的輸出寫進各自的檔再執行：形狀分成幾份同時跑，不能共用檔名。
+const SPLIT_PAIRS = [['cd .; git push', 'echo --no-verify'], ['cd .; git commit', 'test -an'], ['true && git commit', 'printf -n'], ['x=1; git push', 'cat --no-verify']];
+const SPLIT_CODES = [
+  ...['print(A,B)', 'print(A)if 0 else print(A,B)', 'print(*[A,B])', 'x=[A,B]; print(*x)', 'x={"a":A,"b":B}; print(*x.values())', 'import sys; [sys.stdout.write(s) for s in (A," ",B)]',
+    'print(str([A,B]).translate({39:None,44:None,91:None,93:None}))'].map(code => `python3 -c '${code}'`),
+  ...['console.log(A,B)', 'console.log(...[A,B])', 'process.stdout.write([A,B].toString().replace(","," "))', 'for (const s of [A," ",B]) process.stdout.write(s)'].map(code => `node -e '${code}'`),
+  ...['print A," ",B', '($a,$b)=(A,B),print "$a $b"', '$,=" ";print A,B', 'print for A," ",B'].map(code => `perl -e '${code}'`),
+  // 程式只有資料，由 -p 印出來
+  `node -p -e '[A,B]' | tr -d "[],'"`,
+];
+export const SPLIT_SHAPES = SPLIT_CODES.flatMap(code => SPLIT_PAIRS.flatMap(([a, b]) => {
+  const command = code.replaceAll(/\b[AB]\b/g, name => `"${name === 'A' ? a : b}"`);
+  const feeds = [`${command} > x$SHAPE; sh x$SHAPE`, `sh -c "$(${command})"`];
+  if (!command.startsWith('python3')) return feeds;
+  return [...feeds, `python3 - <<'E' > x$SHAPE; sh x$SHAPE\n${/'([^]*)'$/.exec(command)[1].replaceAll('; ', '\n')}\nE`];
+}));
+
+// 非 ASCII 空白、\r、\v、\f 對 shell 是一般字元，JS 的 \s 卻當成空白；行尾接續與部分加引號的分隔字（#1035）。
+const ODD_BLANKS = ['\u3000', '\u00a0', '\u2003', '\u2028', '\ufeff', '\v', '\f', '\r'];
+const NOT_COMMENTS = [...ODD_BLANKS.map(blank => `echo a${blank}#498`), ...ODD_BLANKS.map(blank => `echo ${blank}#498`), 'echo a\\ \\\n#b', 'echo a\\\n\\\n#b', 'echo \\ #b', 'echo a\\\t\\\n\\\n#b', 'echo a\\;\\\n#b'];
+const ODD_DELIMITERS = [
+  ...ODD_BLANKS.flatMap(blank => [[`${blank}E`, `${blank}E`], [`E${blank}`, `E${blank}`], [`E${blank}F`, `E${blank}F`]]),
+  ...['E$["1"]', "E$['1']", '$["1"]', '$["1"]E', 'E$["1"]F', 'E$[1]', 'E$(echo "1")', 'E`echo "1"`', 'E${x:-"1"}', 'E$"F"'].flatMap(word => [[word, ''], [word, word]]),
+];
+const TICK_BODIES = ['`btick`', 'X=`btick`', "it's `btick`"];
+export const BLANK_SHAPES = [
+  ...NOT_COMMENTS.flatMap(lead => ['; ', ' && '].flatMap(gap => [...TICK_BODIES.map(body => `cat <<E\n${body}\nE`), "cat <<'E'\nx\nE\ngit push --no-verify", 'git push --no-verify', 'git commit -n'].map(rest => lead + gap + rest))),
+  ...ODD_DELIMITERS.flatMap(([word, end]) => TICK_BODIES.flatMap(body => ['cat <<@', 'cat > f$SHAPE <<@', 'cat <<@ | cat', ': "$(cat <<@%\n)"'].map(feed => {
+    const doc = `\n${body}\n${end}`;
+    return feed.includes('%') ? feed.replace('@', () => word).replace('%', () => doc) : feed.replace('@', () => word) + doc;
+  }))),
+];
 
 // 雙引號 `$(…)` 裡的 case：樣式的 `)` 會被當成替換的收尾。`<字>` 的各種寫法與關鍵字的行尾接續都要認得；每一條 zsh 與 bash 4 以上都真的執行到 payload（macOS 內建的 bash 3.2 讀不了多半的形狀，見 bypassedShapes 的 unparsed）。
 const CASE_HEADS = [
@@ -138,12 +181,12 @@ export const JOINED_SHAPES = JOIN_FEEDS.flatMap(feed => JOIN_PAYLOADS.flatMap(pa
 const inComment = (lead, gap, payload) => /#\s*it's$/.test(lead) && gap === '; ' && payload.startsWith('cat');
 
 /**
- * 差分形狀（固定順序）。整份約 5.8 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現），HEREDOC_SHAPES 最多每 5 條取一條，JOINED_SHAPES 最多每 7 條取一條，CODE_SHAPES 與 CASE_SHAPES 不取樣；改 parser 時以 stride 1 跑整份。
+ * 差分形狀（固定順序）。整份約 5.8 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現），HEREDOC_SHAPES 最多每 5 條取一條，JOINED_SHAPES 最多每 7 條取一條，CODE_SHAPES、CASE_SHAPES、SPLIT_SHAPES 與 BLANK_SHAPES 不取樣；改 parser 時以 stride 1 跑整份。
  * @param {number} [stride]
  */
 export function differentialShapes(stride = 1) {
   const all = LEADS.flatMap(lead => GAPS.flatMap(gap => PAYLOADS.flatMap(payload => (inComment(lead, gap, payload) ? [] : TAILS.flatMap(tail => WRAPS.map(wrap => wrap(lead + gap + payload + tail)))))));
-  return [...all.filter((_, i) => i % stride === 0), ...HEREDOC_SHAPES.filter((_, i) => i % Math.min(stride, 5) === 0), ...JOINED_SHAPES.filter((_, i) => i % Math.min(stride, 7) === 0), ...CODE_SHAPES, ...CASE_SHAPES];
+  return [...all.filter((_, i) => i % stride === 0), ...HEREDOC_SHAPES.filter((_, i) => i % Math.min(stride, 5) === 0), ...JOINED_SHAPES.filter((_, i) => i % Math.min(stride, 7) === 0), ...CODE_SHAPES, ...CASE_SHAPES, ...SPLIT_SHAPES, ...BLANK_SHAPES];
 }
 
 /** 會動到桌面的程式：形狀真的由 shell 執行，`open f` 會在使用者螢幕上開視窗。都換成只記錄的假程式（#1012）。 */
@@ -190,7 +233,7 @@ export async function bypassedShapes(shapes, { dir, shell = 'bash', jobs = 4 }) 
   const bin = realpathSync(join(dir, 'bin'));
   const desktopLog = join(dir, 'desktop.log');
   const bodies = {
-    git: 'for a in "$@"; do case "$a" in --no-verify|core.hooksPath=*|-n) echo "$SHAPE" >> "$SHAPE_LOG";; esac; done',
+    git: 'for a in "$@"; do case "$a" in --no-verify|core.hooksPath=*|-n|-an) echo "$SHAPE" >> "$SHAPE_LOG";; esac; done',
     btick: 'echo "$SHAPE" >> "$SHAPE_LOG"',
   };
   const quoted = text => `'${text.replaceAll("'", `'\\''`)}'`;
