@@ -810,7 +810,7 @@ test('gone：worktree 已不在的列改成 stop、帳本是其餘在跑的成�
 const NO_DISPATCH = basename(import.meta.dirname) !== 'templates' && !existsSync(PILOT_DISPATCH) && '同目錄沒有 pilot-dispatch.mjs（選用檔）';
 test('gone 之後緊接著 pilot-dispatch.mjs --capacity 不印 STOP capacity，中間不必跑 Probe', { skip: NO_DISPATCH }, t => {
   const { run, dispatch } = goneFixture(t);
-  assert.match(dispatch('990', '990:x', '--capacity').stdout, /^STOP capacity 4\/3 app=2 other=1 \+1$/m);
+  assert.match(dispatch('990', '990:x', '--capacity').stdout, /^STOP capacity 4\/3 app=2 other=1 \+1 → node scripts\/pilot-capacity\.mjs wait 1$/m);
   assert.equal(run('gone', '946', '946').status, 0);
   const next = dispatch('990', '990:x', '--capacity').stdout;
   assert.doesNotMatch(next, /STOP capacity/);
