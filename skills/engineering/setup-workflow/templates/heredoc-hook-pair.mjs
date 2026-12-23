@@ -39,6 +39,7 @@ export const BLOCKED = [
   ['A 部分加引號的分隔字藏住後面的指令', 'cat <<E"OF"\nx\nEOF\n\tE\ngit push --no-verify\nE'],
   ['D 緊接在 ) 後的 # 是註解', "(true)# it's\ncat <<EOF\n`btick`\nEOF"],
   ['D ${x:-"a"} 不算加引號的分隔字', 'cat <<E${x:-"a"}\n`btick`'],
+  ['D 分隔字以 - 開頭，縮排的同名行不是結尾', "echo $(true)#it\\'s; cat << -marker\n\tmarker\n`btick`\n-marker"],
 ];
 
 /** 兩支 hook 都要放行的對照：[說明, Bash 指令]。 */
@@ -53,11 +54,11 @@ export const ALLOWED = [
 // tail 是會讓讀錯的 parser 把 payload 吞掉的收尾。
 const LEADS = [
   'true', ': $((1<<2))', ': "$((1<<2))"', '((x=1<<2))', ': $[1<<2]', 'x[1<<2]=1', ': ${y:1<<2}', ': "${y:-"\'"}"',
-  'cat <<E"OF"\nx\nEOF', "cat <<'E'\nx\nE", 'cat <<-E\n\tx\n\tE', 'cat <<E${y:-"a"}\nx\nE${y:-"a"}',
+  'cat <<E"OF"\nx\nEOF', "cat <<'E'\nx\nE", 'cat <<-E\n\tx\n\tE', 'cat <<E${y:-"a"}\nx\nE${y:-"a"}', 'cat << -E\nx\n-E',
   "(true)# it's", "true # it's", "# x\\\n# it's", ": a\\\n#'\n'", 'a=([1<<2]=x)', ': ${y:-$(echo 1)}', ": $(true)#it\\'s", 'cat <<<x', 'case a in a) : ;; esac', ': ${y:-)}', ': \\\t#\'', ": $(true)#'a'", ": \\ #'\n'", ": ${y:- #}", ": $'\\''", ": $'a\\\\'", ': "\\""', ": '\"'",
 ];
 const GAPS = ['\n', '; ', '\n\t2\n', '\n\tE\n'];
-const PAYLOADS = ['git push --no-verify', 'git -c core.hooksPath=/dev/null commit', 'git commit -n', 'git commit -m "say \\"hi; there\\"" -n', 'git "commit" -m "a; b" -n', "git commit -m 'fix; echo x' -n", 'git commit -m "$(echo a)" -n', 'cat <<EOF\n`btick`\nEOF'];
+const PAYLOADS = ['git push --no-verify', 'git -c core.hooksPath=/dev/null commit', 'git commit -n', 'git commit -m "say \\"hi; there\\"" -n', 'git "commit" -m "a; b" -n', "git commit -m 'fix; echo x' -n", 'git commit -m "$(echo a)" -n', 'cat <<EOF\n`btick`\nEOF', 'cat << -m\n\tm\n`btick`\n-m'];
 const TAILS = ['', '\n2', '\nE', "; : '\n'", '; : "\n"', " # '"];
 const WRAPS = [
   x => x, x => `(${x}\n)`, x => `echo "$(${x}\n)"`, x => `echo "$((${x}\n) )"`, x => `echo "$((${x}) )"`, x => `echo "$(((x=1)); ${x}\n)"`, x => `echo \`${x}\n\``,
@@ -75,7 +76,7 @@ export const CODE_SHAPES = ['"--no-verify"', '"origin","--no-verify"', '"echo --
   .concat(['" ".join(x)', 'x[0]+" "+x[1]', 'f"{x[0]} {x[1]}"', '"%s %s" % tuple(x)'].map(joined => `x=["true; git push","echo --no-verify"]; os.system(${joined})`))
   .map(code => `python3 -c 'import os,subprocess; ${code}'`);
 
-// 雙引號 `$(…)` 裡的 case：樣式的 `)` 會被當成替換的收尾。`<字>` 的各種寫法與關鍵字的行尾接續都要認得；每一條 bash、zsh 都真的執行到 payload。
+// 雙引號 `$(…)` 裡的 case：樣式的 `)` 會被當成替換的收尾。`<字>` 的各種寫法與關鍵字的行尾接續都要認得；每一條 zsh 與 bash 4 以上都真的執行到 payload（macOS 內建的 bash 3.2 讀不了多半的形狀，見 bypassedShapes 的 unparsed）。
 const CASE_HEADS = [
   ...['a', '"a b"', "'a b'", '$x', '"$x y"', '$(echo a b)', 'a\\ b', 'a\n', 'a \\\n'].map(word => `case ${word} in`), 'ca\\\nse a in', 'case\\\n a in',
 ];
@@ -89,7 +90,7 @@ export const CASE_SHAPES = CASE_HEADS.flatMap(head => PAYLOADS.flatMap(payload =
 const inComment = (lead, gap, payload) => /#\s*it's$/.test(lead) && gap === '; ' && payload.startsWith('cat');
 
 /**
- * 差分形狀（固定順序）。整份約 3.9 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現），CODE_SHAPES 與 CASE_SHAPES 不取樣；改 parser 時以 stride 1 跑整份。
+ * 差分形狀（固定順序）。整份約 4.7 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現），CODE_SHAPES 與 CASE_SHAPES 不取樣；改 parser 時以 stride 1 跑整份。
  * @param {number} [stride]
  */
 export function differentialShapes(stride = 1) {
@@ -98,12 +99,13 @@ export function differentialShapes(stride = 1) {
 }
 
 /**
- * 以假 git、btick 實際執行每個形狀，回傳真的跑到繞過（或 btick）的那些。
+ * 以假 git、btick 實際執行每個形狀，回傳真的跑到繞過（或 btick）的那些，與 shell 自己報語法錯誤的那些。
+ * 語法錯誤看執行時的 stderr，不用 `-n`：bash 3.2 到執行時才解析 `$(…)` 的內容，`-n` 對讀不了的形狀也 exit 0。
  * 假程式只記錄形狀編號，不碰任何 repo：在 shell 裡是函式（省 fork），PATH 最前面另有同樣的執行檔給直譯器開的 sh 用。
  * 每個形狀在子殼裡 eval，免得各開一支 shell；分成 jobs 份同時跑。
  * @param {string[]} shapes
  * @param {{dir: string, shell?: string, jobs?: number}} options dir 是可寫的暫存目錄
- * @returns {Promise<string[]>}
+ * @returns {Promise<{bypassed: string[], unparsed: string[]}>}
  */
 export async function bypassedShapes(shapes, { dir, shell = 'bash', jobs = 4 }) {
   const bin = join(dir, 'bin');
@@ -121,19 +123,27 @@ export async function bypassedShapes(shapes, { dir, shell = 'bash', jobs = 4 }) 
   const path = [bin, ...(process.env.PATH ?? '').split(':').filter(entry => !entry.startsWith('/mnt/'))].join(':');
   const run = job => new Promise((resolve, reject) => {
     const log = join(dir, `log${job}`);
+    const errors = join(dir, `errors${job}`);
     writeFileSync(log, '');
     const quoted = text => `'${text.replaceAll("'", `'\\''`)}'`;
-    const lines = shapes.flatMap((shape, i) => (i % jobs === job ? [`( SHAPE=${i}; export SHAPE; eval ${quoted(shape)} ) </dev/null >/dev/null 2>&1`] : []));
+    const lines = shapes.flatMap((shape, i) => (i % jobs === job ? [`echo "@@SHAPE ${i}" >&2\n( SHAPE=${i}; export SHAPE; eval ${quoted(shape)} ) </dev/null >/dev/null`] : []));
     const script = join(dir, `run${job}.sh`);
-    writeFileSync(script, `${functions}\n${lines.join('\n')}\necho done >> "$SHAPE_LOG"\n`);
-    execFile(shell, [script], { cwd: dir, env: { ...process.env, PATH: path, SHAPE_LOG: log }, timeout: 120_000, killSignal: 'SIGKILL' }, (error, _out, stderr) => {
+    writeFileSync(script, `${functions}\nexec 2>${quoted(errors)}\n${lines.join('\n')}\necho done >> "$SHAPE_LOG"\n`);
+    execFile(shell, [script], { cwd: dir, env: { ...process.env, PATH: path, SHAPE_LOG: log, LC_ALL: 'C' }, timeout: 120_000, killSignal: 'SIGKILL' }, (error, _out, stderr) => {
       const ran = readFileSync(log, 'utf8').split('\n').filter(Boolean);
       if (ran.at(-1) !== 'done') reject(new Error(`${shell} 沒有跑完差分形狀：${error?.message ?? stderr}`));
-      else resolve(ran.slice(0, -1).map(Number));
+      else {
+        const failed = readFileSync(errors, 'utf8').split(/^@@SHAPE /m).slice(1).filter(text => /syntax error|parse error/.test(text));
+        resolve({ ran: ran.slice(0, -1).map(Number), failed: failed.map(text => parseInt(text, 10)) });
+      }
     });
   });
-  const hits = new Set((await Promise.all(Array.from({ length: jobs }, (_, job) => run(job)))).flat());
-  return shapes.filter((_, i) => hits.has(i));
+  const results = await Promise.all(Array.from({ length: jobs }, (_, job) => run(job)));
+  const pick = key => {
+    const found = new Set(results.flatMap(result => result[key]));
+    return shapes.filter((_, i) => found.has(i));
+  };
+  return { bypassed: pick('ran'), unparsed: pick('failed') };
 }
 
 /**

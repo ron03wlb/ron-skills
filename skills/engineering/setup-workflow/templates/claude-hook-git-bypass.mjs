@@ -1638,10 +1638,12 @@ export function heredocBacktickReason(command) {
  */
 function rawBacktick(command) {
   // 各行文字 → 行首位置（由小到大）；第一次問到才建，每個 `<<` 二分搜尋，不逐行重掃。
-  const lines = new Map();
+  // `<<-` 另用一張去掉行首 tab 的表：分隔字可以 `-` 開頭（`<< -m`），同一張表加前綴分不開（#993）。
+  const exact = new Map();
+  const stripped = new Map();
   let at = 0;
   for (const line of command.split('\n')) {
-    for (const key of line.startsWith('\t') ? [line, `-${line.replace(/^\t+/, '')}`] : [line, `-${line}`]) {
+    for (const [lines, key] of [[exact, line], [stripped, line.replace(/^\t+/, '')]]) {
       if (!lines.has(key)) lines.set(key, []);
       lines.get(key).push(at);
     }
@@ -1672,7 +1674,7 @@ function rawBacktick(command) {
     const word = heredocWord(command, index);
     const newline = word?.bare ? command.indexOf('\n', word.end) : -1;
     if (newline < 0) continue;
-    const end = after(lines.get(word.strip ? `-${word.delimiter}` : word.delimiter) ?? [], newline + 1);
+    const end = after((word.strip ? stripped : exact).get(word.delimiter) ?? [], newline + 1);
     if (end === undefined && nest.inside() && /[)\]}]/.test(command.slice(word.end, newline))) continue;
     const tick = after(ticks, newline + 1);
     if (tick === undefined || tick >= (end ?? command.length)) continue;

@@ -3,7 +3,7 @@ import { after, test } from 'node:test';
 import './test/isolate-git-env.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { LINEAR_SHAPES, spawnHook, unexpectedHookExits, unfinishedExports, unfinishedHookRuns } from './test/hook-timeout.mjs';
+import { hookCpu, linearShapes, spawnHook, unexpectedHookExits, unfinishedExports, unfinishedHookRuns } from './test/hook-timeout.mjs';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1401,18 +1401,31 @@ test('hook：多行 "$(( 1 #))" 與依序的跨行 $(( 在 1 秒內結束（#957
   }
 });
 
-// #993：逾時不擋。量三次取最快的，免得機器忙時誤報。
-test('hook：100 KB 的重複片段在 1 秒內結束（#993）', () => {
-  for (const command of LINEAR_SHAPES) {
-    const times = [];
-    for (let run = 0; run < 3 && !(times.at(-1) < 1000); run++) {
-      const started = Date.now();
-      const result = hook(JSON.stringify({ tool_name: 'Bash', tool_input: { command } }));
-      times.push(Date.now() - started);
-      assert.ok(result.status === 0 || result.status === 2, result.stderr);
+// #993：逾時不擋。機器忙時 CPU 時間也會慢上兩三倍，node 啟動跟著等比例變慢，所以每次連著量啟動、100 KB、400 KB，最多三次、一次全過就算過：
+// - 1 秒的上限只在啟動慢於 100 ms 時按比例放寬。
+// - 400 KB 對 100 KB（各扣掉啟動）線性約 4 倍、平方是 16 倍，以 8 倍為界，不受放寬影響；100 KB 扣完不到半個啟動時間的當半個，免得比值全是雜訊。
+test('hook：100 KB 的重複片段在 1 秒內結束，而且線性成長（#993）', () => {
+  const cpu = command => {
+    const result = hookCpu(script, command, { cwd: outsideRepo });
+    assert.ok(result.status === 0 || result.status === 2, result.stderr);
+    return result.cpu;
+  };
+  const longer = linearShapes(400_000);
+  linearShapes().forEach((command, i) => {
+    const problems = [];
+    for (let run = 0; run < 3 && problems.length === run; run++) {
+      const startup = cpu('');
+      const short = cpu(command);
+      const budget = 1000 * Math.max(1, startup / 100);
+      if (short >= budget) {
+        problems.push(`100 KB 用了 ${short} ms CPU，上限 ${budget} ms`);
+        continue;
+      }
+      const long = cpu(longer[i]);
+      if (long - startup >= 8 * Math.max(short - startup, startup / 2)) problems.push(`不是線性：啟動 ${startup}、100 KB ${short}、400 KB ${long} ms CPU`);
     }
-    assert.ok(Math.min(...times) < 1000, `${JSON.stringify(command.slice(0, 20))} 花了 ${times.join('、')} ms`);
-  }
+    assert.ok(problems.length < 3, `${JSON.stringify(command.slice(0, 20))} ${problems.join('；')}`);
+  });
   // here-doc 分隔字一直沒換行：掃描步數有上限，用完就拒絕
   assert.equal(hook(JSON.stringify({ tool_input: { command: '"$((x<<a" '.repeat(10_000) } })).status, 2);
 });
