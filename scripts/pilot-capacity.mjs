@@ -22,6 +22,8 @@
 //   讀 terminal：已 exited 或分頁已不在就 close，還在跑就刷新時間。超過 2 小時沒刷新的 session 列不計，任何一次改寫帳本時順手刪掉。
 //   session 列預設只算進全機合計；pilot-dispatch.mjs、pilot-probe.mjs 帶 `--repo-cap-sessions <kind>[,<kind>]` 時（#1025，各 repo 自己選），
 //   本 repo、kind 在清單內、2 小時內刷新過的列（含 `pending:` 預留列）也算進 `--repo-cap` 的單一 repo 合計（repoSessions，兩支共用）。
+//   開 session 分頁時的單一 repo 上限（#1032，選用）：reserveSession 帶 `repoCap` 時，在同一把鎖裡先以 repoTotal（本 repo 那一列加所有 kind 的 session 列）加 1 比它，
+//   超過就不預留，stopLine 印 `STOP capacity repo <合計>/<n>`；orca-session-split.mjs `--repo-cap` 與 pilot-retro-due.mjs 的 `repo-cap=<n>` 宣告用它。
 //   第一欄 `session` 是保留字，不能當 repo 名稱；還沒同步這一版的副本把 session 列當成解析不了的列（不計、原樣保留）。
 //
 // 用法：node scripts/pilot-capacity.mjs report <repo> <running>
@@ -173,6 +175,11 @@ export function repoSessions(file, repo, kinds, { now = new Date() } = {}) {
   return counted(sessionRows(readLedger(file)), now).filter(row => row.repo === repo && kinds.includes(row.kind)).length;
 }
 
+/** 本 repo 佔用的名額（#1032）：帳本裡 <repo> 那一列的 running（`running` 給了就用它，呼叫者剛數過、還沒寫回帳本時）加上所有 kind 的 session 列；只算 2 小時內更新過的。只讀。 */
+export function repoTotal(file, repo, { now = new Date(), running = machineTotal(readLedger(file).filter(row => !row.session && row.repo === repo), now) } = {}) {
+  return running + repoSessions(file, repo, SESSION_KINDS, { now });
+}
+
 /** 寫回帳本（先寫暫存檔再 rename）；超過 2 小時沒刷新的 session 列不寫回（#622）。 */
 function writeLedger(file, rows, now) {
   const lines = rows.filter(row => !row.session || fresh(row, now)).map(row => row.line);
@@ -212,8 +219,10 @@ export const reportedLine = ({ repo, running, ...result }) => `REPORTED ${repo} 
 /**
  * STOP capacity 行：合計之後列出計入的列（running 大於 0 的 `<repo>=<n>`，依帳本順序）與這次新增的人數，一眼看出佔名額的是誰（#408）；
  * 行尾附同人數的等名額指令（retro 8bb6eb83#2）。新增人數大於上限時永遠等不到，不附。
+ * 被單一 repo 上限擋下（reserveSession 的 `repo`，#1032）時印 `STOP capacity repo <合計>/<n>`，格式同 pilot-dispatch.mjs；wait 只看全機名額，所以不附。
  */
-export function stopLine({ total, cap, rows, add }) {
+export function stopLine({ total, cap, rows, add, repo }) {
+  if (repo) return `STOP capacity repo ${repo.total}/${repo.cap}`;
   const wait = add > cap ? '' : ` → node scripts/pilot-capacity.mjs wait ${add}`;
   return `STOP capacity ${tally({ total, cap, rows })} +${add}${wait}`;
 }
@@ -263,9 +272,10 @@ export function openSession(file, { repo, kind, handle }, { now = new Date(), ca
 /**
  * 預留一個 session 名額（#622 review：check 與記帳分開時，兩個 coordinator 會各自通過最後一個名額）：在同一把鎖裡算合計＋1，
  * 不超過上限才寫一筆 handle 為 `pending:<pid>.<uuid>` 的列。傳回 check 的形狀 `{ ok, total, cap, rows, add: 1 }`，ok 時另有 `handle`。
+ * 帶 `repoCap` 時同一把鎖裡也查本 repo 的合計＋1（repoTotal，#1032），超過時 ok 是 false、另有 `repo: { total, cap }`（兩項都超過時也是）。
  * 開好分頁後以 renameSession 換成真的 handle，開不成時以 closeSession 刪掉；都沒做到的預留列 2 小時後不計。
  */
-export function reserveSession(file, { repo, kind }, { now = new Date(), cap = machineCap() } = {}) {
+export function reserveSession(file, { repo, kind }, { now = new Date(), cap = machineCap(), repoCap } = {}) {
   if (cap === undefined) throw new Error('上限不是正整數（$PILOT_MACHINE_WORKER_CAP）');
   if (!validRepo(repo)) throw new Error(`repo 名稱不能空、不能有 tab 或換行、不能是 ${SESSION}：${JSON.stringify(repo)}`);
   if (!SESSION_KINDS.includes(kind)) throw new Error(`kind 只能是 ${SESSION_KINDS.join('|')}：${JSON.stringify(kind)}`);
@@ -273,7 +283,9 @@ export function reserveSession(file, { repo, kind }, { now = new Date(), cap = m
   let result;
   rewrite(file, now, rows => {
     const total = machineTotal(rows, now) + 1;
-    result = { ok: total <= cap, total, cap, rows: holders(rows, now), add: 1 };
+    const own = repoCap === undefined ? 0 : repoTotal(file, repo, { now }) + 1;
+    const repoFull = repoCap !== undefined && own > repoCap;
+    result = { ok: total <= cap && !repoFull, total, cap, rows: holders(rows, now), add: 1, ...(repoFull ? { repo: { total: own, cap: repoCap } } : {}) };
     return result.ok ? [...rows, { session: true, repo, kind, handle, line: sessionLine({ repo, kind, handle }, now), time: now.getTime() }] : rows;
   });
   return result.ok ? { ...result, handle } : result;

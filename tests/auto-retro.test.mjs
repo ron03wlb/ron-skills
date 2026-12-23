@@ -72,7 +72,7 @@ test('Retro trigger 是 Project hooks 之後獨立的一步，不受 Project tic
   assert.match(read('skills/engineering/issue-run/PILOT-TEMPLATE.md'), /^- \*\*Retro trigger\.\*\* None/m);
   // ron-skills 自己啟用：pilot.md 指向 pilot-retro-collect.md 的同名條目，宣告預設門檻。
   assert.match(read('docs/agents/pilot.md'), /^- \*\*Retro trigger\.\*\* 見 \[pilot-retro-collect\.md\]/m);
-  assert.match(read('docs/agents/pilot-retro-collect.md'), /^- \*\*Retro trigger\.\*\* `Retro trigger: count=5 age=8h`.*node scripts\/pilot-retro-due\.mjs/m);
+  assert.match(read('docs/agents/pilot-retro-collect.md'), /^- \*\*Retro trigger\.\*\* `Retro trigger: count=5 age=8h repo-cap=1`.*node scripts\/pilot-retro-due\.mjs/m);
 });
 
 // #646：被 watcher／pilot-land／push gate 的 task notification 叫醒的兩輪只跑 Probe 與 Land，漏了第 4 步，待關閉分頁掛了 95 分鐘；
