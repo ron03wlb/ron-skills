@@ -825,7 +825,7 @@ export const UNPROVEN_HEREDOC = 'here-doc 旁有繞過 git hook 的字樣，證�
  * 這裡反過來：原文有繞過字樣時，只有 readStrictly 整條讀得懂、而且證明每份 here-doc 本文都是資料，才放行；讀不懂就擋。
  * 本文經過變數、檔案才執行的寫法仍靠 EXECUTES 與 READS_DATA 判斷，不是完整證明：那裡漏的寫法，對照的舊版一樣放行。
  * 只加擋、不放行：其他判定都已跑過。直譯器的本文以 codeView 比對；去掉本文之後的指令再看一次視圖，免得視圖把本文的範圍讀錯。
- * 實測 9.3 萬條真實指令多擋 79 條，幾乎都是開發 hook 時把繞過寫法寫進腳本、同一個呼叫就執行。
+ * 實測 9.3 萬條真實指令多擋 87 條，幾乎都是開發 hook 時把繞過寫法寫進腳本、同一個呼叫就執行。
  */
 function unprovenHeredoc(command) {
   if (!mentionsBypass(command)) return false;
@@ -859,7 +859,7 @@ function mentionsBypass(command) {
 const viewBypass = (view, scoped) => BYPASS.some(([pattern, , onlyScoped]) => (scoped === undefined || onlyScoped === scoped) && pattern.test(view));
 
 /** 會把文字當指令執行、或改變指令名稱意義的字：指令裡（here-doc 本文以外）有任何一個，就證明不了本文是資料。 */
-const EXECUTES = /(?:^|[^\w.-])(?:(?:ba|z|da|a|k|mk|pdk|c|tc|fi|r|y|o|p)?sh|eval|source|exec|command|builtin|env|sudo|doas|su|xargs|ssh|parallel|watch|script|flock|coproc|alias|busybox|nohup|trap|expect|function|setopt|enable|hash|BASH_ENV|ENV|let|mapfile|readarray|PS4|SHELL|BASH|chmod|install|nice|ionice|timeout|stdbuf|setsid|caffeinate|rebase|bisect|submodule|filter-branch)(?![\w.-])|alias\.|\s-(?:exec|ok)(?:dir)?\s|(?:EDITOR|PAGER|COMMAND|ASKPASS)=|\.(?:editor|pager|sshcommand|fsmonitor|askpass|helper|cmd|command|program|textconv|clean|smudge|process|driver)=|(?:^|[\s;&|({])\.[ \t]/im;
+const EXECUTES = /(?:^|[^\w.-])(?:(?:ba|z|da|a|k|mk|pdk|c|tc|fi|r|y|o|p)?sh|eval|source|exec|command|builtin|env|sudo|doas|su|xargs|ssh|parallel|watch|script|flock|coproc|alias|busybox|nohup|trap|expect|function|setopt|enable|hash|BASH_ENV|ENV|let|mapfile|readarray|PS4|SHELL|BASH|chmod|install|nice|ionice|timeout|stdbuf|setsid|caffeinate|rebase|bisect|submodule|filter-branch)(?![\w.-])|\/time(?![\w.-])|alias\.|\s-(?:exec|ok)(?:dir)?\s|(?:EDITOR|PAGER|COMMAND|ASKPASS)=|\.(?:editor|pager|sshcommand|fsmonitor|askpass|helper|cmd|command|program|textconv|clean|smudge|process|driver)=|(?:^|[\s;&|({])\.[ \t]/im;
 /** 讀 stdin 而不執行它的指令；sed 的 `-f -`、awk 會執行程式文字，不列。 */
 const READS_DATA = new Set(['cat', 'tee', 'head', 'tail', 'grep', 'egrep', 'rg', 'wc', 'sort', 'uniq', 'tr', 'cut', 'jq', 'diff', 'cmp', 'shasum', 'sha256sum', 'gh', 'glab', 'pbcopy']);
 const GIT_READS_DATA = /^git(?: -C \S+)? (?:commit|tag|notes|hash-object|apply|interpret-trailers|stripspace)(?: |$)/;
@@ -873,10 +873,8 @@ const STRICT_KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'u
 const STRICT_DELIMITER = /<<(-?)[ \t]*((?:[\w.-]|'[\w.-]+'|"[\w.-]+"|\\[\w.-])+)(?=[\s;&|<>)]|$)/y;
 /** `${…}` 只收單純的名稱接一般字元（值裡可以再有 `$(…)`、`${…}`）；`${x@P}`、`${(e)x}`、巢狀引號都不收。 */
 const STRICT_PARAMETER = /\$\{[#!]?(?:\w+|[@*#?])(?=[:#%/+=?[}-])/y;
-/** 只含數字、名稱與運算子的單行算術：各 shell 切出的範圍相同。名稱的值會再求值，見 EVALUATED。 */
+/** 只含數字、名稱與運算子的單行算術：各 shell 切出的範圍相同。名稱的值會再求值，見 readBody 的 evaluates。 */
 const STRICT_ARITHMETIC = /\$\(\([\w \t+*/%<>=&|!?:,-]*\)\)/y;
-/** 變數值拿去算術求值（`$((x))`、`[[ x -eq 0 ]]`、`${y:x}`、`test -v`）時，bash 會執行下標裡的替換：本文有這種字就不讓它進變數。 */
-const EVALUATED = /\[[^\]]*(?:\$\(|`)/;
 /** `$'…'` 只收不含十六進位、八進位跳脫的寫法。 */
 const STRICT_ANSI = /\$'((?:[^'\\]|\\[\\'"abefnrtv])*)'/y;
 
@@ -955,7 +953,9 @@ function readStrictly(command) {
       within = outer;
       return close;
     }
-    for (let i = start + stick(STRICT_PARAMETER, start)[0].length; i < text.length;) {
+    const [opening] = stick(STRICT_PARAMETER, start);
+    if (/^\$\{(?:SHELL|BASH)$/.test(opening)) unsafe = true;
+    for (let i = start + opening.length; i < text.length;) {
       const c = text[i];
       if (c === '}') return i + 1;
       if (c === '$' && '({'.includes(text[i + 1] ?? ' ')) i = expansion(i, quoted);
@@ -979,7 +979,7 @@ function readStrictly(command) {
   };
 
   /**
-   * bash 3.2（macOS 的 /bin/bash）讀 `$(…)` 時把 here-doc 本文當一般文字：落單的 `)` 提早收尾，之後的本文成了指令（在雙引號裡則要再遇到 `"`）。
+   * bash 3.2（macOS 的 /bin/bash）讀 `$(…)` 時把 here-doc 本文當一般文字：落單的 `)` 提早收尾，之後的本文成了指令（在雙引號裡則是其中的替換，或再遇到 `"`）。
    * 哪些括號算數要看跳脫、引號與註解，不模擬：有這些字又有 `)` 就當成會提早收尾。
    * 引號不成對時從這裡起全部錯開，記在 skewed：其餘文字有繞過字樣就不放行。
    */
@@ -992,7 +992,8 @@ function readStrictly(command) {
       skewed = true;
     }
     if (close < 0) return false;
-    if (!within.bare && !body.includes('"', close)) return false;
+    // 在雙引號裡：收尾之後還是字串，要有 `"` 才跳得出去，但替換照樣執行
+    if (!within.bare && !/["`]|\$\(/.test(body.slice(close))) return false;
     if (mixed) return true;
     let depth = 0;
     for (const c of body) {
@@ -1017,7 +1018,9 @@ function readStrictly(command) {
           nestedBodies--;
         }
         if (within.depth && bash3Splits(body)) refuse();
-        evaluates ||= !bare && EVALUATED.test(body);
+        // 變數值拿去算術求值（`$((x))`、`[[ x -eq 0 ]]`、`${y:x}`、`test -v`）時，bash 會執行下標裡的替換：本文有這種字就不讓它進變數
+        const subscript = body.indexOf('[');
+        evaluates ||= !bare && subscript >= 0 && /\$\(|`/.test(body.slice(subscript));
         if (within.depth) captured = true;
         bodies.push(body);
         if (kind === 'code') codes.push(body);
@@ -1061,9 +1064,9 @@ function readStrictly(command) {
         let at = 0;
         while (STRICT_KEYWORDS.has(words[at]) || /^\w+=/.test(words[at] ?? '')) at++;
         const name = words[at] ?? '';
-        // case 的樣式有單獨的 `)`；指令名稱由展開決定時，看不出會執行什麼。
+        // case 的樣式有單獨的 `)`；指令名稱由展開或萬用字元決定時，看不出會執行什麼。
         if (name === 'case') refuse();
-        if (name.includes('$')) unsafe = true;
+        if (/[$*?~{]/.test(name) || (name.includes('[') && !/^\[\[?$/.test(name))) unsafe = true;
         names.push(name);
         inlineCode ||= name === 'awk' || (STRICT_INTERPRETER.test(name) && words.some(item => INLINE_CODE.test(item)));
       }
@@ -1201,7 +1204,7 @@ function readStrictly(command) {
   if (captured && inlineCode) unsafe = true;
   if (evaluates && (captured || names.includes('read'))) unsafe = true;
   if (odd && (expands || names.some(name => !PLAIN.has(name) && !READS_DATA.has(name)))) unsafe = true;
-  if (names.some(name => targets.has(basename(name)))) unsafe = true;
+  if (names.some(name => targets.has(basename(name)) || (targets.size && /^g?make$/.test(basename(name))))) unsafe = true;
   let rest = '';
   let at = 0;
   for (const [from, to] of cuts.sort((a, b) => a[0] - b[0])) {

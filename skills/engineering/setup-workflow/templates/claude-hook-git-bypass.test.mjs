@@ -1690,6 +1690,15 @@ test('包裝形狀表：純算術沒有指令，不攔', () => {
 // #1012：認不出餵給誰的 here-doc 原本當成資料丟掉。每條各自一個測試，紅燈時看得出是哪一條。
 const PUSH = 'git push --no-verify';
 const UNPROVEN = {
+  // 第二輪審查：雙引號裡提早收尾之後的替換（bash 3.2）、指令名含萬用字元、`${SHELL}`、寫成 makefile 再 make、下標裡再有下標
+  '雙引號的 $(…) 提早收尾後接 $(…)': `echo "$(cat <<'E'\n)\n$(${PUSH})\nE\n)"`,
+  '雙引號的 $(…) 提早收尾後接反引號': `git commit -m "$(cat <<'E'\n1) a\n\`${PUSH}\`\nE\n)"`,
+  '指令名含萬用字元': `cat > f <<'E'\n${PUSH}\nE\n/bin/ba?h f`,
+  '指令名含中括號萬用字元': `cat > f <<'E'\n${PUSH}\nE\n/bin/b[a]sh f`,
+  'time 的路徑形式接 ${SHELL}': `cat > f <<'E'\n${PUSH}\nE\n/usr/bin/time \${SHELL} f`,
+  'make -f 剛寫的檔': `cat > f <<'E'\nx:\n\t${PUSH}\nE\nmake -f f`,
+  '寫 Makefile 再 make': `cat > Makefile <<'E'\nx:\n\t${PUSH}\nE\nmake`,
+  '下標裡再有下標': `x=$(cat <<'E'\na[b[1]+$(${PUSH})]\nE\n); echo $((x))`,
   // Issue 表列的 F、G 與兩條更簡單的寫法
   'F ; 後的 bash <<\\E': `true;bash <<\\E\n${PUSH}\nE`,
   'F 子殼裡的 bash <<\\E': `(bash <<\\E\n${PUSH}\nE\n)`,
