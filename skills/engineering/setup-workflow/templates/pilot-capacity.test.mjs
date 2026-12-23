@@ -5,7 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PENDING, check, closeSession, machineTotal, missingEnv, readLedger, renameSession, report, reserveSession, sessionRows, touchSessions } from './pilot-capacity.mjs';
+import { PENDING, check, closeSession, machineTotal, missingEnv, readLedger, renameSession, report, reserveSession, sessionRows, stopLine, touchSessions, waitForSlot } from './pilot-capacity.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./pilot-capacity.mjs', import.meta.url));
@@ -25,10 +25,10 @@ const ago = minutes => new Date(NOW.getTime() - minutes * 60000).toISOString();
 
 test('report 只改寫自己那一列，其他 repo 的列原樣保留；沒有帳本時建出來', t => {
   const file = ledger(t);
-  assert.deepEqual(report(file, 'ron-skills', 2, { now: NOW, cap: 4 }), { running: 2, total: 2, cap: 4 });
+  assert.deepEqual(report(file, 'ron-skills', 2, { now: NOW, cap: 4 }), { running: 2, total: 2, cap: 4, rows: [{ repo: 'ron-skills', running: 2 }] });
   assert.equal(readFileSync(file, 'utf8'), `ron-skills\t2\t${NOW.toISOString()}\n`);
   writeFileSync(file, `${readFileSync(file, 'utf8')}investing\t1\t${ago(5)}\n`);
-  assert.deepEqual(report(file, 'ron-skills', 3, { now: NOW, cap: 4 }), { running: 3, total: 4, cap: 4 });
+  assert.deepEqual(report(file, 'ron-skills', 3, { now: NOW, cap: 4 }), { running: 3, total: 4, cap: 4, rows: [{ repo: 'ron-skills', running: 3 }, { repo: 'investing', running: 1 }] });
   assert.equal(readFileSync(file, 'utf8'), `ron-skills\t3\t${NOW.toISOString()}\ninvesting\t1\t${ago(5)}\n`);
 });
 
@@ -37,11 +37,11 @@ test('report 帶 add：寫入自己那一列的現值加上人數，舊列（超
   const file = ledger(t);
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, `ron-skills\t2\t${ago(5)}\ninvesting\t1\t${ago(5)}\n`);
-  assert.deepEqual(report(file, 'ron-skills', 1, { now: NOW, cap: 4, add: true }), { running: 3, total: 4, cap: 4 });
+  assert.deepEqual(report(file, 'ron-skills', 1, { now: NOW, cap: 4, add: true }), { running: 3, total: 4, cap: 4, rows: [{ repo: 'ron-skills', running: 3 }, { repo: 'investing', running: 1 }] });
   assert.equal(readFileSync(file, 'utf8'), `ron-skills\t3\t${NOW.toISOString()}\ninvesting\t1\t${ago(5)}\n`);
   writeFileSync(file, `ron-skills\t2\t${ago(180)}\n`);
-  assert.deepEqual(report(file, 'ron-skills', 1, { now: NOW, cap: 4, add: true }), { running: 1, total: 1, cap: 4 });
-  assert.deepEqual(report(file, 'new-repo', 2, { now: NOW, cap: 4, add: true }), { running: 2, total: 3, cap: 4 });
+  assert.deepEqual(report(file, 'ron-skills', 1, { now: NOW, cap: 4, add: true }), { running: 1, total: 1, cap: 4, rows: [{ repo: 'ron-skills', running: 1 }] });
+  assert.deepEqual(report(file, 'new-repo', 2, { now: NOW, cap: 4, add: true }), { running: 2, total: 3, cap: 4, rows: [{ repo: 'ron-skills', running: 1 }, { repo: 'new-repo', running: 2 }] });
 });
 
 test('合計不算超過 2 小時沒更新的列與壞掉的列', t => {
@@ -60,7 +60,7 @@ test('check：合計加上新增人數不超過上限印 CAPACITY ok，超過印
   assert.equal(ok.stdout, 'CAPACITY ok 4/4\n');
   const over = run(file, ['check', '2'], { PILOT_MACHINE_WORKER_CAP: '4' });
   assert.equal(over.status, 4, over.stderr);
-  assert.equal(over.stdout, 'STOP capacity 5/4 ron-skills=2 investing=1 +2\n');
+  assert.equal(over.stdout, 'STOP capacity 5/4 ron-skills=2 investing=1 +2 → node scripts/pilot-capacity.mjs wait 2\n');
   const raised = run(file, ['check', '2'], { PILOT_MACHINE_WORKER_CAP: '6' });
   assert.equal(raised.stdout, 'CAPACITY ok 5/6\n');
 });
@@ -73,7 +73,7 @@ test('沒有帳本時 check 以 0 起算；上限沒設時先印 CAPACITY_ENV_MI
   assert.equal(run(file, ['check', '5']).stdout, `${missing}STOP capacity 5/4 +5\n`);
   assert.equal(run(file, ['check', '5'], { PILOT_MACHINE_WORKER_CAP: '' }).stdout, `${missing}STOP capacity 5/4 +5\n`);
   assert.equal(existsSync(file), false);
-  assert.equal(run(file, ['report', 'ron-skills', '1']).stdout, `${missing}REPORTED ron-skills 1 1/4\n`);
+  assert.equal(run(file, ['report', 'ron-skills', '1']).stdout, `${missing}REPORTED ron-skills 1 1/4 ron-skills=1\n`);
 });
 
 // #396：Bash tool 的 shell 讀不到 ~/.zshrc，變數空白時容量檢查曾經默默略過 investing、默默用預設上限。
@@ -96,11 +96,11 @@ test('missingEnv 只把未設與空字串算缺', () => {
   assert.deepEqual(missingEnv(['A', 'B', 'C'], { A: '', C: '0' }), ['A', 'B']);
 });
 
-test('CLI report 印 REPORTED <repo> <running> <合計>/<上限>', t => {
+test('CLI report 印 REPORTED <repo> <running> <合計>/<上限> <repo>=<n>…', t => {
   const file = ledger(t);
   const result = run(file, ['report', 'ron-skills', '3'], { PILOT_MACHINE_WORKER_CAP: '4' });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'REPORTED ron-skills 3 3/4\n');
+  assert.equal(result.stdout, 'REPORTED ron-skills 3 3/4 ron-skills=3\n');
   assert.match(readFileSync(file, 'utf8'), /^ron-skills\t3\t\d{4}-\d\d-\d\dT/);
 });
 
@@ -133,7 +133,7 @@ test('持有者被殺留下的鎖超過 30 秒就拿掉重來', t => {
   mkdirSync(`${file}.lock`, { recursive: true });
   const old = new Date(Date.now() - 60000);
   utimesSync(`${file}.lock`, old, old);
-  assert.deepEqual(report(file, 'a', 1, { cap: 4 }), { running: 1, total: 1, cap: 4 });
+  assert.deepEqual(report(file, 'a', 1, { cap: 4 }), { running: 1, total: 1, cap: 4, rows: [{ repo: 'a', running: 1 }] });
   assert.equal(existsSync(`${file}.lock`), false);
 });
 
@@ -149,8 +149,8 @@ test('CLI open 記一筆 fix session 後 check 的合計多 1；剛好滿時 STO
   assert.equal(run(file, ['check', '0'], env).stdout.trim(), 'CAPACITY ok 3/3');
   const full = run(file, ['check', '1'], env);
   assert.equal(full.status, 4);
-  assert.equal(full.stdout.trim(), 'STOP capacity 4/3 ron-skills=2 ron-skills:fix=1 +1');
-  assert.equal(run(file, ['report', 'ron-skills', '2'], env).stdout.trim(), 'REPORTED ron-skills 2 3/3');
+  assert.equal(full.stdout.trim(), 'STOP capacity 4/3 ron-skills=2 ron-skills:fix=1 +1 → node scripts/pilot-capacity.mjs wait 1');
+  assert.equal(run(file, ['report', 'ron-skills', '2'], env).stdout.trim(), 'REPORTED ron-skills 2 3/3 ron-skills=2 ron-skills:fix=1');
   const closed = run(file, ['close', 'term_fix'], env);
   assert.equal(closed.status, 0, closed.stderr);
   assert.equal(closed.stdout.trim(), 'SESSION_CLOSED term_fix');
@@ -193,4 +193,72 @@ test('reserveSession：同一把鎖裡檢查並寫一筆 pending 列，名額只
   assert.equal(sessionRows(readLedger(file)).length, 1);
   assert.equal(renameSession(file, first.handle, 'term_fix', { now: NOW }), true);
   assert.deepEqual(sessionRows(readLedger(file)).map(row => row.handle), ['term_fix']);
+});
+
+// retro 8bb6eb83#2：`REPORTED spay2 3 4/3` 看不出第 4 個是 ron-skills，被當成殘留列回報。
+test('REPORTED 行尾列出佔名額的每個 repo（含 session 列），不列 running 0 的列', t => {
+  const file = ledger(t);
+  const env = { PILOT_MACHINE_WORKER_CAP: '3' };
+  run(file, ['report', 'ron-skills', '1'], env);
+  run(file, ['report', 'investing', '0'], env);
+  run(file, ['open', 'ron-skills', 'retro', 'term_r'], env);
+  assert.equal(run(file, ['report', 'spay2', '2'], env).stdout, 'REPORTED spay2 2 4/3 ron-skills=1 ron-skills:retro=1 spay2=2\n');
+});
+
+test('stopLine 附同人數的 wait 指令；新增人數大於上限時永遠等不到，不附', () => {
+  const rows = [{ repo: 'spay2', running: 2 }];
+  assert.equal(stopLine({ total: 5, cap: 3, rows, add: 3 }), 'STOP capacity 5/3 spay2=2 +3 → node scripts/pilot-capacity.mjs wait 3');
+  assert.equal(stopLine({ total: 6, cap: 3, rows, add: 4 }), 'STOP capacity 6/3 spay2=2 +4');
+});
+
+// retro 8bb6eb83#2：手寫迴圈只加第 2 欄，漏算 session 列；wait 與 check 同一個加總，而且只讀。
+test('waitForSlot：session 列還佔著就繼續等，釋出後回 ok；輪詢期間不寫帳本、不留鎖', async t => {
+  const file = ledger(t);
+  report(file, 'ron-skills', 1, { cap: 3 });
+  report(file, 'spay2', 1, { cap: 3 });
+  assert.equal(run(file, ['open', 'spay2', 'retro', 'term_r'], { PILOT_MACHINE_WORKER_CAP: '3' }).status, 0);
+  const before = readFileSync(file, 'utf8');
+  const slept = [];
+  const result = await waitForSlot(file, 1, { cap: 3, capMs: 60_000, pollMs: 7, sleep: async ms => {
+    slept.push(ms);
+    assert.equal(readFileSync(file, 'utf8'), before, 'wait 不改帳本');
+    assert.deepEqual(readdirSync(dirname(file)), ['pilot-workers.tsv']);
+    if (slept.length === 3) closeSession(file, 'term_r');
+  } });
+  assert.deepEqual(slept, [7, 7, 7]);
+  assert.deepEqual({ ok: result.ok, total: result.total }, { ok: true, total: 3 });
+});
+
+test('CLI wait：有空位印 SLOT_FREE（合計同 check）；逾時印 SLOT_WAIT_TIMEOUT、exit 3；背景等待中別的 repo 釋出就結束', async t => {
+  const file = ledger(t);
+  const env = { PILOT_MACHINE_WORKER_CAP: '3', PILOT_CAPACITY_POLL_MS: '20' };
+  const none = run(file, ['wait'], env);
+  assert.equal(none.status, 0, none.stderr);
+  assert.equal(none.stdout, 'SLOT_FREE 1/3\n');
+  assert.equal(existsSync(file), false, '沒有帳本時 wait 不建');
+  report(file, 'ron-skills', 1, { cap: 3 });
+  report(file, 'spay2', 2, { cap: 3 });
+  const full = run(file, ['wait', '--cap-minutes', '0.001'], env);
+  assert.equal(full.status, 3, full.stderr);
+  assert.equal(full.stdout, 'SLOT_WAIT_TIMEOUT 4/3 ron-skills=1 spay2=2 +1\n');
+  const child = spawn('node', [SCRIPT, 'wait', '2', '--cap-minutes', '1'], { env: { ...process.env, PILOT_WORKERS_LEDGER: file, ...env }, stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => child.kill());
+  let out = '';
+  child.stdout.on('data', chunk => { out += chunk; });
+  const done = new Promise(resolve => child.on('close', resolve));
+  report(file, 'ron-skills', 0, { cap: 3 });
+  assert.equal(check(file, 2, { cap: 3 }).ok, false, '只釋出 1 個，還放不下 2 個');
+  report(file, 'spay2', 1, { cap: 3 });
+  assert.equal(await done, 0);
+  assert.equal(out, 'SLOT_FREE 3/3\n');
+});
+
+test('wait 用法錯誤 exit 2：人數不是整數或大於上限、多餘參數、--cap-minutes 缺值或不是正數、輪詢間隔不是正整數', t => {
+  const file = ledger(t);
+  const env = { PILOT_MACHINE_WORKER_CAP: '3' };
+  for (const args of [['x'], ['-1'], ['4'], ['1', '1'], ['--cap-minutes'], ['--cap-minutes', '0'], ['1', '--cap-minutes', 'x'], ['--other']]) {
+    assert.equal(run(file, ['wait', ...args], env).status, 2, args.join(' '));
+  }
+  assert.equal(run(file, ['wait'], { ...env, PILOT_CAPACITY_POLL_MS: '0' }).status, 2);
+  assert.equal(run(file, ['wait'], { PILOT_MACHINE_WORKER_CAP: '0' }).status, 2);
 });
