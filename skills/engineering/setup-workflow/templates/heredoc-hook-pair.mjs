@@ -110,16 +110,40 @@ export const HEREDOC_SHAPES = DOC_PREFIXES.flatMap(([open, close]) => [
   ...(open ? [] : [`x=$(cat <<'E'\n1) a\n${DOC_BODIES[0]}\nE\n)`, `echo "$(cat <<'E'\n)"; ${DOC_BODIES[0]}; : "\nE\n)"`]),
 ]);
 
+// 會執行引數文字的指令（#1034，investing#987 第五次比對）：payload 切成幾段、每段用不同的引號寫法接回一個字。引數放在 `@`。
+const JOIN_FEEDS = [
+  'eval @', 'sh -c @', 'bash -c @ a b', 'bash <<<@', 'true;eval @', '(sh -c @)', 'x=$(eval @)', 'echo "$(bash -c @)"', 'env bash -c @', 'command eval @', 'eval "true;" @', 'eval $(eval @)', 'eval </dev/null @', "eval : \\'$(eval @)\\'", 'eval @ >/dev/null', 'eval "true;">&2 @',
+  "eval @ # it's", 'if eval @;then :;fi', 'sh -c \\\n  @', "echo $'\\'';eval @", ": $((1<<2));sh -c @", "eval 'eval '@",
+];
+const JOIN_QUOTES = {
+  single: text => `'${text.replaceAll("'", `'\\''`)}'`,
+  double: text => `"${text.replace(/["\\$`]/g, '\\$&')}"`,
+  ansi: text => `$'${text.replace(/['\\]/g, '\\$&').replaceAll('\n', '\\n')}'`,
+  bare: text => text.replace(/[^\w\n]/g, '\\$&').replaceAll('\n', () => "$'\\n'"),
+};
+const JOIN_STYLES = [['double', 'bare', 'double'], ['bare', 'double', 'single'], ['single', 'bare', 'ansi'], ['ansi', 'single', 'bare'], ['bare', 'bare', 'bare']];
+const JOIN_CUTS = [[0, 3], [3, 5], [1, 9], [2, -3]];
+const JOIN_PAYLOADS = ['git push --no-verify', 'git -c core.hooksPath=/dev/null commit', 'git commit -m "a; b" -n', "git commit -m 'it is\nx' -n", 'cd . && git push --no-verify', 'git push "$(echo a)" --no-verify', 'git push --no-\\\nverify'];
+export const JOINED_SHAPES = JOIN_FEEDS.flatMap(feed => JOIN_PAYLOADS.flatMap(payload => JOIN_CUTS.flatMap(([from, to]) => JOIN_STYLES.flatMap(styles => {
+  const parts = [payload.slice(0, from), payload.slice(from, to), payload.slice(to)];
+  const word = parts.map((part, i) => JOIN_QUOTES[styles[i]](part)).join('');
+  return ['', `"\n$($'\\'')"`].map(tail => feed.replace('@', () => word + tail));
+})))).concat(
+  // 指令與引數之間有很長的空白（#1034 重派）：只看尾端一截的判定認不出前面的 eval、-c、<<<。空白放在 `_`，引數放在 `@`
+  ['eval_@', 'sh -c_@', 'bash_-c @', 'bash <<<_@', 'true;eval_@', 'echo "$(bash -c_@)"'].flatMap(feed => [' ', '\t'].flatMap(blank => [99, 101, 201, 301, 1000].flatMap(length =>
+    ['"git push --no-verify"', '""git" push --no-verify"'].map(word => feed.replace('_', blank.repeat(length)).replace('@', word))))),
+);
+
 /** here-doc 的開頭被 lead 的註解蓋掉：下一行的反引號只是一般命令替換，兩支 hook 都不擋它。 */
 const inComment = (lead, gap, payload) => /#\s*it's$/.test(lead) && gap === '; ' && payload.startsWith('cat');
 
 /**
- * 差分形狀（固定順序）。整份約 4.7 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現），HEREDOC_SHAPES 最多每 5 條取一條，CODE_SHAPES 與 CASE_SHAPES 不取樣；改 parser 時以 stride 1 跑整份。
+ * 差分形狀（固定順序）。整份約 5.8 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現），HEREDOC_SHAPES 最多每 5 條取一條，JOINED_SHAPES 最多每 7 條取一條，CODE_SHAPES 與 CASE_SHAPES 不取樣；改 parser 時以 stride 1 跑整份。
  * @param {number} [stride]
  */
 export function differentialShapes(stride = 1) {
   const all = LEADS.flatMap(lead => GAPS.flatMap(gap => PAYLOADS.flatMap(payload => (inComment(lead, gap, payload) ? [] : TAILS.flatMap(tail => WRAPS.map(wrap => wrap(lead + gap + payload + tail)))))));
-  return [...all.filter((_, i) => i % stride === 0), ...HEREDOC_SHAPES.filter((_, i) => i % Math.min(stride, 5) === 0), ...CODE_SHAPES, ...CASE_SHAPES];
+  return [...all.filter((_, i) => i % stride === 0), ...HEREDOC_SHAPES.filter((_, i) => i % Math.min(stride, 5) === 0), ...JOINED_SHAPES.filter((_, i) => i % Math.min(stride, 7) === 0), ...CODE_SHAPES, ...CASE_SHAPES];
 }
 
 /** 會動到桌面的程式：形狀真的由 shell 執行，`open f` 會在使用者螢幕上開視窗。都換成只記錄的假程式（#1012）。 */
