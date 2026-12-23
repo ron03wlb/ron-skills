@@ -5,7 +5,7 @@ import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { FAST, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
@@ -3450,6 +3450,27 @@ test('adapter 有 Retro trigger 條目時印 RETRO_ 行（重用 tracker 查詢�
   assert.deepEqual(retroLine(collectIn), [`RETRO_DUE 2 oldest=75.0h → node scripts/pilot-retro-due.mjs ${repo} --collect-in ${elsewhere} --start`]);
   writeFileSync(join(repo, '.scratch/pilot/batch-523.md'), '# batch 523\ncurrent: staged abc1234\n');
   assert.deepEqual(retroLine(probe()), ['RETRO_WAIT staged 523 2 oldest=75.0h']);
+});
+
+// #1032：RETRO_ 行在改寫帳本之前判斷；worker 剛結束的那一輪要用剛數的成員數，不用帳本的舊值，否則同一輪又派下一個 worker，retro 永遠輪不到。
+test('Retro trigger 填 repo-cap=1：有成員在跑時印 RETRO_WAIT repo-cap 2/1，成員剛 DONE 的那一輪就印 RETRO_DUE', t => {
+  const created = new Date(Date.now() - 75 * 3_600_000).toISOString();
+  for (const [screen, ledgerCount, expected] of [
+    [{ status: 'running', tail: ['✻ Working… (esc to interrupt)', '❯'] }, 0, /^RETRO_WAIT repo-cap 2\/1 1 oldest=75\.0h$/],
+    [{ status: 'running', tail: [`DONE 7 ${SHA}`, '❯'] }, 1, /^RETRO_DUE 1 oldest=75\.0h → /],
+  ]) {
+    const { probe, repo, temp, batch } = fixture(t, {
+      issues: [{ number: 1, body: '1. x', createdAt: created, labels: { nodes: [{ name: 'retro-candidates' }] }, blockedBy: { nodes: [] }, parent: null }],
+      screens: { term_7: screen },
+    });
+    mkdirSync(join(repo, 'docs/agents'), { recursive: true });
+    writeFileSync(join(repo, 'docs/agents/issue-run.md'), '# adapter\n\n## Pilot\n\n- **Retro trigger.** `Retro trigger: count=5 age=8h repo-cap=1`。\n');
+    batch('7', 'dispatched 2026-12-09T10:00:00+08:00', [{ n: 7 }]);
+    const ledger = join(temp, 'retro-cap.tsv');
+    writeFileSync(ledger, `${basename(repo)}\t${ledgerCount}\t${new Date().toISOString()}\n`);
+    const result = probe({ args: ['--apply', '--capacity', basename(repo)], extraEnv: { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '4' } });
+    assert.match(result.stdout.split('\n').find(line => line.startsWith('RETRO_')) ?? '', expected, result.stdout + result.stderr);
+  }
 });
 
 // #881（investing retro 1209b）：--retro-collect-in 打錯成不存在的路徑，照印 `RETRO_IDLE 0 oldest=-`、exit 0；改對路徑後同一時段是 `RETRO_IDLE 1 oldest=0.0h`。
