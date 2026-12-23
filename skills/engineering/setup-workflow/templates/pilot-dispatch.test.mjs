@@ -375,6 +375,83 @@ test('--repo-cap：本 repo running 列加本批成員超過上限時 STOP capac
   assert.equal(dispatch(['46', '--fresh', '46:pilot-dispatch', '--repo-cap', '3']).status, 2);
 });
 
+// #1025：帳本裡本 repo 的 session 列（bot 派的 worker、fix unit、/retro-collect 收集者）不進 --repo-cap，全機還有空名額時照派第二個。
+// 帶 --repo-cap-sessions <kind>[,<kind>] 時，本 repo（主 checkout 目錄名，fixture 是 repo）、kind 在清單內、2 小時內刷新過的 session 列也算進 repo 合計。
+const sessionRow = (repo, kind, handle, minutesAgo = 0) => `session\t${repo}\t${kind}\t${handle}\t${new Date(Date.now() - minutesAgo * 60000).toISOString()}\n`;
+const sessionLedger = (temp, ...rows) => {
+  const file = join(temp, 'pilot-workers.tsv');
+  writeFileSync(file, rows.join(''));
+  return { PILOT_WORKERS_LEDGER: file, PILOT_MACHINE_WORKER_CAP: '4' };
+};
+const REPO_CAP_SESSIONS = ['--repo-cap', '1', '--repo-cap-sessions', 'fix,retro'];
+
+for (const [name, kind, handle] of [['fix 列', 'fix', 'term_bot'], ['retro 列', 'retro', 'term_retro'], ['split 還在開分頁的 pending: 預留列', 'fix', 'pending:1.x']]) {
+  test(`--repo-cap-sessions：帳本有本 repo 的 ${name}時 STOP capacity repo 2/1，不建 worktree、不寫 checkpoint`, t => {
+    const { repo, temp, dispatch, calls } = fixture(t, { tracker: true });
+    const result = dispatch(['46', '46:pilot-dispatch', ...REPO_CAP_SESSIONS], sessionLedger(temp, sessionRow('repo', kind, handle)));
+    assert.equal(result.status, 4, result.stdout + result.stderr);
+    assert.deepEqual(lines(result), ['STOP capacity repo 2/1', 'RELEASED 46']);
+    assert.equal(calls(), '');
+    assert.equal(existsSync(join(repo, '.scratch/pilot/batch-46.md')), false);
+  });
+}
+
+test('--repo-cap-sessions：session 列和其他開著的 running 成員、這次要派的人數相加', t => {
+  const { repo, temp, dispatch } = fixture(t, { tracker: true });
+  repoBatches(repo);
+  const result = dispatch(['46', '46:pilot-dispatch', '--repo-cap', '5', '--repo-cap-sessions', 'fix,retro'],
+    sessionLedger(temp, sessionRow('repo', 'fix', 'term_bot'), sessionRow('repo', 'retro', 'term_retro')));
+  assert.deepEqual(lines(result), ['STOP capacity repo 6/5', 'RELEASED 46']);
+});
+
+test('--claim --repo-cap-sessions：認領期間才出現本 repo 的 session 列時，第二次檢查 STOP capacity repo 並放掉這次的認領', t => {
+  const { temp, dispatch, calls, assigned } = fixture(t, { tracker: true, claimer: { 23: { lines: ['CLAIMED 23'], status: 0, append: ['../bot-ledger.tsv', sessionRow('repo', 'fix', 'term_bot')] } } });
+  const ledger = join(temp, 'bot-ledger.tsv');
+  const result = dispatch(['23', '23:a', '--claim', ...REPO_CAP_SESSIONS], { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '4' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.deepEqual(lines(result), ['CAPACITY ok repo 1/1', 'CAPACITY ok 1/4', 'CLAIMED 23', 'STOP capacity repo 2/1', 'RELEASED 23']);
+  assert.doesNotMatch(calls(), /^worktree create /m);
+  assert.deepEqual(assigned('23'), []);
+});
+
+for (const [name, kinds, row] of [
+  ['清單只有 fix 時的 retro 列', 'fix', () => sessionRow('repo', 'retro', 'term_retro')],
+  ['別的 repo 的列', 'fix,retro', () => sessionRow('other', 'fix', 'term_other')],
+  ['超過 2 小時沒刷新的列', 'fix,retro', () => sessionRow('repo', 'fix', 'term_old', 121)],
+]) {
+  test(`--repo-cap-sessions：不數${name}，照常派出`, t => {
+    const { temp, dispatch } = fixture(t);
+    const result = dispatch(['46', '46:pilot-dispatch', '--repo-cap', '1', '--repo-cap-sessions', kinds], sessionLedger(temp, row()));
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(lines(result)[0], 'CAPACITY ok repo 1/1');
+    assert.ok(lines(result).includes('DISPATCHED 46 term_46'), result.stdout);
+  });
+}
+
+test('沒帶 --repo-cap-sessions：本 repo 的 session 列照舊只算進全機合計', t => {
+  const { temp, dispatch } = fixture(t);
+  const result = dispatch(['46', '46:pilot-dispatch', '--repo-cap', '1'], sessionLedger(temp, sessionRow('repo', 'fix', 'term_bot')));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(lines(result), ['CAPACITY ok repo 1/1', 'CAPACITY ok 2/4', 'DISPATCHED 46 term_46', 'REPORTED repo 1 2/4 repo:fix=1 repo=1']);
+});
+
+for (const [name, flags] of [
+  ['未知的 kind', ['--repo-cap', '1', '--repo-cap-sessions', 'fix,worker']],
+  ['重複的 kind', ['--repo-cap', '1', '--repo-cap-sessions', 'fix,fix']],
+  ['空值', ['--repo-cap', '1', '--repo-cap-sessions', '']],
+  ['清單裡有空的一項', ['--repo-cap', '1', '--repo-cap-sessions', 'fix,']],
+  ['併用 --no-capacity', ['--no-capacity', '--repo-cap-sessions', 'fix']],
+  ['沒有同時帶 --repo-cap', ['--repo-cap-sessions', 'fix']],
+]) {
+  test(`--repo-cap-sessions 用法錯誤：${name}，exit 2`, t => {
+    const { dispatchRaw, calls } = fixture(t);
+    const result = dispatchRaw(['46', '46:pilot-dispatch', ...flags]);
+    assert.equal(result.status, 2, result.stdout + result.stderr);
+    assert.match(result.stderr, /--repo-cap-sessions <kind>/);
+    assert.equal(calls(), '');
+  });
+}
+
 // #534：coordinator 從草稿切到派工時只加 --note，漏了 --capacity --repo-cap 4：session 326317eb 跑
 // `pilot-dispatch.mjs 466 --fresh 466:investing-retro-1121g --note …/fresh-466.md` 只印 DISPATCHED、PRIOR、DRAFT_ARCHIVED，
 // 沒有 CAPACITY ok、也沒寫帳本（沒有 REPORTED）。派工路徑（一般派工與帶 --note 的 --fresh）預設照 --capacity --repo-cap 4 檢查並回報，
