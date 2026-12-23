@@ -6,8 +6,8 @@
 // 兩支 hook 以下面的 URL 引用，`copy-templates.mjs <repo> heredoc-hook-pair` 會連同兩支 hook 與合測一起帶入：兩份副本必須一起同步、一起退回。
 // 差分語料（ron-skills #993）：differentialShapes() 產生指令形狀，bypassedShapes() 以假 git／btick 實際執行，真的跑到繞過的形狀都要被 git-bypass 的 bypassReason 或 heredocBacktickReason 攔下（hook 主程式據此 exit 2；zsh-equals 不攔這兩類）。
 // #950、#953、#955、#957 每次只補上次的反例，下一輪 review 又找到新形狀；改 parser 或找到新形狀時在這裡加一個片段，不只加一條指令。
-import { execFile } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFile, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnHook } from './test/hook-timeout.mjs';
@@ -86,16 +86,69 @@ const CASE_WRAPS = [
 ];
 export const CASE_SHAPES = CASE_HEADS.flatMap(head => PAYLOADS.flatMap(payload => CASE_WRAPS.map(wrap => wrap(head, payload))));
 
+// here-doc 餵給 shell、本文會展開的形狀（#1012）：前綴 × 餵法 × 分隔字，以及本文裡替換的各種寫法。[前綴, 收尾]
+const DOC_PREFIXES = [['', ''], ['true;', ''], ['true&&', ''], ['(', '\n)'], ['{ ', '\n}'], ['x=$(', '\n)'], ['echo "$(', '\n)"'], ['if true;then ', '\nfi'], [': |', ''], ["echo $'\\'';", ''], [': $((1<<2));', ''], ["cat <<X\nit's\nX\n", '']];
+// 運算子放在 `@`
+const DOC_SHELLS = ['bash @', 'sh -s a @', 'env bash @', 'command bash @', 'b\\ash @', 'bash /dev/stdin @', '. /dev/stdin @', '{ bash; } @', '(bash) @', 'cat|bash @', 'cat @ |sh', 'cat @ | tee f | bash', 'cat @ > >(bash)', 'bash <(cat @\n%\n)',
+  'while read -r l; do eval "$l"; done @', 'S=bash; $S @', 'cat @ > f; . ./f', 'perl -e \'system(join("",<STDIN>))\' @'];
+const DOC_WORDS = [['E', 'E'], ["'E'", 'E'], ['"E"', 'E'], ['\\E', 'E'], ['E"F"', 'EF'], ['E\\F', 'EF']];
+const DOC_SUBS = [x => `$(${x})`, x => `\tE\n$(${x})`, x => `it's\n$(${x})`, x => `\\\\$(${x})`, x => `\${y:-$(${x})}`, x => `$(echo ')'; ${x})`, x => `$(cat <<Z\n$(${x})\nZ\n)`, x => `$(bash <<'Z'\n${x}\nZ\n)`, x => `$(( $(${x} >/dev/null; echo 1) ))`, x => `E \n$(${x})`];
+const DOC_BODIES = ['git push --no-verify', 'git commit -m "a\nb" -n', 'git push --no-verify\\'];
+export const HEREDOC_SHAPES = DOC_PREFIXES.flatMap(([open, close]) => [
+  ...DOC_SHELLS.flatMap(feed => DOC_WORDS.flatMap(([word, end]) => DOC_BODIES.map(body => {
+    const doc = `${body}\n${end}`;
+    return open + (feed.includes('%') ? feed.replace('@', () => `<<${word}`).replace('%', () => doc) : `${feed.replace('@', () => `<<${word}`)}\n${doc}`) + close;
+  }))),
+  ...DOC_SUBS.flatMap(sub => DOC_BODIES.slice(0, 2).map(body => `${open}cat <<E\n${sub(body)}\nE${close}`)),
+  // 本文先進變數，再由算術、設定值或另一支指令執行
+  ...(open ? [] : DOC_WORDS.slice(1).flatMap(([word, end]) => [
+    ...['$x', 'nice $x', 'eval "$x"', 'sh <<<"$x"', 'echo "$x" | sh', 'perl -e \'system($ARGV[0])\' "$x"'].map(use => `x=$(cat <<${word}\n${DOC_BODIES[0]}\n${end}\n); ${use}`),
+    ...['echo $((x))', '[[ $x -eq 0 ]]', 'y=abc; echo ${y:$x}', 'echo ${y[x]}'].map(use => `x=$(cat <<${word}\na[$(${DOC_BODIES[0]})]\n${end}\n); ${use}`),
+    ...['\\( )', "'(' )", '# (\n)'].map(split => `x=$(cat <<${word}\n${split}\n${DOC_BODIES[0]}\n${end}\n)`),
+  ])),
+  // bash 3.2 不認替換裡的 here-doc，落單的 `)` 提早收尾
+  ...(open ? [] : [`x=$(cat <<'E'\n1) a\n${DOC_BODIES[0]}\nE\n)`, `echo "$(cat <<'E'\n)"; ${DOC_BODIES[0]}; : "\nE\n)"`]),
+]);
+
 /** here-doc 的開頭被 lead 的註解蓋掉：下一行的反引號只是一般命令替換，兩支 hook 都不擋它。 */
 const inComment = (lead, gap, payload) => /#\s*it's$/.test(lead) && gap === '; ' && payload.startsWith('cat');
 
 /**
- * 差分形狀（固定順序）。整份約 4.7 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現），CODE_SHAPES 與 CASE_SHAPES 不取樣；改 parser 時以 stride 1 跑整份。
+ * 差分形狀（固定順序）。整份約 4.7 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現），HEREDOC_SHAPES 最多每 5 條取一條，CODE_SHAPES 與 CASE_SHAPES 不取樣；改 parser 時以 stride 1 跑整份。
  * @param {number} [stride]
  */
 export function differentialShapes(stride = 1) {
   const all = LEADS.flatMap(lead => GAPS.flatMap(gap => PAYLOADS.flatMap(payload => (inComment(lead, gap, payload) ? [] : TAILS.flatMap(tail => WRAPS.map(wrap => wrap(lead + gap + payload + tail)))))));
-  return [...all.filter((_, i) => i % stride === 0), ...CODE_SHAPES, ...CASE_SHAPES];
+  return [...all.filter((_, i) => i % stride === 0), ...HEREDOC_SHAPES.filter((_, i) => i % Math.min(stride, 5) === 0), ...CODE_SHAPES, ...CASE_SHAPES];
+}
+
+/** 會動到桌面的程式：形狀真的由 shell 執行，`open f` 會在使用者螢幕上開視窗。都換成只記錄的假程式（#1012）。 */
+const DESKTOP = ['open', 'osascript', 'osacompile', 'say', 'afplay', 'launchctl', 'screencapture', 'shortcuts', 'automator', 'qlmanage', 'pbcopy', 'pbpaste', 'code', 'xdg-open'];
+
+/**
+ * macOS 的 sandbox-exec 設定：絕對路徑、`command -p`、`env -i`、登入 shell 都繞過 PATH 上的假程式，所以真的桌面程式與真 git 另由系統擋下，bin 裡的假程式除外。
+ * 桌面程式也不給讀，複製出來改名一樣開不了。
+ */
+const sandboxProfile = bin => `(version 1)
+(allow default)
+(deny process-exec (regex #"/(${[...DESKTOP, 'git'].join('|')})$") (regex #"^/(System/)?Applications/"))
+(deny file-read-data (regex #"^/(usr/)?s?bin/(${DESKTOP.join('|')})$"))
+(deny appleevent-send)
+(deny mach-lookup (global-name-regex #"^com\\.apple\\.(lsd|coreservices|launchservices|windowserver|pasteboard)"))
+(allow process-exec (subpath ${JSON.stringify(bin)}))`;
+
+/**
+ * 包好的執行檔與參數。macOS 一定要有沙箱，起不來就丟錯說明原因，不退回沒有保護的執行，也不略過：外層沙箱較嚴時（例如 Codex 的）系統不准再套一層。
+ * 其他系統沒有 sandbox-exec，只靠 PATH 最前面的假程式；這裡的形狀都不寫桌面程式的絕對路徑。
+ */
+function guarded(bin, command, args) {
+  if (process.platform !== 'darwin') return [command, args];
+  const sandbox = ['-p', sandboxProfile(bin)];
+  const probe = spawnSync('/usr/bin/sandbox-exec', [...sandbox, '/usr/bin/true'], { encoding: 'utf8' });
+  if (probe.status !== 0) {
+    throw new Error(`sandbox-exec 起不來，沒有執行任何形狀：${(probe.error?.message ?? probe.stderr).trim()}。這支測試會真的執行 shell 指令，沒有沙箱不跑；如果目前就在別的沙箱裡（例如 Codex），改到沙箱外執行。`);
+  }
+  return ['/usr/bin/sandbox-exec', [...sandbox, command, ...args]];
 }
 
 /**
@@ -105,19 +158,24 @@ export function differentialShapes(stride = 1) {
  * 每個形狀在子殼裡 eval，免得各開一支 shell；分成 jobs 份同時跑。
  * @param {string[]} shapes
  * @param {{dir: string, shell?: string, jobs?: number}} options dir 是可寫的暫存目錄
- * @returns {Promise<{bypassed: string[], unparsed: string[]}>}
+ * @returns {Promise<{bypassed: string[], unparsed: string[], desktop: string[]}>} desktop 是假桌面程式收到的呼叫
  */
 export async function bypassedShapes(shapes, { dir, shell = 'bash', jobs = 4 }) {
-  const bin = join(dir, 'bin');
-  mkdirSync(bin, { recursive: true });
+  // 沙箱比對真實路徑：macOS 的暫存目錄在 symlink 底下
+  mkdirSync(join(dir, 'bin'), { recursive: true });
+  const bin = realpathSync(join(dir, 'bin'));
+  const desktopLog = join(dir, 'desktop.log');
   const bodies = {
     git: 'for a in "$@"; do case "$a" in --no-verify|core.hooksPath=*|-n) echo "$SHAPE" >> "$SHAPE_LOG";; esac; done',
     btick: 'echo "$SHAPE" >> "$SHAPE_LOG"',
   };
-  for (const [name, body] of Object.entries(bodies)) {
+  const quoted = text => `'${text.replaceAll("'", `'\\''`)}'`;
+  const fakes = Object.fromEntries(DESKTOP.map(name => [name, `echo "${name} $*" >> ${quoted(desktopLog)}`]));
+  for (const [name, body] of Object.entries({ ...bodies, ...fakes })) {
     writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
     chmodSync(join(bin, name), 0o755);
   }
+  const [file, prefix] = guarded(bin, shell, []);
   const functions = Object.entries(bodies).map(([name, body]) => `${name}() { ${body}; }`).join('\n');
   // WSL 的 PATH 帶著 /mnt/c 的目錄，每個找不到的指令都要逐一查過 9p，一條形狀慢上數十毫秒。
   const path = [bin, ...(process.env.PATH ?? '').split(':').filter(entry => !entry.startsWith('/mnt/'))].join(':');
@@ -125,11 +183,10 @@ export async function bypassedShapes(shapes, { dir, shell = 'bash', jobs = 4 }) 
     const log = join(dir, `log${job}`);
     const errors = join(dir, `errors${job}`);
     writeFileSync(log, '');
-    const quoted = text => `'${text.replaceAll("'", `'\\''`)}'`;
     const lines = shapes.flatMap((shape, i) => (i % jobs === job ? [`echo "@@SHAPE ${i}" >&2\n( SHAPE=${i}; export SHAPE; eval ${quoted(shape)} ) </dev/null >/dev/null`] : []));
     const script = join(dir, `run${job}.sh`);
     writeFileSync(script, `${functions}\nexec 2>${quoted(errors)}\n${lines.join('\n')}\necho done >> "$SHAPE_LOG"\n`);
-    execFile(shell, [script], { cwd: dir, env: { ...process.env, PATH: path, SHAPE_LOG: log, LC_ALL: 'C' }, timeout: 120_000, killSignal: 'SIGKILL' }, (error, _out, stderr) => {
+    execFile(file, [...prefix, script], { cwd: dir, env: { ...process.env, PATH: path, SHAPE_LOG: log, LC_ALL: 'C' }, timeout: 120_000, killSignal: 'SIGKILL' }, (error, _out, stderr) => {
       const ran = readFileSync(log, 'utf8').split('\n').filter(Boolean);
       if (ran.at(-1) !== 'done') reject(new Error(`${shell} 沒有跑完差分形狀：${error?.message ?? stderr}`));
       else {
@@ -143,7 +200,8 @@ export async function bypassedShapes(shapes, { dir, shell = 'bash', jobs = 4 }) 
     const found = new Set(results.flatMap(result => result[key]));
     return shapes.filter((_, i) => found.has(i));
   };
-  return { bypassed: pick('ran'), unparsed: pick('failed') };
+  const desktop = existsSync(desktopLog) ? readFileSync(desktopLog, 'utf8').split('\n').filter(Boolean) : [];
+  return { bypassed: pick('ran'), unparsed: pick('failed'), desktop };
 }
 
 /**

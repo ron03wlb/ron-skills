@@ -63,6 +63,9 @@
 //   反引號替換裡的跳脫、`#`、`<<` 或不成對引號、`${…}` 裡提早出現的 `}` 或 `)`、反引號或另一層引號、雙引號 `$(…)` 裡可能是關鍵字的 `case`）改看原文（#993，investing#987 第三次 review）：
 //   原文有 `--no-verify`、改寫 `core.hooksPath` 或 `commit -n` 就拒絕（UNCERTAIN_SHAPE），here-doc 反引號同樣逐一看原文的 `<<`；不管它在不在引號裡，寧可多攔。
 //   差分測試在 heredoc-hook-pair.test.mjs：真的執行到繞過的形狀都要 exit 2。
+// 另攔證明不了 here-doc 本文是資料的指令（內建規則，見 unprovenHeredoc 與 UNPROVEN_HEREDOC；#1012，investing#987 第四次比對：`true;bash <<\E`、
+//   沒加引號本文的 `$(…)` 都被當成資料丟掉）：原文有繞過字樣時，以只認得小文法的 readStrictly 重讀整條指令，讀不懂、或本文可能流進不明的指令就擋。
+//   actionable：文字用 Write 寫進檔案，或把寫檔和執行拆成兩個呼叫。先寫成檔案、下一個呼叫才執行的不在範圍。
 // 另攔雙引號內跨行的 `$((` 讀成算術與命令替換時收尾引號不同（內建規則，見 doubleQuoted 與 AMBIGUOUS_QUOTE；#957，investing#987：
 //   `echo "$((echo '"'⏎) )"; git push --no-verify; : '⏎'` 照文字讀法在 `'"'` 收尾，後面的單引號吞掉 `--no-verify`）：hook 判斷不了哪些指令會執行，整個拒絕，
 //   訊息「雙引號內跨行的 `$((` 可讀成算術或命令替換…」；actionable：命令替換改寫成 `$( (`，算術寫成一行或先存進變數。
@@ -740,12 +743,8 @@ const CONTINUATION = /\\\n/g;
 // `core.hooksPath=/x>y` 這種黏在值上的不動；`<<`、`<<<` 不算。
 const REDIRECT = /(?<![^\s;&|(])(?:\d+|&)?(?:>>?|<(?!<))[&|]?\s*[^\s;&|()<>]*/g;
 
-/**
- * @param {string} command Bash tool 的完整指令
- * @returns {string|null} 命中的繞過方式；未命中為 null
- */
-export function bypassReason(command) {
-  resetScan(command);
+/** 比對用的視圖（commandView）裡看得到的繞過方式；沒有為 null。 */
+function viewReason(command) {
   // 兩份視圖：替換內容插回原位（抓 `$(…)` 裡的 git），以及不插（雙引號內的 `$(…)`、反引號不切斷外層指令，
   // `git commit -m "$(cat <<'EOF' … EOF⏎)" --no-verify` 的旗標才和 git 同段；#339 之前與之後都放行，#412 的繞過語料找到）。
   // core.hooksPath 兩條看未收窄的視圖：收窄插入的換行會讓 REDIRECT 提早停下，留下的字被當成設定值（#972 review）。
@@ -766,8 +765,20 @@ export function bypassReason(command) {
       for (const [pattern, reason, onlyScoped] of BYPASS) if (onlyScoped === scoped && pattern.test(view)) return reason;
     }
   }
+  return null;
+}
+
+/**
+ * @param {string} command Bash tool 的完整指令
+ * @returns {string|null} 命中的繞過方式；未命中為 null
+ */
+export function bypassReason(command) {
+  resetScan(command);
+  const seen = viewReason(command);
+  if (seen) return seen;
   if (quoteAmbiguity.found) return AMBIGUOUS_QUOTE;
-  return uncertain.found && rawBypass(command) ? UNCERTAIN_SHAPE : null;
+  if (uncertain.found && rawBypass(command)) return UNCERTAIN_SHAPE;
+  return unprovenHeredoc(command) ? UNPROVEN_HEREDOC : null;
 }
 
 /** bypassReason 的結果：讀法不確定（uncertain），而原文有繞過 git hook 的字樣，訊息另寫。 */
@@ -805,6 +816,408 @@ function rawBypass(command) {
   }
   return false;
 }
+
+/** bypassReason 的結果：指令有 here-doc 又有繞過 git hook 的字樣，而且證明不了 here-doc 本文是資料，訊息另寫。 */
+export const UNPROVEN_HEREDOC = 'here-doc 旁有繞過 git hook 的字樣，證明不了本文不會執行';
+
+/**
+ * 最後一道（#1012）：commandView 認不出餵給誰的 here-doc 會丟掉本文，等於「認不出來就當資料」；#953、#955、#957、#993 逐條補寫法，每次都漏下一個。
+ * 這裡反過來：原文有繞過字樣時，只有 readStrictly 整條讀得懂、而且證明每份 here-doc 本文都是資料，才放行；讀不懂就擋。
+ * 本文經過變數、檔案才執行的寫法仍靠 EXECUTES 與 READS_DATA 判斷，不是完整證明：那裡漏的寫法，對照的舊版一樣放行。
+ * 只加擋、不放行：其他判定都已跑過。直譯器的本文以 codeView 比對；去掉本文之後的指令再看一次視圖，免得視圖把本文的範圍讀錯。
+ * 實測 9.3 萬條真實指令多擋 87 條，幾乎都是開發 hook 時把繞過寫法寫進腳本、同一個呼叫就執行。
+ */
+function unprovenHeredoc(command) {
+  if (!mentionsBypass(command)) return false;
+  const read = readStrictly(command);
+  if (!read) return true;
+  if (viewBypass(read.outline.replace(REDIRECT, ' '))) return true;
+  if (!read.heredocs) return false;
+  if (read.unsafe || EXECUTES.test(read.outline)) return true;
+  if (read.codes.some(body => [false, true].some(scoped => viewBypass(codeView(body, scoped).replace(REDIRECT, ' '), scoped)))) return true;
+  // 去掉本文的指令是另一份文字：看完把讀法旗標放回去，heredocBacktickReason 還要用。
+  const flags = [uncertain.found, quoteAmbiguity.found];
+  const seen = viewReason(read.rest);
+  [uncertain.found, quoteAmbiguity.found] = flags;
+  return seen !== null;
+}
+
+/**
+ * 原文有沒有繞過的字樣，不管在哪裡。引號、跳脫拿掉，反引號當分隔符（`eval "…\\`git push --no-verify\\`"`）；
+ * 行尾反斜線在加引號的 here-doc 裡不接續，所以接起來與隔開各看一次。
+ */
+function mentionsBypass(command) {
+  if (!/git/.test(command.replace(/["'\\\n]/g, ''))) return false;
+  return ['', ' '].some(joint => {
+    const text = command.replace(CONTINUATION, joint);
+    const flat = text.replace(/\$?["']|\\/g, '').replace(/`/g, ';');
+    return rawBypass(text) || rawBypass(flat) || viewBypass(text) || viewBypass(flat);
+  });
+}
+
+/** 比對用文字命中 BYPASS；scoped 有給時只看第三欄相同的那幾條（同 bypassReason）。 */
+const viewBypass = (view, scoped) => BYPASS.some(([pattern, , onlyScoped]) => (scoped === undefined || onlyScoped === scoped) && pattern.test(view));
+
+/** 會把文字當指令執行、或改變指令名稱意義的字：指令裡（here-doc 本文以外）有任何一個，就證明不了本文是資料。 */
+const EXECUTES = /(?:^|[^\w.-])(?:(?:ba|z|da|a|k|mk|pdk|c|tc|fi|r|y|o|p)?sh|eval|source|exec|command|builtin|env|sudo|doas|su|xargs|ssh|parallel|watch|script|flock|coproc|alias|busybox|nohup|trap|expect|function|setopt|enable|hash|BASH_ENV|ENV|let|mapfile|readarray|PS4|SHELL|BASH|chmod|install|nice|ionice|timeout|stdbuf|setsid|caffeinate|rebase|bisect|submodule|filter-branch)(?![\w.-])|\/time(?![\w.-])|alias\.|\s-(?:exec|ok)(?:dir)?\s|(?:EDITOR|PAGER|COMMAND|ASKPASS)=|\.(?:editor|pager|sshcommand|fsmonitor|askpass|helper|cmd|command|program|textconv|clean|smudge|process|driver)=|(?:^|[\s;&|({])\.[ \t]/im;
+/** 讀 stdin 而不執行它的指令；sed 的 `-f -`、awk 會執行程式文字，不列。 */
+const READS_DATA = new Set(['cat', 'tee', 'head', 'tail', 'grep', 'egrep', 'rg', 'wc', 'sort', 'uniq', 'tr', 'cut', 'jq', 'diff', 'cmp', 'shasum', 'sha256sum', 'gh', 'glab', 'pbcopy']);
+const GIT_READS_DATA = /^git(?: -C \S+)? (?:commit|tag|notes|hash-object|apply|interpret-trailers|stripspace)(?: |$)/;
+const STRICT_INTERPRETER = /^(?:\S*\/)?(?:python[\d.]*|node|perl|ruby)$/;
+/** 直譯器自帶程式碼（`perl -e '…'`）：stdin 由那段程式處理，可能拿去執行。 */
+const INLINE_CODE = /^(?:-[a-zA-Z]*[cepn]|--eval|--print)(?:=|$)/;
+/** 只印字、換目錄的指令：見 readStrictly 的 odd。`[[`、`printf -v`、git 都可能執行變數的內容，不列。 */
+const PLAIN = new Set(['', ':', 'true', 'false', 'echo', 'cd', 'pwd', 'ls', 'mkdir', 'date']);
+const STRICT_KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '{', '!', 'time']);
+/** `<<` 後的分隔字：只收 `\w.-` 組成、可以部分加引號的字。 */
+const STRICT_DELIMITER = /<<(-?)[ \t]*((?:[\w.-]|'[\w.-]+'|"[\w.-]+"|\\[\w.-])+)(?=[\s;&|<>)]|$)/y;
+/** `${…}` 只收單純的名稱接一般字元（值裡可以再有 `$(…)`、`${…}`）；`${x@P}`、`${(e)x}`、巢狀引號都不收。 */
+const STRICT_PARAMETER = /\$\{[#!]?(?:\w+|[@*#?])(?=[:#%/+=?[}-])/y;
+/** 只含數字、名稱與運算子的單行算術：各 shell 切出的範圍相同。名稱的值會再求值，見 readBody 的 evaluates。 */
+const STRICT_ARITHMETIC = /\$\(\([\w \t+*/%<>=&|!?:,-]*\)\)/y;
+/** `$'…'` 只收不含十六進位、八進位跳脫的寫法。 */
+const STRICT_ANSI = /\$'((?:[^'\\]|\\[\\'"abefnrtv])*)'/y;
+
+/**
+ * 小文法的 shell 讀法：只認得單純的字、引號、`$(…)`、`${名稱…}`、註解、清單與 here-doc，遇到其他寫法回 null（#1012）。不猜，所以不必和各 shell 的邊角一致。
+ * @returns {{heredocs: number, unsafe: boolean, codes: string[], outline: string, rest: string}|null}
+ *   unsafe 是本文可能流進不明的指令；codes 是餵給直譯器的本文；outline 是本文以外的字（字裡的空白與分隔符換成 `_`）；rest 是去掉 here-doc 的指令
+ */
+function readStrictly(command) {
+  const text = command;
+  const refuse = () => { throw new StrictRefusal(); };
+  const stick = (pattern, at) => {
+    pattern.lastIndex = at;
+    return pattern.exec(text) ?? refuse();
+  };
+  const bodies = [];
+  const codes = [];
+  const cuts = [];
+  let outline = '';
+  let pending = [];
+  let fedToInterpreter = false;
+  let unsafe = false;
+  let heredocs = 0;
+  // 用了別的 parser 容易讀錯的寫法（部分加引號的分隔字、`$'\''`、`$((1<<2))`）：本文可能經變數、檔案或設定值繞一圈才執行，
+  // 所以只收單純印出或寫出本文的指令，而且不能有任何替換。
+  let odd = false;
+  let expands = false;
+  // 目前在幾層 `$(…)` 裡、其中有沒有不在雙引號裡的：bash 3.2 不認替換裡的 here-doc，只數括號與引號（見 bash3Splits）。
+  let within = { depth: 0, bare: false };
+  let skewed = false;
+  // 本文進了變數或參數，而且有直譯器自帶程式碼：`perl -e 'system($ARGV[0])' "$x"`
+  let captured = false;
+  let inlineCode = false;
+  let evaluates = false;
+  let nestedBodies = 0;
+  const names = [];
+  const targets = new Set();
+
+  /** 一段簡單指令的字 → 'data'、'code' 或 null。 */
+  const consumer = words => {
+    let at = 0;
+    while (STRICT_KEYWORDS.has(words[at]) || /^\w+=/.test(words[at] ?? '')) at++;
+    const name = words[at] ?? '';
+    if (READS_DATA.has(name) || (name === 'sed' && !words.some(word => /^-\w*f|^--file/.test(word))) || GIT_READS_DATA.test(words.slice(at).join(' '))) return 'data';
+    if (words.some(word => INLINE_CODE.test(word)) && words.some(word => STRICT_INTERPRETER.test(word))) return null;
+    if (STRICT_INTERPRETER.test(name) || (name === 'uv' && words[at + 1] === 'run' && STRICT_INTERPRETER.test(words.slice(at + 2).find(word => !word.startsWith('-')) ?? ''))) return 'code';
+    return null;
+  };
+
+  /** 雙引號字串，回傳收尾之後的位置與它在 outline 的樣子。 */
+  const doubleQuote = start => {
+    let value = '';
+    for (let i = start + 1; i < text.length;) {
+      const c = text[i];
+      if (c === '"') return { end: i + 1, value };
+      if (c === '`') refuse();
+      if (c === '\\') { value += text[i + 1] ?? ''; i += 2; }
+      else if (c === '$' && '({'.includes(text[i + 1] ?? ' ')) { i = expansion(i, true); value += '$'; }
+      else { value += c; i++; }
+    }
+    return refuse();
+  };
+
+  /** `$(…)` 或 `${…}`，回傳結尾之後的位置；quoted 是在雙引號裡。 */
+  const expansion = (start, quoted = false) => {
+    expands = true;
+    if (text.startsWith('((', start + 1)) {
+      const [all] = stick(STRICT_ARITHMETIC, start);
+      if (all.includes('<<')) odd = true;
+      return start + all.length;
+    }
+    if (text[start + 1] === '(') {
+      const outer = within;
+      within = { depth: within.depth + 1, bare: within.bare || !quoted };
+      const close = list(start + 2, true);
+      within = outer;
+      return close;
+    }
+    const [opening] = stick(STRICT_PARAMETER, start);
+    if (/^\$\{(?:SHELL|BASH)$/.test(opening)) unsafe = true;
+    for (let i = start + opening.length; i < text.length;) {
+      const c = text[i];
+      if (c === '}') return i + 1;
+      if (c === '$' && '({'.includes(text[i + 1] ?? ' ')) i = expansion(i, quoted);
+      else if (/["'`\\(){<>\n]/.test(c) || (c === '$' && text[i + 1] === '[')) refuse();
+      else i++;
+    }
+    return refuse();
+  };
+
+  /** 沒加引號的本文：`$(…)` 會執行，照指令讀，字收進 outline；反引號、算術與行尾接續不收。 */
+  const expandBody = (from, end) => {
+    for (let i = from; i < end;) {
+      const c = text[i];
+      if (c === '`' || (c === '\\' && text[i + 1] === '\n') || (c === '$' && text[i + 1] === '[')) refuse();
+      if (c === '$' && '({'.includes(text[i + 1] ?? ' ')) {
+        const close = expansion(i);
+        if (close > end) refuse();
+        i = close;
+      } else i += c === '\\' ? 2 : 1;
+    }
+  };
+
+  /**
+   * bash 3.2（macOS 的 /bin/bash）讀 `$(…)` 時把 here-doc 本文當一般文字：落單的 `)` 提早收尾，之後的本文成了指令（在雙引號裡則是其中的替換，或再遇到 `"`）。
+   * 哪些括號算數要看跳脫、引號與註解，不模擬：有這些字又有 `)` 就當成會提早收尾。
+   * 引號不成對時從這裡起全部錯開，記在 skewed：其餘文字有繞過字樣就不放行。
+   */
+  const bash3Splits = body => {
+    const close = body.indexOf(')');
+    // 不含括號的雙引號字串不影響括號
+    const mixed = /["'`\\#]/.test(body.replace(/"[^"'`\\#()]*"/g, ''));
+    if (["'", '"', '`'].some(quote => body.split(quote).length % 2 === 0)) {
+      if (within.bare) return true;
+      skewed = true;
+    }
+    if (close < 0) return false;
+    // 在雙引號裡：收尾之後還是字串，要有 `"` 才跳得出去，但替換照樣執行
+    if (!within.bare && !/["`]|\$\(/.test(body.slice(close))) return false;
+    if (mixed) return true;
+    let depth = 0;
+    for (const c of body) {
+      if (c === '(') depth++;
+      else if (c === ')' && --depth < 0) return true;
+    }
+    return false;
+  };
+
+  /** 從 from 起的 here-doc 本文：回傳結尾標記那行的換行位置（或文字結尾）。 */
+  const readBody = (from, { word, strip, bare, kind }) => {
+    for (let at = from; at <= text.length;) {
+      const newline = text.indexOf('\n', at);
+      const end = newline < 0 ? text.length : newline;
+      const line = text.slice(at, end);
+      if ((strip ? line.replace(/^\t+/, '') : line) === word) {
+        const body = text.slice(from, at);
+        if (bare) {
+          // 每一層都要把本文從頭掃到自己的結尾：層數不設上限就是平方級
+          if (++nestedBodies > 8) refuse();
+          expandBody(from, at);
+          nestedBodies--;
+        }
+        if (within.depth && bash3Splits(body)) refuse();
+        // 變數值拿去算術求值（`$((x))`、`[[ x -eq 0 ]]`、`${y:x}`、`test -v`）時，bash 會執行下標裡的替換：本文有這種字就不讓它進變數
+        const subscript = body.indexOf('[');
+        evaluates ||= !bare && subscript >= 0 && /\$\(|`/.test(body.slice(subscript));
+        if (within.depth) captured = true;
+        bodies.push(body);
+        if (kind === 'code') codes.push(body);
+        cuts.push([from, end]);
+        return end;
+      }
+      // 各 shell 對「差一點就是結尾標記」的行讀法不同（`E)`、縮排的 `E`）。
+      const near = line.trim();
+      if (near.startsWith(word) && !/[\w.-]/.test(near[word.length] ?? ' ')) refuse();
+      if (newline < 0) break;
+      at = newline + 1;
+    }
+    return refuse();
+  };
+
+  /** 一串指令；nested 時讀到對應的 `)`，回傳它之後的位置，否則讀到文字結尾。 */
+  const list = (start, nested) => {
+    let shown = '';
+    let words = [];
+    let word = null; // null：不在字裡
+    let piped = false;
+    let depth = 0;
+    let redirected = false;
+    let tee = false; // 後面的字是 tee 寫的檔
+    let i = start;
+    const flush = () => {
+      if (word !== null) {
+        words.push(word);
+        if (redirected || tee) targets.add(basename(word));
+        tee ||= word === 'tee';
+        redirected = false;
+        // 字串裡的 here-doc：交給 eval、`bash -c` 時照樣執行
+        if (word.replace(/\\\n|["'\\]/g, '').includes('<<')) heredocs++;
+        shown += ` ${word.replace(/[\s;&|()<>`]/g, '_')}`;
+        word = null;
+      }
+    };
+    const finish = () => {
+      flush();
+      if (words.length) {
+        let at = 0;
+        while (STRICT_KEYWORDS.has(words[at]) || /^\w+=/.test(words[at] ?? '')) at++;
+        const name = words[at] ?? '';
+        // case 的樣式有單獨的 `)`；指令名稱由展開或萬用字元決定時，看不出會執行什麼。
+        if (name === 'case') refuse();
+        if (/[$*?~{]/.test(name) || (name.includes('[') && !/^\[\[?$/.test(name))) unsafe = true;
+        names.push(name);
+        inlineCode ||= name === 'awk' || (STRICT_INTERPRETER.test(name) && words.some(item => INLINE_CODE.test(item)));
+      }
+      if (piped) {
+        // 複合指令裡後面的指令也讀同一個 stdin
+        const kind = STRICT_KEYWORDS.has(words[0]) ? null : consumer(words);
+        if (!kind) unsafe = true;
+        if (kind === 'code') fedToInterpreter = true;
+      }
+      outline += `${shown} ;\n`;
+      shown = '';
+      tee = false;
+      words = [];
+      piped = false;
+    };
+    while (i < text.length) {
+      const c = text[i];
+      const from = i;
+      const before = pending.length;
+      if (c === ' ' || c === '\t') { flush(); i++; }
+      else if (c === '\n') {
+        finish();
+        const queue = pending;
+        pending = [];
+        for (const heredoc of queue) i = readBody(i + 1, heredoc);
+        if (!queue.length) i++;
+      } else if (c === '\\') {
+        if (text[i + 1] === '\n') { if (before || word !== null || !/[ \t]/.test(text[i + 2] ?? '') && !/[ \t]/.test(text[i - 1] ?? '')) refuse(); }
+        else word = (word ?? '') + (text[i + 1] ?? refuse());
+        i += 2;
+      } else if (c === "'") {
+        const end = text.indexOf("'", i + 1);
+        if (end < 0) refuse();
+        word = (word ?? '') + text.slice(i + 1, end);
+        i = end + 1;
+      } else if (c === '"') {
+        const { end, value } = doubleQuote(i);
+        word = (word ?? '') + value;
+        i = end;
+      } else if (c === '`') refuse();
+      else if (c === '$') {
+        if (text[i + 1] === "'") {
+          const [all, value] = stick(STRICT_ANSI, i);
+          if (value.includes('\\')) odd = true;
+          word = (word ?? '') + value;
+          i += all.length;
+          continue;
+        }
+        if (/["[]/.test(text[i + 1] ?? '')) refuse();
+        word = `${word ?? ''}$`;
+        i = '({'.includes(text[i + 1] ?? ' ') ? expansion(i) : i + 1;
+      } else if (c === '#' && word === null) {
+        if (!/[ \t\n]/.test(text[i - 1] ?? ' ')) refuse();
+        const newline = text.indexOf('\n', i);
+        i = newline < 0 ? text.length : newline;
+      } else if (text.startsWith('<<<', i)) { flush(); i += 3; }
+      else if (text.startsWith('<<', i)) {
+        if (/[\d}&]/.test(text[i - 1] ?? '')) refuse();
+        flush();
+        // consumer 每次都從頭看這一段的字，同一行太多份就不讀
+        if (pending.length >= 8) refuse();
+        const match = stick(STRICT_DELIMITER, i);
+        const kind = consumer(words);
+        if (!kind) unsafe = true;
+        if (!/^(?:'[^']*'|"[^"]*"|[^'"\\]*)$/.test(match[2])) odd = true;
+        pending.push({ word: match[2].replace(/['"\\]/g, ''), strip: match[1] === '-', bare: !/['"\\]/.test(match[2]), kind });
+        cuts.push([i, i + match[0].length]);
+        i += match[0].length;
+      } else if (c === '<' || c === '>') {
+        if (/^\d+$/.test(word ?? '')) word = null; // `2>` 的 2
+        flush();
+        i++;
+        if (text[i] === '(') {
+          // process substitution 可能把本文接到任何指令
+          const outer = within;
+          unsafe = true;
+          within = { depth: within.depth + 1, bare: true };
+          i = list(i + 1, true);
+          within = outer;
+          word = '$';
+          continue;
+        }
+        if (c === '>' && text[i] === '!') refuse(); // zsh 的 `>!`
+        redirected = c === '>' || text[i] === '>';
+        if (/[>&|]/.test(text[i] ?? '')) i++;
+        shown += ` ${c}`;
+        if (text[i] === '(') refuse();
+      } else if (c === '|') {
+        const or = text[i + 1] === '|';
+        finish();
+        piped = !or;
+        i += or || text[i + 1] === '&' ? 2 : 1;
+      } else if (c === ';' || c === '&') {
+        if (c === '&' && text[i + 1] === '>') { flush(); i++; continue; }
+        if (c === ';' && /[;&|]/.test(text[i + 1] ?? '')) refuse();
+        finish();
+        i += text[i + 1] === c ? 2 : 1;
+      } else if (c === '(') {
+        // 只收段落開頭的子殼：函式定義、陣列、glob 修飾都不收
+        if (word !== null || words.some(item => !STRICT_KEYWORDS.has(item)) || text[i + 1] === '(') refuse();
+        if (piped) unsafe = true;
+        piped = false;
+        words = [];
+        depth++;
+        i++;
+      } else if (c === ')') {
+        finish();
+        i++;
+        if (depth > 0) { depth--; words = [')']; }
+        else if (nested) {
+          if (pending.length) refuse();
+          return i;
+        } else refuse();
+      } else {
+        if (c === '#' && /[\s;&|(]/.test(text[i - 1])) odd = true;
+        word = (word ?? '') + c;
+        i++;
+      }
+      // here-doc 的本文從下一個真正的換行開始；字或替換跨行時各 shell 不一定一致
+      if (before && c !== '\n' && text.slice(from, i).includes('\n')) refuse();
+    }
+    if (nested || depth) refuse();
+    finish();
+    if (pending.length) refuse();
+    return i;
+  };
+
+  try {
+    list(0, false);
+  } catch (error) {
+    // 巢狀太深也是讀不懂
+    if (error instanceof StrictRefusal || error instanceof RangeError) return null;
+    throw error;
+  }
+  if (captured && inlineCode) unsafe = true;
+  if (evaluates && (captured || names.includes('read'))) unsafe = true;
+  if (odd && (expands || names.some(name => !PLAIN.has(name) && !READS_DATA.has(name)))) unsafe = true;
+  if (names.some(name => targets.has(basename(name)) || (targets.size && /^g?make$/.test(basename(name))))) unsafe = true;
+  let rest = '';
+  let at = 0;
+  for (const [from, to] of cuts.sort((a, b) => a[0] - b[0])) {
+    if (from < at) continue; // 在已去掉的本文裡
+    rest += text.slice(at, from);
+    at = to;
+  }
+  rest += text.slice(at);
+  if (skewed && mentionsBypass(rest)) unsafe = true;
+  return { heredocs: heredocs + bodies.length, unsafe, codes: fedToInterpreter ? bodies : codes, outline, rest };
+}
+
+class StrictRefusal extends Error {}
 
 /** bypassReason 的結果：雙引號內跨行的 `$((` 兩種讀法收尾引號不同（見 doubleQuoted），訊息另寫。 */
 export const AMBIGUOUS_QUOTE = '雙引號內跨行的 $(( 讀法不明';
@@ -1810,6 +2223,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       deny('拒絕：指令含 hook 讀法不確定的 shell 形狀（`((`／`${…}` 裡的 `<<` 或 `#`、`)` 後的 `#`、跨行或帶引號的 `"$((`、不成對或巢狀的引號與反引號），'
         + '同一個指令又有 `--no-verify`、`core.hooksPath` 或 `commit -n` 的字樣，判斷不了會不會執行（#993）。'
         + '真的要執行 git 時拿掉繞過的旗標；只是文字時用 Write 寫進檔案（commit 訊息用 `git commit -F <檔>`），或把那段 shell 形狀拆到另一個呼叫。\n');
+    }
+    if (reason === UNPROVEN_HEREDOC) {
+      deny('拒絕：指令裡有 `--no-verify`、`core.hooksPath` 或 `commit -n` 的字樣，而 hook 證明不了那段文字（多半在 here-doc 本文）不會被執行（#1012）。'
+        + '真的要執行 git 時拿掉繞過的旗標；只是文字時用 Write 寫進檔案（commit 訊息用 `git commit -F <檔>`），'
+        + '並把寫檔和 `bash`、`eval`、`xargs` 這類會執行文字的指令拆成兩個呼叫。\n');
     }
     if (reason) {
       deny(`拒絕：指令以 ${reason} 繞過 git hook。整合分支 guard 與 push gate 都在 hook 內；照常執行 git，讓 hook 跑完。hook 失敗時修正原因或回報使用者。\n`);
