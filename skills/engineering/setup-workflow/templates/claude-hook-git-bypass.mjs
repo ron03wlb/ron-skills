@@ -190,8 +190,8 @@ const uncertain = { found: false };
 const MAX_STEPS = 3_000_000;
 const budget = { steps: MAX_STEPS };
 
-/** 這條指令有沒有會把直譯器程式的值印出來的選項（ECHOES_VALUE）。 */
-const valueEchoed = { found: false };
+/** 這條指令是不是只有單獨一支直譯器（見 loneInterpreter）。 */
+const lone = { found: false };
 
 let scanned = null;
 
@@ -201,7 +201,7 @@ function resetScan(command) {
   scanned = command;
   uncertain.found = false;
   quoteAmbiguity.found = false;
-  valueEchoed.found = ECHOES_VALUE.test(command);
+  lone.found = loneInterpreter(command);
   memos.clear();
   budget.steps = MAX_STEPS;
 }
@@ -561,7 +561,7 @@ function parenFrom(text, start) {
  * 接成一行後，只有字串開頭（引號後）或 shell 分隔符（`;`、`&`、`|`、`$(` 後）的 git 才是指令，其餘改成 `git_` 不比對：
  * 函式名 `git(root, "show", …)`、字串裡敘述 hook 訊息的「以 git commit -n 繞過」不是指令，接成一行後卻會和別處的 commit、-n 湊成繞過（#564）。
  * scoped（只給 -n／--no-verify 兩條用，core.hooksPath 兩條看未收窄的）：字串裡 shell 分隔符後的 git 指令不延伸到後面自成指令的字串，`["echo hi && git status", "echo --no-verify"]`
- * 不會湊成 `git … --no-verify`（#972）；整段程式都是資料時才收窄（見 onlyData，#1035）。字串開頭的 git（`'git'` argv 元素、`"git status"`）照舊跨字串比對。認得的字串只有 `'…'`、`"…"`、`` `…` ``、
+ * 不會湊成 `git … --no-verify`（#972）；整個呼叫只有一支直譯器、程式又都是資料時才收窄（見 loneInterpreter、onlyData，#1035）。字串開頭的 git（`'git'` argv 元素、`"git status"`）照舊跨字串比對。認得的字串只有 `'…'`、`"…"`、`` `…` ``、
  * `'''…'''`、`"""…"""`（反斜線跳脫下一字），不認註解與 `${…}` 巢狀；不成對時不切。切只會少攔，認不得的寫法維持原本的攔法。
  */
 const codeView = (code, scoped = false) => {
@@ -601,15 +601,26 @@ const POSITIONAL = /\$\{?[\d@*]/;
 const ASSIGNMENT = /\b(?:(?:const|let|var)\s+)?[A-Za-z_]\w*\s*=(?!=)/g;
 const CONSTANT = /\b(?:\d+|true|false|null|True|False|None)\b/g;
 const onlyData = outside => /^[\s"[\](){},:;]*$/.test(outside.replace(ASSIGNMENT, ' ').replace(CONSTANT, ' '));
-/** 直譯器會把程式的值印出來的選項（`node -p`、`python3 -i`）：只有資料的程式也能接 `| tr -d … | sh` 變成指令。 */
-const ECHOES_VALUE = /[\s"'\\]-(?:-(?:print|interactive)\b|\w*[pi])|\bPYTHONINSPECT\b/;
-/** 字串裡代入變數：樣板字串的 `${x}`、perl 的 `"@x"`。 */
-const INTERPOLATES = /\$\{|(?:^|\s)@\w/;
+/**
+ * 整個 Bash 呼叫只有一支直譯器：`python3 -c '…'`、`node -e '…'` 或 `python3 - <<'EOF'`，沒有別的選項、重導、管線與指令。
+ * 只有資料的程式也會經錯誤訊息（`{}["a","b"]` 的 KeyError）、`node -p`、`perl -MO=Deparse` 或 shell 的 `$_` 把字串印出來再執行；
+ * 出口列不完，所以反過來只認沒有出口的寫法（#1035 review）。
+ */
+function loneInterpreter(command) {
+  const text = command.trim();
+  const [head, , tag] = /^(?:uv run )?(?:python[\d.]*|node|perl|ruby) +(?:-[ce] +'|(- *)?<<'(\w+)'\n)/.exec(text) ?? [];
+  if (!head) return false;
+  // 收尾引號或第一個結尾標記之後不能再有東西
+  if (!tag) return text.indexOf("'", head.length) === text.length - 1;
+  return text.indexOf(`\n${tag}\n`, head.length - 1) < 0 && text.endsWith(`\n${tag}`);
+}
+/** 字串裡代入變數：樣板字串的 `${x}`、ruby 的 `#{x}`、perl 的 `"@x"`。 */
+const INTERPOLATES = /[$#]\{|(?:^|\s)@\w/;
 /** 字串開頭就是 git：可能是 argv 的第一個元素，後面的字串都是它的參數，不切。 */
 const STARTS_GIT = /^\s*git\b/;
 
 function scopeGitStrings(text) {
-  if (valueEchoed.found || POSITIONAL.test(text)) return text;
+  if (!lone.found || POSITIONAL.test(text)) return text;
   // armed：前面有一個 git 指令已在它的字串裡結束，下一個自成指令的字串之前可以切。
   let armed = false;
   let blocked = false;

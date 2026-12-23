@@ -1574,6 +1574,15 @@ test('bypassReason：直譯器程式不只是資料時，字串之間不切（#1
   assert.equal(bypassReason(`node -p -e '[${pair}]' | tr -d "[],"`), '--no-verify');
   assert.ok(bypassReason(`node -p -e '[${pair}]' | tr -d "[],'" | sh`));
   assert.equal(bypassReason(`python3 -i - <<'E' > x\n${pair}\nE`), '--no-verify');
+  // 只有資料的程式也會經錯誤訊息、選項或 `$_` 把字串印出來：不是單獨一支直譯器就不切（review 第 1 輪）
+  const spaced = '"cd .; git push ","echo --no-verify"';
+  for (const command of [
+    `python3 -c '{}[${pair}]' 2>&1 | tail -1 | tr -d "[](),'" > x; sh x`, `python3 -c '[${spaced}](' 2>&1 | tr -d '"(),[]' > x; sh x`,
+    `node -e 'null[[${spaced}]]' 2>&1 | tr -d '"(),[]' > x; sh x`, `o=-p; node $o -e '[${pair}]' | tr -d "[](),'" > x; sh x`, `node -"p" -e '[${pair}]' > x`,
+    `perl -MO=Deparse -e '[${pair}]' > x`, `python3 -c 'x=[${spaced}]'; echo "$_" | tr -d '"(),[]' > x; sh x`, `python3 -c 'x=[${pair}]' > x`,
+    `python3 - <<'E'\nx=[${pair}]\nE\nsh x`, `python3 - <<'E' | sh\nx=[${pair}]\nE`, `ruby -e 'x=[${pair}]; \`#{x*" "}\`'`,
+  ]) assert.ok(bypassReason(command), command);
+  assert.equal(bypassReason(`python3 - <<'E'\nx=[${pair}]\nE\n`), null);
   for (const code of [`x=[${pair}]`, `const x = [${pair}, null, 1];`, `x={"a": (${pair}), "b": None}`]) assert.equal(bypassReason(`python3 -c '${code}'`), null, code);
 });
 
