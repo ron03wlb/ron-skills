@@ -1453,6 +1453,59 @@ test('hook：100 KB 的重複片段在 1 秒內結束，而且線性成長（#99
   assert.equal(hook(JSON.stringify({ tool_input: { command: '"$((x<<a" '.repeat(10_000) } })).status, 2);
 });
 
+// #1037：1 秒的上限沒有餘裕，較慢的開發機上會逾時（等於放行）。這幾個形狀原本同一條指令重讀三到五次；上限 600 ms，只在啟動慢於 80 ms 時按比例放寬，最多量三次。
+for (const [label, command, limit = 600] of [
+  ...['git;', 'git status;', 'git commit;'].map(unit => [unit, `: $(true)#x\n${unit.repeat(100_000 / unit.length)}`]),
+  ['node -e a', `node ${'-e a '.repeat(20_000)}`], ['eval a"b"', 'eval a"b"; '.repeat(9_000)], ['x -e "a"', `x ${'-e "a" '.repeat(14_000)}`],
+  // 還沒換行的 here-doc 分隔字之後，同一個長字串被每個 `$((` 各問一次：記住的結果不能每次重看內容（review）
+  ['被反覆問到的長字串（400 KB）', `${`"$((x<<a '"' " `.repeat(900)}""${'$$'.repeat(192_000)}" `, 1000],
+]) {
+  test(`hook：${label} 在 ${limit} ms CPU 內結束（#1037）`, () => {
+    const problems = [];
+    for (let run = 0; run < 3 && problems.length === run; run++) {
+      const startup = hookCpu(script, '', { cwd: outsideRepo }).cpu;
+      const { cpu, status, stderr } = hookCpu(script, command, { cwd: outsideRepo });
+      assert.equal(status, 0, stderr);
+      const budget = limit * Math.max(1, startup / 80);
+      if (cpu >= budget) problems.push(`${cpu} ms，上限 ${budget} ms`);
+    }
+    assert.ok(problems.length < 3, problems.join('；'));
+  });
+}
+
+// 略過重讀的每個條件（見 hook 的 pass）前後各一條：只差一個條件，判定就要靠另一趟視圖。
+test('bypassReason：參數影響得到的指令照舊重讀（#1037）', () => {
+  for (const [command, expected] of [
+    // 引號內的替換、反引號：旗標要不插回替換的視圖才和 git 同段
+    ['git commit -m "a" -n', 'git commit -n'], ['git commit -m "$(echo a)" -n', 'git commit -n'], ['git commit -m `echo a` -n', 'git commit -n'],
+    ['git commit -m "a" -m x', null], ['git commit -m "$(echo a)" -m x', null],
+    // 單獨一支、只有資料的直譯器才收窄；不收窄時沿用同一份視圖
+    [`python3 -c '["true; git push","echo --no-verify"]'`, null], [`python3 -c '["true; git push","echo --no-verify"]' | cat`, '--no-verify'],
+    // 沿用的視圖兩種規則都要比對
+    ['node -e a; git push --no-verify', '--no-verify'], ['node -e a; git config core.hooksPath x', '改寫 core.hooksPath'],
+    // 段落要含有的字樣：在別段、隔著換行、緊接段尾
+    ['git commit; echo -n', null], ['git commit\n-n', 'git commit -n'], ['git commit -xn', 'git commit -n'], ['git commit --n', null],
+  ]) assert.equal(bypassReason(command), expected, command);
+  // gate 類判定沿用第一趟的視圖；有另外比對的執行引數時不沿用，那段文字不是另一個指令
+  assert.equal(bypassReason('eval a"b"'), null);
+  assert.equal(chainedNote('eval a"b"'), '');
+  // 略過的那趟照扣步數：上限 3,000,000 步在十層 eval、兩趟時落在這個長度，和逐趟重讀相同
+  const layered = length => { let text = 'x'.repeat(length); for (let i = 0; i < 10; i++) text = `eval ""${text.replace(/["\\]/g, '\\$&')}`; return text; };
+  assert.equal(bypassReason(layered(149_570)), null);
+  assert.throws(() => bypassReason(layered(149_571)), RangeError);
+});
+
+test('segmentTracker：reset 之後和新的一樣（#1037）', () => {
+  for (const before of ['bash -c ', 'eval ', 'ssh h ', 'node -e ', 'sh <<<', 'python', 'x --ev', '/', ' -']) for (const after of ['', 'c ', '3 -c ', '-e', 'al ', 'x -c ', '\u3000-c ']) {
+    const used = segmentTracker();
+    used.add(before);
+    used.reset();
+    const fresh = segmentTracker();
+    for (const tracker of [used, fresh]) tracker.add(after);
+    for (const ask of ['runsAll', 'runsShell', 'runsCode']) assert.equal(used[ask](), fresh[ask](), JSON.stringify([before, after, ask]));
+  }
+});
+
 // #993（investing#987 第三次 review）：讀法不確定時改看原文。整批形狀的差分在 heredoc-hook-pair.test.mjs，這裡只列各規則的界線。
 test('bypassReason：讀法不確定且原文有繞過字樣才拒絕（#993）', () => {
   for (const command of [
