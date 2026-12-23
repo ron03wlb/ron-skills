@@ -137,7 +137,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { claimedBy, defaultSession } from './issue-pool.mjs';
 import { orca, reportScreenTail, sendPrompt, sendToSession, waitTuiReady } from './orca-session-send.mjs';
 import { closeIfAllMoved, dropHeld, exitIfLocked, updateCheckpoint, withCheckpointLock } from './lib/pilot-store.mjs';
-import { ADAPTER, changedUnits, memberOverlaps, parseBatch, pilotFiles, pilotSection, screenLines } from './pilot-probe.mjs';
+import { ADAPTER, changedUnits, claudeOnScreen, memberOverlaps, parseBatch, pilotFiles, pilotSection, sameWorktreePath } from './pilot-probe.mjs';
 import { envMissingLines, check as capacityCheck, ledgerPath, machineCap, report as capacityReport, stopLine as capacityStopLine } from './pilot-capacity.mjs';
 import { recordTitle, withState } from './tab-state.mjs';
 
@@ -161,13 +161,6 @@ const REGISTER_POLL_MS = Number(process.env.PILOT_DISPATCH_REGISTER_POLL_MS || 2
 // --unit 開分頁後等 Claude Code 出現的上限與間隔（#590）。
 const CLAUDE_MS = Number(process.env.PILOT_DISPATCH_CLAUDE_MS ?? 60000);
 const CLAUDE_POLL_MS = Number(process.env.PILOT_DISPATCH_CLAUDE_POLL_MS || 2000);
-/**
- * Claude Code 正在分頁前景的畫面（#590）：最後一個非空行是輸入框下方的 `⏵⏵` 模式列或 `? for shortcuts`，或工作中的 `esc to interrupt`。
- * 只看最後一行：shell 提示上方可能殘留舊的 banner 或含版本字串的錯誤訊息；`❯` 也是常見 shell 主題的提示符，不算。
- * G22 的分頁只有 bash，tui-idle 照樣成立，brief 送進 shell 變成 command not found。
- */
-const CLAUDE_FOOTER = /^[\s│]*(?:⏵⏵|\? for shortcuts)|esc to interrupt/;
-const claudeOnScreen = tail => CLAUDE_FOOTER.test(screenLines(tail).filter(line => line.trim()).at(-1) ?? '');
 /** 派工路徑預設的單一 repo 上限（#534：沒帶 --repo-cap 時用它，--no-capacity 才略過）。 */
 const DEFAULT_REPO_CAP = 4;
 /** 副本清單（copy-templates.mjs 的同一份）：草稿的 patch 指令排除它登記的副本（#572）。 */
@@ -257,12 +250,6 @@ function orcaUnavailable(cli) {
   if (listed.status === 0 && body?.ok === true) return undefined;
   const text = body?.ok === false ? `${body.error?.code ?? body.error?.message ?? ''}` : `${listed.stderr ?? ''}\n${listed.stdout ?? ''}`;
   return text.split('\n').map(line => line.trim()).find(Boolean) ?? `exit ${listed.status ?? listed.error?.code}`;
-}
-
-/** Orca 回的 worktree 路徑是不是 `path`：WSL 上是 `\\wsl.localhost\<distro>\…` 的 UNC，反斜線換成斜線後比尾段。 */
-function sameWorktreePath(orcaPath, path) {
-  const posix = String(orcaPath ?? '').replace(/\\/g, '/');
-  return posix === path || (posix.startsWith('//') && path.startsWith('/') && posix.endsWith(path));
 }
 
 /** 輪詢 Orca `worktree list` 直到列出 `worktree`，最多 REGISTER_MS；列出傳回 true，到上限時 stderr 印 `WARN orca-register <路徑>` 並傳回 false。Orca 一時失敗當作還沒列出；`signal` 中止時丟錯。 */
