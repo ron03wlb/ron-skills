@@ -18,7 +18,7 @@ Single-context: one root GLOSSARY.md plus docs/adr/. See `docs/agents/domain.md`
 
 Before committing a change to the `SKILL.md` or `ADAPTER.md` of `issue-run`, `issue-pilot`, `retro-collect`, or `setup-workflow`, compare it with `docs/workflow/`, then run `node scripts/build-workflow-site.mjs` and `node scripts/check-workflow-sync.mjs --restamp` (seconds); otherwise pre-commit fails late with `WORKFLOW_SYNC_STALE` (README.md, spay2 retro a78b57aa#1).
 
-Land a manual branch with `node scripts/land.mjs <branch> --title … --body-file …`.
+Land a manual branch with `LAND_CHECKS_TIMEOUT_MS=1800000 node scripts/land.mjs <branch> --title … --body-file …`, using `run_in_background` (the default 480 s deadline is for a foreground call and is shorter than the macOS check, #991).
 
 ### Other Repos
 

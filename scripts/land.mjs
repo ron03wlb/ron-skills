@@ -54,8 +54,10 @@
 // 主 checkout 的 adapter（docs/agents/issue-run.md）以 `Protected paths:` 行宣告保護路徑時，快轉會讓它們底下的追蹤檔消失（刪除、改名、換類型）就不快轉，
 //   印 WARN main-not-synced 快轉會刪掉被保護的路徑 <檔…>，交給人處理（PR 已合入，照樣 LANDED）；判斷與 pilot-close.mjs 共用 lib/protected-paths.mjs（#303）。
 // 等 CI 逾時的 STOP 行是 `STOP checks-timeout <pr> → 重跑同一指令接著等（pending：<check 名…>）：<原指令>`（actionable：照箭頭重跑同一條指令，PR 沿用、接著等），
+//   <原指令> 前面帶 `LAND_CHECKS_TIMEOUT_MS=<呼叫端設的值> `，沒設時帶 `LAND_CHECKS_TIMEOUT_MS=1800000 `，並在 `（pending：` 前註明須用 Bash `run_in_background`
+//   在背景跑（#991 第 1 項：指令沒帶期限時，照著重跑會一直停在 480 秒）。LAND_RERUN_COMMAND 指定的指令兩者都不加。
 //   pending 取最後一次讀到、還沒結束的 checks（PR head 還不是 push 的 SHA 或 checks 還沒登記時寫 `尚無 checks`）；<原指令> 是 `node <本檔相對 cwd 的路徑> <原參數>`（shell 引號），
-//   呼叫端以環境變數 LAND_RERUN_COMMAND 指定要重跑的指令時改印它（pilot-land.mjs push 帶自己的指令）。等 CI 的期限是 LAND_CHECKS_TIMEOUT_MS
+//   呼叫端以環境變數 LAND_RERUN_COMMAND 指定要重跑的指令時改印它（原樣；pilot-land.mjs push 帶自己的指令）。等 CI 的期限是 LAND_CHECKS_TIMEOUT_MS
 //   （預設 480000：手動在 Bash 前景跑的 600 秒上限內），每次等 CI 各自起算；以背景執行的呼叫端帶更長的值（pilot-land.mjs push 帶 $PILOT_CI_TIMEOUT_S，#665 第 4 項）。retro spay2 1dce1925#2：checks pass、只剩 checks-macos pending 時
 //   原本只印 `STOP checks-timeout 682`，要另查 `gh pr checks` 才知道在等什麼、該重跑哪一行。
 // 只有 skipping、沒有任何一筆 pass 的必要檢查不算通過（#988：同一個 SHA 的舊 `ci/<sha>` push run 會留下 skipped 的 checks-macos）：照 pending 等到期限，也列在上面的 pending。
@@ -77,9 +79,12 @@ const USAGE = '用法：node scripts/land.mjs <branch> [--keep-branch] [--local-
 const CHECKS_POLL_MS = Number(process.env.LAND_CHECKS_POLL_MS || 10000);
 /**
  * 手動在前景跑時 Bash 工具最多等 600 秒，所以預設 480 秒；逾時 STOP checks-timeout（帶 pending 的 checks 與重跑指令），重跑會沿用同一個 PR 接著等。
+ * 印出的重跑指令帶期限（checksTimeoutReason）：呼叫端有設就沿用，沒設就印背景用的 BACKGROUND_CHECKS_TIMEOUT_MS。
  * 每次等 CI 各自從頭計（合入 main 之後的新 tip 也是）。背景執行的呼叫端以環境變數放寬：pilot-land.mjs push 傳 $PILOT_CI_TIMEOUT_S × 1000（#665 第 4 項）。
  */
 const CHECKS_TIMEOUT_MS = Number(process.env.LAND_CHECKS_TIMEOUT_MS || 480000);
+/** 呼叫端沒設期限時，STOP checks-timeout 的重跑指令帶的值（30 分鐘，超過 Bash 前景上限，只能背景跑）。 */
+const BACKGROUND_CHECKS_TIMEOUT_MS = 1800000;
 /** `--local-checks` 的檢查：ron-skills 的 bin/check --upstream 實測 166 秒（#137，macOS）；420 秒之後還留 180 秒給 Bash 600 秒內的 push、合併與收尾。 */
 const LOCAL_CHECKS_TIMEOUT_MS = Number(process.env.LAND_LOCAL_CHECKS_TIMEOUT_MS || 420000);
 /** 檢查經全機 heavy-slot 執行，排隊算在上面的 420 秒裡：最多等 120 秒，其餘留給檢查本身；等不到 STOP slot-timeout（負載關卡，稍後重跑）。 */
@@ -118,11 +123,23 @@ export function rerunCommand(argv = process.argv, cwd = process.cwd(), override 
   return ['node', script.startsWith('..') ? argv[1] : script, ...argv.slice(2)].map(shellQuote).join(' ');
 }
 
-/** 等 CI 逾時的 STOP 原因（不含 `STOP `）：帶還在等的 checks（含只被略過的必要檢查，required 同 checksVerdict）與接續指令（retro spay2 1dce1925#2）。 */
-export function checksTimeoutReason(number, checks, command, required = []) {
+/**
+ * 等 CI 逾時的 STOP 原因（不含 `STOP `）：帶還在等的 checks（含只被略過的必要檢查，required 同 checksVerdict）與接續指令（retro spay2 1dce1925#2）。
+ * env 有 LAND_RERUN_COMMAND 時 command 就是呼叫端的指令，原樣印；否則前面加上期限（#991 第 1 項）。
+ */
+export function checksTimeoutReason(number, checks, command, required = [], env = process.env) {
   const running = checks.filter(check => check.bucket === 'pending').map(check => check.name);
   const pending = [...running, ...skippedRequired(checks, required).filter(name => !running.includes(name))];
-  return `checks-timeout ${number} → 重跑同一指令接著等（pending：${pending.length ? pending.join(' ') : '尚無 checks'}）：${command}`;
+  let note = '';
+  let rerun = command;
+  if (!env.LAND_RERUN_COMMAND) {
+    // 只沿用是數字的值：這樣貼回 shell 不必加引號；空白或不是數字的當沒設。
+    const given = env.LAND_CHECKS_TIMEOUT_MS?.trim();
+    const kept = given && Number.isFinite(Number(given)) ? given : null;
+    if (!kept) note = '，須用 Bash run_in_background 在背景跑（前景呼叫 600 秒就被中斷）';
+    rerun = `LAND_CHECKS_TIMEOUT_MS=${kept ?? BACKGROUND_CHECKS_TIMEOUT_MS} ${command}`;
+  }
+  return `checks-timeout ${number} → 重跑同一指令接著等${note}（pending：${pending.length ? pending.join(' ') : '尚無 checks'}）：${rerun}`;
 }
 
 function run(cmd, args, cwd) {

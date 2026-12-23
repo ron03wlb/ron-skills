@@ -18,7 +18,8 @@
 //       目標 repo 固定的本地例外寫在清單的 `localExceptions`（路徑字串陣列，格式同 --exclude），每次複製自動排除，不必記得帶 --exclude
 //       （retro spay2 1bb1d94c#1(a)：忘了帶就連 --yes 一起蓋掉 fake-orca）；不是字串陣列時 exit 2。
 //       --staged：正本已 `git add`、還沒 commit 時用（本 repo 的副本要和正本同一個 commit，bin/check 才過）：工作樹與 index 不同才擋，
-//       COPY／UPDATE／DIFF 的副本在清單記現在的 HEAD；SAME 且清單 sha256 一致的項目整筆不動（#436：連帶的相依副本只改 commit，清單多出無關 diff、和同批 worker 衝突）。
+//       COPY／UPDATE／DIFF 的副本在清單記現在的 HEAD；SAME 且清單 sha256 一致的項目整筆不動（#436：連帶的相依副本只改 commit，清單多出無關 diff、和同批 worker 衝突），
+//       但它記的 commit 已不是正本 repo HEAD（合併中含 MERGE_HEAD）的祖先時改記 HEAD（#998：wip 被 squash；commit 物件已不在也算）；正本 repo 是淺 clone 時查不出來，不動。
 //       --register：只在目標是 ron-skills 本身時可用（其他目標 exit 2），把明列但清單沒有的範本登記進清單（template、commit、sha256 由腳本算）再照常複製，
 //       每個登記的檔先印一行 `REGISTER <副本路徑>`；只登記明列的檔，它帶入的未登記相依照樣不複製（合計印一行 `SKIP_UNLISTED_DEPS <n>`），要一起登記就也明列（#420）。
 // 輸出每檔一行 `COPY|SAME|UPDATE|DIFF <副本路徑>`（UPDATE、DIFF 後接 unified diff，--staged 的 UPDATE 不接：diff 已在 git diff --cached；
@@ -432,10 +433,13 @@ for (const { file, target } of [...plan, ...mirrors]) {
   writeFileSync(target, readFileSync(join(TEMPLATES, file)));
   chmodSync(target, statSync(join(TEMPLATES, file)).mode & 0o777);
 }
+/** 清單記的 commit（正本 repo 的歷史）已不是 HEAD 的祖先；合併中 MERGE_HEAD 的祖先也算祖先。淺 clone 缺歷史，查不出來就當沒過時。 */
+const staleStamp = commit => !['HEAD', 'MERGE_HEAD'].some(head => sourceGit('merge-base', '--is-ancestor', commit, head).status === 0)
+  && sourceGit('rev-parse', '--is-shallow-repository').stdout.trim() === 'false';
 for (const { file, template, dest, target, state } of plan) {
   const entry = manifest.copies[dest];
-  // #436：--staged 的 HEAD 只記給這次真的改到內容的副本；SAME 且清單沒過時的項目原樣保留。
-  if (flags.has('--staged') && state === 'SAME' && entry?.template === template && entry.sha256 === sha256(target)) continue;
+  // #436：--staged 的 HEAD 只記給這次真的改到內容的副本；SAME 且清單沒過時（含 commit 仍是祖先，#998）的項目原樣保留。
+  if (flags.has('--staged') && state === 'SAME' && entry?.template === template && entry.sha256 === sha256(target) && !staleStamp(entry.commit)) continue;
   const commit = (flags.has('--staged') ? git('rev-parse', 'HEAD') : git('log', '-1', '--format=%H', '--', join(TEMPLATES, file))).stdout.trim();
   manifest.copies[dest] = { template, commit, sha256: sha256(target) };
 }

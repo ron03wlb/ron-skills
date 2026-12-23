@@ -53,6 +53,9 @@ done
 # 例外（#821：背景完整跑檢查樹 A，worker 修正成樹 B 後 commit，pre-commit 碰到 CHECK_BUSY 失敗、等了 414 秒，而樹 A 已經作廢）：
 # 這份帶 --changed、持有者是完整跑、它記的樹和目前工作樹不同時，印 `CHECK_SUPERSEDED <pid> <舊樹>`，收掉持有者整棵行程樹
 # （含 heavy-slot 與 node --test 子行程，不留著跑、也不記 stamp），接手 pid 檔照常開跑。同一棵樹、或持有者沒記樹時照舊 CHECK_BUSY。
+# 被收掉的那份（它的 log 不然只剩 `Terminated`，#985）最後一行印 `CHECK_SUPERSEDED_BY <新的 pid> <新樹>`、exit 143，不印 CHECK_FAIL：
+#   送 TERM 前把 `<被取代的 pid> <新的 pid> <新樹>` 寫進這棵工作樹 git 目錄的 check.superseded，收完就刪；被收掉那份的 EXIT trap 只在它點名自己時印，
+#   裡面經 heavy-slot 跑的那份 pid 不同、不印第二次。別處來的 TERM（或撐過 5 秒被 KILL）沒有這一行。
 # 目前的樹只在碰到完整跑的持有者時才算，pre-commit 平常不多花這一步。
 # 行程已結束（含被 kill、沒跑到 EXIT trap）或 pid 被別的程式重用時視為沒人持有，照常開跑。
 # 持有者是自己的祖先（測試在本 repo 跑 bin/check，例如 tests/pre-commit-git-env.test.mjs）時不擋、也不接手：以繼承的 CHECK_LOCK_PID 認出。
@@ -60,6 +63,22 @@ done
 lock=$(git rev-parse --path-format=absolute --git-path check.pid)
 # pid 檔第一欄是持有者的 pid；讀不到時是空字串。
 lock_pid() { local p= rest=; { read -r p rest < "$lock"; } 2>/dev/null || true; echo "$p"; }
+# 取代別份的那一邊在送 TERM 前寫 `<被取代的 pid> <新的 pid> <新樹>`（#985）。superseded_line 只在它點名自己時印結果行、exit 0；別的 pid（殘留檔）不算。
+notice=$(git rev-parse --path-format=absolute --git-path check.superseded)
+superseded_line() {
+  local victim= by= tree=
+  { read -r victim by tree < "$notice"; } 2>/dev/null || true
+  [[ $victim == "$$" ]] && echo "CHECK_SUPERSEDED_BY $by $tree"
+}
+# 整支唯一的 EXIT trap。還沒走到的階段，對應變數是空的。
+on_exit() {
+  [[ -z ${lane_wait_watch:-} ]] || kill $(proc_tree "$lane_wait_watch") 2>/dev/null || true
+  [[ -z ${lane_b:-} ]] || kill $(proc_tree "$lane_b") 2>/dev/null || true
+  [[ -z ${tmp:-} ]] || rm -rf "$tmp"
+  [[ $(lock_pid) != "$$" ]] || rm -f "$lock"
+  # 放最後：被取代時這一行是本份 stdout 的最後一行。
+  if superseded_line; then exit 143; fi
+}
 # 印 $1 與它所有子孫的 pid（ps 一次讀完整張表，macOS 與 Linux 都有 -o pid= -o ppid=）。
 proc_tree() {
   ps -A -o pid= -o ppid= | awk -v root="$1" -v self="$$" '{ kids[$2] = kids[$2] " " $1 }
@@ -96,6 +115,7 @@ if [[ -z ${CHECK_LOCK_PID:-} || $holder != "$CHECK_LOCK_PID" ]]; then
         exit 3
       fi
       echo "CHECK_SUPERSEDED $holder $holder_tree"
+      echo "$holder $$ $cur_tree" > "$notice"
       # 先 TERM 整棵樹，最多等 5 秒，還活著的再 KILL。
       victims=$(proc_tree "$holder")
       kill -TERM $victims 2>/dev/null || true
@@ -106,11 +126,14 @@ if [[ -z ${CHECK_LOCK_PID:-} || $holder != "$CHECK_LOCK_PID" ]]; then
         sleep 0.1
       done
       for p in $victims; do kill -KILL "$p" 2>/dev/null || true; done
+      rm -f "$notice"
     fi
     echo "$$${my_tree:+ full $my_tree}" > "$lock"
   fi
   export CHECK_LOCK_PID=$$
 fi
+tmp= lane_b= lane_wait_watch=
+trap on_exit EXIT
 # 完整跑而還沒持有 slot：先拿 slot 再跑（見檔頭）。排隊期間這一份持有工作樹的 pid 鎖，裡面那份以 CHECK_LOCK_PID 認出是自己的子行程、不擋；
 # 結束時照 EXIT trap 的規則清掉 pid 檔。空陣列寫成 ${a[@]+"${a[@]}"}：macOS bash 3.2 在 set -u 下展開空陣列會報 unbound variable。
 if [[ -z ${HEAVY_SLOT_HELD:-} && -z ${CI:-} && -z $light && ( -z $changed || -n ${CHECK_FULL:-} ) && -f scripts/heavy-slot.mjs ]]; then
@@ -160,11 +183,13 @@ stamp_tree=$(node scripts/check-stamp.mjs tree 2>/dev/null) || stamp_tree=
 index_tree=${CHECK_INDEX_TREE:-}
 [[ -z $index_tree || $index_tree == "$stamp_tree" ]] || stamp_tree=
 
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"; [[ $(lock_pid) != "$$" ]] || rm -f "$lock"' EXIT
+tmp=$(mktemp -d)
 # 失敗時最後一行印 `CHECK_FAIL <步驟> [<失敗的測試>｜…]`，和成功時的 CHECK_PASS 對稱：失敗的測試名稱從各組的 log 抽 `✖` 行，
 # 只看尾段就知道是哪個測試，不必整條重跑存 log 再 grep（#267：`bin/check | tail -8` 只拿到 stack trace）。<步驟> 是 $step，沒設時是失敗的指令。
 step=
 check_fail() {
+  # 被取代而收掉的子行程不是檢查失敗。
+  ! superseded_line > /dev/null || return 0
   # 不用 paste -d'｜'：GNU paste 只取分隔符的第一個位元組，兩個以上失敗時整行變成無效 UTF-8（#301）。
   local failed=
   failed=$(cat "$tmp"/*.log 2>/dev/null | sed -n 's/^[[:space:]]*✖ \(.*\) ([0-9.]*m\{0,1\}s)$/\1/p' | sort -u | awk 'NR>1{printf "｜"}{printf "%s",$0}END{if(NR)print ""}') || true
@@ -307,9 +332,8 @@ orca_tests=()
   fi
 ) &
 lane_b=$!
-# bin/check 中途結束（ERR、被收掉）時連另一條線的 node 測試一起收，不留著跑、不寫進已刪的 $tmp。
+# bin/check 中途結束（ERR、被收掉）時 on_exit 連另一條線的 node 測試一起收，不留著跑、不寫進已刪的 $tmp。
 # 等完之後清掉 lane_b，結束時不再對可能已被重用的 pid 送訊號。
-trap '[[ -z ${lane_wait_watch:-} ]] || kill $(proc_tree "$lane_wait_watch") 2>/dev/null || true; [[ -z ${lane_b:-} ]] || kill $(proc_tree "$lane_b") 2>/dev/null || true; rm -rf "$tmp"; [[ $(lock_pid) != "$$" ]] || rm -f "$lock"' EXIT
 # setup-workflow 的 script 正本與測試：先列出檔名（node --test 的輸出不帶檔名），再以正本的 node-test-guarded 跑，它會補跑靜默遺失的測試。
 template_status=0
 echo "TEMPLATE_TESTS ${#templates[@]}: ${templates[@]+${templates[*]##*/}}"
