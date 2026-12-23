@@ -2050,15 +2050,15 @@ export async function workerTail(ctx, handle, lines = 40) {
   return (terminal?.tail ?? []).slice(-lines);
 }
 
-/** Retro trigger 那一行（同目錄的 pilot-retro-due.mjs 的 evaluate，不帶 --start）；沒有那支或 adapter 沒有條目時 []。 */
-export async function retroLines(ctx, checkout, { collectIn, issues } = {}) {
+/** Retro trigger 那一行（同目錄的 pilot-retro-due.mjs 的 evaluate，不帶 --start）；沒有那支或 adapter 沒有條目時 []；`repoRunning` 是這一輪剛數的在跑成員數（帳本這時還沒改寫，#1032）。 */
+export async function retroLines(ctx, checkout, { collectIn, issues, repoRunning } = {}) {
   const script = join(dirname(fileURLToPath(import.meta.url)), 'pilot-retro-due.mjs');
   if (!existsSync(script)) return [];
   const { evaluate } = await import(pathToFileURL(script).href);
   const at = process.env.RETRO_DUE_NOW ? Date.parse(process.env.RETRO_DUE_NOW) : Date.now();
   const startCommand = `node scripts/pilot-retro-due.mjs ${checkout}${collectIn ? ` --collect-in ${collectIn}` : ''} --start`;
   // 沒有 Retro trigger 條目時 evaluate 只回那一行（沒有 result、不是 failed），Probe 不印。
-  const { line, result, failed } = await evaluate({ checkout, collectIn: collectIn ?? checkout, cli: ctx.cli, now: at, startCommand, issues });
+  const { line, result, failed } = await evaluate({ checkout, collectIn: collectIn ?? checkout, cli: ctx.cli, now: at, startCommand, issues, repoRunning });
   return result || failed ? [line] : [];
 }
 
@@ -2230,7 +2230,9 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
   if (memoryAudit) out.push(memoryAudit);
   // tracker 查詢失敗（POOL_FAILED）時不給 issues，pilot-retro-due 自己查一次。
   const trackerOk = !tracker.lines.some(line => line.startsWith('POOL_FAILED '));
-  out.push(...await retroLines(ctx, checkout, { collectIn: retroCollectIn, issues: trackerOk ? tracker.issues : undefined }));
+  // repo-cap 的判斷用這一輪數到的成員（同下面寫進帳本的算法）：帳本的舊值會讓 worker 剛結束的這一輪仍印 RETRO_WAIT，接著又派出下一個 worker（#1032）。
+  const repoRunning = capacity ? occupyingRows(pilot, idle).length : undefined;
+  out.push(...await retroLines(ctx, checkout, { collectIn: retroCollectIn, issues: trackerOk ? tracker.issues : undefined, repoRunning }));
   out.push(...handoffLines(batches, sessionStart(readStore(pilot, 'coordinator'), readStore(pilot, 'sessions.md')), handoffAfter, sessionContext(), declaredContext(declared)));
   if (capacity) out.push(...envMissingLines());
   // 讀分頁與畫面要等（Wait then act，#994）：期間別的指令（gone、rehandle、resume、accept）可能已改了列並更新帳本，重讀後才數，不把舊值寫回去；

@@ -11,6 +11,8 @@
 //   --collect-in：Retro collect 條目指定 `/retro-collect` 跑的 checkout（Roster command 在這裡跑、分頁在這裡開、紀錄寫在這裡），預設同上。
 //   啟用：adapter 有 `- **Retro trigger.**` 條目；沒有時印 RETRO_OFF no-trigger-entry。門檻是同一批檔裡的宣告行 `Retro trigger: count=<n> age=<h>h`，
 //     沒宣告時 count=5 age=8h；宣告了卻不是這個格式時 RETRO_FAILED bad-declaration。
+//     行尾可再加 ` repo-cap=<n>`（正整數，#1032）：帳本（pilot-capacity.mjs）裡本 repo（coordinator checkout 的目錄名）那一列加上它所有 session 列再加 1 超過 <n> 時，
+//     本來要印 RETRO_DUE 或 RETRO_RESUME 的改印 RETRO_WAIT repo-cap；--start 開分頁前在帳本鎖裡以同一個上限再擋一次。沒寫時只查全機上限（只在 --start 時）。
 //   未收集的 retro：
 //     Retro collect 條目宣告了 `Roster command:`（ADR 0003 的 Declared roster）時，在 --collect-in 以 sh -c 跑它（反引號內的指令），
 //       輸出裡第一個字在同一條目 `Roster due: <TOKEN>[,<TOKEN>…]` 列出的行各算一則（例如 spay2 的 `DONE`）；年齡取該行第一個 ISO 8601 時刻，
@@ -45,6 +47,7 @@
 //   RETRO_WAIT staged <batch key> <則數> oldest=<小時|->（到期，但 land 中；下一個 tick 再看）
 //   RETRO_WAIT busy <key> <則數> oldest=<小時|->（到期，但宣告的 Retro safe point 印了 BUSY <key>）
 //   RETRO_WAIT paused <key> <則數> oldest=<小時|->（有暫停的收集，但 pilot 還在暫停；恢復後印 RETRO_RESUME）
+//   RETRO_WAIT repo-cap <合計>/<n> <則數> oldest=<小時|->（到期或有暫停的收集，但宣告的 repo-cap 已滿；合計含要開的這一個，名額空出後恢復，#1032）
 //   RETRO_RUNNING <handle> <則數> oldest=<小時|->（到期，但已有收集者在跑）
 //   RETRO_ASKING <handle> <問句，截 160 字> → 讀該分頁畫面，依規則在該分頁回答（#983：收集者在跑、畫面閒置在輸入框、輸入框上方最後一句助理文字以 ？ 或 ? 結尾；不看 2 小時 stuck 門檻，
 //     取代 RETRO_RUNNING；讀畫面失敗時退回 RETRO_RUNNING）
@@ -60,9 +63,10 @@
 //     下一輪印 RETRO_RUNNING <handle>，滿 2 小時帶 stuck=；分頁關掉後才再到期。
 //     RETRO_RESUME 時第一個 prompt 是 `/retro-collect 接續 <key>（…）`，開成功後刪掉該 key 的 paused 標記，triggers.log 的 event 是 resume、多帶 key。
 //     開分頁走 orca-session-split.mjs 的 openCountedSession（#622）：全機帳本（pilot-capacity.mjs）已滿時不開，印 `RETRO_START_FAILED capacity <合計>/<上限> [<repo>=<n>...] +1 → node scripts/pilot-capacity.mjs wait 1`；
+//     宣告了 repo-cap、判斷之後名額才被占走時印 `RETRO_START_FAILED capacity repo <合計>/<n>`。
 //     開成功時記一筆 `retro` session 列，repo 是 coordinator checkout 的目錄名（同 Probe 的 `--capacity <repo>`），由 Probe 每輪刷新或在收集者結束時清掉。
 //     開成功時（CoS item 89：自動觸發沒接上卻沒人發現，要留證據）也在 --collect-in 的 `.scratch/retro/triggers.log`（JSONL）追加一行
-//     `{"time","event":"start","trigger":"count"|"age"|"count+age","uncollected","oldestHours","handle","threshold":{"count","ageHours"}}`，
+//     `{"time","event":"start","trigger":"count"|"age"|"count+age","uncollected","oldestHours","handle","threshold":{"count","ageHours"[,"repoCap"]}}`，
 //     並以同目錄的 pilot-decision.mjs 在 coordinator checkout 的 decisions.md 記一列（沒有那支或它失敗時 stderr 說明，照樣印 RETRO_STARTED）。
 //   --log-collect <key>：`/retro-collect` 結束時在 `.scratch/retro/triggers.log` 追加 `{"time","event":"collect","key","collected","items":[{"ref","result"}]}`，
 //     collected 是 --item 的數量；印 `RETRO_LOGGED <key> <collected>`。
@@ -78,6 +82,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { trackerKind } from './lib/hosts.mjs';
 import { orca, SPINNER } from './orca-session-send.mjs';
 import { openCountedSession, recordFix } from './orca-session-split.mjs';
+import { ledgerPath, repoTotal } from './pilot-capacity.mjs';
 import { WORKING, recordedTitle, tabTitleOf } from './tab-state.mjs';
 
 export const DEFAULT_COUNT = 5;
@@ -144,12 +149,12 @@ export function entryText(texts, name) {
   return out.map(lines => lines.join('\n')).join('\n');
 }
 
-/** 門檻：`Retro trigger: count=<n> age=<h>h`；沒宣告時預設；格式錯時 null。 */
+/** 門檻：`Retro trigger: count=<n> age=<h>h[ repo-cap=<n>]`，有寫 repo-cap 才有 `repoCap`；沒宣告時預設；格式錯時 null。 */
 export function declaredThreshold(text) {
   const line = (text ?? '').match(/\bRetro trigger:[^\n`]*/)?.[0];
   if (!line) return { count: DEFAULT_COUNT, ageHours: DEFAULT_AGE_HOURS };
-  const match = line.match(/^Retro trigger:\s*count=([1-9]\d*)\s+age=([1-9]\d*)h\s*$/);
-  return match ? { count: Number(match[1]), ageHours: Number(match[2]) } : null;
+  const match = line.match(/^Retro trigger:\s*count=([1-9]\d*)\s+age=([1-9]\d*)h(?:\s+repo-cap=([1-9]\d*))?\s*$/);
+  return match ? { count: Number(match[1]), ageHours: Number(match[2]), ...(match[3] ? { repoCap: Number(match[3]) } : {}) } : null;
 }
 
 /** Retro collect 條目的 Declared roster：{ command, due: [TOKEN…] | null }；沒有 Roster command 時 null。 */
@@ -419,12 +424,23 @@ export function uncollected(checkout, collectIn, texts, issues) {
   return trackerItems(JSON.parse(run.stdout || '[]'));
 }
 
-/** 整支的判斷：{ line, result? }。 */
-export async function evaluate({ checkout, collectIn, cli, now, startCommand, issues }) {
+/**
+ * 宣告了 repo-cap（#1032）而再開一個就超過時，把要開分頁的結果（DUE、RESUME）改成 WAIT repo-cap；其他結果原樣。
+ * `repoRunning` 是呼叫者剛數的在跑成員數（Probe 在改寫帳本之前呼叫，帳本還是上一輪的值），沒給時取帳本的那一列。
+ */
+function capped(result, { threshold, checkout, repoRunning }) {
+  if (threshold.repoCap === undefined || !['DUE', 'RESUME'].includes(result.state)) return result;
+  const total = repoTotal(ledgerPath(), basename(checkout), { running: repoRunning }) + 1;
+  return total > threshold.repoCap ? { ...result, state: 'WAIT', waitReason: 'repo-cap', staged: `${total}/${threshold.repoCap}` } : result;
+}
+
+/** 整支的判斷：{ line, result? }；`repoRunning` 見 capped。 */
+export async function evaluate({ checkout, collectIn, cli, now, startCommand, issues, repoRunning }) {
   const texts = adapterTexts(checkout);
   if (!entryText(texts, 'Retro trigger')) return { line: 'RETRO_OFF no-trigger-entry' };
-  const threshold = declaredThreshold(texts.map(({ content }) => content).join('\n'));
-  if (!threshold) return { line: 'RETRO_FAILED bad-declaration（格式：Retro trigger: count=<n> age=<h>h）', failed: true };
+  const declared = texts.map(({ content }) => content).join('\n');
+  const threshold = declaredThreshold(declared);
+  if (!threshold) return { line: `RETRO_FAILED bad-declaration（格式：Retro trigger: count=<n> age=<h>h${/\bRetro trigger:[^\n`]*repo-cap/.test(declared) ? ' [repo-cap=<n>]' : ''}）`, failed: true };
   let items;
   try {
     items = uncollected(checkout, collectIn, texts, issues);
@@ -443,7 +459,7 @@ export async function evaluate({ checkout, collectIn, cli, now, startCommand, is
     }
     const running = wait ? null : await resumeTakeover(collectIn, cli, paused, now);
     const base = retroDue({ items, threshold, now });
-    const result = { ...base, state: wait ? 'WAIT' : running ? 'RUNNING' : 'RESUME', staged: wait?.key ?? null, running, waitReason: wait?.reason, trigger: 'resume', resume: paused.key };
+    const result = capped({ ...base, state: wait ? 'WAIT' : running ? 'RUNNING' : 'RESUME', staged: wait?.key ?? null, running, waitReason: wait?.reason, trigger: 'resume', resume: paused.key }, { threshold, checkout, repoRunning });
     if (result.state === 'RUNNING' && !running.startsWith('plan-')) {
       result.stuck = stuckSince(collectIn, now);
       result.asking = await askingQuestion(running, cli);
@@ -462,7 +478,7 @@ export async function evaluate({ checkout, collectIn, cli, now, startCommand, is
   const staged = wait?.key ?? null;
   const probe = retroDue({ items, threshold, now, staged, waitReason: wait?.reason });
   const running = probe.state === 'DUE' ? (await runningCollector(collectIn, cli)) ?? planInProgress(collectIn, now) ?? emptyCollect(collectIn, now) : null;
-  const result = retroDue({ items, threshold, now, staged, running, waitReason: wait?.reason });
+  const result = capped(retroDue({ items, threshold, now, staged, running, waitReason: wait?.reason }), { threshold, checkout, repoRunning });
   if (result.state === 'RUNNING' && !/^(plan|empty)-/.test(running)) {
     result.stuck = stuckSince(collectIn, now);
     result.asking = await askingQuestion(running, cli);
@@ -563,7 +579,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const prompt = result.state === 'RESUME'
     ? `/retro-collect 接續 ${result.resume}（暫停的收集：讀 .scratch/retro/plan-${result.resume}.md，從還沒做完的行接著做，不開新的收集）`
     : '/retro-collect';
-  const opened = await openCountedSession({ cli }, { title: 'retro-collect', prompt, main: collectIn, newTab: true }, { repo: basename(checkout), kind: 'retro' });
+  const opened = await openCountedSession({ cli }, { title: 'retro-collect', prompt, main: collectIn, newTab: true }, { repo: basename(checkout), kind: 'retro', repoCap: threshold.repoCap });
   if (opened.recordError) console.error(`WARN capacity-record ${opened.recordError} → ${recordFix({ repo: basename(checkout), kind: 'retro', ...opened })}`);
   // 分頁已開才失敗（帶 handle）時也記下收集者：下一輪 runningCollector 看得到它，不再開第二個分頁（#784）。
   // 寫不進去時失敗路徑照樣印 RETRO_START_FAILED、exit 4，原因印在 stderr；成功路徑照舊拋出。
