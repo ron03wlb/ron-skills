@@ -301,7 +301,7 @@ test('--capacity：帳本合計加上這批人數超過上限時 STOP capacity�
   assert.equal(calls(), '');
   const ok = dispatch(['23', '23:pilot-probe', '--capacity'], capped);
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
-  assert.deepEqual(lines(ok), ['CAPACITY ok repo 1/4', 'CAPACITY ok 4/4', 'DISPATCHED 23 term_23', 'REPORTED repo 1 4/4']);
+  assert.deepEqual(lines(ok), ['CAPACITY ok repo 1/4', 'CAPACITY ok 4/4', 'DISPATCHED 23 term_23', 'REPORTED repo 1 4/4 acme=2 investing=1 repo=1']);
   const uncapped = dispatch(['133', '133:pilot-dispatch'], { ...capped, PILOT_MACHINE_WORKER_CAP: '1' });
   assert.equal(uncapped.status, 0, uncapped.stdout + uncapped.stderr);
   assert.deepEqual(lines(uncapped), ['DISPATCHED 133 term_133']);
@@ -320,7 +320,7 @@ test('--capacity：$PILOT_MACHINE_WORKER_CAP 空白時先印 CAPACITY_ENV_MISSIN
   assert.deepEqual(lines(over), ['CAPACITY ok repo 2/4', CAP_MISSING, 'STOP capacity 5/4 acme=3 +2 → node scripts/pilot-capacity.mjs wait 2', 'RELEASED 23', 'RELEASED 133']);
   const ok = dispatch(['23', '23:pilot-probe', '--capacity'], blank);
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
-  assert.deepEqual(lines(ok), ['CAPACITY ok repo 1/4', CAP_MISSING, 'CAPACITY ok 4/4', 'DISPATCHED 23 term_23', 'REPORTED repo 1 4/4']);
+  assert.deepEqual(lines(ok), ['CAPACITY ok repo 1/4', CAP_MISSING, 'CAPACITY ok 4/4', 'DISPATCHED 23 term_23', 'REPORTED repo 1 4/4 acme=3 repo=1']);
 });
 
 // #353：帳本只在 Probe 寫入時，同一輪連續兩次 dispatch 的第二次看不到第一次的成員。
@@ -332,11 +332,11 @@ test('--capacity：派出後把本 repo 的帳本列加上派出人數，第二�
   const capped = { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '5' };
   const first = dispatch(['23-47', '23:pilot-probe', '47:fail', '--capacity'], capped);
   assert.equal(first.status, 4, first.stdout + first.stderr);
-  assert.deepEqual(lines(first), ['CAPACITY ok repo 2/4', 'CAPACITY ok 4/5', 'DISPATCHED 23 term_23', 'STOP 47 create orca worktree create：invalid_argument row=stop', 'REPORTED repo 2 3/5']);
+  assert.deepEqual(lines(first), ['CAPACITY ok repo 2/4', 'CAPACITY ok 4/5', 'DISPATCHED 23 term_23', 'STOP 47 create orca worktree create：invalid_argument row=stop', 'REPORTED repo 2 3/5 acme=1 repo=2']);
   assert.match(readFileSync(ledger, 'utf8'), /^repo\t2\t/m);
   const second = dispatch(['46', '46:pilot-dispatch', '--capacity'], capped);
   assert.equal(second.status, 0, second.stdout + second.stderr);
-  assert.deepEqual(lines(second), ['CAPACITY ok repo 2/4', 'CAPACITY ok 4/5', 'DISPATCHED 46 term_46', 'REPORTED repo 3 4/5']);
+  assert.deepEqual(lines(second), ['CAPACITY ok repo 2/4', 'CAPACITY ok 4/5', 'DISPATCHED 46 term_46', 'REPORTED repo 3 4/5 acme=1 repo=3']);
   const before = readFileSync(ledger, 'utf8');
   const plain = dispatch(['48', '48:plain', '--no-capacity']);
   assert.deepEqual(lines(plain), ['DISPATCHED 48 term_48']);
@@ -365,7 +365,7 @@ test('--repo-cap：本 repo running 列加本批成員超過上限時 STOP capac
   const ok = dispatch(['46', '46:pilot-dispatch', '--repo-cap', '4'], { PILOT_MACHINE_WORKER_CAP: '4' });
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
   // #534：全機檢查與帳本回報也是預設，--repo-cap 不再只比 repo。
-  assert.deepEqual(lines(ok), ['CAPACITY ok repo 4/4', 'CAPACITY ok 1/4', 'DISPATCHED 46 term_46', 'REPORTED repo 1 1/4']);
+  assert.deepEqual(lines(ok), ['CAPACITY ok repo 4/4', 'CAPACITY ok 1/4', 'DISPATCHED 46 term_46', 'REPORTED repo 1 1/4 repo=1']);
   // 本批成員自己的 running 列（重跑）不重複計：running 是 1、2、剛派出的 46，加上這次的 3 共 4。
   const rerun = dispatch(['1-2-3', '3:x', '--repo-cap', '4']);
   assert.equal(lines(rerun)[0], 'CAPACITY ok repo 4/4');
@@ -387,7 +387,7 @@ test('派工路徑沒帶容量旗標：預設照 --capacity --repo-cap 4 檢查�
   // Issue 的指令形狀：--fresh <n>:<slug> --note <檔>，沒有任何容量旗標。
   const result = fx.dispatchRaw(['23-46', '--fresh', '46:pilot-dispatch', '--note', fx.note], capped);
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.deepEqual(lines(result), ['CAPACITY ok repo 1/4', 'CAPACITY ok 2/4', 'DISPATCHED 46 term_46_3', `PRIOR 46 issue/46-pilot-dispatch-prior ${fx.head}`, 'REPORTED repo 1 2/4']);
+  assert.deepEqual(lines(result), ['CAPACITY ok repo 1/4', 'CAPACITY ok 2/4', 'DISPATCHED 46 term_46_3', `PRIOR 46 issue/46-pilot-dispatch-prior ${fx.head}`, 'REPORTED repo 1 2/4 acme=1 repo=1']);
   assert.match(readFileSync(ledger, 'utf8'), /^repo\t1\t/m);
 
   const { repo, temp, dispatchRaw, calls } = fixture(t, { tracker: true });
