@@ -61,8 +61,10 @@ function setup(t) {
 }
 
 // #400：owner 決定給 Orca bot retro（overlay 副本）、daily-summary、explain；依賴 WSL 主 checkout 的 issue-run、issue-pilot 等不給。
-test('windows-skills.txt 列 #400 決定的 skill；每一行是本 repo 的 skill，或 overlay/<名稱> 且 overlays/<名稱>.patch 存在', () => {
-  for (const rel of ['productivity/session-handoff', 'productivity/daily-summary', 'productivity/explain', 'overlay/retro']) assert.ok(listed.includes(rel), rel);
+test('windows-skills.txt 列 #400 與 2026-12-23 決定的 skill；每一行是本 repo 的 skill，或 overlay/<名稱> 且 overlays/<名稱>.patch 存在', () => {
+  for (const rel of ['productivity/session-handoff', 'productivity/daily-summary', 'productivity/explain', 'overlay/retro',
+    // owner 2026-12-23 R1-Q1：討論類改用本 repo 版
+    'overlay/grilling', 'overlay/grill-with-docs', 'overlay/domain-modeling', 'overlay/to-spec', 'engineering/spec-review']) assert.ok(listed.includes(rel), rel);
   for (const rel of ['engineering/issue-run', 'engineering/issue-pilot', 'engineering/retro-collect', 'engineering/issue-queue']) assert.ok(!listed.includes(rel), rel);
   for (const rel of listed) {
     if (rel.startsWith('overlay/')) assert.ok(existsSync(join(root, 'overlays', `${rel.slice('overlay/'.length)}.patch`)), rel);
