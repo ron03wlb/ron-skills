@@ -20,6 +20,10 @@ Before committing a change to the `SKILL.md` or `ADAPTER.md` of `issue-run`, `is
 
 Land a manual branch with `LAND_CHECKS_TIMEOUT_MS=1800000 node scripts/land.mjs <branch> --title … --body-file …`, using `run_in_background` (the default 480 s deadline is for a foreground call and the `checks` job can outlast it, #991).
 
+### Registering workers
+
+This repo runs at most one worker, fix unit, or retro session at a time, bot-dispatched ones included. A person or bot starting a worker or fix unit without `pilot-dispatch.mjs` opens it with `node scripts/orca-session-split.mjs --title <title> --prompt <brief> --worktree <path> --capacity ron-skills --kind fix` (it checks only the machine-wide cap); for a tab already open, record it with `node scripts/pilot-capacity.mjs open ron-skills fix <terminal handle>` (#1025).
+
 ### Other Repos
 
 Cross-repo work started here (upstream upgrades, `/retro-collect`, comparing divergence across projects) finds the other repos below (ADR 0004). Each line: 名稱（用途）：預設路徑。不在就從 <remote> clone；改之前先讀它的 adapter。
