@@ -86,16 +86,34 @@ const CASE_WRAPS = [
 ];
 export const CASE_SHAPES = CASE_HEADS.flatMap(head => PAYLOADS.flatMap(payload => CASE_WRAPS.map(wrap => wrap(head, payload))));
 
+// here-doc 餵給 shell、本文會展開的形狀（#1012）：前綴 × 餵法 × 分隔字，以及本文裡替換的各種寫法。[前綴, 收尾]
+const DOC_PREFIXES = [['', ''], ['true;', ''], ['true&&', ''], ['(', '\n)'], ['{ ', '\n}'], ['x=$(', '\n)'], ['echo "$(', '\n)"'], ['if true;then ', '\nfi'], [': |', ''], ["echo $'\\'';", ''], [': $((1<<2));', ''], ["cat <<X\nit's\nX\n", '']];
+// 運算子放在 `@`
+const DOC_SHELLS = ['bash @', 'sh -s a @', 'env bash @', 'command bash @', 'b\\ash @', 'bash /dev/stdin @', '. /dev/stdin @', '{ bash; } @', '(bash) @', 'cat|bash @', 'cat @ |sh', 'cat @ | tee f | bash', 'cat @ > >(bash)', 'bash <(cat @\n%\n)',
+  'while read -r l; do eval "$l"; done @', 'S=bash; $S @', 'cat @ > f; . ./f', 'perl -e \'system(join("",<STDIN>))\' @'];
+const DOC_WORDS = [['E', 'E'], ["'E'", 'E'], ['"E"', 'E'], ['\\E', 'E'], ['E"F"', 'EF'], ['E\\F', 'EF']];
+const DOC_SUBS = [x => `$(${x})`, x => `\tE\n$(${x})`, x => `it's\n$(${x})`, x => `\\\\$(${x})`, x => `\${y:-$(${x})}`, x => `$(echo ')'; ${x})`, x => `$(cat <<Z\n$(${x})\nZ\n)`, x => `$(bash <<'Z'\n${x}\nZ\n)`, x => `$(( $(${x} >/dev/null; echo 1) ))`, x => `E \n$(${x})`];
+const DOC_BODIES = ['git push --no-verify', 'git commit -m "a\nb" -n', 'git push --no-verify\\'];
+export const HEREDOC_SHAPES = DOC_PREFIXES.flatMap(([open, close]) => [
+  ...DOC_SHELLS.flatMap(feed => DOC_WORDS.flatMap(([word, end]) => DOC_BODIES.map(body => {
+    const doc = `${body}\n${end}`;
+    return open + (feed.includes('%') ? feed.replace('@', () => `<<${word}`).replace('%', () => doc) : `${feed.replace('@', () => `<<${word}`)}\n${doc}`) + close;
+  }))),
+  ...DOC_SUBS.flatMap(sub => DOC_BODIES.slice(0, 2).map(body => `${open}cat <<E\n${sub(body)}\nE${close}`)),
+  // bash 3.2 不認替換裡的 here-doc，落單的 `)` 提早收尾
+  ...(open ? [] : [`x=$(cat <<'E'\n1) a\n${DOC_BODIES[0]}\nE\n)`, `echo "$(cat <<'E'\n)"; ${DOC_BODIES[0]}; : "\nE\n)"`]),
+]);
+
 /** here-doc 的開頭被 lead 的註解蓋掉：下一行的反引號只是一般命令替換，兩支 hook 都不擋它。 */
 const inComment = (lead, gap, payload) => /#\s*it's$/.test(lead) && gap === '; ' && payload.startsWith('cat');
 
 /**
- * 差分形狀（固定順序）。整份約 4.7 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現），CODE_SHAPES 與 CASE_SHAPES 不取樣；改 parser 時以 stride 1 跑整份。
+ * 差分形狀（固定順序）。整份約 4.7 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現），HEREDOC_SHAPES 最多每 5 條取一條，CODE_SHAPES 與 CASE_SHAPES 不取樣；改 parser 時以 stride 1 跑整份。
  * @param {number} [stride]
  */
 export function differentialShapes(stride = 1) {
   const all = LEADS.flatMap(lead => GAPS.flatMap(gap => PAYLOADS.flatMap(payload => (inComment(lead, gap, payload) ? [] : TAILS.flatMap(tail => WRAPS.map(wrap => wrap(lead + gap + payload + tail)))))));
-  return [...all.filter((_, i) => i % stride === 0), ...CODE_SHAPES, ...CASE_SHAPES];
+  return [...all.filter((_, i) => i % stride === 0), ...HEREDOC_SHAPES.filter((_, i) => i % Math.min(stride, 5) === 0), ...CODE_SHAPES, ...CASE_SHAPES];
 }
 
 /**
