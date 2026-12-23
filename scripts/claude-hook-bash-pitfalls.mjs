@@ -324,6 +324,7 @@ if (isMain) {
   if (truncated.length) lines.push(
     `\`${truncated[0]}\` 的結果接了截斷（cut -c／head -c／substr）：文件的條目是單行長條目，命中的詞可能剛好在截斷處之後被切掉，看起來像沒有殘留（#571）。`,
     "改用 `node scripts/doc-excerpt.mjs '<regex>' <檔案或目錄>...`，它以命中處為中心截取前後文。",
+    '它的目錄參數只搜 *.md：要查程式目錄就不要用它，改成拿掉截斷的 grep（`grep -l` 只列檔名，或把輸出導到檔案再讀）（#1016）。',
   );
   if (hashed.length) lines.push(
     `\`git commit\` 的訊息主旨以 # 開頭（\`${[...hashed[0].subject].slice(0, 40).join('')}\`）：commit-msg 檢查（與 git 的 strip cleanup）把 # 開頭的行當註解刪掉，`,

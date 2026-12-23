@@ -70,7 +70,8 @@
 //               CI_UNAVAILABLE（含那個 job 被取消、排隊過久）照上面退回本機，本機驗不到它，所以先在 stderr 印 `pilot-land: <名稱> 未驗：CI 不可用（<CI_UNAVAILABLE 行>），退回本機 Regression`。
 //               本機跑的 Regression（名額大於 0）與 sync-main 的 Regression 不受 --macos-job 影響。
 //               名額大於 0 或沒設名額的 repo 行為不變。sync-main 的 Regression 也一樣（ref 是 pilot/stage-sync-main）；它 CI_PENDING 之後的重跑，
-//               本機 pilot/stage-sync-main 的 parent 還是同一對（整合分支 tip、origin/<主分支>）而且 reg-sync-main.log 最後一行是它的 CI_PENDING 時沿用那個合併 commit。
+//               本機 pilot/stage-sync-main 的 parent 還是同一對（整合分支 tip、origin/<主分支>）而且 reg-sync-main.log 最後一行是它的 CI_PENDING 時沿用那個合併 commit
+//               （只接著等同一個 run；手動解完的合併見下面 sync-main，#1007）。
 //   hold        <主 checkout>/.scratch/pilot/hold 存在就停。
 //   合入前重讀  hold 檢查之後、Integrate 之前，再走一次上面的 running、held 關卡與 operator-questions 關卡：重讀 checkpoint 的成員列、gates.md 與成員的 issue-run checkpoint
 //               （#860：這些在 Regression 之前讀，Regression 交給 CI 時最長等 $PILOT_CI_TIMEOUT_S，期間開的 hold gate 擋不住合入；同 load 關卡等完的重讀，#588）。
@@ -96,11 +97,17 @@
 //   解不了 abort 後印 `STOP conflict sync-main <檔>=main:<種類> …`（每個衝突檔一項，#589：來源欄固定是 `main`，合入的是 origin/<主分支>，
 //   衝突就是它與整合分支都改過這個檔；種類同 Stage 的 code／other／entry <名稱>）；在合併 SHA 跑 Regression（reg-sync-main.log），沒過印 `STOP regression sync-main <exit>`
 //   （log 有上游漂移行時改印 `STOP upstream-drift sync-main <名稱>…`，名稱同 Regression，#810）；
-//   通過且整合分支的 tip 沒變（變了 `STOP drift`）時，先對每個 `current: merged <sha>`（<sha> 在合併 SHA 裡，還沒推上 origin/<整合分支> 也不在 origin/<主分支>；已推的保留舊行，#523）的
+//   通過且整合分支的 tip、pilot/stage-sync-main 的 SHA 都沒變（變了 `STOP drift`，#1007）時，先對每個 `current: merged <sha>`（<sha> 在合併 SHA 裡，還沒推上 origin/<整合分支> 也不在 origin/<主分支>；已推的保留舊行，#523）的
 //   batch 追加 `regression: <sha> exit 0 sync-main <CHECK_PASS 行>`（印 `RECORDED <key>`；Probe 才認得新的 tip、印 RESUME_PUSH，pilot-pr-body.mjs
 //   認得 sync-main 標記、往前驗 staged SHA 那一行；寫不進去時 STOP checkpoint），再快轉整合分支、刪 stage 分支，
 //   最後印 `SYNCED <sha> <CHECK_PASS 行>`（Regression 沒印 CHECK_PASS 時只有 `SYNCED <sha>`）。
-//   STOP 時整合分支都不動，重跑同一行重新來過。exit 與 batch 相同（SYNCED 是 0）。
+//   STOP 時整合分支都不動，重跑同一行重新來過（沿用合併 commit 的情況見下一段）。exit 與 batch 相同（SYNCED 是 0）。
+//   手動解衝突的接續（#1007）：STOP conflict sync-main 之後，在 stage worktree（停在 pilot/stage-sync-main）`git merge --no-ff origin/<主分支>`、解完 commit，重跑同一行。
+//   本機 pilot/stage-sync-main 的 parent 正好是（整合分支 tip、origin/<主分支>）、不是本檔自己合出的 commit（本檔合完把 SHA 記在 `.scratch/pilot/sync-main-merge`）、stage worktree 乾淨時，
+//   印 `RESUME sync-main <sha> merge`、沿用它：照常跑完整 Regression、`STOP drift` 檢查、記錄、快轉、刪分支。相對兩個 parent 都是新增的衝突標記行（`git diff --check`）
+//   印 `STOP conflict-markers sync-main <檔>:<行> …`、不跑 Regression。這種手動合併 Regression 沒過也照樣沿用（重新合併會丟掉解法）：要改內容用 `git commit --amend`
+//   （疊新 commit 後 parent 不符，會重新合併、分支上的解法不留）；名額 0 時 ci-run 讀同一個 SHA 既有的 run，flaky 要先 `gh run rerun <run id> --failed` 再重跑本檔。
+//   parent 不符（origin/<主分支> 又前進、整合分支變了、單一 parent）照舊重新合併；本檔自己合出的 commit 除了下面的 CI_PENDING 也照舊重新合併。
 // push --title <標題>（Push gate 單一入口，#395）：同 sync-main 先交給 stage worktree 的同名腳本，再在主 checkout 依序
 //   1. 跑旁邊的 pilot-pr-body.mjs <主 checkout> --out <主 checkout>/.scratch/pilot/pr-body.md，照印它的輸出；它 STOP 就以它的最後一行與 exit 結束，不 land；
 //   2. 跑旁邊的 land.mjs <整合分支> --keep-branch --title <標題> --body-file <同一個檔> --check-command <Regression 指令>（有帶 --main 時也傳），照印它的輸出
@@ -144,7 +151,7 @@
 //     例：`STOP conflict 108 scripts/lib/hosts.mjs=member 79:code docs/notes.md=integration:other`。以及 `STOP checkpoint …`、`STOP member <n> <state>`、`STOP dirty <worktree>`、
 //   `STOP no-stage-worktree`、`STOP busy <子命令> <key> pid=<pid>`（另一支 pilot-land 還持有執行鎖）、`STOP create …`、`STOP merge <n> …`、`STOP git …`、`STOP load <load> <門檻>`、`STOP load slot-timeout <秒數>s`、`STOP load ci-pending <run url>`，
 //   `STOP member <n> running (<WORKER 狀態>)，先跑 pilot-probe.mjs --apply`。之前的行：`WORKER <n> DONE <sha>`、`WORKER <n> STOP <cause>`（讀畫面寫回的 running 成員）、`STAGED <key> <sha> onto <tip>`、
-//   `RESUME <key> <sha>`、`RESUME <key> <sha> ci-pending`、`REUSED <key> <sha> <來源 run url> tree <tree> from <來源 commit> checked <時間>`（Regression 沿用、沒有重新跑）、`RESOLVED <n> <解法> <檔案…>`，Bare guard 還原主 checkout 時的 `UNBARE <主 checkout>`；
+//   `RESUME <key> <sha>`、`RESUME <key> <sha> ci-pending`、`RESUME sync-main <sha> merge`（沿用手動解完的合併，#1007）、`REUSED <key> <sha> <來源 run url> tree <tree> from <來源 commit> checked <時間>`（Regression 沿用、沒有重新跑）、`RESOLVED <n> <解法> <檔案…>`，Bare guard 還原主 checkout 時的 `UNBARE <主 checkout>`；
 //   MERGED 之前（已 merged 的重跑也印）對 checkpoint 每個 done 成員的每條 `postland: #<n> <command>` 印 `POSTLAND_PENDING <n> <command>`（#502，依成員號碼；沒有 postland 行時不印）。
 // exit：0 MERGED；4 STOP；3 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，#345）；2 用法錯誤；1 其他失敗（程式錯誤，不印 STOP；例外是脫離時讀不到工作行程 pid 的 `STOP detach`，見下方脫離 session）。
 import { spawnSync } from 'node:child_process';
@@ -763,6 +770,8 @@ function postlandPending(key) {
 }
 
 const SYNC_BRANCH = 'pilot/stage-sync-main';
+/** 主 checkout 裡記本檔自己合出的 sync-main 合併 SHA；分支上是別的 commit 就是手動合併（#1007）。 */
+const SYNC_MERGE = '.scratch/pilot/sync-main-merge';
 
 /** 子腳本（旁邊的 pilot-pr-body.mjs、land.mjs）在主 checkout 跑：stdout 照印，傳回 exit code 與最後一行。stderr 直接顯示。 */
 function runScript(main, name, args, { hide, env = {} } = {}) {
@@ -826,43 +835,65 @@ function syncMain(loadMax, main = mainCheckout(), getTree = () => stageWorktree(
     must(tree, 'merge', '--ff-only', '-q', upstream);
     return { value: `${upstream} ff`, moved: true };
   }
-  const pending = pendingSync(main, tip, upstream);
-  if (pending) {
+  const reused = reusableSync(main, tip, upstream);
+  if (reused) {
     // CoS item 67：上一次 sync-main 的 CI 在時限內沒跑完：沿用同一個合併 commit，接著等同一個 run。
+    // #1007：手動解完的合併也沿用，沒有 CI_PENDING 時照常跑完整 Regression。
+    if (reused.manual) {
+      const marked = conflictMarkers(main, reused.sha, tip, upstream);
+      if (marked.length) throw new Stop(`conflict-markers sync-main ${marked.join(' ')}`);
+      console.log(`RESUME sync-main ${reused.sha} merge`);
+    }
     must(tree, 'switch', '-q', SYNC_BRANCH);
   } else {
     must(tree, 'switch', '-q', '-C', SYNC_BRANCH, tip);
     // 合入先記下的 SHA，不是 ref：上面的祖先判斷用的是它，期間別處 fetch 讓 origin/main 前進也合同一個。
     mergeResolving(tree, upstream, 'sync-main', conflicted => `conflict sync-main ${conflicted.map(path => `${path}=main:${conflictKind(tree, path)}`).join(' ')}`);
+    mkdirSync(join(main, dirname(SYNC_MERGE)), { recursive: true });
+    writeFileSync(join(main, SYNC_MERGE), `${must(tree, 'rev-parse', 'HEAD')}\n`);
   }
   const sha = must(tree, 'rev-parse', 'HEAD');
-  const result = regression(main, tree, 'sync-main', sha, { ciOnly: Boolean(pending) });
+  const result = regression(main, tree, 'sync-main', sha, { ciOnly: Boolean(reused?.pending) });
   const load = regressionLoadStop(result);
   if (load) throw load;
   const { code, pass } = result;
   if (code !== 0) throw regressionStop(result, 'sync-main');
-  if (must(main, 'rev-parse', config.integration) !== tip) throw new Stop('drift');
+  // stage 分支也要還在驗過的 SHA：手動解的合併會被 `git commit --amend`，Regression（CI 最長 30 分鐘）期間改了就不能合入（#1007 review）。
+  if (must(main, 'rev-parse', config.integration) !== tip || must(tree, 'rev-parse', `refs/heads/${SYNC_BRANCH}`) !== sha) throw new Stop('drift');
   // 先寫 checkpoint 再快轉：寫到一半失敗時整合分支還沒動，重跑會重新合併、再寫一次（最後一行為準）；
   // 反過來的話重跑只看到「已包含」，補不回 regression 行，Probe 又印 NOT_IN_MAIN（#193 review）。
   recordSync(main, sha, `${sha} exit 0 sync-main${pass ? ` ${pass}` : ''}`, upstream);
   must(tree, 'switch', '-q', config.integration);
-  must(tree, 'merge', '--ff-only', '-q', SYNC_BRANCH);
+  must(tree, 'merge', '--ff-only', '-q', sha);
   must(tree, 'branch', '-d', SYNC_BRANCH);
   return { value: pass ? `${sha} ${pass}` : sha, moved: true };
 }
 
 /**
- * 上一次 sync-main 停在 CI_PENDING 的合併 commit：本機 pilot/stage-sync-main 的 parent 正好是 <tip> 與 <upstream>，
- * 而 reg-sync-main.log 的最後一行是它的 `CI_PENDING <sha> …`（ci-run 的結果行）。是的話傳回那個 SHA，否則 undefined（照常重新合併）。
+ * 本機 pilot/stage-sync-main 上可以沿用的合併 commit `{ sha, pending, manual }`；沒有時 undefined（照常重新合併）。parent 要正好是 <tip> 與 <upstream>，再加下面任一項：
+ *   pending  上一次 sync-main 停在 CI_PENDING：reg-sync-main.log 的最後一行是它的 `CI_PENDING <sha> …`（ci-run 的結果行）；
+ *   manual   不是本檔合出的（SYNC_MERGE 記的不是它）：STOP conflict sync-main 之後手動解完 commit 的合併（#1007）。
+ * 本檔合出、沒有 pending 的（例如 Regression 沒過）不沿用：重跑照舊重新合併。
  */
-function pendingSync(main, tip, upstream) {
+function reusableSync(main, tip, upstream) {
   const sha = gitIn(main, 'rev-parse', '-q', '--verify', `refs/heads/${SYNC_BRANCH}`).stdout.trim();
   if (!sha) return undefined;
   const parents = gitIn(main, 'rev-list', '--parents', '-n', '1', sha).stdout.trim().split(' ').slice(1);
   if (parents.length !== 2 || parents[0] !== tip || parents[1] !== upstream) return undefined;
-  const log = join(main, '.scratch/pilot/reg-sync-main.log');
-  const last = existsSync(log) ? readFileSync(log, 'utf8').trimEnd().split('\n').pop() : '';
-  return last.startsWith(`CI_PENDING ${sha} `) ? sha : undefined;
+  const read = path => (existsSync(join(main, path)) ? readFileSync(join(main, path), 'utf8').trimEnd() : '');
+  const pending = read('.scratch/pilot/reg-sync-main.log').split('\n').pop().startsWith(`CI_PENDING ${sha} `);
+  const manual = read(SYNC_MERGE) !== sha;
+  return pending || manual ? { sha, pending, manual } : undefined;
+}
+
+/**
+ * #1007：合併 commit 裡沒解掉的衝突標記 `<檔>:<行>`：`git diff --check` 相對兩個 parent 都報的行才算，任一 parent 本來就有的內容（例如測試資料）不算。
+ */
+function conflictMarkers(main, sha, tip, upstream) {
+  const flagged = parent => gitIn(main, '-c', 'core.quotePath=false', 'diff', '--check', '--no-color', parent, sha).stdout.split('\n')
+    .flatMap(line => line.match(/^(.+:\d+): leftover conflict marker$/)?.[1] ?? []);
+  const other = new Set(flagged(upstream));
+  return flagged(tip).filter(at => other.has(at));
 }
 
 /**

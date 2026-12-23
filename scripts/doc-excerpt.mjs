@@ -7,9 +7,11 @@
 //   `--entry '<名稱>'`：只搜條目行 `- **<名稱>.**` 或 `- **<名稱>**`（可有前置縮排，名稱精確、區分大小寫），其他行略過；重複給則以最後一個為準，沒給值是用法錯誤（#935：`doc-excerpt.mjs '`OVERLAP' docs/agents/pilot-exceptions.md` 先命中 Dispatch stops 條目（第 9 行），規則在 Probe lines（第 21 行））；條目內沒相符照舊 exit 1。
 //   regex 先以 `gu` 編譯，失敗再退回 `g`（`\-` 在 u 旗標下是非法跳脫，#729）；兩者都失敗印 `DOC_EXCERPT_BAD_REGEX <regex>: <錯誤>` 到 stderr、exit 2，不再只印用法。
 //   目錄參數遞迴讀底下的 *.md（略過 node_modules、.git、.scratch；#586：`doc-excerpt.mjs RECORDED docs skills` 原本只印 EISDIR）；檔案參數照舊，不限副檔名。
+//   整次沒相符、而目錄參數略過了非 .md 的文字檔時，stderr 印一行 `DOC_EXCERPT_SKIPPED <n> …`（exit 仍是 1、stdout 仍是空的；#1016：查程式目錄沒有輸出，看起來像沒有殘留）。
+//     只算一般檔案；開頭 4 KB 含 NUL 的視為二進位檔不算，不讀整檔。
 // stdout：每個有相符的行印一行 `<檔案>:<行號>: …<前後文>…`。同一行的多處相符，前後文重疊或相鄰的併成一段，不相鄰的各段以 `…` 串接在同一行
 //   （#528：一行 18 KB 的 **Probe lines.** 命中八次，原本各印一份大半重疊的前後文）。exit：0 有相符；1 沒有；2 用法錯誤（stderr 以 `DOC_EXCERPT_USAGE ` 起頭）、regex 不合法或讀不到檔。
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
 
 const args = process.argv.slice(2);
 let width = 60;
@@ -38,6 +40,15 @@ try { regex = new RegExp(pattern, 'gu'); } catch (unicodeError) {
   }
 }
 const SKIP = new Set(['node_modules', '.git', '.scratch']);
+const skipped = new Set();
+const isText = path => {
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+    const head = Buffer.alloc(4096);
+    return !head.subarray(0, readSync(fd, head, 0, head.length, 0)).includes(0);
+  } catch { return false; } finally { if (fd !== undefined) closeSync(fd); }
+};
 const expand = path => {
   let stat;
   try { stat = statSync(path); } catch (error) { console.error(error.message); process.exit(2); }
@@ -46,7 +57,9 @@ const expand = path => {
     if (SKIP.has(entry.name)) return [];
     const child = `${path.replace(/\/$/, '')}/${entry.name}`;
     if (entry.isDirectory()) return expand(child);
-    return entry.name.endsWith('.md') ? [child] : [];
+    if (entry.name.endsWith('.md')) return [child];
+    if (entry.isFile()) skipped.add(child);
+    return [];
   });
 };
 let found = false;
@@ -69,5 +82,9 @@ for (const file of files.flatMap(expand)) {
     const body = windows.map(({ start, end }) => line.slice(start, end)).join('…');
     console.log(`${file}:${index + 1}: ${windows[0].start ? '…' : ''}${body}${windows.at(-1).end < line.length ? '…' : ''}`);
   });
+}
+if (!found) {
+  const count = [...skipped].filter(isText).length;
+  if (count) console.error(`DOC_EXCERPT_SKIPPED ${count} 個非 .md 文字檔沒有搜（目錄參數只搜 *.md）：改把檔案本身當參數傳入，或用不截斷的 grep（grep -rl，或把輸出導到檔案）。`);
 }
 process.exit(found ? 0 : 1);

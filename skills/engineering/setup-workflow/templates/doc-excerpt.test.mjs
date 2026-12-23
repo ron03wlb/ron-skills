@@ -99,3 +99,33 @@ test('--entry 只搜指定條目行，條目內沒相符 exit 1，沒給值 exit
   assert.equal(missing.status, 2);
   assert.match(missing.stderr, /^DOC_EXCERPT_USAGE /);
 });
+
+test('沒相符而目錄略過了非 .md 文字檔：stderr 印略過幾個，exit 1、stdout 空（#1016）', t => {
+  const dir = mkdtempSync(join(realTmpdir(), 'excerpt-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'sub'));
+  mkdirSync(join(dir, 'node_modules'));
+  writeFileSync(join(dir, 'sub/a.mjs'), 'lstart\n');
+  writeFileSync(join(dir, 'b.bin'), Buffer.from([0x6c, 0, 1]));
+  writeFileSync(join(dir, 'node_modules/c.mjs'), 'lstart\n');
+
+  const result = run('lstart', dir);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /^DOC_EXCERPT_SKIPPED 1 [^\n]*\*\.md[^\n]*\n$/);
+  // 有相符就不印
+  writeFileSync(join(dir, 'd.md'), 'lstart\n');
+  const hit = run('lstart', dir);
+  assert.equal(hit.status, 0);
+  assert.equal(hit.stderr, '');
+});
+
+test('目錄裡只有 .md、確實沒相符：不印 DOC_EXCERPT_SKIPPED（#1016）', t => {
+  const dir = mkdtempSync(join(realTmpdir(), 'excerpt-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'a.md'), '其他\n');
+
+  const result = run('lstart', dir);
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr, '');
+});
