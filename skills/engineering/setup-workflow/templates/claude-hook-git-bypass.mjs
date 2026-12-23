@@ -349,8 +349,8 @@ function singleQuoted(text, start) {
  *  所以內容不只是單純算式時都標成不確定（uncertain），由原文比對補上。 */
 function doubleQuoted(text, start) {
   const quoted = memoized(text, 'quote', start + 1, quotedFrom);
-  // 記住的結果不會再走 closingParen，所以在這裡看；讀不完整的（null、AMBIGUOUS）沒有 literal，也可能找過。
-  if (quoted?.literal === undefined || quoted.literal.includes('$(')) pass.parens = true;
+  // 記住的結果不會再走 closingParen，所以在這裡看；讀不完整的（null、AMBIGUOUS）沒有這一欄，也可能找過。
+  if (quoted?.parens !== false) pass.parens = true;
   if (quoted !== AMBIGUOUS) return quoted;
   quoteAmbiguity.found = true;
   return null;
@@ -378,7 +378,7 @@ function quotedFrom(text, from) {
     else if (checkpoint >= 0 && i > checkpoint) return AMBIGUOUS;
     if (text[i] === '"') {
       if (brace > 0) uncertain.found = true;
-      return checkpoint < 0 ? { literal, subs, end: i + 1 } : AMBIGUOUS;
+      return checkpoint < 0 ? { literal, subs, end: i + 1, parens: literal.includes('$(') } : AMBIGUOUS;
     }
     if (text[i] === '\\') {
       literal += /["\\$`]/.test(text[i + 1] ?? '') ? text[i + 1] : text.slice(i, i + 2);

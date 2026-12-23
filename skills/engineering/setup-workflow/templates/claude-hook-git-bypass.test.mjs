@@ -1454,17 +1454,19 @@ test('hook：100 KB 的重複片段在 1 秒內結束，而且線性成長（#99
 });
 
 // #1037：1 秒的上限沒有餘裕，較慢的開發機上會逾時（等於放行）。這幾個形狀原本同一條指令重讀三到五次；上限 600 ms，只在啟動慢於 80 ms 時按比例放寬，最多量三次。
-for (const [label, command] of [
+for (const [label, command, limit = 600] of [
   ...['git;', 'git status;', 'git commit;'].map(unit => [unit, `: $(true)#x\n${unit.repeat(100_000 / unit.length)}`]),
   ['node -e a', `node ${'-e a '.repeat(20_000)}`], ['eval a"b"', 'eval a"b"; '.repeat(9_000)], ['x -e "a"', `x ${'-e "a" '.repeat(14_000)}`],
+  // 還沒換行的 here-doc 分隔字之後，同一個長字串被每個 `$((` 各問一次：記住的結果不能每次重看內容（review）
+  ['被反覆問到的長字串（400 KB）', `${`"$((x<<a '"' " `.repeat(900)}""${'$$'.repeat(192_000)}" `, 1000],
 ]) {
-  test(`hook：100 KB 的 ${label} 在 600 ms CPU 內結束（#1037）`, () => {
+  test(`hook：${label} 在 ${limit} ms CPU 內結束（#1037）`, () => {
     const problems = [];
     for (let run = 0; run < 3 && problems.length === run; run++) {
       const startup = hookCpu(script, '', { cwd: outsideRepo }).cpu;
       const { cpu, status, stderr } = hookCpu(script, command, { cwd: outsideRepo });
       assert.equal(status, 0, stderr);
-      const budget = 600 * Math.max(1, startup / 80);
+      const budget = limit * Math.max(1, startup / 80);
       if (cpu >= budget) problems.push(`${cpu} ms，上限 ${budget} ms`);
     }
     assert.ok(problems.length < 3, problems.join('；'));
