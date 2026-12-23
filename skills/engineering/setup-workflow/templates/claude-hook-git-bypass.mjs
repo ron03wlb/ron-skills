@@ -301,7 +301,7 @@ function quotedFrom(text, from) {
 function memoized(text, kind, start, compute) {
   let memo = memos.get(text);
   if (!memo) {
-    if (memos.size >= MEMO_TEXTS) memos.clear();
+    if (memos.size >= MEMO_TEXTS && !bodyScans.depth) memos.clear();
     memos.set(text, memo = new Map());
   }
   // 鍵是數字：起點乘 2，雙引號（'quote'）加 1。
@@ -313,6 +313,8 @@ function memoized(text, kind, start, compute) {
 
 const memos = new Map();
 const MEMO_TEXTS = 64;
+/** 正在掃描 here-doc 本文的層數（expandsCase）：外層的掃描還沒結束，這時不清 memos。 */
+const bodyScans = { depth: 0 };
 
 /** 換行之後的 here-doc 內容（delimiters 是 heredocOf 的 { word, strip }，依出現順序）：回傳結束標記那行之後的位置；找不到標記為 -1。
  *  `<<` 的結尾標記要整行相符，只有 `<<-` 先剝行首 tab（bash、zsh 都是；#939：`<<EOF` 被 `<TAB>EOF` 提前結束）。 */
@@ -346,8 +348,37 @@ function startsCase(text, i) {
   return /[\s;&|()`]/.test(text[i - 1] ?? ' ') && CASE_WORD.test(text);
 }
 
-/** 沒加引號的 here-doc 本文照樣執行 `$(…)`：本文有沒有 `$(` 後面（下一個 `)` 之前）接著 `case`。 */
-const bodyHasCase = body => body.replaceAll('\\\n', '').split(')').some(part => part.includes('$(') && /\bcase\s/.test(part.slice(part.indexOf('$('))));
+/**
+ * 沒加引號的 here-doc 本文照樣執行 `$(…)`：本文裡會展開的 `$(` 之內有沒有可能是關鍵字的 `case`。跳脫的 `\$(` 不展開，引號裡的 case 不算（同 startsCase）。
+ * 本文先去掉行尾接續（`$\⏎(`），各 shell 對註解行尾的接續讀法不同，所以沒去掉的也看一次。
+ */
+function bodyHasCase(body) {
+  if (!/\$(?:\\\n)*\(/.test(body) || !/c(?:\\\n)*a(?:\\\n)*s(?:\\\n)*e/.test(body)) return false;
+  const joined = body.replace(/\\[\s\S]/g, pair => (pair === '\\\n' ? '' : pair));
+  return expandsCase(joined) || (joined !== body && expandsCase(body));
+}
+
+/** bodyHasCase 的本體：掃描另一份文字，不動外層的 uncertain，也不清掉外層還在用的 memo。 */
+function expandsCase(body) {
+  const before = uncertain.found;
+  bodyScans.depth++;
+  try {
+    for (let i = 0; i < body.length; i++) {
+      if (body[i] === '\\') i++;
+      else if (body.startsWith('$(', i)) {
+        const end = closingParen(body, i + 2);
+        // 找不到結尾時讀法不可靠，看其餘原文
+        if (end < 0) return /\bcase\s/.test(body.slice(i));
+        if (memos.get(body).cases.length) return true;
+        i = end;
+      }
+    }
+    return false;
+  } finally {
+    bodyScans.depth--;
+    uncertain.found = before;
+  }
+}
 
 /** closingParen 的本體。順路記住經過的每個 `(` 的結尾，以及找不到結尾時各位置之後最多能再收幾層（failures）：
  *  下一次掃到同一個位置、層數更深時必然也找不到，不必再掃到底（`"$((" ` 重複是平方級，#993）。 */
