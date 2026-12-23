@@ -1497,21 +1497,25 @@ test('NODE_OPTIONS=--title：Regression 跑超過一秒時前景那支照樣等�
  * #965：PATH 最前面放一支假 ps，查 lstart 的呼叫才動手，其餘照轉真的 ps。
  * `drift`：每次在 lstart 後面多接一個遞增的序號，模擬 WSL 牆鐘被調整（/proc/stat 的 btime 跟著變）時同一個行程的 lstart 字串改變；
  * `flaky`：第 2 到第 7 次查 lstart 時 exit 1、什麼都不印（重負載下 ps 暫時失敗，連續六次）。
+ * 每次查都記進 trace；前一筆是 slowForeground 記的暫停時，另在 polls 加一行：等待迴圈裡查的次數，不含 exit 檔出現後（或誤判已死後）收尾等待連續查的那些。
  */
 function fakePs(t, mode) {
   const dir = mkdtempSync(join(realTmpdir(), 'pilot-land-fake-ps-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const real = spawnSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim();
   const count = join(dir, 'count');
+  const trace = join(dir, 'trace');
+  const polls = join(dir, 'polls');
   writeFileSync(join(dir, 'ps'), `#!/bin/sh
 case " $* " in *lstart=*) ;; *) exec '${real}' "$@" ;; esac
 n=$(cat '${count}' 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > '${count}'
+[ "$(tail -n 1 '${trace}' 2>/dev/null)" = pause ] && echo x >> '${polls}'; echo ps >> '${trace}'
 ${mode === 'drift'
     ? `'${real}' "$@" | sed "s/\\$/ +$n/"`
     : `[ "$n" -ge 2 ] && [ "$n" -le 7 ] && exit 1\nexec '${real}' "$@"`}
 `);
   chmodSync(join(dir, 'ps'), 0o755);
-  return { PATH: `${dir}:${env.PATH}`, calls: () => Number(existsSync(count) ? readFileSync(count, 'utf8') : 0) };
+  return { PATH: `${dir}:${env.PATH}`, dir, polls, trace, calls: () => Number(existsSync(count) ? readFileSync(count, 'utf8') : 0) };
 }
 
 const hasProc = existsSync('/proc/self/stat'); // portability-ok: 只用來決定 skip，macOS 跳過
@@ -1552,14 +1556,43 @@ test('#965 起工作行程時讀 /proc 失敗一次、之後 lstart 改變：/pr
   assert.ok(ps.calls() >= 1, '前景那支沒有退回 ps 取身分：preload 沒生效');
 });
 
-test('#965 ps 暫時失敗（連續六次 exit 1）：活著的工作行程不被判成已死，前景那支等到 MERGED、exit 0', t => {
-  const ps = fakePs(t, 'flaky');
-  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { PATH: ps.PATH } });
-  const result = f.land(f.key, '--check-command', 'sleep 9; bin/check');
-  assert.doesNotMatch(result.stderr, /沒留下 exit code/);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.last, /^MERGED 1 [0-9a-f]{40}$/);
-});
+/** trace 裡兩次查 ps 之間最多隔幾圈暫停。 */
+const longestGap = trace => Math.max(...readFileSync(trace, 'utf8').split('ps\n').slice(0, -1).map(part => part.split('\n').length - 1));
+
+/**
+ * 只對前景那支生效的 preload：讓它看不到 /proc（macOS 的樣子），並把等待迴圈的每圈暫停（50 ms）記進 trace；
+ * `slowMs` 是每圈實際暫停的毫秒數，模擬計時較慢的機器（#1040：由 log 推算 macOS runner 約 150 ms）。
+ */
+function slowForeground(t, trace, slowMs) {
+  const dir = mkdtempSync(join(realTmpdir(), 'pilot-land-slow-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const preload = join(dir, 'slow-foreground.cjs');
+  writeFileSync(preload, `if (!process.env.PILOT_LAND_DETACHED && /pilot-land\\.mjs$/.test(process.argv[1] ?? '')) {
+  const fs = require('node:fs'); const { readFileSync, existsSync } = fs; const proc = file => /^\\/proc\\//.test(String(file));
+  fs.readFileSync = (file, ...rest) => { if (proc(file)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return readFileSync(file, ...rest); };
+  fs.existsSync = file => !proc(file) && existsSync(file); require('node:module').syncBuiltinESMExports();
+  const wait = Atomics.wait;
+  Atomics.wait = (array, index, value, ms) => { if (ms === 50) fs.appendFileSync(${JSON.stringify(trace)}, 'pause\\n'); return wait(array, index, value, ms === 50 ? ${slowMs} : ms); };
+}
+`);
+  return `--require=${preload}`;
+}
+
+for (const [name, slowMs] of [['', 50], ['，每圈暫停慢成 150 ms（#1040）', 150]]) {
+  test(`#965 沒有 /proc、ps 暫時失敗（連續六次 exit 1）：活著的工作行程不被判成已死，前景那支等到 MERGED、exit 0${name}`, t => {
+    const ps = fakePs(t, 'flaky');
+    const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv: { PATH: ps.PATH, NODE_OPTIONS: slowForeground(t, ps.trace, slowMs) } });
+    // Regression 等到等待迴圈查滿 7 次（失敗六次、恢復一次；之前另有一次取身分）才往下；600 圈（至少 120 秒）仍不夠或暫存目錄已清掉就失敗，不會卡住。
+    const result = f.land(f.key, '--check-command',
+      `i=0; until [ $(cat '${ps.polls}' 2>/dev/null | wc -l) -ge 7 ]; do i=$((i + 1)); [ "$i" -le 600 ] && [ -d '${ps.dir}' ] || exit 1; sleep 0.2; done; bin/check`);
+    assert.doesNotMatch(result.stderr, /沒留下 exit code/);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.last, /^MERGED 1 [0-9a-f]{40}$/);
+    assert.ok(ps.calls() > 7, `沒有 /proc 時要以 ps 判斷：只查了 ${ps.calls()} 次`);
+    // 每圈至少 150 ms 時一秒最多約 7 圈；機器忙時每圈更久、圈數更少。以圈數計時的寫法固定隔 20 圈（實際 3 秒）。
+    if (slowMs === 150) assert.ok(longestGap(ps.trace) <= 10, `約每秒要查一次存活：兩次之間隔了 ${longestGap(ps.trace)} 圈暫停`);
+  });
+}
 
 test('#965 工作行程被 kill -9（不存在、沒寫 exit 檔）：前景那支照舊印沒留下 exit code、exit 1', t => {
   const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }] });
