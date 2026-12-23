@@ -1,5 +1,5 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
-// pilot 存檔（issue-pilot 的 PILOT-STORE.md）正本 script 共用的小工具：存檔目錄、時間格式、用法錯誤，requests.md、gates.md 的解析（probe 與 pilot-request、pilot-gate 共用），以及 checkpoint 讀改寫的加鎖與原子寫入（withCheckpointLock、updateCheckpoint，#345）與 land 存活標記（regressingMark、landAlive，#361），以及 pilot-land 的執行鎖 landing.pid（landingHolder、acquireLanding，#693）。
+// pilot 存檔（issue-pilot 的 PILOT-STORE.md）正本 script 共用的小工具：存檔目錄、時間格式、用法錯誤，requests.md、gates.md 的解析（probe 與 pilot-request、pilot-gate 共用），以及 checkpoint 讀改寫的加鎖與原子寫入（withCheckpointLock、updateCheckpoint，#345）與 land 存活標記（regressingMark、landAlive，#361），以及 pilot-land 的執行鎖 landing.pid（landingHolder、acquireLanding，#693）、脫離的工作行程是否還在（workerStart、workerAlive，#965、#1008）。
 // 存檔一律在 coordinator checkout 的 `.scratch/pilot/`；checkout 由呼叫者傳入，不寫死任何專案路徑。
 import { spawnSync } from 'node:child_process';
 import { accessSync, closeSync, constants, existsSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
@@ -150,6 +150,59 @@ export function landAlive(pid) {
   const ps = spawnSync('ps', ['-ww', '-p', String(pid), '-o', 'command='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   if (ps.error) return true;
   return ps.status === 0 && ps.stdout.includes('pilot-land');
+}
+
+/**
+ * `/proc/<pid>/stat` 的狀態與開始時間（開機後的 clock ticks，不隨牆鐘調整而變）。
+ * 有 /proc 而 pid 不在時 'gone'；沒有 /proc（macOS）或讀不了時 undefined，改用 ps。
+ */
+function procStat(pid) {
+  let text;
+  try {
+    text = readFileSync(`/proc/${pid}/stat`, 'utf8'); // portability-ok: 沒有 /proc（macOS）時 procStat 回 undefined，改用 ps
+  } catch (error) {
+    return error.code === 'ENOENT' && existsSync('/proc/self/stat') ? 'gone' : undefined; // portability-ok: 只在有 /proc 時把 ENOENT 當成行程不在
+  }
+  // 命令名（第 2 欄）在括號裡、可能含空白與括號：從最後一個 ')' 之後數，第 3 欄是狀態、第 22 欄是 starttime。
+  const fields = text.slice(text.lastIndexOf(')') + 1).trim().split(/\s+/);
+  return /^\d+$/.test(fields[19] ?? '') ? { state: fields[0], start: fields[19] } : undefined;
+}
+
+/**
+ * pilot-land、pilot-land-main 的前景那支判斷自己起的工作行程還在不在，共用這一份（#1008）。行程的身分：有 /proc 時 `proc <starttime ticks>`，否則 `ps <lstart>`；讀不到時 undefined。
+ * 只在沒有 /proc 時比 lstart：它是 btime + starttime 算出來的，WSL 牆鐘被調整時 btime 跟著變，同一個行程的 lstart 就變了（#965）。
+ */
+export function workerStart(pid) {
+  const proc = procStat(pid);
+  if (proc && proc !== 'gone') return `proc ${proc.start}`;
+  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  const start = ps.status === 0 ? ps.stdout.trim() : '';
+  return start ? `ps ${start}` : undefined;
+}
+
+/**
+ * 自己起的工作行程還在：true；確定不在了（kill 0 失敗、殭屍、或身分不是起它時讀到的，pid 被重用）：false；
+ * 查不出來（沒有 /proc 而 ps 非 0 結束或沒輸出，kill 0 仍成功）：undefined，呼叫端當成還在、下一輪再查。
+ * 不看命令列：`--title` 或 ps 的輸出寬度都會讓命令列裡沒有腳本名，活著的工作行程被當成已死（#844 review）。ps 跑不起來時只看 kill 0。
+ * @param {number} pid
+ * @param {string | undefined} since workerStart 在起它時讀到的身分
+ */
+export function workerAlive(pid, since) {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error.code !== 'EPERM') return false;
+  }
+  const proc = procStat(pid);
+  if (proc === 'gone') return false;
+  // /proc 讀得到時只信它：起它時只拿到 ps 身分（那次 /proc 讀不了）也不改比 lstart，寧可少認一次 pid 重用，也不讓牆鐘調整判它已死（#965 review）。
+  if (proc) return proc.state !== 'Z' && (!since?.startsWith('proc ') || since === `proc ${proc.start}`);
+  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'stat=', '-o', 'lstart='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  if (ps.error) return true;
+  const [, stat, start] = ps.stdout.trim().match(/^(\S+)\s+(.*)$/) ?? [];
+  if (ps.status !== 0 || !stat) return undefined;
+  if (stat.startsWith('Z')) return false;
+  return !since?.startsWith('ps ') || `ps ${start}` === since;
 }
 
 /** pilot-land 執行鎖的檔名（#693），在 coordinator checkout 的存檔目錄下。 */

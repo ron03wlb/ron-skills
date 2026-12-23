@@ -13,8 +13,8 @@ import { mergeSample, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.
 import { GH_SAMPLES } from './test/gh-samples.mjs';
 import { gateLoop, killGroup } from './test/gate-loop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
-import { gateIssues } from './lib/pilot-store.mjs';
-import { needsMacos, workerAlive, workerStart } from './pilot-land.mjs';
+import { gateIssues, workerAlive, workerStart } from './lib/pilot-store.mjs';
+import { needsMacos } from './pilot-land.mjs';
 
 // 正本的通用路徑：沒有專案 resolver 時只自己解 workflow-templates.json 的 restamp，其他衝突一律 STOP conflict；
 // 專案值（regression 指令、整合分支、主分支、resolver）都從參數來。ron-skills 的條目解法另在 tests/pilot-land.test.mjs 測。
