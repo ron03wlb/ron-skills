@@ -93,7 +93,8 @@ const SHELL_NAME = String.raw`(?:ba|z|da|k|fi)?sh`;
 const FEEDS_SHELL = new RegExp(String.raw`^[^;\n]*?\|&?\s*(?:sudo\s+)?(?:\S*\/)?${SHELL_NAME}\b`);
 const PIPE_TO_SHELL = new RegExp(String.raw`\|&?\s*(?:sudo\s+)?(?:\S*\/)?${SHELL_NAME}\b`, 'g');
 const LINE_OR_LIST_END = /[;\n]/g;
-const HEREDOC_SHELL = new RegExp(String.raw`(?:^|[\s/])(?:${SHELL_NAME}(?:\s+-\S*)*\s*<<|ssh\s[^\n]*<<)`);
+const HEREDOC_SHELL = new RegExp(String.raw`(?:^|[\s/])${SHELL_NAME}(?:\s+-\S*)*\s*<<`);
+const SSH_WORD = /(?:^|[\s/])ssh\s/g;
 const INTERPRETER = /python|node|perl|ruby/;
 const HEREDOC_CODE = /(?:^|[\s/])(?:python[\d.]*|node|perl|ruby)(?:\s+-\S*)*\s*<</;
 const SHELL_WORD = new RegExp(`^${SHELL_NAME}$`);
@@ -442,6 +443,35 @@ const memos = new Map();
 const MEMO_TEXTS = 64;
 /** 正在掃描 here-doc 本文的層數（expandsCase）：外層的掃描還沒結束，這時不清 memos。 */
 const bodyScans = { depth: 0 };
+
+/**
+ * here-doc 開頭那行（可能含引號內的換行）把 here-doc 餵給 ssh，同 `/(?:^|[\s/])ssh\s[^\n]*<</`。
+ * 那條 regex 從每個 ssh 各掃到行尾，很多 ssh 時是平方級（#1038）：同一行第一個 ssh 之後沒有 `<<`，後面的 ssh 也不會有，直接跳到行尾。
+ */
+function feedsSsh(head) {
+  let marker = 0;
+  SSH_WORD.lastIndex = 0;
+  while (SSH_WORD.test(head)) {
+    const at = SSH_WORD.lastIndex;
+    if (marker < at) marker = head.indexOf('<<', at);
+    if (marker < 0) return false;
+    const newline = head.indexOf('\n', at);
+    if (newline < 0 || marker < newline) return true;
+    // 退回去的 4 個字：`ssh\s` 的 \s 可以就是這個換行；at - 1 是上一個 \s，可以同時是下一個 ssh 前面的空白
+    SSH_WORD.lastIndex = Math.max(newline - 4, at - 1);
+  }
+  return false;
+}
+
+/**
+ * heredocEnd 切出的範圍（本文加結尾標記行）去掉最後一行，同 `replace(/[^\n]*\n?$/, '')`。
+ * 那條 regex 沒有開頭錨點，會從長行的每個位置各掃到行尾：本文是一行很長的文字時是平方級，超過 hook 逾時等於放行（#1038）。
+ */
+function withoutLastLine(text) {
+  const end = text.endsWith('\n') ? text.length - 1 : text.length;
+  // end 為 0 時不能問 lastIndexOf('\n', -1)：負的起點當成 0，會找到那個結尾換行
+  return end ? text.slice(0, text.lastIndexOf('\n', end - 1) + 1) : '';
+}
 
 /** 換行之後的 here-doc 內容（delimiters 是 heredocOf 的 { word, strip }，依出現順序）：回傳結束標記那行之後的位置；找不到標記為 -1。
  *  `<<` 的結尾標記要整行相符，只有 `<<-` 先剝行首 tab（bash、zsh 都是；#939：`<<EOF` 被 `<TAB>EOF` 提前結束）。 */
@@ -911,8 +941,8 @@ function commandView(command, codeIsData = false, inlineSubs = true, scoped = fa
       const lineEnd = command.indexOf('\n', i);
       const head = command.slice(line, lineEnd);
       // 餵給 shell 的內文再跑一次 commandView：其中引號內的換行也要收掉（#339 PR review：`bash <<'E'` 內多行訊息的 commit -n）。
-      const body = command.slice(i + 1, end).replace(/[^\n]*\n?$/, '');
-      if (HEREDOC_SHELL.test(head) || FEEDS_SHELL.test(head)) out += `\n${commandView(body, codeIsData, inlineSubs, scoped)}\n`;
+      const body = withoutLastLine(command.slice(i + 1, end));
+      if (HEREDOC_SHELL.test(head) || feedsSsh(head) || FEEDS_SHELL.test(head)) out += `\n${commandView(body, codeIsData, inlineSubs, scoped)}\n`;
       else if (HEREDOC_CODE.test(head)) {
         pass.ran = true;
         out += codeIsData ? '\n' : `\n${codeView(body, scoped)}\n`;
@@ -2525,7 +2555,7 @@ function backtickBody(command) {
       for (const { delimiter, bare, strip } of pending) {
         const end = heredocEnd(command, at, [{ word: delimiter, strip }]);
         // 找不到結尾標記：shell 把剩下的文字都當這個 here-doc 的本文（後面的 here-doc 本文為空），照樣掃，寧可攔（#941）。
-        const body = end < 0 ? command.slice(at) : command.slice(at, end).replace(/[^\n]*\n?$/, '');
+        const body = end < 0 ? command.slice(at) : withoutLastLine(command.slice(at, end));
         const line = bare ? bareBacktickLine(body) : null;
         if (line !== null) return { delimiter, line, op: strip ? '<<-' : '<<' };
         if (end < 0) return null;

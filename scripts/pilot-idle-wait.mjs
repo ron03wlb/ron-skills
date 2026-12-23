@@ -8,11 +8,15 @@
 // 整合分支的 HEAD。第一輪是基準，之後任一項變了就印這一輪的全部變化並結束：
 //   probe 只算基準沒有的行（比對前去掉隨時間變動的數字：oldest=、RUNNING／stuck-after 分鐘、SLOT_HELD／SLOT_WAIT 秒、HANDOFF_CONTEXT tokens，#673；SLOW 連同分鐘與來源當成 RUNNING，基準是 RUNNING、SLOT_* 的成員變成 SLOW 不算，#1001；少了行不算（#802 例外：候選行被全機上限擋住時，帳本名額空出算，見 WAKE capacity）：gate 被回答、請求處理完會反映在 gates.md 或下一個新行）；gate 檔比整份內容（人回答 gate 不一定改 probe 輸出）。
 //
-// 用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--worker-state <路徑>] [--interval <秒>] [--max-wait <秒>] [--wait-load [--load-max <n>]]
+// 用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--worker-state <路徑>] [--interval <秒>] [--max-wait <秒>] [--wait-load [--load-max <n>]] [--capacity <repo> [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]]]
 //   --integration、--main 原樣交給 probe，--integration 也是要讀 HEAD 的分支（預設 pilot/integration）；
 //   --worker-state <路徑>（#871）：給了就原樣交給每一次 probe（`<worktree>`、`<n>` 佔位由 probe 展開，這裡不動），沒給就不帶、probe 用它的預設，空字串是用法錯誤；
 //     Probe 指令帶了 --worker-state 的專案這裡要帶同一個值，否則這裡的 probe 讀不到 checkpoint，看不到 `WORKER <n> WAITING until <時間>`，
 //     等待中的 worker 會被當成 STUCK，等待結束也不會喚醒；
+//   --capacity <repo> [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]]（#1030）：名稱、檢查與用法錯誤（含帶 --capacity 而 $PILOT_MACHINE_WORKER_CAP 設壞）同 probe、dispatch；
+//     只給這支自己算名額，不交給 probe（probe 帶 --capacity 會改寫帳本）。帶 --repo-cap 才算本 repo 名額，算法同 probe 的 REPO_CAP_FULL：pilot-probe 的 countRunning（開著的 batch 在跑的成員）
+//     加上帳本裡 <repo>、kind 在清單內的 session 列；session 列先照 probe 的 maintainSessions 清掉分頁已 exited、已不在、已收完的，刷新還在跑的（等待中沒有 probe 幫它們做，
+//     超過 2 小時不刷新的活分頁會被當成空位），但只在帳本的暫存副本上做，帳本一個字不寫。全機合計也改取這份副本。
 //   --interval 輪詢間隔秒數（預設 300，可帶小數）；--max-wait 上限秒數（預設 3600，即原本閒置時的 ScheduleWakeup 間隔）。
 //   退避（#766）：連續 IDLE_TIMEOUT 讓實際上限加倍（max-wait × 2^min(n,2)，即 3600→7200→14400，封頂 4 倍），輪詢間隔不變，真有變化仍在一個 interval 內喚醒；
 //   連續次數記在 `<主 checkout>/.scratch/pilot/idle-wait.json`（`{"timeouts":n,"at":<ms>}`），任何 WAKE 或 ERROR 就刪掉歸零，檔案缺或壞掉當 0；
@@ -25,20 +29,22 @@
 //     所以 load 約每個 --interval 讀一次，與 probe 快慢無關；probe 一結束就醒來比對（不等下一個 interval），每次醒來都同步讀 gate 檔與整合分支 HEAD。
 //     gate 檔與整合分支 HEAD 的基準取自第一輪，probe 的基準（行與 capacity）取自第一個成功的 probe：基準輪 probe 失敗或逾時，之後被回答的 gate 仍會 WAKE gates；
 //     probe 失敗那輪 probe 行不比，gate 檔與 HEAD 照比。程序結束時還在跑的 probe 會被殺掉。其餘行為（變化喚醒、--max-wait 上限與退避）不變。不帶 --wait-load 完全不讀 load、沿用同步 probe。
-// stdout：WAKE probe <新行>（依 probe 輸出順序）｜WAKE capacity <合計>/<上限>（#802：基準的 probe 有 RETRO_DUE、POOL_READY 或 POOL_TRIAGE 行，且機器帳本（pilot-capacity 的 check，唯讀、不帶 --capacity）基準合計 >= 上限、本輪合計 < 上限＝名額空出；沒有候選行、本來沒滿、仍滿只是組成變了、$PILOT_MACHINE_WORKER_CAP 設壞都不喚醒）｜WAKE gates .scratch/pilot/gates.md｜WAKE integration <舊 SHA 前 7 碼|none> <新 SHA 前 7 碼|none>
+// stdout：WAKE probe <新行>（依 probe 輸出順序）｜WAKE capacity <合計>/<上限>（#802：基準的 probe 有 RETRO_DUE、POOL_READY 或 POOL_TRIAGE 行，且機器帳本（pilot-capacity 的 check，唯讀、不帶 --capacity）基準合計 >= 上限、本輪合計 < 上限＝名額空出；沒有候選行、本來沒滿、仍滿只是組成變了、$PILOT_MACHINE_WORKER_CAP 設壞都不喚醒）｜WAKE repo-cap <合計>/<n>（#1030，只有帶 --repo-cap）｜WAKE gates .scratch/pilot/gates.md｜WAKE integration <舊 SHA 前 7 碼|none> <新 SHA 前 7 碼|none>
 //         ｜WAKE load <load> <門檻>（#912，只有 --wait-load）
 //         ｜IDLE_TIMEOUT <實際等的上限秒數，含退避>（到上限仍沒有變化；逾時前至少比對過基準一次，probe 慢過 max-wait 時多跑到比對完才印）｜ERROR probe exit <code> rounds <n> <stderr 第一行>（probe 連續 3 輪失敗）
 //   probe 失敗未滿 3 輪：stderr 印 WARN probe exit <code> <stderr 第一行>，該輪不比對 probe 行（--wait-load 的 gate 檔與整合分支 HEAD 照比，見上）。
+//   名額的喚醒條件（#802、#1030）：派得出工要全機與本 repo（帶 --repo-cap 時）都有空位。基準有候選行、基準時有一邊滿、本輪兩邊都不滿才喚醒，
+//     印基準時滿的那幾邊（兩邊都滿過就是 WAKE capacity 與 WAKE repo-cap 兩行）；只空出一邊、另一邊仍滿時派不出去，不喚醒。帳本或成員讀不到時那一輪不做名額比較。
 // exit：0 印出 WAKE 或 IDLE_TIMEOUT（兩者都喚醒 coordinator）；1 ERROR；2 用法錯誤。
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { availableParallelism, loadavg } from 'node:os';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { availableParallelism, loadavg, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { check as capacityCheck, ledgerPath, machineCap } from './pilot-capacity.mjs';
+import { check as capacityCheck, ledgerPath, machineCap, repoSessions, sessionKinds, validRepo } from './pilot-capacity.mjs';
 
-const USAGE = '用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--worker-state <路徑>] [--interval <秒>] [--max-wait <秒>] [--wait-load [--load-max <n>]]';
+const USAGE = '用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--worker-state <路徑>] [--interval <秒>] [--max-wait <秒>] [--wait-load [--load-max <n>]] [--capacity <repo> [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]]]';
 const PROBE = join(dirname(fileURLToPath(import.meta.url)), 'pilot-probe.mjs');
 const GATES = '.scratch/pilot/gates.md';
 const STATE = '.scratch/pilot/idle-wait.json';
@@ -84,13 +90,23 @@ function writeStreak(checkout, n) {
 
 const firstLine = text => String(text ?? '').trim().split('\n')[0] ?? '';
 
-/** 命令列 → { checkout, integration, mainBranch, workerState, intervalMs, maxWaitMs, waitLoad, loadMax }；用法錯誤時 { error }。 */
+/** 和 probe、dispatch 同名的 repo 名額旗標（#1030）→ options 的欄位。 */
+const CAPACITY_FLAGS = new Map([['--capacity', 'capacity'], ['--repo-cap', 'repoCap'], ['--repo-cap-sessions', 'repoCapSessions']]);
+
+/** 命令列 → { checkout, integration, mainBranch, workerState, capacity, repoCap, repoCapSessions, intervalMs, maxWaitMs, waitLoad, loadMax }；用法錯誤時 { error }。 */
 export function parseArgs(argv) {
   const options = { integration: 'pilot/integration', intervalMs: 300_000, maxWaitMs: 3_600_000, waitLoad: false };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--wait-load') options.waitLoad = true;
+    else if (CAPACITY_FLAGS.has(arg)) {
+      const value = argv[++i];
+      const name = CAPACITY_FLAGS.get(arg);
+      if (!value || value.startsWith('--')) return { error: `${arg} 要有值` };
+      if (name in options) return { error: `${arg} 只能帶一次` };
+      options[name] = value;
+    }
     else if (['--integration', '--main', '--worker-state', '--interval', '--max-wait', '--load-max'].includes(arg)) {
       const value = argv[++i];
       // --worker-state 的空字串也算缺值（#871）：probe 對空值 exit 2，這裡當成沒給就會靜默改讀預設 checkpoint。
@@ -110,6 +126,16 @@ export function parseArgs(argv) {
     else positional.push(arg);
   }
   if (positional.length !== 1) return { error: '要剛好一個主 checkout' };
+  if (options.capacity !== undefined && !validRepo(options.capacity)) return { error: `--capacity 的 repo 名稱不合法：${options.capacity}` };
+  if (options.capacity !== undefined && machineCap() === undefined) return { error: '$PILOT_MACHINE_WORKER_CAP 要是正整數' };
+  if (options.repoCap !== undefined) {
+    if (!/^[1-9]\d*$/.test(options.repoCap) || options.capacity === undefined) return { error: '--repo-cap 要是正整數，且要和 --capacity 一起帶' };
+    options.repoCap = Number(options.repoCap);
+  }
+  if (options.repoCapSessions !== undefined) {
+    options.repoCapSessions = sessionKinds(options.repoCapSessions);
+    if (!options.repoCapSessions || options.repoCap === undefined) return { error: '--repo-cap-sessions 要是 fix、retro 的清單，且要和 --repo-cap 一起帶' };
+  }
   if (options.loadMax !== undefined && !options.waitLoad) return { error: '--load-max 只能和 --wait-load 一起用' };
   if (options.waitLoad) {
     // 門檻留字串（印出時原樣）；順序 --load-max、$PILOT_LOAD_MAX、3 × 核心數（與 pilot-land 的 loadMax 同）。
@@ -135,23 +161,43 @@ function readTip(checkout, integration) {
   return head.status === 0 ? head.stdout.trim() : '';
 }
 
-/** 全機名額（#802）：probe 不帶 --capacity（會寫帳本）就不印 CAPACITY_FULL／OVER_CAP，所以唯讀讀帳本；上限設壞（machineCap undefined）或讀不到帳本就沒有 capacity。 */
-function readCapacity() {
+/**
+ * 全機名額（#802）：probe 不帶 --capacity（會寫帳本）就不印 CAPACITY_FULL／OVER_CAP，所以唯讀讀帳本；上限設壞（machineCap undefined）或讀不到帳本就沒有 capacity。
+ * 帶 --repo-cap 時另有 repo: { total, cap }（#1030，算法見檔頭）；成員數要讀 terminal，`signal` 中止後讀不回來的照算在跑。
+ */
+async function readCapacity(options, signal) {
+  let scratch;
   try {
     const cap = machineCap();
-    if (cap !== undefined) return { total: capacityCheck(ledgerPath(), 0, { cap }).total, cap };
-  } catch { /* 讀不到帳本：沒有 capacity 比較 */ }
+    if (cap === undefined) return undefined;
+    if (options.repoCap === undefined) return { total: capacityCheck(ledgerPath(), 0, { cap }).total, cap };
+    const { countRunning, maintainSessions } = await import(pathToFileURL(PROBE).href);
+    const ctx = { cli: process.env.ORCA_CLI_COMMAND, workerState: options.workerState, signal };
+    // 數成員要等 Orca：數完才抄帳本，抄到的是較新的值（Wait then act）。
+    const running = await countRunning(ctx, options.checkout);
+    scratch = mkdtempSync(join(tmpdir(), 'pilot-idle-wait-ledger-'));
+    const copy = join(scratch, 'ledger.tsv');
+    if (existsSync(ledgerPath())) copyFileSync(ledgerPath(), copy);
+    await maintainSessions(ctx, options.capacity, copy, new Date(), { collectIn: options.checkout });
+    const total = running + repoSessions(copy, options.capacity, options.repoCapSessions ?? []);
+    return { total: capacityCheck(copy, 0, { cap }).total, cap, repo: { total, cap: options.repoCap } };
+  } catch { /* 讀不到帳本或 checkpoint：沒有 capacity 比較 */ } finally {
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
+  }
   return undefined;
 }
 
+/** 一輪名額讀取最多等多久（同非同步 probe 的逾時）：Orca 卡住不能讓整支 wait 卡住。 */
+const readTimeout = options => AbortSignal.timeout(Math.ceil(Math.max(options.intervalMs, PROBE_MIN_MS)));
+
 /** 讀一輪快照：{ probe: string[], gates, integration }；probe 失敗時 { error: { code, detail }, gates, integration }。 */
-function snapshot(options) {
+async function snapshot(options) {
   const { checkout, integration } = options;
   const probe = spawnSync(process.execPath, probeArgs(options), { cwd: checkout, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
   const gates = readGates(checkout);
   const tip = readTip(checkout, integration);
   if (probe.status !== 0) return { error: { code: probe.status ?? probe.signal, detail: firstLine(probe.stderr) }, gates, integration: tip };
-  return { capacity: readCapacity(), probe: probe.stdout.split('\n').filter(line => line.trim()), gates, integration: tip };
+  return { capacity: await readCapacity(options, readTimeout(options)), probe: probe.stdout.split('\n').filter(line => line.trim()), gates, integration: tip };
 }
 
 /**
@@ -160,7 +206,8 @@ function snapshot(options) {
  */
 function startProbe(options) {
   let settle;
-  const handle = { done: false, result: undefined, finished: new Promise(resolve => { settle = resolve; }), kill: () => child.kill() };
+  const stop = new AbortController();
+  const handle = { done: false, result: undefined, finished: new Promise(resolve => { settle = resolve; }), kill: () => { stop.abort(); child.kill(); } };
   const out = [];
   const err = [];
   const finish = result => { if (!handle.done) { handle.done = true; handle.result = result; settle(); } };
@@ -168,10 +215,10 @@ function startProbe(options) {
   child.stdout.on('data', chunk => out.push(chunk));
   child.stderr.on('data', chunk => err.push(chunk));
   child.on('error', error => finish({ error: { code: error.code ?? 'spawn', detail: firstLine(error.message) } }));
-  child.on('close', (status, signal) => {
+  child.on('close', async (status, signal) => {
     if (status !== 0) finish({ error: { code: status ?? signal, detail: firstLine(Buffer.concat(err).toString('utf8')) } });
     // capacity 在 probe 結束當下讀，與同步模式「probe 之後立刻讀帳本」同時點。
-    else finish({ capacity: readCapacity(), probe: Buffer.concat(out).toString('utf8').split('\n').filter(line => line.trim()) });
+    else finish({ capacity: await readCapacity(options, AbortSignal.any([stop.signal, readTimeout(options)])), probe: Buffer.concat(out).toString('utf8').split('\n').filter(line => line.trim()) });
   });
   return handle;
 }
@@ -190,6 +237,10 @@ export const stable = line => line
 
 const CANDIDATE = /^(?:RETRO_DUE|POOL_READY|POOL_TRIAGE)\b/;
 
+const full = ({ total, cap }) => total >= cap;
+/** 派不出工：全機滿，或本 repo 滿（帶 --repo-cap 時）。 */
+const blocked = capacity => full(capacity) || (capacity.repo !== undefined && full(capacity.repo));
+
 /** 基準與本輪快照比較，傳回要印的 WAKE 行（空陣列＝仍閒置）。 */
 export function wakeLines(base, now) {
   const seen = new Set(base.probe.map(stable));
@@ -199,9 +250,10 @@ export function wakeLines(base, now) {
     return worker !== undefined && (seen.has(`${worker} SLOT_HELD *`) || seen.has(`${worker} SLOT_WAIT *`));
   };
   const out = now.probe.filter(line => !seen.has(stable(line)) && !slotted(line)).map(line => `WAKE probe ${line}`);
-  // #802：基準有待辦候選又被全機上限擋著，之後名額空出（帳本合計 total >= cap → total < cap）要喚醒；仍滿、只是組成變了不算。
-  if (base.capacity && now.capacity && base.probe.some(line => CANDIDATE.test(line)) && base.capacity.total >= base.capacity.cap && now.capacity.total < now.capacity.cap) {
-    out.push(`WAKE capacity ${now.capacity.total}/${now.capacity.cap}`);
+  // #802、#1030：基準有待辦候選又被名額上限擋著（全機或本 repo），之後兩邊都有空位（total < cap）才喚醒，印基準時滿的那幾邊；仍滿、只是組成變了不算。
+  if (base.capacity && now.capacity && base.probe.some(line => CANDIDATE.test(line)) && blocked(base.capacity) && !blocked(now.capacity)) {
+    if (full(base.capacity)) out.push(`WAKE capacity ${now.capacity.total}/${now.capacity.cap}`);
+    if (base.capacity.repo && full(base.capacity.repo)) out.push(`WAKE repo-cap ${now.capacity.repo.total}/${now.capacity.repo.cap}`);
   }
   if (base.gates !== now.gates) out.push(`WAKE gates ${GATES}`);
   if (base.integration !== now.integration) out.push(`WAKE integration ${base.integration.slice(0, 7) || 'none'} ${now.integration.slice(0, 7) || 'none'}`);
@@ -309,7 +361,7 @@ async function main(argv) {
         if (left <= 0 && compared) break;
         await sleep(Math.max(0, Math.min(options.intervalMs, left)));
       }
-      const now = snapshot(options);
+      const now = await snapshot(options);
       if (now.error) {
         const { code, detail } = now.error;
         if (++failures >= FAIL_LIMIT) {
