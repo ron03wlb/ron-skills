@@ -1,7 +1,7 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ciRun, jobVerdict, parseArgs, runVerdict, upstreamDriftLines, upstreamDriftNames, CI_PENDING_EXIT, CI_UNAVAILABLE_EXIT } from './ci-run.mjs';
+import { ciRun, jobVerdict, parseArgs, reusableRun, runVerdict, upstreamDriftLines, upstreamDriftNames, CI_PENDING_EXIT, CI_UNAVAILABLE_EXIT } from './ci-run.mjs';
 
 const SHA = 'a'.repeat(40);
 const job = (status, conclusion, steps = [{ name: 'Checks on upstream main', conclusion }]) =>
@@ -338,4 +338,133 @@ test('CI_FAIL（#810）：從 gh run view --log-failed 取出上游漂移行放�
   assert.deepEqual(await ciRun(parseArgs(['--ref', 'feature/x'], {}), noLog.deps), { line: `CI_FAIL ${SHA} https://x/runs/1 Checks_on_upstream_main`, code: 1 });
   const plain = fakes({ runs: [[run(7)]], views: [view([failed], done)], failedLog: { status: 0, stdout: 'checks\tTests\t2026-12-04T00:00:00Z ✖ some test\n', stderr: '' } });
   assert.deepEqual(await ciRun(parseArgs(['--ref', 'feature/x'], {}), plain.deps), { line: `CI_FAIL ${SHA} https://x/runs/1 Checks_on_upstream_main`, code: 1 });
+});
+
+// 沿用：staged SHA 沒有自己的 run、但內容（tree）與歷史裡的某個 commit 相同，而那個 commit 的完整檢查剛通過時，不再跑一次。
+// 預設情境是「全部條件成立」；每個案例只改壞一項，結果都要是不沿用（reason），不能拋錯、也不能當成通過。
+const HEAD = 'b'.repeat(40);
+const TIP = 'c'.repeat(40);
+const TREE = 'd'.repeat(40);
+const OLD = 'f'.repeat(40);
+const NOW = Date.parse('2026-12-23T06:00:00Z');
+const REUSE = { sha: SHA, since: TIP, base: 'origin/main', workflow: 'checks.yml', names: ['checks'], maxAgeSec: 7200 };
+const apiRun = (extra = {}) => ({ id: 9, head_sha: HEAD, event: 'push', path: '.github/workflows/checks.yml', status: 'completed', conclusion: 'success', html_url: 'https://x/runs/9',
+  repository: { full_name: 'o/r' }, head_repository: { full_name: 'o/r' }, ...extra });
+const apiJob = (extra = {}) => ({ name: 'checks', head_sha: HEAD, status: 'completed', conclusion: 'success', started_at: '2026-12-23T05:30:00Z', completed_at: '2026-12-23T05:38:00Z',
+  steps: [{ name: 'Set up job', conclusion: 'success' }, { name: 'Checks on upstream main', conclusion: 'success' }], ...extra });
+const ok = stdout => ({ status: 0, stdout, stderr: '' });
+function reuseDeps({ runs = [apiRun()], total, jobs = [apiJob()], headTree = TREE, seen = ['a.mjs', 'b.mjs'], seenNow = seen, origin = 'git@github.com:o/r.git', failApi, body } = {}) {
+  const calls = [];
+  const gh = args => {
+    calls.push(args.join(' '));
+    const kind = /\/jobs\?/.test(args[1]) ? 'jobs' : 'runs';
+    if (failApi === kind) return { status: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
+    if (body !== undefined) return ok(body);
+    return ok(JSON.stringify(kind === 'jobs' ? { total_count: jobs.length, jobs } : { total_count: total ?? runs.length, workflow_runs: runs }));
+  };
+  const git = args => {
+    if (args[0] === 'rev-parse') return ok(`${TREE}\n`);
+    if (args[0] === 'log') return ok(`${SHA} ${TREE}\n${HEAD} ${headTree}\n`);
+    // 主分支現在是 origin/main，檢查開始時是 OLD；merge-base 以 `<主分支>|<rev>` 表示，diff 依它回變更檔。staged SHA 的變更檔固定是 a.mjs。
+    if (args[0] === 'rev-list') { assert.ok(args.includes('--before=2026-12-23T05:30:00Z')); return ok(`${OLD}\n`); }
+    if (args[0] === 'merge-base') return ok(`${args[1]}|${args[2]}\n`);
+    if (args[0] === 'diff') return ok(({ [`origin/main|${SHA}`]: ['a.mjs'], [`origin/main|${HEAD}`]: seenNow, [`${OLD}|${HEAD}`]: seen })[args[4]].join('\0'));
+    if (args[0] === 'remote') return ok(`${origin}\n`);
+    throw new Error(`沒料到的 git ${args.join(' ')}`);
+  };
+  return { calls, gh, git, now: () => NOW };
+}
+
+test('reusableRun：內容相同、完整檢查都 success、夠新：傳回 tree、來源 commit、run URL 與檢查開始時間', () => {
+  const want = { tree: TREE, head: HEAD, url: 'https://x/runs/9', at: '2026-12-23T05:30:00Z' };
+  assert.deepEqual(reusableRun(REUSE, reuseDeps()), want);
+  assert.deepEqual(reusableRun(REUSE, reuseDeps({ runs: [apiRun({ event: 'workflow_dispatch' })], origin: 'https://github.com/O/R' })), want);
+});
+
+const macosJob = extra => apiJob({ name: 'checks-macos', ...extra });
+for (const [name, broken, options = {}] of [
+  ['tree 不同', { headTree: 'e'.repeat(40) }],
+  ['來源檢查開始時相對主分支的變更檔少了一個（依變更檔挑的步驟沒跑到）', { seen: ['b.mjs'], seenNow: ['a.mjs'] }],
+  ['來源相對現在主分支的變更檔少了一個', { seen: ['a.mjs'], seenNow: [] }],
+  ['沒有 run', { runs: [] }],
+  ['run 失敗', { runs: [apiRun({ conclusion: 'failure' })] }],
+  ['run 被取消', { runs: [apiRun({ conclusion: 'cancelled' })] }],
+  ['run 是 skipped', { runs: [apiRun({ conclusion: 'skipped' })] }],
+  ['run 是 neutral', { runs: [apiRun({ conclusion: 'neutral' })] }],
+  ['run 還在跑', { runs: [apiRun({ status: 'in_progress', conclusion: null })] }],
+  ['有一個成功、另一個失敗的 run', { runs: [apiRun(), apiRun({ id: 10, conclusion: 'failure' })] }],
+  ['run 太多，一頁看不完', { total: 101 }],
+  ['pull_request 的 run（跑的是合併 ref，tree 不一定相同）', { runs: [apiRun({ event: 'pull_request' })] }],
+  ['schedule 的 run', { runs: [apiRun({ event: 'schedule' })] }],
+  ['別的 workflow', { runs: [apiRun({ path: '.github/workflows/light-checks.yml' })] }],
+  ['head SHA 不是那個 commit', { runs: [apiRun({ head_sha: TIP })] }],
+  ['fork 的 run', { runs: [apiRun({ head_repository: { full_name: 'x/r' } })] }],
+  ['gh 解析到的不是 origin', { origin: 'git@github.com:x/r.git' }],
+  ['要求的 job 不在', { jobs: [apiJob({ name: 'lint' })] }],
+  ['缺一個要求的 job', {}, { names: ['checks', 'checks-macos'] }],
+  ['一個要求的 job 是 skipped', { jobs: [apiJob(), macosJob({ conclusion: 'skipped', steps: [] })] }, { names: ['checks', 'checks-macos'] }],
+  ['job 是 skipped', { jobs: [apiJob({ conclusion: 'skipped', steps: [] })] }],
+  ['job success 但沒有 step', { jobs: [apiJob({ steps: [] })] }],
+  ['有 step 被跳過（只跑了一部分）', { jobs: [apiJob({ steps: [{ name: 'Set up job', conclusion: 'success' }, { name: 'Checks on upstream main', conclusion: 'skipped' }] })] }],
+  ['job 的 head SHA 不同', { jobs: [apiJob({ head_sha: TIP })] }],
+  ['超過時限（以開始時間算）', { jobs: [apiJob({ started_at: '2026-12-23T03:59:59Z' })] }],
+  ['開始時間在未來', { jobs: [apiJob({ started_at: '2026-12-23T06:00:01Z' })] }],
+  ['沒有開始時間', { jobs: [apiJob({ started_at: null })] }],
+  ['查 run 失敗', { failApi: 'runs' }],
+  ['查 job 失敗', { failApi: 'jobs' }],
+  ['回應不是 JSON', { body: '<html>' }],
+  ['回應形狀不對', { body: '{}' }],
+  ['回應是 null', { body: 'null' }],
+]) {
+  test(`reusableRun：${name}：不沿用`, () => {
+    const result = reusableRun({ ...REUSE, ...options }, reuseDeps(broken));
+    assert.deepEqual(Object.keys(result), ['reason'], JSON.stringify(result));
+    assert.match(result.reason, /^\S/);
+  });
+}
+
+test('reusableRun：要求兩個 job 都 success 時沿用，時間取較早開始的', () => {
+  const jobs = [apiJob({ started_at: '2026-12-23T05:40:00Z' }), macosJob()];
+  assert.equal(reusableRun({ ...REUSE, names: ['checks', 'checks-macos'] }, reuseDeps({ jobs })).at, '2026-12-23T05:30:00Z');
+});
+
+/** ciRun 用：staged SHA 自己的 run（gh run list／view）照 fakes，沿用的查詢（gh api、git log…）照 reuseDeps。 */
+function combined(own, reuse) {
+  const base = fakes(own);
+  const from = reuseDeps(reuse);
+  return { calls: base.calls, api: from.calls, deps: { ...base.deps, now: () => NOW,
+    gh: args => (args[0] === 'api' ? from.gh(args) : base.deps.gh(args)),
+    git: args => (['log', 'merge-base', 'remote', 'rev-list', 'diff'].includes(args[0]) || args.some(a => a.endsWith('^{tree}')) ? from.git(args) : base.deps.git(args)) } };
+}
+const REUSE_ARGS = ['--ref', 'pilot/stage-1', '--reuse-since', TIP, '--reuse-base', 'origin/main', '--reuse-max-age', '7200'];
+const donePass = { runs: [[], [run(1)]], views: [view([job('completed', 'success')], { status: 'completed', conclusion: 'success' })] };
+
+test('ciRun --reuse-since：可沿用時印 CI_REUSED（tree、來源 commit、run URL、時間），不 push；沒帶時不查', async () => {
+  const reused = combined({}, {});
+  assert.deepEqual(await ciRun(parseArgs(REUSE_ARGS, {}), reused.deps),
+    { line: `CI_REUSED ${SHA} https://x/runs/9 tree ${TREE} from ${HEAD} checked 2026-12-23T05:30:00Z`, code: 0 });
+  assert.ok(!reused.calls.git.some(c => c.startsWith('push')));
+  const plain = combined(donePass, {});
+  assert.match((await ciRun(parseArgs(['--ref', 'pilot/stage-1'], {}), plain.deps)).line, /^CI_PASS /);
+  assert.deepEqual(plain.api, []);
+});
+
+test('ciRun --reuse-since：不能沿用時照舊 push、等自己的 run；staged SHA 已有 run 或查 run 失敗時不看沿用', async () => {
+  const rerun = combined(donePass, { failApi: 'runs' });
+  assert.match((await ciRun(parseArgs(REUSE_ARGS, {}), rerun.deps)).line, /^CI_PASS /);
+  assert.ok(rerun.calls.git.includes(`push -q origin ${SHA}:refs/heads/pilot/stage-1`));
+  const failed = job('completed', 'failure', [{ name: 'Checks on upstream main', conclusion: 'failure' }]);
+  const own = combined({ runs: [[run(1)]], views: [view([failed], { status: 'completed', conclusion: 'failure' })] }, {});
+  assert.match((await ciRun(parseArgs(REUSE_ARGS, {}), own.deps)).line, /^CI_FAIL /);
+  assert.deepEqual(own.api, []);
+  const blind = combined({ ghFail: true }, {});
+  assert.match((await ciRun(parseArgs(REUSE_ARGS, {}), blind.deps)).line, /^CI_UNAVAILABLE /);
+  assert.deepEqual(blind.api, []);
+});
+
+test('parseArgs：--reuse-since、--reuse-base、--reuse-max-age 要一起給', () => {
+  const o = parseArgs(REUSE_ARGS, {});
+  assert.equal(o.reuseSince, TIP); assert.equal(o.reuseBase, 'origin/main'); assert.equal(o.reuseMaxAgeSec, 7200);
+  assert.match(parseArgs(['--reuse-since', TIP, '--reuse-base', 'x'], {}).error, /--reuse-max-age/);
+  assert.match(parseArgs(['--reuse-max-age', '5'], {}).error, /--reuse-since/);
 });
