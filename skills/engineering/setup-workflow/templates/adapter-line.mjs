@@ -2,8 +2,12 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 // setup-workflow 正本。只印 adapter 的單一條目（#344）：adapter 的條目多是單行長文，coordinator 為了一兩條就整份讀，
 // 壓縮後再付一次；doc-excerpt.mjs 只給比對處前後文，切不出整條。必讀核心只留每次都用的條目，其餘搬到拆出檔、核心留一行 pointer，用這支取整條。
-// 用法：node scripts/adapter-line.mjs [--root <dir>] [--head] <條目名> [<條目名>…] | --list
+// 用法：node scripts/adapter-line.mjs [--root <dir>] [--full | --head] <條目名> [<條目名>…] | --list
 //   範圍：scripts/adapter-size-budget.json 列的檔（check-adapter-size.mjs 的預算表；不存在的檔略過），依預算表順序。
+//   副本（#1010）：pilot-register 與 pilot-probe 的 ADAPTER_AHEAD 把 adapter ref 較新的檔存在 `<root>/.scratch/pilot/adapter/<檔名>`、之後不會刪；同名副本仍有效時讀它，
+//   不讀 checkout 那份，`==` 標頭印副本的路徑與行號（--list 仍印 repo 路徑，名稱取自副本）。有效是兩個條件都成立：內容不是 HEAD 歷史裡這個路徑出現過的任何版本
+//   （出現過就是 checkout 已追上或超過它）；mtime 晚於 HEAD 最後一次改這個路徑的 commit（squash 合併後歷史裡沒有那一版；HEAD 從沒有這個路徑時不擋）。
+//   只用本地 git、不 fetch；不是 git repo 或 git 失敗時讀 checkout。
 //   查法依序：
 //   1. 條目：`- **<名稱>.**` 或 `- **<名稱>**` 的 <名稱>，大小寫須相同；縮排子行一起印。每個檔的相符條目都印（核心的 pointer 與拆出檔的本文各一條）。
 //   2. 標題：沒有相符條目時，找文字相同的 Markdown 標題（`#`～`######`，程式碼區塊內不算），印到下一個同級或更高標題之前。
@@ -15,14 +19,19 @@
 //      `；`<行名>…` 逐行說明；其他 `；` 多接同一行的下一步，不切），行內程式碼與括號內不切（**Probe lines.** 一行 18 KB，
 //      coordinator 要的只是 `UNBLOCKED` 那一段）。要讀整條就用印出的條目名再查。資訊輸出。
 // stdout：每條前一行 `== <檔>:<行>`，再印本文。--list 每條印 `<檔> <名稱>`。
+//   摘要（#1010）：查法 1～3 找到的條目或標題節，本文以 `Summary:` 或 `摘要：` 起頭時預設只印那一句（內容同 --head）；沒有摘要的照印全文。
+//   有任一段只印了摘要時，stdout 末行是 `ADAPTER_LINE_SUMMARY ｜ <指令>`：可直接執行，帶 --full 與那些條目名，印出全文。查法 4 搜的是全文，輸出不受影響。
+//   --full：全部印全文，沒有提示行。不能與 --head、--list 同用（exit 2）。舊版不認得它：照印全文，另在 stderr 印 `ADAPTER_LINE_NOT_FOUND --full`、exit 1。
 //   --head（#796）：查法 1～3 找到的每處只印開頭一句：條目印 `- **<名稱>.**` 接本文第一句（條目開頭的摘要句；沒有摘要句就是整條的第一句），
 //   標題節印標題行再接本文第一句；切句同查法 4。查法 4 的輸出不變。不能與 --list 同用（exit 2）。
 // exit：0 全部找到；1 有條目找不到（stderr `ADAPTER_LINE_NOT_FOUND <條目名>`，其他條目照印）；2 用法錯誤或沒有預算表。
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const BUDGET_FILE = 'scripts/adapter-size-budget.json';
+export const COPY_DIR = '.scratch/pilot/adapter';
 const ENTRY = /^- \*\*(.+?)\.?\*\*/;
 const HEADING = /^(#{1,6})\s+(.*?)\s*#*\s*$/;
 const FENCE = /^\s*(```|~~~)/;
@@ -58,13 +67,33 @@ export function headingSections(content, title) {
   return found;
 }
 
-/** 預算表列的 adapter 檔中存在的：[{ file, content }]；沒有預算表時 null。 */
+/** root 的 file 有仍有效的副本（條件見檔頭）時回傳副本相對 root 的路徑，否則 undefined。 */
+function validCopy(root, file) {
+  const copy = `${COPY_DIR}/${basename(file)}`;
+  if (!existsSync(join(root, copy))) return undefined;
+  const git = (...args) => {
+    const result = spawnSync('git', ['-C', root, '-c', 'log.showRoot=true', '-c', 'log.showSignature=false', ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    return result.status === 0 ? result.stdout.trim() : undefined;
+  };
+  const changed = git('log', '-1', '--format=%ct', 'HEAD', '--', file);
+  if (changed === undefined || statSync(join(root, copy)).mtimeMs <= Number(changed) * 1000) return undefined;
+  const blob = git('hash-object', '--no-filters', '--', copy);
+  // --full-history -m：只在合併進來的分支上出現過的版本也列；raw 行是 `:<舊 mode> <新 mode> <舊 blob> <新 blob> <狀態>`。
+  const versions = git('log', '--full-history', '-m', '--raw', '--no-abbrev', '--no-renames', '--format=', 'HEAD', '--', file);
+  if (!blob || versions === undefined || versions.split('\n').some(line => line.split(' ')[3] === blob)) return undefined;
+  return copy;
+}
+
+/** 預算表列的 adapter 檔中存在的：[{ path, file, content }]，path 是 repo 路徑，file 是實際讀的那份（有效的副本或 path）；沒有預算表時 null。 */
 export function adapterFiles(root) {
   const budget = join(root, BUDGET_FILE);
   if (!existsSync(budget)) return null;
   return Object.keys(JSON.parse(readFileSync(budget, 'utf8')))
-    .filter(file => existsSync(join(root, file)))
-    .map(file => ({ file, content: readFileSync(join(root, file), 'utf8') }));
+    .filter(path => existsSync(join(root, path)))
+    .map(path => {
+      const file = validCopy(root, path) ?? path;
+      return { path, file, content: readFileSync(join(root, file), 'utf8') };
+    });
 }
 
 /** 名稱以 wanted 開頭、下一字不是英數字的條目；完全相符者不算。 */
@@ -132,6 +161,27 @@ export function headText(text) {
   return entry ? `${opening} ${first}` : `${opening}\n${first}`;
 }
 
+/** 條目或標題節的文字，本文是否以摘要句（`Summary:` 或 `摘要：`）起頭。 */
+export function hasSummary(text) {
+  const opening = text.match(ENTRY)?.[0] ?? text.split('\n')[0];
+  return /^\s*(?:Summary:|摘要：)/.test(text.slice(opening.length));
+}
+
+/** 文件裡有摘要的條目名與標題，依條目在前、標題在後，去重。 */
+export function summarizedNames(content) {
+  const titles = [];
+  let fence = false;
+  for (const text of content.split('\n')) {
+    if (FENCE.test(text)) fence = !fence;
+    const title = !fence && text.match(HEADING)?.[2];
+    if (title && headingSections(content, title).some(section => hasSummary(section.text))) titles.push(title);
+  }
+  return [...new Set([...entries(content).filter(({ text }) => hasSummary(text)).map(({ name }) => name), ...titles])];
+}
+
+/** 給 shell 的單一參數：只有安全字元時原樣，否則以單引號包起來。 */
+const shellQuote = arg => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`);
+
 /** 各檔提及 `` `<名稱>`` 的區塊與句子：[{ file, line, name, sentences }]。 */
 export function mentions(files, wanted) {
   return files.flatMap(({ file, content }) => blocks(content)
@@ -156,19 +206,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   const at = args.indexOf('--root');
   const root = at >= 0 ? args[at + 1] : join(dirname(fileURLToPath(import.meta.url)), '..');
   if (at >= 0) args.splice(at, 2);
-  const head = args.includes('--head');
-  if (head) args.splice(args.indexOf('--head'), 1);
-  if (!args.length || !root || (head && args.includes('--list'))) {
-    console.error('用法：node scripts/adapter-line.mjs [--root <dir>] [--head] <條目名> [<條目名>…] | --list');
+  const flag = name => { const found = args.includes(name); if (found) args.splice(args.indexOf(name), 1); return found; };
+  const head = flag('--head');
+  const full = flag('--full');
+  if (!args.length || !root || (head && full) || ((head || full) && args.includes('--list'))) {
+    console.error('用法：node scripts/adapter-line.mjs [--root <dir>] [--full | --head] <條目名> [<條目名>…] | --list');
     process.exit(2);
   }
   const files = adapterFiles(root);
   if (!files) { console.error(`找不到 ${join(root, BUDGET_FILE)}：adapter 檔的範圍取自它`); process.exit(2); }
   if (args[0] === '--list') {
-    for (const { file, content } of files) for (const { name } of entries(content)) console.log(`${file} ${name}`);
+    for (const { path, content } of files) for (const { name } of entries(content)) console.log(`${path} ${name}`);
     process.exit(0);
   }
   let missing = false;
+  const summarized = new Set();
   for (const wanted of args) {
     const { hits, prefix, candidates, mentioned } = lookup(files, wanted);
     if (prefix) console.log(`ADAPTER_LINE_PREFIX ${wanted} → ${prefix}`);
@@ -178,7 +230,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       for (const { file, line, name } of candidates) console.error(`  candidate ${file}:${line} ${name}`);
       missing = true;
     }
-    for (const { file, line, text } of hits) console.log(`== ${file}:${line}\n${head ? headText(text) : text}`);
+    for (const { file, line, text } of hits) {
+      const summary = !full && !head && hasSummary(text);
+      if (summary) summarized.add(prefix ?? wanted);
+      console.log(`== ${file}:${line}\n${head || summary ? headText(text) : text}`);
+    }
+  }
+  if (summarized.size) {
+    const self = relative(process.cwd(), process.argv[1]);
+    const command = ['node', self.startsWith('..') ? process.argv[1] : self, ...(at >= 0 ? ['--root', root] : []), '--full', ...summarized];
+    console.log(`ADAPTER_LINE_SUMMARY ｜ ${command.map(shellQuote).join(' ')}`);
   }
   process.exit(missing ? 1 : 0);
 }
