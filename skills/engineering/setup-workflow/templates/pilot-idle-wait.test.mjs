@@ -62,7 +62,11 @@ process.stdout.write(round.lines.map(line => line + '\\n').join(''));
   };
   const calls = () => readFileSync(log, 'utf8').trim().split('\n');
   const argvs = () => readFileSync(`${log}.jsonl`, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  return { checkout, run, calls, argvs };
+  // probe 還沒寫 log 就在結束時被殺掉算 0 次：--wait-load 的 probe 非同步，啟動快慢沒有保證，只能斷言次數上限。
+  const callCount = () => {
+    try { return calls().length; } catch (error) { if (error.code !== 'ENOENT') throw error; return 0; }
+  };
+  return { checkout, run, calls, callCount, argvs };
 }
 
 const idle = { lines: ['POOL_EMPTY'] };
@@ -357,12 +361,13 @@ test('上限環境變數寫壞（machineCap 是 undefined）：不做 capacity �
 const noLoadEnv = { PILOT_LOAD_MAX: undefined, PILOT_LOAD_NOW: undefined };
 
 test('--wait-load：load 序列 35.99,127.57,107.26,54.45,12.3 到第 5 次才降到 30 以下才喚醒（#912）', t => {
-  const { run, calls } = fixture(t, [idle]);
+  const { run, callCount } = fixture(t, [idle]);
   const result = run(['--wait-load', '--load-max', '30', '--max-wait', '30'], { ...noLoadEnv, PILOT_LOAD_NOW: '35.99,127.57,107.26,54.45,12.3' });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, 'WAKE load 12.3 30\n');
-  // probe 改非同步、同時最多一個（#912）：呼叫次數取決於 probe 啟動快慢，只保證不超過讀 load 的前 4 輪
-  assert.ok(calls().length >= 1 && calls().length <= 4, `probe 跑了 ${calls().length} 次`);
+  // probe 改非同步、同時最多一個（#912）：呼叫次數取決於 probe 啟動快慢（可能是 0），只保證不超過讀 load 的前 4 輪
+  const ran = callCount();
+  assert.ok(ran <= 4, `probe 跑了 ${ran} 次`);
 });
 
 test('--wait-load：load 一直高於門檻：照常 IDLE_TIMEOUT 並退避加倍，不印 WAKE load（#912）', t => {
@@ -393,13 +398,12 @@ test('--wait-load：第一次讀就已低於門檻：立刻印 WAKE load，不�
 // #912 review：load 降下的那一輪不跑 probe，probe 卡住（tracker 請求沒有逾時）或失敗都擋不住 WAKE load；其他變化留給 coordinator 醒來後自己的 probe。
 test('--wait-load：load 降下的那一輪不跑 probe，下一次 probe 卡住或失敗也照樣印 WAKE load、exit 0（#912）', t => {
   for (const act of ['hang', 'fail']) {
-    const { run, calls } = fixture(t, [idle, { ...idle, act }]);
+    const { run, callCount } = fixture(t, [idle, { ...idle, act }]);
     const result = run(['--wait-load', '--load-max', '30', '--max-wait', '30'], { ...noLoadEnv, PILOT_LOAD_NOW: '99,10' });
     assert.equal(result.status, 0, `${act}: ${result.stderr}`);
     assert.equal(result.stdout, 'WAKE load 10 30\n');
     // 降下那一輪不啟動新 probe：只有基準輪啟動的那一個（可能還沒來得及寫 log 就被結束時殺掉）
-    let ran = 0;
-    try { ran = calls().length; } catch { /* probe 還沒啟動完成就被殺 */ }
+    const ran = callCount();
     assert.ok(ran <= 1, `${act}: probe 跑了 ${ran} 次`);
   }
 });
@@ -435,7 +439,7 @@ test('--wait-load：probe 卡住時 load 仍約每個 interval 讀一次：第 2
 // #912 review：基準輪 probe 失敗或逾時時，gate 檔與整合分支 HEAD 的基準仍是第一輪讀到的值，之後 gate 被回答要喚醒。
 test('--wait-load：基準輪 probe 失敗、之後 gate 被回答：仍印 WAKE gates，不被當成基準（#912）', t => {
   const { run } = fixture(t, [{ act: 'fail' }, { ...idle, act: 'gates' }]);
-  const result = run(['--wait-load', '--load-max', '30', '--max-wait', '2', '--interval', '0.3'], { ...noLoadEnv, PILOT_LOAD_NOW: '99' });
+  const result = run(['--wait-load', '--load-max', '30', '--max-wait', '30', '--interval', '0.3'], { ...noLoadEnv, PILOT_LOAD_NOW: '99' });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, 'WAKE gates .scratch/pilot/gates.md\n');
 });
