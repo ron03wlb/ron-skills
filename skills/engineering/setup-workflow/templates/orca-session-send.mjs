@@ -81,6 +81,17 @@ export function repairJson(text) {
   return out;
 }
 
+/** 一次 Orca CLI 呼叫的輸出：傳回 JSON 的 result，失敗丟出含錯誤碼（`code`）的 Error；錯誤碼是 `timeout` 時訊息取自 `timedOut()`。 */
+export function orcaResult({ stdout, stderr, status }, timedOut) {
+  let body;
+  try { body = JSON.parse(stdout); } catch {
+    try { body = JSON.parse(repairJson(stdout)); } catch { throw new Error((stderr || stdout || '').trim().split('\n').pop() || `exit ${status}`); }
+  }
+  if (body.ok) return body.result;
+  const code = body.error?.code ?? body.error?.message ?? 'orca 失敗';
+  throw Object.assign(new Error(code === 'timeout' ? timedOut() : code), { code });
+}
+
 /**
  * Orca CLI 呼叫；回傳 JSON 的 result，失敗丟出含錯誤碼（`code`）的 Error。輸出不是合法 JSON 時先以 repairJson 修過再解析一次。
  * `signal` 中止時殺掉 CLI 並丟出 AbortError（呼叫者用它限制總時間、處理 SIGTERM）。
@@ -97,15 +108,7 @@ export async function orca({ cli, signal }, ...args) {
     child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
     child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
     const status = await new Promise((resolve, reject) => { child.on('error', reject); child.on('close', resolve); });
-    let body;
-    try { body = JSON.parse(stdout); } catch {
-      try { body = JSON.parse(repairJson(stdout)); } catch { throw new Error((stderr || stdout || '').trim().split('\n').pop() || `exit ${status}`); }
-    }
-    if (!body.ok) {
-      const code = body.error?.code ?? body.error?.message ?? 'orca 失敗';
-      throw Object.assign(new Error(code === 'timeout' ? timedOut() : code), { code });
-    }
-    return body.result;
+    return orcaResult({ stdout, stderr, status }, timedOut);
   } catch (error) {
     // 步驟上限（AbortSignal.timeout）到了：AbortError 的 cause 是 TimeoutError。
     if (error.name === 'AbortError' && error.cause?.name === 'TimeoutError') {
@@ -152,16 +155,16 @@ export async function reportScreenTail(ctx, handle) {
  * 畫面出現 prompt 開頭、`esc to interrupt` 或工作中的 spinner（SPINNER）才算送達；否則依 SEND_DELAYS 重送，重送前再讀一次畫面，已送達就不重送。
  * 送不出或三次都沒送達傳回 false。
  * 第一次送出前先讀一次 composer 的 `draft`（缺省視為空），已有同一段文字時只補 Enter，並在 stderr 印 `DRAFT_SUBMIT <handle>`。
- * `guard`（選用，pilot-dispatch --unit，#590）：每次 `terminal send` 之前呼叫，傳回 false 時不送、丟出 code 為 `guard` 的錯誤（例如分頁已退回 shell）。
+ * `guard`（選用，pilot-dispatch --unit，#590）：每次 `terminal send` 之前以剛讀到的輸出（tail，和 draft 同一次讀取）呼叫，傳回 false 時不送、丟出 code 為 `guard` 的錯誤（例如分頁已退回 shell）。
  */
 export async function sendPrompt(ctx, handle, text, { guard } = {}) {
   // 讀一次畫面：draft（缺省視為空）與是否已送達。文字還在輸入框（draft 含 prompt 開頭）時，畫面上那一行只是輸入框，不算送達。
   const readScreen = async () => {
     const { tail = [], draft = '' } = (await orca(ctx, 'terminal', 'read', '--terminal', handle)).terminal ?? {};
     const landed = tail.some(line => line.includes(promptHead(text)) || line.includes('esc to interrupt') || SPINNER.test(line));
-    return { draft: draft ?? '', landed: landed && !draftHasPrompt(draft ?? '', text) };
+    return { tail, draft: draft ?? '', landed: landed && !draftHasPrompt(draft ?? '', text) };
   };
-  let { draft } = await readScreen();
+  let { tail, draft } = await readScreen();
   if (draftHasPrompt(draft, text)) console.error(`DRAFT_SUBMIT ${handle}`);
   for (const delay of SEND_DELAYS) {
     if (delay) {
@@ -169,9 +172,9 @@ export async function sendPrompt(ctx, handle, text, { guard } = {}) {
       // 重送前再讀一次：worker 可能在等待期間才開始工作，這時重送只會排進佇列。
       const screen = await readScreen();
       if (screen.landed) return true;
-      draft = screen.draft;
+      ({ tail, draft } = screen);
     }
-    if (guard && !await guard()) throw Object.assign(new Error('guard'), { code: 'guard' });
+    if (guard && !await guard(tail)) throw Object.assign(new Error('guard'), { code: 'guard' });
     if (!(await orca(ctx, 'terminal', 'send', '--terminal', handle, ...resendInput(draft, text))).send?.accepted) return false;
     for (let poll = 0; poll < CONFIRM_POLLS; poll++) {
       await sleep(CONFIRM_MS, undefined, { signal: ctx.signal });
@@ -232,17 +235,17 @@ export function draftHasPrompt(draft, text) {
 }
 
 /**
- * 等既有 terminal 閒置後送出 prompt 並確認送達；`queue` 時不等閒置，送出排到下一輪。`ctx` 是 `{ cli, signal? }`；中止也回 `orca` STOP，由呼叫者看 `signal.reason` 改判。
+ * 等既有 terminal 閒置後送出 prompt 並確認送達；`queue` 時不等閒置，送出排到下一輪。`guard` 同 sendPrompt（不通過時回 `orca guard`）。`ctx` 是 `{ cli, signal? }`；中止也回 `orca` STOP，由呼叫者看 `signal.reason` 改判。
  * @returns {{handle: string} | {stop: string}} 成功回 handle；失敗回 STOP 原因（不含 `STOP ` 前綴）。
  */
-export async function sendToSession(ctx, handle, prompt, { queue = false } = {}) {
+export async function sendToSession(ctx, handle, prompt, { queue = false, guard } = {}) {
   try {
     if (queue) {
       const stop = await queuePrompt(ctx, handle, prompt);
       return stop ? { stop: `${stop} ${handle}` } : { handle };
     }
     if (!await waitTuiReady(ctx, handle)) return { stop: `tui-timeout ${handle}` };
-    if (!await sendPrompt(ctx, handle, prompt)) return { stop: `send ${handle}` };
+    if (!await sendPrompt(ctx, handle, prompt, { guard })) return { stop: `send ${handle}` };
   } catch (error) {
     return { stop: `orca ${error.message}` };
   }

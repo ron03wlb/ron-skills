@@ -104,8 +104,14 @@
 //                 WORKER <n> STUCK exited|stuck-after <分鐘>|orca <錯誤碼>|no-orca|checkpoint <欄位> <值>
 //                 （terminal 已結束卻沒有結果行、超過 stuck-after、讀不到 terminal、沒有 ORCA_CLI_COMMAND、checkpoint 的時間欄位解析不了，
 //                 含 worker checkpoint 最後的 `waiting-until` 值不是 none 也不是 ISO 時間：STUCK checkpoint waiting-until <值>）｜
+//                 WORKER <n> STUCK stale-handle <新 handle> → node scripts/pilot-batch.mjs <主 checkout> rehandle <key> <n> <新 handle>｜
+//                 WORKER <n> STUCK worktree-gone <worktree> → node scripts/pilot-batch.mjs <主 checkout> gone <key> <n>｜
+//                 WORKER <n> STUCK orca terminal_handle_stale <no-agent|many-agents|unreadable-tab> [<handle>=<agent|shell|exited|unreadable>...]｜… list <錯誤>｜… worktree unknown <路徑>
+//                 （#994：handle 失效，例如重開機後 Orca 全部換掉。依序是 worktree 還在而剛好一個分頁是 agent session、worktree 已不存在、分不出來；
+//                 前兩種跑箭頭後的指令，分不出來時只列候選，不猜。--apply 不代做；改列之前仍算容量。已存下的結果優先，不走到這裡）｜
 //                 WORKER <n> WAITING until <時間>（#849：超過 stuck-after、worker checkpoint 最後一行 `waiting-until: <ISO 時間>` 還沒到：
 //                 worker 照決策等排程時點，不是卡住；算 running、--apply 不寫。已過期、`none`、沒有這行時照舊判 SLOT_*／STUCK）｜
+//                 WORKER <n> CHANGED <現在的 state|missing|result>（#994：這一輪等 Orca 期間該列已被別的指令改掉，或 watch 存下了結果（result），讀到的狀態作廢；下一輪重讀）｜
 //                 ORCA_UNAVAILABLE <訊息>（#665 第 3 項：讀 terminal 的錯誤是 Orca 本身不能用，例如自動更新期間的 `Unable to locate Orca.exe next to "…"`：
 //                 整輪只印一行（第一個讀到的訊息），這些成員不印 WORKER 行、不算 STUCK、--apply 不寫，照 running 算容量；下一輪重試）｜
 //                 WORKER <n> SLOT_WAIT <秒>｜WORKER <n> SLOT_HELD <秒>（#644 第 3 項：超過 stuck-after、但旁邊的 heavy-slot.mjs 有排隊者或持有者的 cwd
@@ -753,6 +759,9 @@ export function templatesBehind(checkout, { main = 'main', pilot = join(checkout
 /** `.scratch/pilot/` 裡的 batch checkpoint 檔名，依名稱排序。 */
 const batchFiles = pilot => (existsSync(pilot) ? readdirSync(pilot) : []).filter(file => /^batch-.+\.md$/.test(file)).sort();
 
+/** `batch-<key>.md` 的 key。 */
+const batchKey = file => file.slice('batch-'.length, -'.md'.length);
+
 const readStore = (pilot, name) => (existsSync(join(pilot, name)) ? readFileSync(join(pilot, name), 'utf8') : '');
 
 /** requests.md 還開著的行（原文去掉首尾空白）：最後一個 `source` 欄之後沒標 `applied`／`declined`（請求內文提到這兩個字或 source 都不算）。 */
@@ -1089,7 +1098,7 @@ export function parseBatch(text) {
   // 成員列與 pilot-land 共用 lib/pilot-store.mjs 的解析，n 是字串（#453 第 1 項）；請求 batch 的 `-` 列以 key `req-<n>` 當號碼（#590）。
   const members = batchMembers(text, { requestKey: requestBatchKey(text) });
   // pilot-batch resume 記下的那一行（#356）：每個成員取最後一行 `resumed: #<n> <time> <結果行|->`；時間給 watch 的記錄比對（#413）。
-  for (const [, n, time, line] of text.matchAll(/^resumed: #(\d+) (\S+) (.*)$/gm)) {
+  for (const [, n, time, line] of text.matchAll(/^resumed: #((?:req-)?\d+) (\S+) (.*)$/gm)) {
     for (const member of members) {
       if (member.n !== n) continue;
       member.resumed = line === '-' ? undefined : resultText(line);
@@ -1333,6 +1342,103 @@ export async function workerState(ctx, member, now = Date.now(), saved = null) {
   // 再看全機重型檢查 slot（#644 第 3 項）：worker 的 pre-commit、bin/check 在排隊或正在跑時不是卡住。
   const slot = await heavySlotState(member.worktree, now);
   return slot ?? `STUCK stuck-after ${minutes}`;
+}
+
+/**
+ * Claude Code 正在分頁前景的畫面（#590）：最後一個非空行是輸入框下方的 `⏵⏵` 模式列或 `? for shortcuts`，或工作中的 `esc to interrupt`。
+ * 只看最後一行：shell 提示上方可能殘留舊的 banner 或含版本字串的錯誤訊息；`❯` 也是常見 shell 主題的提示符，不算。
+ * G22 的分頁只有 bash，tui-idle 照樣成立，brief 送進 shell 變成 command not found。
+ */
+const CLAUDE_FOOTER = /^[\s│]*(?:⏵⏵|\? for shortcuts)|esc to interrupt/;
+export const claudeOnScreen = tail => CLAUDE_FOOTER.test(screenLines(tail).filter(line => line.trim()).at(-1) ?? '');
+
+/** Orca 回的 worktree 路徑是不是 `path`：WSL 上是 `\\wsl.localhost\<distro>\…` 的 UNC，反斜線換成斜線後比尾段。 */
+export function sameWorktreePath(orcaPath, path) {
+  const posix = String(orcaPath ?? '').replace(/\\/g, '/');
+  return posix === path || (posix.startsWith('//') && path.startsWith('/') && posix.endsWith(path));
+}
+
+/** 成員的 worktree 目錄：`present`、`gone`（確定不存在）或 `unknown`（不是絕對路徑，或讀取失敗的原因不是不存在，例如沒有權限）。 */
+export function worktreePresence(worktree) {
+  if (!isAbsolute(worktree ?? '')) return 'unknown';
+  try {
+    statSync(worktree);
+    return 'present';
+  } catch (error) {
+    return error.code === 'ENOENT' || error.code === 'ENOTDIR' ? 'gone' : 'unknown';
+  }
+}
+
+/** `terminal read --screen` 的 terminal 是不是 agent session：還沒結束，而且畫面是 Claude Code（claudeOnScreen）或它的權限確認框。 */
+export const agentScreen = ({ status, tail } = {}) => status !== 'exited' && (claudeOnScreen(tail) || permissionPrompt(tail) !== null);
+
+/** handle 已失效（分頁不在，或重開機後換了 handle）的 Orca 錯誤。 */
+export const HANDLE_STALE = 'terminal_handle_stale';
+
+/**
+ * worktree 裡唯一的 agent 分頁（#994：重開機後 Orca 把 handle 全部換掉）：`terminal list` 裡路徑相符的分頁逐一讀畫面，剛好一個是 agent 時傳回 `{ handle }`。
+ * 分不出來時傳回 `{ reason }`，不猜：`no-agent`、`many-agents`、`unreadable-tab`（有分頁讀不到，不能確定只有一個），
+ * 後面各接 ` <handle>=<agent|shell|exited|unreadable>`；清單讀不到是 `list <錯誤>`，清單不完整是 `list truncated`。
+ */
+export async function locateAgent(ctx, worktree) {
+  let list;
+  try {
+    list = await orca(ctx, 'terminal', 'list', '--worktree', `path:${worktree}`);
+  } catch (error) {
+    return { reason: `list ${error.message}` };
+  }
+  if (list.truncated) return { reason: 'list truncated' };
+  const tabs = [];
+  for (const { handle, worktreePath } of list.terminals ?? []) {
+    if (!sameWorktreePath(worktreePath, worktree)) continue;
+    try {
+      const { terminal = {} } = await orca(ctx, 'terminal', 'read', '--terminal', handle, '--screen');
+      tabs.push({ handle, kind: terminal.status === 'exited' ? 'exited' : agentScreen(terminal) ? 'agent' : 'shell' });
+    } catch (error) {
+      // 清單還列著、讀取時已不在的分頁不是候選。
+      if (error.message !== HANDLE_STALE) tabs.push({ handle, kind: 'unreadable' });
+    }
+  }
+  const agents = tabs.filter(({ kind }) => kind === 'agent');
+  const reason = agents.length > 1 ? 'many-agents' : tabs.some(({ kind }) => kind === 'unreadable') ? 'unreadable-tab' : agents.length ? '' : 'no-agent';
+  return reason ? { reason: [reason, ...tabs.map(({ handle, kind }) => `${handle}=${kind}`)].join(' ') } : { handle: agents[0].handle };
+}
+
+/** 指令引數：含 shell 會解讀的字元時加單引號（路徑可能有空格）。 */
+const shellArg = value => (/^[\w./:@%+=,-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`);
+
+/** handle 失效的 running 成員的狀態行（#994，不含 `WORKER <n> ` 前綴）：前兩種帶下一步指令，分不出來時只印原因與候選。 */
+async function staleState(ctx, checkout, key, member) {
+  const command = (...args) => `→ node scripts/pilot-batch.mjs ${[checkout, ...args].map(shellArg).join(' ')}`;
+  const presence = worktreePresence(member.worktree);
+  if (presence === 'gone') return `STUCK worktree-gone ${member.worktree} ${command('gone', key, member.n)}`;
+  const { handle, reason } = presence === 'present' ? await locateAgent(ctx, member.worktree) : { reason: `worktree unknown ${member.worktree}` };
+  return handle ? `STUCK stale-handle ${handle} ${command('rehandle', key, member.n, handle)}` : `STUCK orca ${HANDLE_STALE} ${reason}`;
+}
+
+/** 這個 workerState 的成員算不算在跑（佔容量）：讀到 DONE／STOP、terminal 已結束（STUCK exited，#408）的不算，其他都算。 */
+const occupies = state => !workerResult(state).kind && state !== 'STUCK exited';
+
+/** 開著的 batch 裡 state 是 running 的成員，各帶所在 batch 的 `key`（每次呼叫都重讀 checkpoint）。 */
+const runningRows = pilot => batchFiles(pilot).flatMap(file => {
+  const { current, members } = parseBatch(readFileSync(join(pilot, file), 'utf8'));
+  return /^closed\b/.test(current) ? [] : members.filter(m => m.state === 'running').map(m => ({ ...m, key: batchKey(file) }));
+});
+/** 成員的這一輪工作：started 與 resumedAt 也算，等待期間被 resume 的成員沿用同一個 handle，前一輪的判斷不能套到新的一輪。 */
+const turnId = m => [m.n, m.handle, m.started, m.resumedAt].join(' ');
+
+/** 等完 Orca 之後重讀一次才數的在跑成員：running 列扣掉這一輪讀到不佔機器的（`idle`，turnId 的 Set）與等待期間 watch 已存下結果的。 */
+const occupyingRows = (pilot, idle) => runningRows(pilot).filter(m => !idle.has(turnId(m)) && !savedResult(pilot, m));
+
+/**
+ * 這個 repo 實際在跑的成員數，判準同 Probe 的 --capacity（pilot-batch 的 rehandle、gone 改列後更新帳本，#994）。
+ * `ctx.signal` 中止後讀不回來的成員照讀不到算在跑。讀 terminal 要等，讀完再重讀一次 checkpoint 才數：等待期間派出或收掉的列照最新的算，還沒讀過的 running 列算在跑。
+ */
+export async function countRunning(ctx, checkout) {
+  const pilot = join(checkout, '.scratch/pilot');
+  const idle = new Set();
+  for (const member of runningRows(pilot)) if (!occupies(await workerState({ ...ctx, checkout }, member, Date.now(), savedResult(pilot, member)))) idle.add(turnId(member));
+  return occupyingRows(pilot, idle).length;
 }
 
 // `waiting-until` 的值：ISO 8601 的日期加時間（時區可省，省略時照 Date.parse 當本地時間）。
@@ -1939,28 +2045,36 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
   if (capacity) await maintainSessions(ctx, capacity, undefined, undefined, { collectIn: retroCollectIn ?? checkout });
   const landing = [];
   const batches = [];
-  let running = 0;
+  // 這一輪讀到不佔機器的成員（turnId），與印出的非結果 WORKER 行：最後重讀一次列才數、才定稿（#994）。
+  const idle = new Set();
+  const workers = [];
   // Orca 暫時不能用（#665 第 3 項）：整輪只印一行（第一個成員讀到的訊息），在第一個讀不到的成員的位置。
   let orcaDown = false;
   for (const file of batchFiles(pilot)) {
-    const key = file.slice('batch-'.length, -'.md'.length);
+    const key = batchKey(file);
     const { current, members, regression, regressionExit, sha, regressing } = parseBatch(readFileSync(join(pilot, file), 'utf8'));
     batches.push({ key, current, members });
     const active = members.filter(m => !/^moved\b/.test(m.state));
     const results = [];
     // 已 closed 的 batch 沒有在跑的 worker：殘留的 running 列不讀 terminal、不算容量（#295：batch-53-55 的兩列印 STUCK orca terminal_handle_stale，帳本記 2）。
     for (const member of /^closed\b/.test(current) ? [] : members.filter(m => m.state === 'running')) {
-      const state = await workerState({ ...ctx, checkout }, member, Date.now(), savedResult(pilot, member));
+      let state = await workerState({ ...ctx, checkout }, member, Date.now(), savedResult(pilot, member));
+      if (state === `STUCK orca ${HANDLE_STALE}`) {
+        // 列分頁、讀畫面期間 watch 可能存下結果：重讀，結果優先於 stale 判斷。
+        const stale = await staleState(ctx, checkout, key, member);
+        state = savedResult(pilot, member) ?? stale;
+      }
       const { kind, sha } = workerResult(state);
       if (kind) results.push({ n: member.n, state: kind === 'DONE' ? 'done' : 'stop', sha, handle: member.handle });
       // terminal 已結束（STUCK exited）的成員不佔機器，不算容量（#408：investing 的 437 exited 仍被算進帳本，派工印 STOP capacity 4/3）。
-      else if (state !== 'STUCK exited') running++;
+      if (!occupies(state)) idle.add(turnId(member));
       // 讀不到不代表 worker 停了：照 running 算容量、不 apply，下一輪重讀。
       if (state.startsWith('ORCA_UNAVAILABLE ')) {
         if (!orcaDown) out.push(state);
         orcaDown = true;
         continue;
       }
+      if (!kind) workers.push({ at: out.length, key, member });
       out.push(`WORKER ${member.n} ${state}`);
     }
     if (apply && results.length) out.push(...applyResults(join(pilot, file), key, results));
@@ -2032,8 +2146,17 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
   const trackerOk = !tracker.lines.some(line => line.startsWith('POOL_FAILED '));
   out.push(...await retroLines(ctx, checkout, { collectIn: retroCollectIn, issues: trackerOk ? tracker.issues : undefined }));
   out.push(...handoffLines(batches, sessionStart(readStore(pilot, 'coordinator'), readStore(pilot, 'sessions.md')), handoffAfter, sessionContext(), declaredContext(declared)));
+  if (capacity) out.push(...envMissingLines());
+  // 讀分頁與畫面要等（Wait then act，#994）：期間別的指令（gone、rehandle、resume、accept）可能已改了列並更新帳本，重讀後才數，不把舊值寫回去；
+  // 已不是同一輪 running 的成員，舊的狀態與下一步指令作廢，改印 CHANGED。
+  // 列沒變、但期間 watch 存下了結果的印 CHANGED result：下一輪照常印結果並寫回。
+  const running = occupyingRows(pilot, idle).length;
+  for (const { at, key, member } of workers) {
+    const row = parseBatch(readStore(pilot, `batch-${key}.md`)).members.find(({ n }) => n === member.n);
+    const same = row?.state === 'running' && turnId(row) === turnId(member);
+    if (!same || savedResult(pilot, row)) out[at] = `WORKER ${member.n} CHANGED ${same ? 'result' : row?.state ?? 'missing'}`;
+  }
   if (capacity) {
-    out.push(...envMissingLines());
     const { total, cap } = report(ledgerPath(), capacity, running);
     if (total > cap) out.push(`OVER_CAP ${total} ${cap}`);
     // 剛好滿（#685 第 1 項）：再派 1 個就會 STOP capacity，Pool 這一輪不 claim；列出計入的列，格式同 pilot-capacity 的 STOP capacity 行（不含 +<人數>）。
