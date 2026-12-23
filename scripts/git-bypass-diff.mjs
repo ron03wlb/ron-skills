@@ -4,8 +4,9 @@
 //
 // 用法：node scripts/git-bypass-diff.mjs <基準 commit> [選項]
 //   --current <commit>       現行版取自該 commit；預設是工作樹
-//   --mode <清單>            shapes｜real｜fuzz｜aim｜all（預設 all），逗號分隔可選多個
+//   --mode <清單>            shapes｜symlink｜real｜fuzz｜aim｜all（預設 all），逗號分隔可選多個
 //                              shapes：heredoc-hook-pair.mjs 與 test/hook-timeout.mjs 的固定語料（取自工作樹）
+//                              symlink：sed 經 symlink 讀 tool-results 的幾種寫法（要真的檔案，暫存目錄裡備好）
 //                              real：本機 Claude transcript 裡的 Bash 指令（新檔優先，超過上限時印 REAL_CAPPED）
 //                              fuzz：隨機拼接片段；aim：瞄準「重用第一趟視圖」這類捷徑的產生器（#1037 一般隨機抓不到的突變體靠它）
 //   --seconds <n>            fuzz、aim 各自的時間預算（預設 8）
@@ -13,8 +14,8 @@
 //   --seed <n>               亂數種子（預設隨機，印在第一行）。第 i 條只由 (seed, 模式, i) 決定，與 --jobs 無關
 //   --jobs <n>               子行程數 1～4（預設 min(4, 核心數)）
 //   --max-steps <n>          兩版的 MAX_STEPS 都換成 n（測步數上限附近的判定）
-//   --mutant <json 檔>       內容是 ["原文", "替換"]，套在現行版；原文要恰好出現一次。用來確認語料抓得到這個改壞的版本：
-//                              先不帶 --mutant 跑出 RESULT SAME，再帶著跑，每個新捷徑配一個突變體
+//   --mutant <json 檔>       內容是 ["原文", "替換"]，套在現行版，和沒突變的現行版比（基準 commit 不參與）；原文要恰好出現一次。
+//                              用來確認語料抓得到這個改壞的版本：先不帶 --mutant 跑出 RESULT SAME，再帶著跑，每個新捷徑配一個突變體
 //   --transcripts <目錄>     real 模式的 transcript 根目錄（預設 ~/.claude/projects）
 //   --max-commands <n>       real 模式最多比幾條不同的指令（預設 4000）
 //   --show-real              real 模式印出反例全文（可能含秘密）；預設只印長度、sha256 前 12 碼與不同的 export 名稱
@@ -23,7 +24,8 @@
 //   `BASE <commit> CURRENT <commit|worktree> seed=<n> jobs=<n>`
 //   `REAL_CAPPED files=<讀了>/<全部> commands=<n>`、`REAL_NONE <目錄>`（找不到任何 Bash 指令）
 //   `EXPORT_ONLY <base|current> <名稱>`（只有一版有，算差異）、`EXPORT_DIFF <名稱>`（常數的值不同）、
-//   `EXPORT_UNKNOWN <名稱>`（本腳本不知道怎麼呼叫的函式：沒比到，要補進 CALLS）
+//   `EXPORT_UNKNOWN <名稱>`（本腳本不知道怎麼呼叫的函式：沒比到，要補進 CALLS）、
+//   `EXPORT_UNEXERCISED <名稱>`（這次選的模式裡每一條結果都相同：RESULT SAME 對它不算證據，只提醒、不影響 exit）
 //   每個模式一行 `MODE <模式> count=<n> denied=<n> threw=<n> diff=<n> seconds=<n>`
 //     denied：基準版 bypassReason 或 heredocBacktickReason 非 null；threw：任一版有 export 丟例外
 //   其後最短的反例 `DIFF <模式> <不同的 export> cmd=<JSON> base=<JSON> current=<JSON>`
@@ -32,7 +34,7 @@
 //   2 用法錯誤（含突變原文或 MAX_STEPS 行找不到恰好一次、載入失敗），或比對不完整（某模式 0 條、子行程掛掉、有 EXPORT_UNKNOWN）。
 import { fork, spawnSync } from 'node:child_process';
 import { createHash, randomInt } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { availableParallelism, homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -42,8 +44,8 @@ const SELF = fileURLToPath(import.meta.url);
 const REPO = join(dirname(SELF), '..');
 const TEMPLATES = 'skills/engineering/setup-workflow/templates';
 const HOOK = 'claude-hook-git-bypass.mjs';
-const USAGE = '用法：node scripts/git-bypass-diff.mjs <基準 commit> [--current <commit>] [--mode shapes|real|fuzz|aim|all] [--seconds <n>] [--count <n>] [--seed <n>] [--jobs <n>] [--max-steps <n>] [--mutant <json 檔>] [--transcripts <目錄>] [--max-commands <n>] [--show-real]';
-const MODES = ['shapes', 'real', 'fuzz', 'aim'];
+const USAGE = '用法：node scripts/git-bypass-diff.mjs <基準 commit> [--current <commit>] [--mode shapes|symlink|real|fuzz|aim|all] [--seconds <n>] [--count <n>] [--seed <n>] [--jobs <n>] [--max-steps <n>] [--mutant <json 檔>] [--transcripts <目錄>] [--max-commands <n>] [--show-real]';
+const MODES = ['shapes', 'symlink', 'real', 'fuzz', 'aim'];
 const REAL_BYTES = 400_000_000;
 const SHOWN = 3;
 const SPECS = ['x.mjs', 'job.mjs --wait', 'node', 'a.sh'];
@@ -148,6 +150,22 @@ async function shapeCommands() {
   ];
 }
 
+/** cwd 裡的 symlink 環境：link/projects → real/projects；symlinkedSedReason 只在檔案真的存在時判定。 */
+const SAVED = 'projects/p/s/tool-results/x.txt';
+function symlinkFixture(cwd) {
+  mkdirSync(join(cwd, 'real', dirname(SAVED)), { recursive: true });
+  writeFileSync(join(cwd, 'real', SAVED), 'a\nb\n');
+  mkdirSync(join(cwd, 'link'));
+  symlinkSync(join(cwd, 'real', 'projects'), join(cwd, 'link', 'projects'));
+}
+const symlinkCommands = () => ['link', 'real', 'missing'].flatMap(dir => {
+  const file = `${dir}/${SAVED}`;
+  return [
+    `sed -n '/a/,/b/p' ${file}`, `f=${file}; sed -n '/a/,/b/p' $f | cut -c1-700`, `f="${file}"; sed 's/a/b/' "\${f}"`, `f=${file} true; sed 's/a/b/' $f`,
+    `sed -n 1,5p ${file}`, `cat ${file} | sed 's/a/b/'`, `grep a ${file}`, `echo 'sed s/a/b/ ${file}'`,
+  ];
+});
+
 // ---- 子行程：載入兩版，逐條比對
 
 const outcome = run => {
@@ -155,15 +173,22 @@ const outcome = run => {
 };
 const shorter = (a, b) => a.command.length - b.command.length || (a.command < b.command ? -1 : a.command > b.command ? 1 : 0);
 
+const mergeConstant = (into, name, value) => {
+  if (!(name in into)) into[name] = value;
+  else if (into[name] !== value) into[name] = null;
+};
+
 async function runShard({ dir, mode, shard, jobs, seed, count, seconds, commands, names }) {
   const [base, current] = await Promise.all(['base', 'current'].map(side => import(pathToFileURL(join(dir, side, HOOK)).href)));
   const calls = CALLS.filter(([name]) => names.includes(name));
   const cwd = join(dir, 'cwd');
-  const result = { count: 0, denied: 0, threw: 0, diff: 0, examples: [] };
+  // constant：每個 export 到目前為止唯一的結果；出現第二種就是 null
+  const result = { count: 0, denied: 0, threw: 0, diff: 0, examples: [], constant: {} };
   const compare = command => {
     const sides = [base, current].map(hook => calls.map(([, call]) => outcome(() => call(hook, command, cwd))));
     const [before, after] = sides;
     result.count++;
+    calls.forEach(([name], i) => { for (const value of [before[i], after[i]]) mergeConstant(result.constant, name, value); });
     if (calls.some(([name], i) => (name === 'bypassReason' || name === 'heredocBacktickReason') && before[i] !== 'null' && !before[i].startsWith('THROW'))) result.denied++;
     if (sides.some(values => values.some(value => value.startsWith('THROW')))) result.threw++;
     const differing = calls.flatMap(([name], i) => (before[i] === after[i] ? [] : [{ name, base: before[i], current: after[i] }]));
@@ -180,7 +205,7 @@ async function runShard({ dir, mode, shard, jobs, seed, count, seconds, commands
       compare(generate(list => list[rnd(list.length)], rnd));
     }
   } else {
-    const list = commands ?? (await shapeCommands()).filter((_, i) => i % jobs === shard);
+    const list = commands ?? (mode === 'symlink' ? symlinkCommands() : await shapeCommands()).filter((_, i) => i % jobs === shard);
     list.forEach(compare);
   }
   return result;
@@ -330,9 +355,14 @@ async function main(opts, dir) {
   const baseCommit = commit(opts.base);
   const currentCommit = opts.current === undefined ? undefined : commit(opts.current);
   const sides = { base: sources(baseCommit), current: sources(currentCommit) };
-  if (opts.mutant !== undefined) sides.current[HOOK] = applyMutant(sides.current[HOOK], opts.mutant);
+  if (opts.mutant !== undefined) {
+    // 和沒突變的現行版比：基準與現行本來的差異不能算成突變體被抓到
+    sides.base = { ...sides.current };
+    sides.current[HOOK] = applyMutant(sides.current[HOOK], opts.mutant);
+  }
   if (opts.maxSteps !== undefined) for (const [side, files] of Object.entries(sides)) files[HOOK] = shrinkSteps(files[HOOK], opts.maxSteps, side);
   mkdirSync(join(dir, 'cwd'));
+  symlinkFixture(join(dir, 'cwd'));
   for (const [side, files] of Object.entries(sides)) {
     mkdirSync(join(dir, side, 'lib'), { recursive: true });
     for (const [path, text] of Object.entries(files)) writeFileSync(join(dir, side, path), text);
@@ -360,6 +390,7 @@ async function main(opts, dir) {
   }
 
   const perMode = [];
+  const constant = {};
   const empty = [];
   let total = 0;
   for (const mode of opts.modes) {
@@ -380,10 +411,12 @@ async function main(opts, dir) {
     console.log(`MODE ${mode} count=${count} denied=${sum('denied')} threw=${sum('threw')} diff=${diff} seconds=${Math.round((Date.now() - started) / 1000)}`);
     for (const example of shards.flatMap(shard => shard.examples).sort(shorter).slice(0, SHOWN)) console.log(exampleLine(mode, example, opts.showReal));
     total += count;
+    for (const shard of shards) for (const [name, value] of Object.entries(shard.constant)) mergeConstant(constant, name, value);
     if (!count) empty.push(mode);
     if (diff) perMode.push([mode, diff]);
   }
 
+  for (const [name, value] of Object.entries(constant)) if (value !== null) console.log(`EXPORT_UNEXERCISED ${name}`);
   const diffs = perMode.reduce((all, [, diff]) => all + diff, 0);
   const incomplete = [...empty.map(mode => `${mode} 比了 0 條`), ...unknown.map(name => `沒比到 export ${name}`)].join('；');
   if (opts.mutant !== undefined) {
