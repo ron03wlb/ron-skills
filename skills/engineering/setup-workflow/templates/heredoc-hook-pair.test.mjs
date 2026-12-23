@@ -63,6 +63,18 @@ for (const shell of ['bash', 'zsh']) {
   });
 }
 
+// 形狀由 shell 真的執行：`open f` 曾在使用者螢幕上開出視窗（#1012）。這裡的呼叫只印用法或印版本，擋不住時也不開視窗。
+test('執行形狀時碰不到桌面程式與真 git', async () => {
+  const run = shapes => bypassedShapes(shapes, { dir: mkdtempSync(join(outsideRepo, 'desktop-')), jobs: 1 });
+  assert.deepEqual((await run(['open -h', 'sh -c "osascript -h"', 'true'])).desktop, ['open -h', 'osascript -h'], 'PATH 上的假程式');
+  if (process.platform !== 'darwin') return;
+  // 繞過 PATH 的寫法：真的跑起來的話，後面的 btick 會留下紀錄；普通的絕對路徑照常執行。
+  const real = ['/usr/bin/open -h', 'command -p open -h', 'env -i /usr/bin/open -h', 'bash -lc "/usr/bin/open -h"', '/usr/bin/git --version', 'cp /usr/bin/open opened'];
+  const started = shape => `${shape}; case $? in 126|127) ;; *) btick;; esac`;
+  assert.deepEqual((await run([...real.slice(0, -1).map(started), `${real.at(-1)} && btick`])).bypassed, [], '真的程式被執行或被讀走');
+  assert.equal((await run(['/bin/cat /dev/null && btick'])).bypassed.length, 1, '沙箱連一般程式都擋了');
+});
+
 // 直譯器形狀靠 python3 執行，下游機器不一定有：另立一支，沒裝時明白標成略過；裝了就每一條都要真的執行到。
 const noPython = spawnSync('python3', ['-c', '']).error?.code === 'ENOENT';
 test('差分：直譯器形狀每一條都真的執行到繞過，而且都被擋', { skip: noPython && 'python3 不存在' }, async () => {
