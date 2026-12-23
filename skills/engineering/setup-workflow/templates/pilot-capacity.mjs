@@ -20,6 +20,8 @@
 //   `session\t<repo>\t<kind>\t<handle>\t<ISO 時間>`（kind 是 fix 或 retro），每列算 1 個，和 repo 列同一本帳、同一把鎖；
 //   orca-session-split.mjs `--capacity <repo> --kind <kind>` 開分頁前以 reserveSession 預留（handle `pending:` 開頭）、開成功後 renameSession 換成分頁的 handle，pilot-probe.mjs `--capacity <repo>` 每輪對自己 repo 的 session 列
 //   讀 terminal：已 exited 或分頁已不在就 close，還在跑就刷新時間。超過 2 小時沒刷新的 session 列不計，任何一次改寫帳本時順手刪掉。
+//   session 列預設只算進全機合計；pilot-dispatch.mjs、pilot-probe.mjs 帶 `--repo-cap-sessions <kind>[,<kind>]` 時（#1025，各 repo 自己選），
+//   本 repo、kind 在清單內、2 小時內刷新過的列（含 `pending:` 預留列）也算進 `--repo-cap` 的單一 repo 合計（repoSessions，兩支共用）。
 //   第一欄 `session` 是保留字，不能當 repo 名稱；還沒同步這一版的副本把 session 列當成解析不了的列（不計、原樣保留）。
 //
 // 用法：node scripts/pilot-capacity.mjs report <repo> <running>
@@ -159,6 +161,17 @@ const counted = (rows, now) => rows.filter(row => Number.isFinite(row.running) &
 
 /** 帳本裡的 session 列（不論新舊）。 */
 export const sessionRows = rows => rows.filter(row => row.session);
+
+/** `--repo-cap-sessions` 的值 `<kind>[,<kind>]` → kind 陣列；有未知、重複或空的一項時 undefined（用法錯誤，#1025）。 */
+export function sessionKinds(value) {
+  const kinds = value.split(',');
+  return kinds.every((kind, i) => SESSION_KINDS.includes(kind) && kinds.indexOf(kind) === i) ? kinds : undefined;
+}
+
+/** 帳本裡 <repo> 的 session 列有幾列算進單一 repo 上限：kind 在 kinds 內、2 小時內刷新過（含 `pending:` 預留列，#1025）。只讀。 */
+export function repoSessions(file, repo, kinds, { now = new Date() } = {}) {
+  return counted(sessionRows(readLedger(file)), now).filter(row => row.repo === repo && kinds.includes(row.kind)).length;
+}
 
 /** 寫回帳本（先寫暫存檔再 rename）；超過 2 小時沒刷新的 session 列不寫回（#622）。 */
 function writeLedger(file, rows, now) {
