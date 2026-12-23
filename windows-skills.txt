@@ -6,3 +6,8 @@ productivity/session-handoff
 productivity/daily-summary
 productivity/explain
 overlay/retro
+overlay/grilling
+overlay/grill-with-docs
+overlay/domain-modeling
+overlay/to-spec
+engineering/spec-review

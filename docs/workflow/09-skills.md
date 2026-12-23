@@ -17,7 +17,7 @@
 
 | skill | 做什麼 | 等級 | 來源 |
 | --- | --- | --- | --- |
-| `grilling`、`grill-me`、`grill-with-docs` | 逐題追問一個計畫或想法，直到決策都定案 | 輔助 | Matt（ron-skills overlay） |
+| `grilling`、`grill-me`、`grill-with-docs` | 一輪輪追問一個計畫或想法，直到決策都定案；可逆的小決定由 AI 自決並列出 | 輔助 | Matt（ron-skills overlay） |
 | `to-spec` | 把對話整理成 spec | 輔助 | Matt |
 | `to-tickets` | 把 spec 拆成可獨立交付的 Issue | 輔助 | Matt |
 | `domain-modeling` | 維護 `GLOSSARY.md` 與 ADR | 輔助 | Matt（ron-skills overlay） |
