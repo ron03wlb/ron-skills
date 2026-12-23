@@ -1,5 +1,5 @@
-// bin/check 把 HEAD 交給 ci-run 時，相對 base 的變更檔過 pilot-land 的 needsMacos：要才多帶 `--job checks,checks-macos --dispatch`（#980-1：macOS 專屬的失敗要到 land 才看到）。
-// fixture：暫存 git repo 放真的 bin/check；heavy-slot、ci-run 是替身（ci-run 把參數記到 ci-args），scripts/pilot-land.mjs 只轉出真正的 needsMacos，規則不在這裡重寫。
+// bin/check 把 HEAD 交給 ci-run 時，不論改了什麼都只等 `checks`：macOS 不在合入前跑（owner 2026-12-23，取代 #980-1），checks.yml 對 ci/** 的 dispatch 也會略過 checks-macos，要求它會變成 CI_FAIL。
+// fixture：暫存 git repo 放真的 bin/check；heavy-slot、ci-run 是替身（ci-run 把參數記到 ci-args）；scripts/pilot-land.mjs 轉出真正的 needsMacos，讓舊版 bin/check 在這裡真的會要求 macOS（紅燈）。
 // BIN_CHECK_SRC 可換掉被測的 bin/check（驗證修改前紅燈用）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -52,18 +52,14 @@ function ciArgs(t, files) {
   return readFileSync(join(repo, 'ci-args'), 'utf8').trim().split('\n');
 }
 
-test('變更檔有 bin/ 底下的檔：ci-run 多帶 --job checks,checks-macos --dispatch', t => {
-  const [line, ...rest] = ciArgs(t, { 'bin/sync-skills': '#!/bin/sh\n' });
-  assert.deepEqual(rest, []);
-  assert.match(line, /^HEAD --job checks,checks-macos --dispatch --timeout \d+$/);
-});
-
-test('變更檔有 .mjs：同樣多帶 --job checks,checks-macos --dispatch', t => {
-  assert.match(ciArgs(t, { 'scripts/x.mjs': 'x\n' })[0], /--job checks,checks-macos --dispatch/);
-});
-
-test('只改文件：照舊只等 checks（不帶 --job、--dispatch）', t => {
-  const [line, ...rest] = ciArgs(t, { 'docs/notes.md': 'y\n' });
-  assert.deepEqual(rest, []);
-  assert.match(line, /^HEAD --timeout \d+$/);
-});
+for (const [name, files] of [
+  ['bin/ 底下的檔', { 'bin/sync-skills': '#!/bin/sh\n' }],
+  ['.mjs', { 'scripts/x.mjs': 'x\n' }],
+  ['文件', { 'docs/notes.md': 'y\n' }],
+]) {
+  test(`變更檔有${name}：只等 checks（不帶 --job、--dispatch）`, t => {
+    const [line, ...rest] = ciArgs(t, files);
+    assert.deepEqual(rest, []);
+    assert.match(line, /^HEAD --timeout \d+$/);
+  });
+}
