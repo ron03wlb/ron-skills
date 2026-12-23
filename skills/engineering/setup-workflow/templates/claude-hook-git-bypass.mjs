@@ -596,11 +596,16 @@ const POSITIONAL = /\$\{?[\d@*]/;
 /**
  * 字串以外的程式碼（字串換成 `""`）只有資料：數字、常數、括號、逗號、冒號與單純的指派。只有這時才切（#1035）。
  * 原本反過來列出會把值接起來的寫法（`+`、join、format…），`print(a, b)`、逐段 `write`、`.toString()`、perl 的 `"$a$b"` 都不在裡面。
- * 有呼叫、屬性、運算子、註解，或字串前面有別的字（`print "a","b"`、`f"…"`），就看不出字串會不會接起來，照 #972 之前跨字串比對。
+ * 有呼叫、下標、屬性、運算子、註解，或字串前面有別的字（`print "a","b"`、`f"…"`），就看不出字串會不會接起來，照 #972 之前跨字串比對。
  */
 const ASSIGNMENT = /\b(?:(?:const|let|var)\s+)?[A-Za-z_]\w*\s*=(?!=)/g;
 const CONSTANT = /\b(?:\d+|true|false|null|True|False|None)\b/g;
-const onlyData = outside => /^[\s"[\](){},:;]*$/.test(outside.replace(ASSIGNMENT, ' ').replace(CONSTANT, ' '));
+/** 值後面接 `[`、`(`：下標或呼叫。node 只靠它們就能執行字串（`[]["constructor"]["constructor"]("…")()`，#1035 review）。 */
+const APPLIES = /["0\])}]\s*[[(]/;
+const onlyData = outside => {
+  const rest = outside.replace(ASSIGNMENT, ';').replace(CONSTANT, '0');
+  return /^[\s"0[\](){},:;]*$/.test(rest) && !APPLIES.test(rest);
+};
 /**
  * 整個 Bash 呼叫只有一支直譯器：`python3 -c '…'`、`node -e '…'` 或 `python3 - <<'EOF'`，沒有別的選項、重導、管線與指令。
  * 只有資料的程式也會經錯誤訊息（`{}["a","b"]` 的 KeyError）、`node -p`、`perl -MO=Deparse` 或 shell 的 `$_` 把字串印出來再執行；

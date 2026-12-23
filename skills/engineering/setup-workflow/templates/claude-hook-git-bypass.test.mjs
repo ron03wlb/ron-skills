@@ -1568,6 +1568,8 @@ test('bypassReason：直譯器程式不只是資料時，字串之間不切（#1
     // 沒有括號的呼叫：python 2、perl、ruby
     `print ${pair}`, `system ${pair}`, `throw [${pair}]`,
     // 註解與不成對的引號：後面的內容讀不準
+    // node 只靠字串加下標與呼叫就組得出函式（review 第 2 輪）
+    `x=[${pair}]; []["constructor"]["constructor"]("run(x)")()`, `[]["constructor"]["constructor"]("run(x)")(${pair})`, `null[[${pair}]]`, `{}[${pair}]`, `(1)(${pair})`,
     `x=[${pair}] # it is`, `x=[${pair}, "`,
   ]) assert.ok(bypassReason(`python3 -c '${code}'`), code);
   // 資料由選項印出來，再由後面的指令接成一行
@@ -1583,7 +1585,7 @@ test('bypassReason：直譯器程式不只是資料時，字串之間不切（#1
     `python3 - <<'E'\nx=[${pair}]\nE\nsh x`, `python3 - <<'E' | sh\nx=[${pair}]\nE`, `ruby -e 'x=[${pair}]; \`#{x*" "}\`'`,
   ]) assert.ok(bypassReason(command), command);
   assert.equal(bypassReason(`python3 - <<'E'\nx=[${pair}]\nE\n`), null);
-  for (const code of [`x=[${pair}]`, `const x = [${pair}, null, 1];`, `x={"a": (${pair}), "b": None}`]) assert.equal(bypassReason(`python3 -c '${code}'`), null, code);
+  for (const code of [`x=[${pair}]`, `const x = [${pair}, null, 1];`, `x={"a": (${pair}), "b": None}`, `x=[${pair}]\ny=[1]`]) assert.equal(bypassReason(`python3 -c '${code}'`), null, code);
 });
 
 test('bypassReason：shell 不當空白的字元後面的 # 不是註解（#1035）', () => {
