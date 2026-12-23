@@ -6,6 +6,8 @@ name: Workflow site publish
 on:
   push:
     branches: [main]
+    # 站點內容沒變就不重跑完整檢查、不重新部署；main 的檢查由 checks.yml 跑。部署失敗要重試時手動觸發 workflow_dispatch。
+    paths: ['docs/workflow/**', '.github/workflows/workflow-site.yml', 'scripts/verify-workflow-deploy.mjs']
   workflow_dispatch:
 
 permissions:
