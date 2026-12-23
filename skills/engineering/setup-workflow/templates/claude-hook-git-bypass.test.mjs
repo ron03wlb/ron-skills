@@ -7,7 +7,7 @@ import { hookCpu, linearShapes, spawnHook, unexpectedHookExits, unfinishedExport
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AMBIGUOUS_QUOTE, UNCERTAIN_SHAPE, UNPROVEN_HEREDOC, BUILTIN_BACKGROUND_ONLY, backgroundJobReason, bypassReason, chainedHandoff, chainedLongWaitReason, chainedNote, detachReason, exitGateReason, exitGateRewrite, foregroundReason, pipeStatusReason, heredocBacktickReason, probeFilterReason, scratchpadDir, selfMatchLoopReason, symlinkedSedReason, wideGrepReason, slowGitGrepReason, writesFile } from './claude-hook-git-bypass.mjs';
+import { AMBIGUOUS_QUOTE, UNCERTAIN_SHAPE, UNPROVEN_HEREDOC, BUILTIN_BACKGROUND_ONLY, backgroundJobReason, bypassReason, chainedHandoff, chainedLongWaitReason, chainedNote, detachReason, exitGateReason, exitGateRewrite, foregroundReason, pipeStatusReason, heredocBacktickReason, probeFilterReason, scratchpadDir, segmentTracker, selfMatchLoopReason, symlinkedSedReason, wideGrepReason, slowGitGrepReason, writesFile } from './claude-hook-git-bypass.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const script = fileURLToPath(new URL('./claude-hook-git-bypass.mjs', import.meta.url));
@@ -1802,5 +1802,167 @@ test('#1012 嚴格讀法對 100 KB 的指令是線性的', () => {
     try { bypassReason(command); } catch (error) { assert.ok(error instanceof RangeError, label); } // 主程式把例外改成 exit 2
     const { user, system } = process.cpuUsage(start);
     assert.ok((user + system) / 1000 < 1000, `${label} 用了 ${Math.round((user + system) / 1000)} ms`);
+  }
+});
+
+// #1034（investing#987 第五次比對，H）：會執行引數文字的指令，引數由幾段引號與裸字接成一個字時，整個字都要檢查。每條各自一個測試。
+const JOINED = {
+  'eval，空引號、裸字與引號': `eval ""git" push --no-verify $($'\\'')"`,
+  'sh -c，同上且跨行': `sh -c ""git" push --no-verify\n$($'\\'')"`,
+  'bash -c，commit -n': `bash -c ""git" commit -m x -n\n$($'\\'')"`,
+  'eval，裸字開頭': `eval git" commit -n $($'\\'')"`,
+  '更簡單的寫法': 'eval ""git" push --no-verify"',
+  '兩段引號切在旗標中間': `bash -c 'git push --no-'"verify"`,
+  '裸字含跳脫的空白': 'sh -c git\\ push" --no-verify"',
+  "$'…' 接裸字": "sh -c $'git'\\ push' --no-verify'",
+  '中間接替換': 'eval "git "$(echo push)" --no-verify"',
+  '-c 之後以行尾反斜線換行': 'bash -c \\\n  ""git" push --no-verify"',
+  'eval 的引數以空白接起來': 'eval "git push" "--no-verify"',
+  'eval 的引數之間有重導': 'eval "git push" >/dev/null 2>&1 "--no-verify"',
+  '引數就是替換，裡面再接字': 'eval $(eval ""git" push --no-verify")',
+  '替換前面有字面撇號': `eval echo \\'$(bash -c ""git" push --no-verify")\\'`,
+  '替換前面有引號裡的撇號': `eval echo "'"$(bash -c ""git" push --no-verify")"'"`,
+  '引數前面有 < 重導': 'eval </dev/null ""git" push --no-verify"',
+  '引數前面有 here-string': 'eval <<<x ""git" push --no-verify"',
+  '直譯器 --eval=': `node --eval=require"('child_process').execSync('git push --no-verify')"`,
+  '引數就是反引號替換': 'bash -c `eval ""git" push --no-verify"`',
+  '重導目標的引號裡有分隔符': 'eval "git push" 2>"a;b" "--no-verify"',
+  '重導緊貼前一個字（>&）': 'eval "git push">&2 "--no-verify"',
+  '重導緊貼前一個字（&>）': 'eval "git push"&>/dev/null "--no-verify"',
+  '重導緊貼前一個字（>|）': 'eval "git push">|/dev/null "--no-verify"',
+  '雙引號裡的反斜線換行切在旗標中間': 'eval ""git" push --no-\\\nverify"',
+  '整段在同一對雙引號裡，反斜線換行切在旗標中間': 'eval "git push --no-\\\nverify"',
+  'sh -c 的雙引號裡有反斜線換行': 'sh -c "git push --no-\\\nverify"',
+  // 單引號裡的反斜線換行原樣交給 eval，由它再讀一次時才當續行
+  '單引號裡的反斜線換行由 eval 接續': `eval ''git' push --no-\\\nverify'`,
+  '重導目標裡的替換': 'eval "true" >"$(eval ""git" push --no-verify")" "x"',
+  'here-string': 'bash <<<""git" push --no-verify"',
+  'ssh 的引數': 'ssh host "cd x; "git" push --no-verify"',
+  '改寫 core.hooksPath': 'eval ""git" -c core.hooksPath=/dev/null commit"',
+  '包在另一層 bash -c': `bash -c 'eval ""git" push --no-verify"'`,
+  '包在替換裡': 'echo "$(eval ""git" push --no-verify")"',
+  '直譯器 -c': `python3 -c "import os; "'os.system("git push --no-verify")'`,
+};
+for (const [label, command] of Object.entries(JOINED)) {
+  test(`#1034 接成一個字的引數整個檢查：${label}`, () => {
+    assert.equal(hookStatus(command), 2, command);
+  });
+}
+
+test('#1034 接成一個字但不繞過的指令照舊放行', () => {
+  for (const command of [
+    'eval ""git" push"', `sh -c 'echo '"$x"' done'`, 'bash -c "git log -n "$n" --oneline"', `eval "$(ssh-agent -s)" >/dev/null`,
+    'eval "git push" # "--no-verify"', 'eval "git config core.hooksPath" 2>/dev/null', 'eval "git push" >"--no-verify"', 'eval "git push"; echo "--no-verify"', 'echo ""git" push --no-verify"',
+    `git commit -m 'don'"'"'t use --no-verify'`, `bash -c 'echo "$1"' _ "git push --no-verify"`, 'sh -c "" "git push --no-verify"',
+    `ssh host 'cd /x && git status' | grep -n "commit"`,
+    'eval "git config core.hooksPath">/dev/null', 'eval "git config" "core.hooksPath" 2>/dev/null', 'eval "git config core.hooksPath"&>/dev/null',
+    // 內層的單引號字串裡，反斜線換行與旗標都是資料
+    `eval ""git" log --grep='--no-\\\nverify'"`,
+  ]) assert.equal(hookStatus(command), 0, command);
+});
+
+// 逾時不擋：沒有 runner 的長段落裡，每個 `-e`／`-c` 後的字都重掃整段是平方級（100 KB 用 16 秒）。
+test('#1034 很長的 -e／-c 清單放行，後面接繞過仍擋，都不必等到逾時', () => {
+  for (const [head, unit] of [['x ', '-e a '], ['x ', '-c a '], ['x ', '-e "a" '], ['node ', '-e a '], ['sh ', '-c "a" ']]) {
+    const list = head + unit.repeat(125_000 / unit.length);
+    for (const [command, status] of [[list, 0], [`${list}; git push --no-verify`, 2]]) {
+      const result = hookCpu(script, command, { cwd: outsideRepo });
+      assert.equal(result.status, status, `${head}${unit} ${result.stderr}`);
+      assert.ok(result.cpu < 5000, `${head}${unit} 用了 ${result.cpu} ms`);
+    }
+  }
+});
+
+// review：每層 `eval $(…)` 的內容外層與內層各看一次，每多一層耗時加倍（10 KB、8 層要 15 秒）；多層引號則每層多一份比對用文字。
+test('#1034 巢狀的 eval 不讓耗時隨層數倍增，也不因此拒絕', () => {
+  const tail = 'git '.repeat(2500);
+  const layered = depth => { let text = tail; for (let i = 0; i < depth; i++) text = `eval ""${text.replace(/["\\]/g, '\\$&')}`; return text; };
+  for (const nested of [
+    ...[8, 30].map(depth => `${'eval $('.repeat(depth)}${tail}${')'.repeat(depth)}`), `${'eval a"$('.repeat(12)}${tail}${')"'.repeat(12)}`,
+    `${'eval "$('.repeat(12)}${tail}${')" b'.repeat(12)}`, layered(8),
+  ]) {
+    for (const [command, status] of [[nested, 0], [`${nested}; git push --no-verify`, 2]]) {
+      const result = hookCpu(script, command, { cwd: outsideRepo });
+      assert.equal(result.status, status, `${command.slice(0, 30)} ${result.stderr}`);
+      assert.ok(result.cpu < 5000, `${command.slice(0, 30)} 用了 ${result.cpu} ms`);
+    }
+  }
+});
+
+test('#1034 長指令裡名為 watch 的目錄不是 watch 指令', () => {
+  for (let length = 350; length < 420; length++) {
+    const command = `grep -ln ${'x'.repeat(length)} src/watch/poll.mjs ${'a.mjs '.repeat(30)}-e "git push --no-verify"`;
+    assert.equal(bypassReason(command), null, command);
+  }
+});
+
+// review 第 2 輪：接起來的文字裡有旗標字樣時，`git…config…core.hooksPath` 從每個 git、每個 config 重掃一次是立方級，20 KB 就逾時。
+test('#1034 引數裡重複的 git 與旗標不讓比對變慢', () => {
+  for (const unit of ['git ', 'git config ', 'git config --get ', 'git commit ', 'git config core.hooksPath ', 'git x--no-verify ', 'git -c x.core.hooksPath ']) {
+    const command = `eval ""a" -n ${unit.repeat(100_000 / unit.length)}"; git push --no-verify`;
+    const result = hookCpu(script, command, { cwd: outsideRepo });
+    assert.equal(result.status, 2, `${unit} ${result.stderr}`);
+    assert.ok(result.cpu < 3000, `${unit} 用了 ${result.cpu} ms`);
+  }
+});
+
+// 重派 review：段落太長時縮短再判定的捷徑，切點落在長空白裡就認不出 `eval`、`-c`、`<<<`，放行了 base 擋的指令。
+// 標準答案是拿整段文字比對的兩條 regex（#1034 之前的寫法）；長度落在曾有的切點前後各一與遠大於切點，不靠隨機。
+const WHOLE_SHELL = /(?:^|[\s/])(?:(?:(?:ba|z|da|k|fi)?sh|su|flock|script)\b[^\n]*\s-[a-zA-Z]*c\s*$|(?:ba|z|da|k|fi)?sh\b[^\n]*<<<\s*$|eval\s+$|(?:ssh|watch|parallel)\s)/;
+const WHOLE_CODE = /(?:^|[\s/])(?:python[\d.]*|node|perl|ruby)\b[^\n]*\s(?:-[a-zA-Z]*[ce]|--eval)[\s=]*$/;
+const CUT_LENGTHS = [12, 60, 80, 100, 160, 200, 300].flatMap(cut => [cut - 1, cut, cut + 1]).concat(1000);
+const CUT_FILLS = [' ', '\t', '=', ' =', 'a', 'c', 'x ', '-', '-c ', '/', 'sh', 'sh ', 'watch/', 'eval ', '3', '.'];
+const RUN_BY_SHELL = '"git push --no-verify"';
+const RUN_BY_CODE = `"os.system('git push --no-verify')"`;
+/** 指令名稱、旗標與結尾的每個交界各塞一段 fill。 */
+function* cutSegments(fills, lengths = CUT_LENGTHS) {
+  const heads = ['bash', '/bin/sh', 'su', 'python3.1', 'node', 'ssh', 'xwatch', 'eval', 'x'];
+  for (const head of heads) for (const tail of ['', '-c', '-xe', '--eval', '<<<', 'eval']) for (const fill of fills) for (const length of lengths) {
+    const long = fill.repeat(Math.ceil(length / fill.length)).slice(0, length);
+    yield* [`${long}${head} ${tail} `, `${head}${long} ${tail} `, `${head} ${long}${tail} `, `${head} ${tail}${long}`, `${head} ${tail} ${long}`];
+    if (tail.length > 1) yield `${head} ${tail.slice(0, -1)}${long}${tail.at(-1)} `;
+  }
+}
+
+test('#1034 段落的判定與拿整段文字判定相同', () => {
+  const wrong = [];
+  let runs = 0;
+  const check = segment => {
+    const tracker = segmentTracker();
+    tracker.add(segment);
+    const expected = [WHOLE_SHELL.test(segment), WHOLE_CODE.test(segment)];
+    if (expected.includes(true)) runs++;
+    if (tracker.runsShell() !== expected[0] || tracker.runsCode() !== expected[1]) wrong.push(segment);
+  };
+  for (const segment of cutSegments([...CUT_FILLS, '\n', ' \n', '\n '])) check(segment);
+  // 短的組合全部列出：每個字接在每個字後面的四字組合
+  const words = ['sh', 'su', 'node', 'python', '3', '.', 'ssh', 'eval', '-', 'c', 'e', '=', '<<<', '<', ' ', '\n', '/', 'x'];
+  const join = (text, depth) => { check(text); if (depth) for (const word of words) join(text + word, depth - 1); };
+  join('', 4);
+  for (const head of ['sh', 'node', 'eval', 'ssh', 'x']) for (const tail of ['-c', '-e', '--eval', '<<<', '']) join(`${head} ${tail}`, 2);
+  assert.ok(runs > 10_000, `只有 ${runs} 條會執行`);
+  assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} 條不同`);
+});
+
+test('#1034 長段落裡會執行的引數，整支 hook 都擋', () => {
+  const wrong = [];
+  let runs = 0;
+  for (const segment of cutSegments([' ', '\t', ' =', 'x '], [99, 101, 199, 201, 299, 301])) {
+    const shell = WHOLE_SHELL.test(segment);
+    if (!shell && !WHOLE_CODE.test(segment)) continue;
+    runs++;
+    if (!bypassReason(segment + (shell ? RUN_BY_SHELL : RUN_BY_CODE))) wrong.push(segment);
+  }
+  assert.ok(runs > 1000, `只有 ${runs} 條會執行`);
+  assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} 條沒擋`);
+});
+
+test('#1034 執行引數的指令後面接長空白仍擋', () => {
+  for (const [head, ran] of [['bash -c', RUN_BY_SHELL], ['eval', RUN_BY_SHELL], ['bash <<<', RUN_BY_SHELL], ['ssh h', RUN_BY_SHELL], ['python3 -c', RUN_BY_CODE]]) for (const blank of [' ', '\t']) {
+    for (const length of [300, 100_000]) {
+      const result = hookCpu(script, `${head}${blank.repeat(length)}${ran}`, { cwd: outsideRepo });
+      assert.equal(result.status, 2, `${head} ${length}`);
+      assert.ok(result.cpu < 3000, `${head} ${length} 用了 ${result.cpu} ms`);
+    }
   }
 });
