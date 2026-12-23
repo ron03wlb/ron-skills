@@ -148,7 +148,7 @@ test('--capacity 上限已滿：STOP capacity、exit 4、沒呼叫 Orca 開分�
   writeFileSync(ledger, rows);
   const result = open(['--title', 'fix', '--prompt', 'y', '--tab', '--capacity', 'ron-skills', '--kind', 'fix']);
   assert.equal(result.status, 4, result.stderr);
-  assert.equal(result.stdout.trim(), 'STOP capacity 3/2 spay2=2 +1');
+  assert.equal(result.stdout.trim(), 'STOP capacity 3/2 spay2=2 +1 → node scripts/pilot-capacity.mjs wait 1');
   assert.equal(readFileSync(log, 'utf8'), '');
   assert.equal(readFileSync(ledger, 'utf8'), rows);
 });
@@ -185,7 +185,7 @@ test('openCountedSession 兩個同時開、只剩一個名額：只開一個，�
   const open = () => openCountedSession({ cli }, { title: 'fix', prompt: 'y', main: repo, newTab: true }, { repo: 'ron-skills', kind: 'fix', file: ledger, cap: 1 });
   const results = await Promise.all([open(), open()]);
   assert.equal(results.filter(result => result.handle && !result.stop).length, 1, JSON.stringify(results));
-  assert.match(results.find(result => result.stop).stop, /^capacity 2\/1 ron-skills:fix=1 \+1$/);
+  assert.match(results.find(result => result.stop).stop, /^capacity 2\/1 ron-skills:fix=1 \+1 → node scripts\/pilot-capacity\.mjs wait 1$/);
   assert.match(readFileSync(ledger, 'utf8'), /^session\tron-skills\tfix\tterm_new\t/m);
 });
 

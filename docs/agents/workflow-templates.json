@@ -187,8 +187,8 @@
     },
     "scripts/orca-session-split.mjs": {
       "template": "skills/engineering/setup-workflow/templates/orca-session-split.mjs",
-      "commit": "650be6b7f2e0a0d4af10918dc165c1d873337ecc",
-      "sha256": "903bbabd53625380054cfce8d865bb731dc90fcc547dbe4d0d05da445370b543"
+      "commit": "cdfe2fae0b5634d2bc2bb6864b16efca9d887cac",
+      "sha256": "0dcd0826c5986c1c95535d9d24ae5bdbaa7533302bbb678fce18d6cac1f80526"
     },
     "scripts/orca-worktree-create.mjs": {
       "template": "skills/engineering/setup-workflow/templates/orca-worktree-create.mjs",
@@ -207,8 +207,8 @@
     },
     "scripts/pilot-capacity.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-capacity.mjs",
-      "commit": "3a777b602e51def38ac4c86ccc9110a552c5ea34",
-      "sha256": "03c05a1efb46a82eca26c3c824bafb166a048f5564405f8530acc1b922da73b0"
+      "commit": "6835ae301a729a105d9f9d875f29490ee803c1ef",
+      "sha256": "218ddd6011202a471c523fbb8e5addd0782d1276cb21a26ba392c92e9c444800"
     },
     "scripts/pilot-close.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-close.mjs",
@@ -227,8 +227,8 @@
     },
     "scripts/pilot-dispatch.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-dispatch.mjs",
-      "commit": "c7e7b15a5f4bdde0baa3663abd71a263d0c4a288",
-      "sha256": "2f4970172eccffbaeaca302bd7445593a10d4f65ab1279d92bab78e060c3a6cf"
+      "commit": "cdfe2fae0b5634d2bc2bb6864b16efca9d887cac",
+      "sha256": "a5ac05d43818e91d439f3e5a9799be8343af305c8706a17d2db61391594b00c9"
     },
     "scripts/pilot-gate.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-gate.mjs",
@@ -282,8 +282,8 @@
     },
     "scripts/pilot-retro-due.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-retro-due.mjs",
-      "commit": "c5ebd42e996247dcdcadc7c53f4478f9691447ec",
-      "sha256": "c6e4272e9ec5ecc3c1d8695059033e78bb61cecf4c1a3d6a5628d712211c61bc"
+      "commit": "cdfe2fae0b5634d2bc2bb6864b16efca9d887cac",
+      "sha256": "6f077c9921906e4a01d1dbd582e029f5c548b8e38e73b0738c0ebc82224c7647"
     },
     "scripts/pilot-sources.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-sources.mjs",
@@ -327,8 +327,8 @@
     },
     "scripts/tab-sweep.mjs": {
       "template": "skills/engineering/setup-workflow/templates/tab-sweep.mjs",
-      "commit": "fe06e91eea79c3ae918b3f716644006dbaf67918",
-      "sha256": "5570fafc304a0262855782d9d5397d643ad79feb6acba8c945ab3feb905f035b"
+      "commit": "6835ae301a729a105d9f9d875f29490ee803c1ef",
+      "sha256": "400676c9de9f48a71d6f6ec82f0d7a290ab946a7e24a96a51c235716d51a2414"
     },
     "scripts/token-usage.mjs": {
       "template": "skills/engineering/setup-workflow/templates/token-usage.mjs",

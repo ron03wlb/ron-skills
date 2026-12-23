@@ -59,7 +59,7 @@
 //     分頁已開才失敗（tui-timeout、send、orca，帶 handle）時照樣寫 collector（#784：沒紀錄時下一輪照印 RETRO_DUE、重試再開一個分頁），
 //     下一輪印 RETRO_RUNNING <handle>，滿 2 小時帶 stuck=；分頁關掉後才再到期。
 //     RETRO_RESUME 時第一個 prompt 是 `/retro-collect 接續 <key>（…）`，開成功後刪掉該 key 的 paused 標記，triggers.log 的 event 是 resume、多帶 key。
-//     開分頁走 orca-session-split.mjs 的 openCountedSession（#622）：全機帳本（pilot-capacity.mjs）已滿時不開，印 `RETRO_START_FAILED capacity <合計>/<上限> [<repo>=<n>...] +1`；
+//     開分頁走 orca-session-split.mjs 的 openCountedSession（#622）：全機帳本（pilot-capacity.mjs）已滿時不開，印 `RETRO_START_FAILED capacity <合計>/<上限> [<repo>=<n>...] +1 → node scripts/pilot-capacity.mjs wait 1`；
 //     開成功時記一筆 `retro` session 列，repo 是 coordinator checkout 的目錄名（同 Probe 的 `--capacity <repo>`），由 Probe 每輪刷新或在收集者結束時清掉。
 //     開成功時（CoS item 89：自動觸發沒接上卻沒人發現，要留證據）也在 --collect-in 的 `.scratch/retro/triggers.log`（JSONL）追加一行
 //     `{"time","event":"start","trigger":"count"|"age"|"count+age","uncollected","oldestHours","handle","threshold":{"count","ageHours"}}`，

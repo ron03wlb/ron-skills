@@ -102,11 +102,11 @@
 //   沒帶旗標時同帶 `--capacity --repo-cap 4`；--capacity 照舊可帶（無作用），--repo-cap <n> 換掉 repo 上限；只有顯式 --no-capacity 才兩項都略過、不讀也不寫帳本
 //   （--no-capacity 和 --capacity、--repo-cap 一起帶是用法錯誤）。下面寫「帶 --capacity」「帶 --repo-cap」的段落都是指這個預設。
 // 全機上限（#178）：帶 --capacity 時，動手前先以同目錄 pilot-capacity.mjs 的 check 合計全機帳本、加上這次要派的人數（--fresh 是 1）：
-//   超過 $PILOT_MACHINE_WORKER_CAP 就只印 `STOP capacity <合計>/<上限> [<repo>=<n>...] +<人數>`（計入的列，#408）、exit 4，不寫 checkpoint、不建 worktree、不開分頁；沒超過先印 `CAPACITY ok <合計>/<上限>`。
+//   超過 $PILOT_MACHINE_WORKER_CAP 就只印 `STOP capacity <合計>/<上限> [<repo>=<n>...] +<人數> → node scripts/pilot-capacity.mjs wait <人數>`（計入的列，#408）、exit 4，不寫 checkpoint、不建 worktree、不開分頁；沒超過先印 `CAPACITY ok <合計>/<上限>`。
 //   $PILOT_MACHINE_WORKER_CAP 空白時先印 `CAPACITY_ENV_MISSING PILOT_MACHINE_WORKER_CAP default 4 → 告訴人：設在 ~/.claude/settings.json 的 env`，照預設 4 比（#396、#494）。
 //   --no-capacity 時不讀帳本。帳本的本 repo 那一列由 pilot-probe.mjs --capacity 每輪更新，所以派工前要先跑過這一輪的 probe。
 //   有成員 DISPATCHED 時（#353），最後以帳本本 repo 那一列的現值加上派出人數改寫那一列（pilot-capacity 的 report，讀寫在同一把鎖裡），
-//   印 `REPORTED <repo> <running> <合計>/<上限>`：同一輪連續兩次 dispatch，第二次的合計就含第一次的成員。<repo> 是主 checkout 的目錄名，
+//   印 `REPORTED <repo> <running> <合計>/<上限> [<repo>=<n>...]`：同一輪連續兩次 dispatch，第二次的合計就含第一次的成員。<repo> 是主 checkout 的目錄名，
 //   Probe 的 `--capacity <repo>` 要用同一個名稱。寫不進帳本時 stderr 印 `WARN capacity-report <原因>`，exit 不變。
 // 單一 repo 上限（#353）：帶 --repo-cap <n> 時，動手前先數本 repo `.scratch/pilot/` 開著（current 不是 closed）的 batch checkpoint 的 running 列
 //   （這次要派的成員自己的列不算，免得重跑時重複計），加上這次要派的人數：超過 <n> 就只印 `STOP capacity repo <合計>/<n>`、exit 4，什麼都不動；
@@ -138,7 +138,7 @@ import { claimedBy, defaultSession } from './issue-pool.mjs';
 import { orca, reportScreenTail, sendPrompt, sendToSession, waitTuiReady } from './orca-session-send.mjs';
 import { closeIfAllMoved, dropHeld, exitIfLocked, updateCheckpoint, withCheckpointLock } from './lib/pilot-store.mjs';
 import { ADAPTER, changedUnits, memberOverlaps, parseBatch, pilotFiles, pilotSection, screenLines } from './pilot-probe.mjs';
-import { envMissingLines, check as capacityCheck, ledgerPath, machineCap, report as capacityReport, stopLine as capacityStopLine } from './pilot-capacity.mjs';
+import { envMissingLines, check as capacityCheck, ledgerPath, machineCap, report as capacityReport, reportedLine, stopLine as capacityStopLine } from './pilot-capacity.mjs';
 import { recordTitle, withState } from './tab-state.mjs';
 
 const USAGE = '用法：node scripts/pilot-dispatch.mjs <batch key> <n>:<slug>... [--claim] [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]（需要 ORCA_CLI_COMMAND；容量檢查預設做，--repo-cap 預設 4）\n'
@@ -1249,8 +1249,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const reportDispatched = count => {
       if (!capacity || !count) return;
       try {
-        const { running, total, cap } = capacityReport(ledgerPath(), basename(main), count, { add: true });
-        console.log(`REPORTED ${basename(main)} ${running} ${total}/${cap}`);
+        console.log(reportedLine({ repo: basename(main), ...capacityReport(ledgerPath(), basename(main), count, { add: true }) }));
       } catch (error) {
         console.error(`WARN capacity-report ${error.message}`);
       }

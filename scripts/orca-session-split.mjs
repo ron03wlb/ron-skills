@@ -12,7 +12,7 @@
 // 帶它（adapter 的 `Coordinator model:` 宣告）；本支的命令列不讀 adapter、不帶 `--model`，其他用途開的 session 都是裸 `claude`。
 //
 // `--capacity <repo> --kind fix|retro`（#622：tooling fix unit 與 /retro-collect 收集者跑完整檢查，卻不是 batch 成員）：開分頁前以同目錄 pilot-capacity.mjs 的
-//   帳本鎖裡預留一個名額（合計＋1，兩個呼叫者不會同時拿到最後一個），超過上限就印 `STOP capacity <合計>/<上限> [<repo>=<n>...] +1`、不開；
+//   帳本鎖裡預留一個名額（合計＋1，兩個呼叫者不會同時拿到最後一個），超過上限就印 `STOP capacity <合計>/<上限> [<repo>=<n>...] +1 → node scripts/pilot-capacity.mjs wait 1`、不開；
 //   分頁開好後（送出失敗而 STOP 時也是）預留列換成分頁的 handle，分頁沒開成時刪掉；換 handle 失敗（含預留列已不在帳本，原因 `pending-row-missing`）時 stderr 印 `WARN capacity-record <原因> → <補記指令（先 close 預留列再 open）>`；帳本讀寫失敗時印 `STOP capacity ledger <原因>`、不開。這筆 session 列
 //   之後由 pilot-probe.mjs `--capacity <repo>` 每輪刷新或在 terminal 結束時清掉。兩個旗標要一起給；`<repo>` 同 Probe 的 `--capacity <repo>`（主 checkout 的目錄名）。
 //   $PILOT_MACHINE_WORKER_CAP 空白時先印 CAPACITY_ENV_MISSING 那一行（pilot-capacity.mjs）。
