@@ -62,8 +62,8 @@
     },
     "scripts/ci-run.mjs": {
       "template": "skills/engineering/setup-workflow/templates/ci-run.mjs",
-      "commit": "3c72a47276793e8288d4979041c43cec5d32bbfc",
-      "sha256": "ab1357dd1f766a45ddc02ba868232c450a9559c62d64809a733aadca264ff60a"
+      "commit": "107671d0e26dd87292b119582078c34fa79a5189",
+      "sha256": "17d486c470398fdf2976e12d27b943916bec74d8feee73ed7d07d824764c7146"
     },
     "scripts/claude-hook-bang-space.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-bang-space.mjs",
