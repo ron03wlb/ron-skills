@@ -43,6 +43,9 @@
 // 另攔 `grep -o` 的 pattern 有兩個以上 `.\{0,<n>\}`／`.{0,<n>}`／`[^.]\{0,<n>\}` 且第二大的 n ≥ 40（前後文各取 n 字）：內建規則，不需要旗標，見 wideGrepReason。
 //   Claude Code 的 grep 是 ugrep，兩段寬範圍重複常報 `exceeds complexity limits`、exit 2（隨資料而變；單邊 1000 可，`-P` 不受影響）。訊息「grep -o 的 pattern 前後都有 `.{0,n}`」；actionable：專案有 `scripts/doc-excerpt.mjs`（以 $CLAUDE_PROJECT_DIR 判斷）時
 //   改用 `node scripts/doc-excerpt.mjs '<詞>' <檔案>…`，否則改用 Python（retro spay2 bdabcbed#1：#295 後同一錯又踩兩次，doc-excerpt.mjs 沒人導過去）。
+// 另攔 `git grep` 的 pattern 以寬範圍開頭（`.{0,<n>}X`，n ≥ 40；不論有沒有 `-o`）：見 slowGitGrepReason。git 的 regex 引擎不報錯但極慢，
+//   docs/agents 上 20 秒跑不完，一支曾吃約 11 核超過 6 分鐘；`-P` 同樣式 0.12 秒（retro spay2 11e23c08#1、3750d946）。
+//   訊息「git grep 的 pattern 以 `.{0,n}` 開頭」；actionable：改用 `git grep -P`，或同上的 doc-excerpt.mjs／Python。
 // 另攔 `while`／`until` 迴圈裡的 `pgrep -f`（內建規則，見 selfMatchLoopReason）：訊息「while／until 迴圈裡的 `pgrep -f` 會比對到執行這個迴圈的 shell 本身」；
 //   actionable：改用 run_in_background 的完成通知，或取 pid 後 `while kill -0 <pid>`（retro spay2 1a01bf03#1：#961 worker 卡 2 小時）。
 // 另攔讓 HEAD 離開分支的 `git checkout <rev>`（不帶路徑，含 `git checkout <rev> --` 後面沒有路徑）與 `git switch --detach`／`-d`、`git checkout --detach`（內建規則，見 detachReason）：
@@ -1299,6 +1302,7 @@ function simpleCommands(command) {
  * `grep -n -o '.\{0,120\}\(STOP_INTEGRATED\|MERGED_OPEN\).\{0,120\}' docs/agents/*.md` → ugrep `exceeds complexity limits`、exit 2）。
  * 只看以 grep／egrep／ugrep 開頭的段落（`command grep`、帶路徑的 grep 是 GNU grep，不攔）；`-P` 走 PCRE 不受影響，不攔；
  * 沒有 `-o` 或只有一個重複（單邊前後文）時 ugrep 跑得動，不攔。
+ * `git grep` 不是 ugrep，另見 slowGitGrepReason。
  * @param {string} command Bash tool 的完整指令
  * @returns {boolean} 要拒絕時為 true
  */
@@ -1325,6 +1329,40 @@ export function wideGrepReason(command) {
       if ((upperBounds(arg).sort((a, b) => b - a)[1] ?? 0) >= WIDE_MIN) wide = true;
     }
     if (only && wide && !perl) return true;
+  }
+  return false;
+}
+
+// pattern（或其中一個分支、群組）開頭的範圍重複，ERE 寫 `{0,120}`、BRE 寫 `\{0,120\}`；BRE 的分支與群組也要跳脫。
+const LEADING_REPEAT = {
+  E: /(?:^|[|(])(?:\.|\[\^?\]?[^\]]*\])\{\d*,(\d+)\}/g,
+  G: /(?:^|\\[|(])(?:\.|\[\^?\]?[^\]]*\])\\\{\d*,(\d+)\\\}/g,
+};
+const GREP_TYPE = { '--extended-regexp': 'E', '--basic-regexp': 'G', '--fixed-strings': 'F', '--perl-regexp': 'P' };
+
+/**
+ * `git [全域選項] grep` 的 pattern 以寬範圍開頭（retro spay2 11e23c08#1、3750d946）：git 的 regex 引擎從每個位置重試，吃滿 CPU 數分鐘。
+ * 實測（git 2.43，spay2 docs/agents）：`.{0,110}X.{0,130}`、`.{0,110}X` 逾時，`X.{0,130}` 0.08 秒、`-P` 0.12 秒；與 `-o` 無關。
+ * 只看開頭上限 ≥ WIDE_MIN 者；`-P`、`-F` 不攔，pattern 種類以最後一個旗標為準，`--` 之後是路徑、不看。
+ * @param {string} command Bash tool 的完整指令
+ * @returns {boolean} 要拒絕時為 true
+ */
+export function slowGitGrepReason(command) {
+  for (const words of simpleCommands(command)) {
+    let at = 0;
+    while (at < words.length && (LEADING_WORD.test(words[at]) || /^\w+=/.test(words[at]))) at++;
+    if (!/^(?:\S*\/)?git$/.test(words[at] ?? '')) continue;
+    for (at++; words[at]?.startsWith('-');) at += GIT_GLOBAL_WITH_ARG.has(words[at]) ? 2 : 1;
+    if (words[at] !== 'grep') continue;
+    const rest = words.slice(at + 1);
+    const args = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest;
+    let type = 'G';
+    for (const arg of args) {
+      if (arg.startsWith('--')) type = GREP_TYPE[arg] ?? type;
+      else if (arg.startsWith('-')) type = arg.slice(1).split(SHORT_WITH_ARG)[0].match(/[EGFP]/g)?.at(-1) ?? type;
+    }
+    const pattern = LEADING_REPEAT[type];
+    if (pattern && args.some(arg => [...arg.replace(/^-\w*e(?=.)/, '').matchAll(pattern)].some(([, high]) => Number(high) >= WIDE_MIN))) return true;
   }
   return false;
 }
@@ -1783,9 +1821,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         + `分隔字改加引號（${op}'${delimiter}'），本文要用的 shell 變數改由環境變數或 argv 傳入（例：\`python3 - "$S" ${op}'${delimiter}'\` 讀 sys.argv[1]，或 \`export S\` 後讀 os.environ）；`
         + '真的要命令替換時改寫成 `$(…)`，字面反引號寫成 `\\``。\n');
     }
-    if (wideGrepReason(command)) {
+    const slowGitGrep = slowGitGrepReason(command);
+    if (slowGitGrep || wideGrepReason(command)) {
       const excerpt = existsSync(join(process.env.CLAUDE_PROJECT_DIR || '.', 'scripts', 'doc-excerpt.mjs'));
-      deny('拒絕：grep -o 的 pattern 前後都有 `.{0,n}`，Claude Code 的 grep（ugrep）會報 `exceeds complexity limits`、exit 2。'
+      deny((slowGitGrep ? '拒絕：git grep 的 pattern 以 `.{0,n}` 開頭，git 的 regex 引擎會吃滿 CPU 數分鐘。改用 `git grep -P`（同樣式不到 1 秒），或'
+        : '拒絕：grep -o 的 pattern 前後都有 `.{0,n}`，Claude Code 的 grep（ugrep）會報 `exceeds complexity limits`、exit 2。')
         + (excerpt ? "改用 `node scripts/doc-excerpt.mjs '<詞>' <檔案>…`（前後各取 60 字，`--width <n>` 調整）。\n"
           : '改用 Python 讀檔，以 `re.finditer` 取比對處前後的字。\n'));
     }
