@@ -7,7 +7,7 @@ import { hookCpu, linearShapes, spawnHook, unexpectedHookExits, unfinishedExport
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AMBIGUOUS_QUOTE, UNCERTAIN_SHAPE, BUILTIN_BACKGROUND_ONLY, backgroundJobReason, bypassReason, chainedHandoff, chainedLongWaitReason, chainedNote, detachReason, exitGateReason, exitGateRewrite, foregroundReason, pipeStatusReason, heredocBacktickReason, probeFilterReason, scratchpadDir, selfMatchLoopReason, symlinkedSedReason, wideGrepReason, writesFile } from './claude-hook-git-bypass.mjs';
+import { AMBIGUOUS_QUOTE, UNCERTAIN_SHAPE, BUILTIN_BACKGROUND_ONLY, backgroundJobReason, bypassReason, chainedHandoff, chainedLongWaitReason, chainedNote, detachReason, exitGateReason, exitGateRewrite, foregroundReason, pipeStatusReason, heredocBacktickReason, probeFilterReason, scratchpadDir, selfMatchLoopReason, symlinkedSedReason, wideGrepReason, slowGitGrepReason, writesFile } from './claude-hook-git-bypass.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const script = fileURLToPath(new URL('./claude-hook-git-bypass.mjs', import.meta.url));
@@ -746,10 +746,33 @@ test('wideGrepReason：沒有 -o、單邊、範圍小、固定次數、-P、GNU 
   for (const command of ["grep -o 'foo' a.md", "grep -n 'foo' a.md", "grep -E 'a.{0,3}b.{0,3}' a.md",
     String.raw`grep -n -o 'running each.\{0,250\}' a.md`, "grep -o 'x.{0,250}' a.md", "grep -oE '.{0,20}x.{0,900}' a.md",
     String.raw`grep -o '.\{120\}x.\{200\}' a.md`, "grep -oP '.{0,120}x.{0,120}' a.md", "command grep -oE '.{0,120}x.{0,120}' a.md",
-    "/usr/bin/grep -oE '.{0,120}x.{0,120}' a.md", "grep -A3 -e '.{0,120}x.{0,120}' a.md",
+    "/usr/bin/grep -oE '.{0,120}x.{0,120}' a.md", "git grep -oE '.{0,120}x.{0,120}' a.md", "grep -A3 -e '.{0,120}x.{0,120}' a.md",
     "echo \"grep -o '.{0,120}x.{0,120}' a.md\"", "python3 - <<'EOF'\nimport os\nos.system(\"grep -o '.{0,120}x.{0,120}' a.md\")\nEOF",
-    "git grep -oE '.{0,120}x.{0,120}' a.md",
   ]) assert.equal(wideGrepReason(command), false, command);
+});
+
+// retro spay2 11e23c08#1（#1405 驗證期間吃約 11 核 368 秒）、3750d946（#1379，超過 120 秒）的原指令。
+const WIDE_GIT_GREP = "git grep -noiE '.{0,140}(checks-macos|macos-job|兩個 job|macOS job|兩個必要|兩項必要).{0,160}' -- ':!*.html' ':!*land.test'";
+
+test('slowGitGrepReason：pattern 以寬範圍開頭時不論有沒有 -o 都攔下', () => {
+  for (const command of [WIDE_GIT_GREP, "git grep -noE '.{0,110}X.{0,130}'", "git grep -nE '.{0,110}X'", "/usr/bin/git grep -nE 'a|.{0,110}X' docs",
+    "cd /w && git -C /w/a -c grep.lineNumber=true --no-pager grep --extended-regexp -e '.{0,60}x' HEAD -- docs",
+    String.raw`git grep -no '.\{0,60\}x.\{0,60\}' -- docs`, "git grep -P -nE '.{0,110}X'", "git grep -nEe'[^.]{0,110}X'",
+  ]) assert.equal(slowGitGrepReason(command), true, command);
+});
+
+test('slowGitGrepReason：-P、-F、BRE 字面大括號、只有後文、範圍小、路徑與字串裡的字樣不攔', () => {
+  for (const command of ["git grep -noP '.{0,110}X.{0,130}'", "git grep -nF '.{0,110}X.{0,130}'", "git grep -n '.{0,110}X.{0,130}'", "git grep -noE 'X.{0,130}'",
+    "git grep -nE 'a.{0,60}|b.{0,60}'", "git grep -noE '.{0,20}X.{0,900}'", "git grep -nE foo -- '.{0,110}X'", "git log -G '.{0,110}X' -E",
+    "git commit -m \"擋下 git grep -noE '.{0,110}X.{0,130}'\"", "echo ok # git grep -noE '.{0,110}X.{0,130}'",
+  ]) assert.equal(slowGitGrepReason(command), false, command);
+});
+
+test('hook：寬範圍 git grep 被拒，訊息指向 git grep -P', () => {
+  const result = spawnHook('node', [script], { input: JSON.stringify({ tool_input: { command: WIDE_GIT_GREP } }), encoding: 'utf8' });
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /git grep 的 pattern 以 `\.\{0,n\}` 開頭.*改用 `git grep -P`/);
+  assert.doesNotMatch(result.stderr, /ugrep/);
 });
 
 test('hook：寬範圍 grep -o 被拒；專案有 scripts/doc-excerpt.mjs 時指向它，否則指向 Python', t => {
@@ -1619,7 +1642,7 @@ test('shell 形狀語料：每個切字的 export 都在逾時內結束', () => 
   const failures = unfinishedExports(new URL('./claude-hook-git-bypass.mjs', import.meta.url), {
     bypassReason: [], backgroundJobReason: [LONG_WAIT], probeFilterReason: [WHOLE_OUTPUT], exitGateReason: [['batch-merge.mjs']],
     exitGateRewrite: ['batch-merge.mjs', '/tmp/log'], pipeStatusReason: [], foregroundReason: [LONG_WAIT, false], chainedHandoff: [],
-    chainedLongWaitReason: [LONG_WAIT], writesFile: [], chainedNote: [], wideGrepReason: [], selfMatchLoopReason: [], detachReason: [], symlinkedSedReason: [], heredocBacktickReason: [],
+    chainedLongWaitReason: [LONG_WAIT], writesFile: [], chainedNote: [], wideGrepReason: [], slowGitGrepReason: [], selfMatchLoopReason: [], detachReason: [], symlinkedSedReason: [], heredocBacktickReason: [],
   }, { cwd: outsideRepo });
   assert.deepEqual(failures, []);
 });
