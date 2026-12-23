@@ -155,7 +155,7 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CI_PENDING_EXIT, CI_UNAVAILABLE_EXIT, DEFAULT_JOB, upstreamDriftNames } from './ci-run.mjs';
 import { slotCommand, slotDelegatedLine, slotTimeoutLine } from './heavy-slot.mjs';
-import { acquireLanding, batchMembers, CheckpointLocked, dropRegressing, exitIfLocked, gateIssues, heldIssues, openGates, pidAlive, postlandEntries, runInStageWorktree, unaskedConfirms, updateCheckpoint, WORKER_STATE } from './lib/pilot-store.mjs';
+import { acquireLanding, batchMembers, CheckpointLocked, dropRegressing, exitIfLocked, gateIssues, heldIssues, openGates, pidAlive, postlandEntries, runInStageWorktree, unaskedConfirms, updateCheckpoint, WORKER_STATE, workerAlive, workerStart } from './lib/pilot-store.mjs';
 
 const USAGE = '用法：node scripts/pilot-land.mjs <batch key> [--branch retro/<x>] [--check-command <指令>] [--integration <分支>] [--main <分支>] [--resolver <模組>] [--load-max <n>] [--worker-state <路徑>] [--macos-job <名稱>] | sync-main [同上選項，不含 --branch] | push --title <標題> [同 sync-main 的選項]（--branch 時 key 是 req-<n>；門檻預設 $PILOT_LOAD_MAX，再來 3 × 核心數；在主 checkout 跑；沒有 stage worktree 時要 ORCA_CLI_COMMAND）';
 const LOAD = /^\d+(\.\d+)?$/;
@@ -997,59 +997,6 @@ async function detachAndRelay(detached) {
   if (/^\d+$/.test(exitText)) return Number(exitText);
   process.stderr.write(`pilot-land: 工作行程 ${pid} 沒留下 exit code 就結束（被 kill？）\n`);
   return 1;
-}
-
-/**
- * `/proc/<pid>/stat` 的狀態與開始時間（開機後的 clock ticks，不隨牆鐘調整而變）。
- * 有 /proc 而 pid 不在時 'gone'；沒有 /proc（macOS）或讀不了時 undefined，改用 ps。
- */
-function procStat(pid) {
-  let text;
-  try {
-    text = readFileSync(`/proc/${pid}/stat`, 'utf8'); // portability-ok: 沒有 /proc（macOS）時 procStat 回 undefined，改用 ps
-  } catch (error) {
-    return error.code === 'ENOENT' && existsSync('/proc/self/stat') ? 'gone' : undefined; // portability-ok: 只在有 /proc 時把 ENOENT 當成行程不在
-  }
-  // 命令名（第 2 欄）在括號裡、可能含空白與括號：從最後一個 ')' 之後數，第 3 欄是狀態、第 22 欄是 starttime。
-  const fields = text.slice(text.lastIndexOf(')') + 1).trim().split(/\s+/);
-  return /^\d+$/.test(fields[19] ?? '') ? { state: fields[0], start: fields[19] } : undefined;
-}
-
-/**
- * 行程的身分：有 /proc 時 `proc <starttime ticks>`，否則 `ps <lstart>`；讀不到時 undefined。
- * 只在沒有 /proc 時比 lstart：它是 btime + starttime 算出來的，WSL 牆鐘被調整時 btime 跟著變，同一個行程的 lstart 就變了（#965）。
- */
-export function workerStart(pid) {
-  const proc = procStat(pid);
-  if (proc && proc !== 'gone') return `proc ${proc.start}`;
-  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', env: childEnv, stdio: ['ignore', 'pipe', 'ignore'] });
-  const start = ps.status === 0 ? ps.stdout.trim() : '';
-  return start ? `ps ${start}` : undefined;
-}
-
-/**
- * 自己起的工作行程還在：true；確定不在了（kill 0 失敗、殭屍、或身分不是起它時讀到的，pid 被重用）：false；
- * 查不出來（沒有 /proc 而 ps 非 0 結束或沒輸出，kill 0 仍成功）：undefined，呼叫端當成還在、下一輪再查。
- * 不看命令列：`--title` 或 ps 的輸出寬度都會讓命令列裡沒有 `pilot-land`，活著的工作行程被當成已死（#844 review）。ps 跑不起來時只看 kill 0。
- * @param {number} pid
- * @param {string | undefined} since workerStart 在起它時讀到的身分
- */
-export function workerAlive(pid, since) {
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    if (error.code !== 'EPERM') return false;
-  }
-  const proc = procStat(pid);
-  if (proc === 'gone') return false;
-  // /proc 讀得到時只信它：起它時只拿到 ps 身分（那次 /proc 讀不了）也不改比 lstart，寧可少認一次 pid 重用，也不讓牆鐘調整判它已死（#965 review）。
-  if (proc) return proc.state !== 'Z' && (!since?.startsWith('proc ') || since === `proc ${proc.start}`);
-  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'stat=', '-o', 'lstart='], { encoding: 'utf8', env: childEnv, stdio: ['ignore', 'pipe', 'ignore'] });
-  if (ps.error) return true;
-  const [, stat, start] = ps.stdout.trim().match(/^(\S+)\s+(.*)$/) ?? [];
-  if (ps.status !== 0 || !stat) return undefined;
-  if (stat.startsWith('Z')) return false;
-  return !since?.startsWith('ps ') || `ps ${start}` === since;
 }
 
 /**
