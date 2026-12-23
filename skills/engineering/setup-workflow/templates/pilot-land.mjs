@@ -1013,9 +1013,17 @@ async function detachAndRelay(detached) {
     }
   };
   const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  // 工作行程結束時寫 exit 檔；沒寫就不在了（被 kill）時每秒查一次（workerAlive 也認得出殭屍與被重用的 pid）。
+  // 工作行程結束時寫 exit 檔；沒寫就不在了（被 kill）時約每秒查一次（workerAlive 也認得出殭屍與被重用的 pid）。
   // 查不出結果（ps 暫時失敗，kill 0 仍成功）不算死，繼續等（#965）。
-  for (let i = 1; !existsSync(files.exit) && (i % 20 || workerAlive(pid, since) !== false); i++) {
+  // 間隔以單調時鐘的經過時間算，不數圈數：暫停較慢的機器上每圈不只 50 ms，數圈數會拖成兩三秒（#1040）。
+  let checkedAt = performance.now();
+  const workerGone = () => {
+    if (performance.now() - checkedAt < 1000) return false;
+    const gone = workerAlive(pid, since) === false;
+    checkedAt = performance.now();
+    return gone;
+  };
+  while (!existsSync(files.exit) && !workerGone()) {
     drain();
     pause(50);
   }
