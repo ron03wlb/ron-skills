@@ -95,7 +95,7 @@ Not defects:
 
 新專案導入：照 [ron-skills 交付流程](https://ron-skills-workflow.pages.dev/site/) 分 L1 基本、L2 守門、L3 常駐三級導入（來源 [docs/workflow/](docs/workflow/README.md)）；入口是在該 repo 輸入 `/setup-workflow`（[SKILL.md](skills/engineering/setup-workflow/SKILL.md)）：偵測等級與擴充、下一級的進入條件都符合才建議往上一級（否則維持），經人確認後寫 tracker、label、domain docs 與 adapter（以 `ADAPTER.md` 為骨架），並複製 script 正本、在 `docs/agents/workflow-templates.json` 記錄每個副本的 ron-skills commit 與 sha256；已導入的專案用 `/setup-workflow health` 體檢等級標示錯誤、分歧、隱性跨 repo 依賴、adapter 缺段落與 macOS 平台的可攜性違規，只回報不寫檔。pilot 要在其他 worktree 跑 git 時，照 ADAPTER.md 的 **Permissions** 段複製 [templates/pilot_git.py](skills/engineering/issue-run/templates/pilot_git.py)，allow 只放行該腳本，不寫 `git -C *`（中間的 `*` 能夾帶 git 選項，Claude Code 每次啟動都會警告）。
 
-流程站由 [workflow-site.yml](.github/workflows/workflow-site.yml) 在合入 `main` 的內容動到 `docs/workflow/` 時重跑 `bin/check --upstream`（含機密與私有網址掃描）、以 wrangler 部署 `docs/workflow/` 到 Cloudflare Pages，再逐檔比對公開網址；PR 只跑檢查。第一次設定由 Operator 執行 [scripts/setup-workflow-site.sh](scripts/setup-workflow-site.sh)，建立 Pages 專案、只有 Pages 編輯權限的 token 與 GitHub secret。
+流程站由 [workflow-site.yml](.github/workflows/workflow-site.yml) 在合入 `main` 的內容動到 `docs/workflow/` 時與每天（台北 04:00，補上失敗的部署）重跑 `bin/check --upstream`（含機密與私有網址掃描）、以 wrangler 部署 `docs/workflow/` 到 Cloudflare Pages，再逐檔比對公開網址；PR 只跑檢查。第一次設定由 Operator 執行 [scripts/setup-workflow-site.sh](scripts/setup-workflow-site.sh)，建立 Pages 專案、只有 Pages 編輯權限的 token 與 GitHub secret。
 
 新增或改動 skill 的入口時，在新 session 實際觸發一次才算完成。被 `/loop` 驅動的 skill 必須可由 Skill tool 呼叫（不設 `disable-model-invocation`），`bin/sync-skills --check` 以 `scripts/check-loop-invocable.mjs` 檢查。skill 引用的每一行 adapter Pilot 設定，都必須是 ADAPTER.md Pilot 段的條目，`--check` 以 `scripts/check-pilot-lines.mjs` 檢查。
 
