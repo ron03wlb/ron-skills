@@ -483,7 +483,7 @@ test('CLI --start：全機上限已滿時不開分頁，印 RETRO_START_FAILED c
   writeFileSync(ledger, `spay2\t2\t${new Date().toISOString()}\n`);
   const started = run('--start');
   assert.equal(started.status, 4, started.stderr);
-  assert.equal(started.stdout, 'RETRO_START_FAILED capacity 3/2 spay2=2 +1\n');
+  assert.equal(started.stdout, 'RETRO_START_FAILED capacity 3/2 spay2=2 +1 → node scripts/pilot-capacity.mjs wait 1\n');
   assert.doesNotMatch(existsSync(log) ? readFileSync(log, 'utf8') : '', /terminal create/);
   assert.equal(existsSync(join(root, '.scratch/retro/collector')), false);
 });
