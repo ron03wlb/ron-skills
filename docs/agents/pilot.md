@@ -30,7 +30,7 @@
 
 - **Scripts ahead.** 見 [pilot-exceptions.md](pilot-exceptions.md)：Probe 印 `SCRIPT_AHEAD`，或印 `ADAPTER_AHEAD` 那一輪要跑整合分支才有的腳本時讀。
 
-- **Pool.** 見 [pilot-round.md](pilot-round.md)：Pick 選下一批（列池子、挑成員、細化 `needs-triage`）時讀；整條用 `node scripts/adapter-line.mjs 'Pool'` 取。
+- **Pool.** 見 [pilot-round.md](pilot-round.md)：Pick 選下一批（列池子、挑成員、細化 `needs-triage`）時讀。
 
 - **Triage brief.** 見 [pilot-round.md](pilot-round.md)：Pick 時要把 `needs-triage` 單交給子代理細化，寫它的 prompt 前讀；整條用 `node scripts/adapter-line.mjs 'Triage brief'` 取。
 
@@ -44,7 +44,7 @@
 
 - **Brief check.** 見 [pilot-round.md](pilot-round.md)：Dispatch 派 tooling fix unit 之前讀，用 `node scripts/adapter-line.mjs 'Brief check'` 只取這一條；worker 的 brief 不跑它。
 
-- **Dispatch.** 見 [pilot-round.md](pilot-round.md)：Dispatch 認領、開 worktree 與派 worker 時讀；整條用 `node scripts/adapter-line.mjs 'Dispatch'` 取。
+- **Dispatch.** 見 [pilot-round.md](pilot-round.md)：Dispatch 認領、開 worktree 與派 worker 時讀。
 
 - **Dispatch steps.** 見 [pilot-exceptions.md](pilot-exceptions.md)：要查 `pilot-dispatch.mjs` 對每個成員依序做什麼（認領檢查、建 worktree、Bare guard、開分頁、送出 `/issue-run <n> --worker <主 checkout>/.scratch/pilot/batch-<key>.md`）與 `STOP <n> not-claimed`、`worktree-branch` 的成因時讀。
 
@@ -60,13 +60,13 @@
 
 - **Agent rows.** 記在 batch checkpoint 的成員行（見 Batch）；worker 自己開的 subagent 不另外記。
 
-- **Probe.** 見 [pilot-round.md](pilot-round.md)：每輪 Reconcile 跑 Probe 前讀（Entry 時取一次，之後條目沒改就不必重取）；整條用 `node scripts/adapter-line.mjs 'Probe'` 取。
+- **Probe.** 見 [pilot-round.md](pilot-round.md)：每輪 Reconcile 跑 Probe 前讀（Entry 時取一次，之後條目沒改就不必重取）。
 
 - **Probe lines.** 見 [pilot-exceptions.md](pilot-exceptions.md)：Probe 印了 Probe 條目沒處理的行（如 `OVERLAP`、`MOVE`、`PARKED`、`UNPARK`、`UNPARK_FRESH`、`UNBLOCKED`、`ADAPTER_AHEAD`、`SCRIPT_AHEAD`、`HOOK_BEHIND`、`BLOCKER_OPEN_SCOPE`、`SCOPE_CHANGED`、`DEPS_PROSE`、`RESTAGE`、`REGRESSING`、`PUSH_PARKED`、`MAIN_PAUSED`）時讀，查單一行名用 `node scripts/doc-excerpt.mjs --entry 'Probe lines' '<行名>' docs/agents/pilot-exceptions.md`。
 
 - **Hold flag.** 見 [pilot-exceptions.md](pilot-exceptions.md)：Probe 印 `HOLD`、`PAUSED`，或要設、清、看、暫停、恢復 hold 時讀。
 
-- **Stage.** 見 [pilot-round.md](pilot-round.md)：批次成員都 DONE 或 STOP、要 Stage、Regression、Integrate 時讀；整條用 `node scripts/adapter-line.mjs 'Stage'` 取。
+- **Stage.** 見 [pilot-round.md](pilot-round.md)：批次成員都 DONE 或 STOP、要 Stage、Regression、Integrate 時讀。
 
 - **Stage conflict.** 見 [pilot-conflict.md](pilot-conflict.md)：`pilot-land.mjs` 印 `RESOLVED` 或 `STOP conflict` 時讀。
 
