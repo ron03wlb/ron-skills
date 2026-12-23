@@ -56,7 +56,7 @@ if (round.act === 'gates' || round.act === 'gates-hang') writeFileSync(checkout 
 if (round.act === 'commit') spawnSync('git', ['-C', checkout, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', '-m', 'x', '-p', 'pilot/integration', 'pilot/integration^{tree}'], { encoding: 'utf8' }).stdout.trim()
   .replace(/.+/, sha => spawnSync('git', ['-C', checkout, 'update-ref', 'refs/heads/pilot/integration', sha]));
 if (round.ledger !== undefined) writeFileSync(process.env.PILOT_WORKERS_LEDGER, round.ledger);
-if (round.act === 'ledger-dir') { rmSync(process.env.PILOT_WORKERS_LEDGER, { force: true }); mkdirSync(process.env.PILOT_WORKERS_LEDGER); }
+if (round.act === 'ledger-dir') { rmSync(process.env.PILOT_WORKERS_LEDGER, { recursive: true, force: true }); mkdirSync(process.env.PILOT_WORKERS_LEDGER); }
 for (const [name, content] of Object.entries(round.files ?? {})) writeFileSync(checkout + '/' + name, content);
 if (round.act === 'unstreak') rmSync(checkout + '/.scratch/pilot/idle-wait.json', { force: true });
 if (round.act === 'hang' || round.act === 'gates-hang') await new Promise(resolve => setTimeout(resolve, 60_000));
