@@ -6,7 +6,7 @@
 // 有變化才結束、喚醒 coordinator，不再排 ScheduleWakeup（issue-pilot SKILL 的 Report and sleep）。
 // 每 interval 秒讀一次：同目錄 pilot-probe.mjs 的輸出（不帶 --apply、--status，只讀）、`<主 checkout>/.scratch/pilot/gates.md` 的內容、
 // 整合分支的 HEAD。第一輪是基準，之後任一項變了就印這一輪的全部變化並結束：
-//   probe 只算基準沒有的行（比對前去掉隨時間變動的數字：oldest=、RUNNING／stuck-after 分鐘、SLOT_HELD／SLOT_WAIT 秒、HANDOFF_CONTEXT tokens，#673；少了行不算（#802 例外：候選行被全機上限擋住時，帳本名額空出算，見 WAKE capacity）：gate 被回答、請求處理完會反映在 gates.md 或下一個新行）；gate 檔比整份內容（人回答 gate 不一定改 probe 輸出）。
+//   probe 只算基準沒有的行（比對前去掉隨時間變動的數字：oldest=、RUNNING／stuck-after 分鐘、SLOT_HELD／SLOT_WAIT 秒、HANDOFF_CONTEXT tokens，#673；SLOW 連同分鐘與來源當成 RUNNING，基準是 RUNNING、SLOT_* 的成員變成 SLOW 不算，#1001；少了行不算（#802 例外：候選行被全機上限擋住時，帳本名額空出算，見 WAKE capacity）：gate 被回答、請求處理完會反映在 gates.md 或下一個新行）；gate 檔比整份內容（人回答 gate 不一定改 probe 輸出）。
 //
 // 用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--worker-state <路徑>] [--interval <秒>] [--max-wait <秒>] [--wait-load [--load-max <n>]]
 //   --integration、--main 原樣交給 probe，--integration 也是要讀 HEAD 的分支（預設 pilot/integration）；
@@ -181,6 +181,8 @@ export const stable = line => line
   .replace(/\boldest=\S+/g, 'oldest=*')
   .replace(/\bstuck=\S+/g, 'stuck=*')
   .replace(/^(WORKER \S+ RUNNING) \d+/, '$1 *')
+  // 慢但在動（#1001）與 RUNNING 同一個 key：沒有可做的事。
+  .replace(/^(WORKER \S+) SLOW \d+ \S+$/, '$1 RUNNING *')
   .replace(/^(WORKER \S+ STUCK stuck-after) \d+/, '$1 *')
   .replace(/^(WORKER \S+ SLOT_(?:HELD|WAIT)) \d+/, '$1 *')
   .replace(/^(SLOT_(?:HELD|WAIT)) \d+/, '$1 *')
@@ -191,7 +193,12 @@ const CANDIDATE = /^(?:RETRO_DUE|POOL_READY|POOL_TRIAGE)\b/;
 /** 基準與本輪快照比較，傳回要印的 WAKE 行（空陣列＝仍閒置）。 */
 export function wakeLines(base, now) {
   const seen = new Set(base.probe.map(stable));
-  const out = now.probe.filter(line => !seen.has(stable(line))).map(line => `WAKE probe ${line}`);
+  // #1001：檢查跑完（SLOT_* 結束）後變成 SLOW 也沒有可做的事；WAITING 不算，等待結束要喚醒（#864）。
+  const slotted = line => {
+    const worker = line.match(/^(WORKER \S+) SLOW /)?.[1];
+    return worker !== undefined && (seen.has(`${worker} SLOT_HELD *`) || seen.has(`${worker} SLOT_WAIT *`));
+  };
+  const out = now.probe.filter(line => !seen.has(stable(line)) && !slotted(line)).map(line => `WAKE probe ${line}`);
   // #802：基準有待辦候選又被全機上限擋著，之後名額空出（帳本合計 total >= cap → total < cap）要喚醒；仍滿、只是組成變了不算。
   if (base.capacity && now.capacity && base.probe.some(line => CANDIDATE.test(line)) && base.capacity.total >= base.capacity.cap && now.capacity.total < now.capacity.cap) {
     out.push(`WAKE capacity ${now.capacity.total}/${now.capacity.cap}`);
