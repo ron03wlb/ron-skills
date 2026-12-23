@@ -1429,6 +1429,13 @@ test('bypassReason：讀法不確定且原文有繞過字樣才拒絕（#993）'
     'a=([1<<2]=x)\ngit push --no-verify\n2]=x',
     'echo $(true)#x; git commit -m "say \\"hi; there\\"" -n',
     'echo $(true)#1; git "commit" -m "a; head b" -n',
+    // review 第 2 輪：引號外的 `\'`、雙引號替換裡又帶一層替換
+    "echo $(true)#it\\'s; git commit -m 'fix; echo x' -n",
+    `echo $(true)#it\\'s; git commit -m "docs; head it's" -n`,
+    'echo "$(cat <<<x\ngit commit -m "$(echo a)" -n\n)"',
+    'echo "$(git commit -m "$(echo a)" -n)"',
+    'echo "$(: ${x:-)}\ngit push --no-verify)"',
+    'echo "$(case a in a) git push --no-verify;; esac)"',
     `bash -c${' '.repeat(79)}'git push --no-verify'`,
     ': ${x:-$(echo })#}; git push --no-verify',
   ]) assert.ok(bypassReason(command), command);
@@ -1471,6 +1478,9 @@ test('bypassReason：直譯器字串後面的字串可能是同一個 git 的參
     'os.system("%s %s" % ("true; git push", "--no-verify"))',
     'os.system("%s %s" % ("true; git push", "echo --no-verify"))',
     'x=["true; git push","cat --no-verify"]; os.system(x[0]+" "+x[1])',
+    'x=["true; git push","echo --no-verify"]; os.system(" ".join(x))',
+    'a,b="true; git push","echo --no-verify"; os.system(a+" "+b)',
+    'x=["true; git push","echo --no-verify"]; os.system(f"{x[0]} {x[1]}")',
     'subprocess.run(["git","push","-o","a; git is","echo x","--no-verify"])',
     'cases = ["echo hi && git status", "--no-verify"]',
   ]) assert.equal(bypassReason(`python3 -c '${code}'`), '--no-verify', code);
@@ -1478,7 +1488,7 @@ test('bypassReason：直譯器字串後面的字串可能是同一個 git 的參
 });
 
 test('heredocBacktickReason：) 後的註解、含 $ 的分隔字與空分隔字（#993）', () => {
-  for (const command of ["(true)# it's\ncat <<EOF\n`x`\nEOF", 'cat <<E${x:-"a"}\n`x`', ': $((1<<2))\n\t2\ncat <<EOF\n`x`\nEOF\n2', ': $(true)#\'a\'\ncat <<EOF\n`x`\nEOF']) {
+  for (const command of ["(true)# it's\ncat <<EOF\n`x`\nEOF", 'cat <<E${x:-"a"}\n`x`', 'cat <<E\\\nF\n`x`\nEF', ': $((1<<2))\n\t2\ncat <<EOF\n`x`\nEOF\n2', ': $(true)#\'a\'\ncat <<EOF\n`x`\nEOF']) {
     assert.ok(heredocBacktickReason(command), command);
   }
   for (const command of ["cat <<''\n`x`\n\necho ok", "echo $((1<<2)); echo `date`", ': ${#x} "$(( (1+2) * 3 ))"\necho `date`']) assert.equal(heredocBacktickReason(command), null, command);

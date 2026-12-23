@@ -135,7 +135,6 @@ export const DEEP_SHAPES = [
 
 /**
  * 約 100 KB 的重複片段，整支 hook 要在 1 秒內結束（ron-skills #993）：逾時不擋，平方成長等於放行。
- * 掃描步數用完時以 exit 2 拒絕也算結束（here-doc 分隔字一直沒換行的那個形狀）。
  */
 export const LINEAR_SHAPES = ['"$((" ', '$(( ', "$'\\'' ", '(")" ', '<<a '].map(unit => unit.repeat(Math.ceil(100_000 / unit.length)))
   // 讀法不確定時的原文比對也要線性

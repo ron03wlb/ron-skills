@@ -45,7 +45,7 @@ for (const shell of ['bash', 'zsh']) {
   const available = spawnSync(shell, ['-c', 'true']).status === 0;
   test(`差分：${shell} 真的執行到繞過的形狀都被擋`, { skip: !available && `${shell} 不存在` }, async () => {
     const dir = mkdtempSync(join(outsideRepo, `${shell}-`));
-    const bypassed = await bypassedShapes(differentialShapes(7), { dir, shell });
+    const bypassed = await bypassedShapes(differentialShapes(11), { dir, shell });
     assert.ok(bypassed.length > 500, `只有 ${bypassed.length} 個形狀執行到繞過，語料或假 git 壞了`);
     const allowed = bypassed.filter(command => !bypassReason(command) && !heredocBacktickReason(command));
     assert.equal(allowed.length, 0, `${allowed.length}/${bypassed.length} 個放行，例如：\n${allowed.slice(0, 10).map(c => JSON.stringify(c)).join('\n')}`);

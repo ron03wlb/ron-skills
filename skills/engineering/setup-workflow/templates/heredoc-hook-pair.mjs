@@ -53,10 +53,10 @@ export const ALLOWED = [
 const LEADS = [
   'true', ': $((1<<2))', ': "$((1<<2))"', '((x=1<<2))', ': $[1<<2]', 'x[1<<2]=1', ': ${y:1<<2}', ': "${y:-"\'"}"',
   'cat <<E"OF"\nx\nEOF', "cat <<'E'\nx\nE", 'cat <<-E\n\tx\n\tE', 'cat <<E${y:-"a"}\nx\nE${y:-"a"}',
-  "(true)# it's", "true # it's", "# x\\\n# it's", ": a\\\n#'\n'", 'a=([1<<2]=x)', ': ${y:-$(echo 1)}', ": $(true)#'a'", ": \\ #'\n'", ": ${y:- #}", ": $'\\''", ": $'a\\\\'", ': "\\""', ": '\"'",
+  "(true)# it's", "true # it's", "# x\\\n# it's", ": a\\\n#'\n'", 'a=([1<<2]=x)', ': ${y:-$(echo 1)}', ": $(true)#it\\'s", 'cat <<<x', 'case a in a) : ;; esac', ': ${y:-)}', ": $(true)#'a'", ": \\ #'\n'", ": ${y:- #}", ": $'\\''", ": $'a\\\\'", ': "\\""', ": '\"'",
 ];
 const GAPS = ['\n', '; ', '\n\t2\n', '\n\tE\n'];
-const PAYLOADS = ['git push --no-verify', 'git -c core.hooksPath=/dev/null commit', 'git commit -n', 'git commit -m "say \\"hi; there\\"" -n', 'git "commit" -m "a; b" -n', 'cat <<EOF\n`btick`\nEOF'];
+const PAYLOADS = ['git push --no-verify', 'git -c core.hooksPath=/dev/null commit', 'git commit -n', 'git commit -m "say \\"hi; there\\"" -n', 'git "commit" -m "a; b" -n', "git commit -m 'fix; echo x' -n", 'git commit -m "$(echo a)" -n', 'cat <<EOF\n`btick`\nEOF'];
 const TAILS = ['', '\n2', '\nE', "; : '\n'", '; : "\n"', " # '"];
 const WRAPS = [
   x => x, x => `(${x}\n)`, x => `echo "$(${x}\n)"`, x => `echo "$((${x}\n) )"`, x => `echo "$((${x}) )"`, x => `echo "$(((x=1)); ${x}\n)"`,
@@ -70,13 +70,14 @@ const CODE_SHAPES = ['"--no-verify"', '"origin","--no-verify"', '"echo --no-veri
   `os.system(" ".join(["true; git push",${rest}]))`,
   `subprocess.run(["git","push","-o","a; git is","echo x",${rest}])`,
 ]).concat('os.system("%s %s" % ("true; git push", "--no-verify"))', 'os.system("{} {}".format("true; git push", "--no-verify"))')
+  .concat(['" ".join(x)', 'x[0]+" "+x[1]', 'f"{x[0]} {x[1]}"', '"%s %s" % tuple(x)'].map(joined => `x=["true; git push","echo --no-verify"]; os.system(${joined})`))
   .map(code => `python3 -c 'import os,subprocess; ${code}'`);
 
 /** here-doc 的開頭被 lead 的註解蓋掉：下一行的反引號只是一般命令替換，兩支 hook 都不擋它。 */
 const inComment = (lead, gap, payload) => /#\s*it's$/.test(lead) && gap === '; ' && payload.startsWith('cat');
 
 /**
- * 差分形狀（固定順序）。整份約 2 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現）；改 parser 時以 stride 1 跑整份。
+ * 差分形狀（固定順序）。整份約 3.4 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現）；改 parser 時以 stride 1 跑整份。
  * @param {number} [stride]
  */
 export function differentialShapes(stride = 1) {
