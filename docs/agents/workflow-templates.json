@@ -72,8 +72,8 @@
     },
     "scripts/claude-hook-bash-pitfalls.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-bash-pitfalls.mjs",
-      "commit": "564b6ffc90620cad6d6a117adb90bd461a6a4c0b",
-      "sha256": "3cee9a29200e4a30792b0d03cebd1f55880037b055c3b008e4a35f2e01981463"
+      "commit": "013b43a5c5bf234a9f089efb65798a7c23c44d5b",
+      "sha256": "ad20c02c0c33629108f31a92bcf5dfcc0d198a1c9eec410fa73b6d9167cdaf4c"
     },
     "scripts/claude-hook-language.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-language.mjs",
@@ -102,8 +102,8 @@
     },
     "scripts/doc-excerpt.mjs": {
       "template": "skills/engineering/setup-workflow/templates/doc-excerpt.mjs",
-      "commit": "527d4bb6f8515c2a72c416f455ee706de2de1284",
-      "sha256": "27936a943d5e022ea46fe15f827c923549467e3883e26006b75003470a2fc70c"
+      "commit": "013b43a5c5bf234a9f089efb65798a7c23c44d5b",
+      "sha256": "60839171a9a77a34fa5eb85dd0f7168ce3204b6b42972360986c0f91feece28c"
     },
     "scripts/gh-tracker.mjs": {
       "template": "skills/engineering/setup-workflow/templates/gh-tracker.mjs",
@@ -257,8 +257,8 @@
     },
     "scripts/pilot-land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-land.mjs",
-      "commit": "ba6df70e52c0e17aaaf3dd2a0cffcc42aeb477ba",
-      "sha256": "6d60d80d4b6c895bfe77fcdb71e7dc6ed76d64cd26195057fa5037c5e3f3f55b"
+      "commit": "013b43a5c5bf234a9f089efb65798a7c23c44d5b",
+      "sha256": "2290913a16b7a9d6763eced9b59823396d8e5efeb846996a665343292ff19faa"
     },
     "scripts/pilot-pr-body.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-pr-body.mjs",
@@ -267,8 +267,8 @@
     },
     "scripts/pilot-probe.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-probe.mjs",
-      "commit": "ea123481d61552646bca8505744f64c5cf3cb504",
-      "sha256": "63e2597974d820b2966b0e1ffdb8045b0d6e85920bdd836a66d39c09a1e4684c"
+      "commit": "013b43a5c5bf234a9f089efb65798a7c23c44d5b",
+      "sha256": "d68759329b4e8915c1e2f7ea0160c434dfb78777b37b1d40525bd97db236fbe3"
     },
     "scripts/pilot-register.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-register.mjs",
@@ -282,8 +282,8 @@
     },
     "scripts/pilot-retro-due.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-retro-due.mjs",
-      "commit": "cdfe2fae0b5634d2bc2bb6864b16efca9d887cac",
-      "sha256": "6f077c9921906e4a01d1dbd582e029f5c548b8e38e73b0738c0ebc82224c7647"
+      "commit": "013b43a5c5bf234a9f089efb65798a7c23c44d5b",
+      "sha256": "f42d4207fa4cb1388dc8c28ef03e7f8b7e0c9a2e02a69517b8976550071555fa"
     },
     "scripts/pilot-sources.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-sources.mjs",

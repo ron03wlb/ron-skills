@@ -448,6 +448,24 @@ test('CLI：retro commit 只在 retro/<key> 分支上（還沒合入）時計畫
   assert.equal(run().stdout, 'RETRO_RUNNING plan-1208c 1 oldest=9.0h\n');
 });
 
+test('CLI：stopped 後 retro commit 只多了 CI 暫存分支 ci/<sha>（本機與 origin）時不算落地，不印 RETRO_DUE；進了 main 才算（#1014）', t => {
+  let git;
+  const { root, run } = landedPlan(t, '1208c', g => {
+    git = g;
+    g('checkout', '-q', '-b', 'retro/1208c');
+    g('commit', '-q', '--allow-empty', '-m', 'chore: retro 1208c hook 攔 sed');
+    g('update-ref', 'refs/heads/ci/88c7b32f6b17', 'HEAD');
+    g('update-ref', 'refs/remotes/origin/ci/88c7b32f6b17', 'HEAD');
+    g('checkout', '-q', 'main');
+  });
+  appendFileSync(join(root, '.scratch/retro/triggers.log'), `${JSON.stringify({ time: new Date(NOW - HOUR).toISOString(), event: 'collect', key: '1208c', stopped: true })}\n`);
+  assert.equal(run().stdout, 'RETRO_RUNNING plan-1208c 1 oldest=9.0h\n');
+  git('update-ref', '-d', 'refs/heads/ci/88c7b32f6b17');
+  assert.equal(run().stdout, 'RETRO_RUNNING plan-1208c 1 oldest=9.0h\n', '只剩 origin/ci');
+  git('merge', '-q', '--no-ff', 'retro/1208c', '-m', 'Merge pull request #867 from someone/retro/1208c');
+  assert.match(run().stdout, /^RETRO_DUE 1 /);
+});
+
 test('CLI：main 上只有別的 key（1208cc、1208c2）的 retro commit 時 plan-1208c 仍算在跑', t => {
   const { run } = landedPlan(t, '1208c', git => {
     git('commit', '-q', '--allow-empty', '-m', 'chore: retro 1208cc hook 攔 sed');

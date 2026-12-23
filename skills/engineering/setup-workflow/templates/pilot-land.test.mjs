@@ -1094,6 +1094,98 @@ test('名額 0、sync-main 的 CI_PENDING：STOP load ci-pending，重跑沿用�
   assert.equal(f.checks(), '');
 });
 
+// #1007：resolver 解不了的 sync-main 衝突，coordinator 在 stage worktree 手動合併、解完 commit 後重跑要能接著走（原本重新合併、又 abort）。
+/** 兩邊都改 same.txt：第一次 sync-main STOP conflict。`resolve(text)` 在 stage worktree 手動合併、把 same.txt 寫成 text 後 commit，傳回 SHA。 */
+function conflictedSync(t, upstreamFiles = {}) {
+  const extraEnv = {};
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv });
+  const upstream = withOrigin(f, { upstream: { 'same.txt': 'up\n', ...upstreamFiles }, integration: { 'same.txt': 'int\n' } });
+  const tip = git(f.repo, 'rev-parse', 'pilot/integration');
+  const stopped = f.land('sync-main');
+  assert.equal(stopped.last, 'STOP conflict sync-main same.txt=main:other', stopped.stdout + stopped.stderr);
+  const resolve = text => {
+    spawnSync('git', ['-C', f.stageTree, 'merge', '--no-ff', 'origin/main'], { env });
+    write(f.stageTree, { 'same.txt': text });
+    git(f.stageTree, 'add', 'same.txt');
+    git(f.stageTree, 'commit', '-q', '--no-edit');
+    return git(f.stageTree, 'rev-parse', 'HEAD');
+  };
+  return { f, extraEnv, upstream, tip, resolve };
+}
+
+const assertSynced = (f, result, sha) => {
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(result.lines, [`RESUME sync-main ${sha} merge`, `SYNCED ${sha} CHECK_PASS tests 1+2`]);
+  assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), sha);
+  assert.equal(git(f.repo, 'branch', '--list', 'pilot/stage-sync-main'), '');
+};
+
+test('#1007 sync-main 衝突手動解完 commit 後重跑：沿用那個合併、在它上面跑 Regression、快轉整合分支、刪分支；parent 原有的標記樣內容不算沒解', t => {
+  const { f, resolve } = conflictedSync(t, { 'sample.txt': '<<<<<<< a\n=======\n>>>>>>> b\n' });
+  const sha = resolve('int\nup\n');
+  assert.equal(f.checks(), '');
+  assertSynced(f, f.land('sync-main'), sha);
+  assert.equal(f.checks(), 'check \n');
+});
+
+test('#1007 手動合併之後 origin/main 又前進、或分支上是單一 parent 的 commit：不沿用，重新合併 STOP conflict', t => {
+  const advanced = conflictedSync(t);
+  advanced.resolve('int\nup\n');
+  write(advanced.f.repo, { 'later.txt': 'later\n' });
+  git(advanced.f.repo, 'add', 'later.txt');
+  git(advanced.f.repo, 'commit', '-qm', 'later');
+  git(advanced.f.repo, 'push', '-q', 'origin', 'main');
+  const stacked = conflictedSync(t);
+  stacked.resolve('int\nup\n');
+  git(stacked.f.stageTree, 'commit', '-q', '--allow-empty', '-m', 'on top');
+  for (const { f, tip } of [advanced, stacked]) {
+    const result = f.land('sync-main');
+    assert.equal(result.last, 'STOP conflict sync-main same.txt=main:other', result.stdout + result.stderr);
+    assert.ok(!result.stdout.includes('RESUME'), result.stdout);
+    assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), tip);
+    assert.equal(f.checks(), '');
+  }
+});
+
+test('#1007 手動合併的 Regression 沒過：不合入、保留解法，重跑在同一個 SHA 上再跑一次 Regression，通過才快轉', t => {
+  const { f, extraEnv, tip, resolve } = conflictedSync(t);
+  const sha = resolve('int\nup\n');
+  extraEnv.FAKE_CHECK_EXIT = '1';
+  for (let i = 0; i < 2; i++) {
+    const failed = f.land('sync-main');
+    assert.deepEqual(failed.lines, [`RESUME sync-main ${sha} merge`, 'STOP regression sync-main 1'], failed.stdout + failed.stderr);
+    assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), tip);
+  }
+  extraEnv.FAKE_CHECK_EXIT = '0';
+  assertSynced(f, f.land('sync-main'), sha);
+  assert.equal(f.checks(), 'check \ncheck \ncheck \n');
+});
+
+test('#1007 手動合併還留著衝突標記：STOP conflict-markers sync-main <檔>:<行>、不跑 Regression；amend 解掉後 SYNCED', t => {
+  const { f, tip, resolve } = conflictedSync(t);
+  resolve('<<<<<<< HEAD\nint\n=======\nup\n>>>>>>> origin/main\n');
+  const marked = f.land('sync-main');
+  assert.equal(marked.status, 4, marked.stdout + marked.stderr);
+  assert.equal(marked.last, 'STOP conflict-markers sync-main same.txt:1 same.txt:3 same.txt:5');
+  assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), tip);
+  assert.equal(f.checks(), '');
+  write(f.stageTree, { 'same.txt': 'int\nup\n' });
+  git(f.stageTree, 'commit', '-q', '-a', '--amend', '--no-edit');
+  assertSynced(f, f.land('sync-main'), git(f.stageTree, 'rev-parse', 'HEAD'));
+});
+
+test('#1007 pilot-land 自己合出的 sync-main 合併 Regression 沒過：重跑照舊重新合併，不印 RESUME', t => {
+  const extraEnv = { FAKE_CHECK_EXIT: '1' };
+  const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }], extraEnv });
+  withOrigin(f, { upstream: { 'up.txt': 'up\n' }, integration: { 'int.txt': 'int\n' } });
+  assert.equal(f.land('sync-main').last, 'STOP regression sync-main 1');
+  extraEnv.FAKE_CHECK_EXIT = '0';
+  const again = f.land('sync-main');
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  assert.equal(again.lines.length, 1, again.stdout);
+  assert.match(again.last, /^SYNCED [0-9a-f]{40} CHECK_PASS tests 1\+2$/);
+});
+
 // #857：macOS 專屬的失敗（#478、#840、#855、#858）要到 Push gate 的 PR 才看得到，那時批次已合進整合分支。
 // `--macos-job <名稱>`：批次改到 .mjs、.sh 或 bin/ 底下的檔時，交給 CI 的 Regression 另外要求這個 job（ci-run `--job checks,<名稱> --dispatch`）。
 test('needsMacos（#857）：變更檔有 .mjs、.sh 或 bin/ 底下的檔才要加跑 macOS；全是文件不用', () => {

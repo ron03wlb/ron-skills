@@ -27,12 +27,12 @@
 //     標題沒換（#649：收完的分頁停在處理中｜，狀態列殘留「1 shell still running」或「← 1 agent」，連續 12 小時印 RETRO_RUNNING）時，
 //     以檔案為準：紀錄的啟動時刻之後 reports/ 有檔、或 triggers.log 有 collect 行，就是收完了（collectedSince）。
 //     例外（#907）：啟動後最新一筆 collect 行帶 `"stopped": true`（落地沒完成：收集者還在等 CI、或被 --pause 暫停）時，報告和那一行都不算收完，
-//     除非那個 key 的 retro commit 已落在非 retro 分支上（retroLanded）；沒有 stopped 欄位的舊行照舊算收完。同一條規則也用在 key 的判斷（finishedKey）：
+//     除非那個 key 的 retro commit 已落在非 retro、非 `ci/` 分支上（retroLanded）；沒有 stopped 欄位的舊行照舊算收完。同一條規則也用在 key 的判斷（finishedKey）：
 //     stopped 後 --pause 的 key 印 RETRO_RESUME <key>（pilot 暫停中印 RETRO_WAIT paused <key>），不是 RETRO_DUE。
 //     手動開的收集者（沒經 --start、分頁標題沒有狀態前綴；CoS item 89：term_41eb9968「Retro-collect retro-candidates issues」收 20 張時這裡印了 RETRO_DUE）
 //     由計畫檔認：--collect-in 的 `.scratch/retro/plan-<key>.md` 最近 4 小時內改過，而且還沒有 `reports/<日期>-<key>.md`、triggers.log 也沒有這個 key 的
-//     collect 行（retro-collect 的 Close 兩者都寫，落地失敗也寫），而且這個 key 的 retro commit 還沒落在非 retro 分支上（retroLanded，#874：別的 repo 的收集借這裡落地時，這裡永遠不會有報告或 collect 行；
-//     本機 refs/heads、refs/remotes 底下短名稱不含 `retro/` 的 ref 上有 commit message 符合 `retro[ /]<key>` 的 commit 就算落地，不 fetch）時印 RETRO_RUNNING plan-<key>；超過 4 小時沒動的計畫檔當作中斷，不擋下一次。
+//     collect 行（retro-collect 的 Close 兩者都寫，落地失敗也寫），而且這個 key 的 retro commit 還沒落在非 retro、非 `ci/` 分支上（retroLanded，#874：別的 repo 的收集借這裡落地時，這裡永遠不會有報告或 collect 行；
+//     本機 refs/heads、refs/remotes 底下短名稱不含 `retro/`、也不是 CI 暫存分支 `ci/<sha>`（#1014）的 ref 上有 commit message 符合 `retro[ /]<key>` 的 commit 就算落地，不 fetch）時印 RETRO_RUNNING plan-<key>；超過 4 小時沒動的計畫檔當作中斷，不擋下一次。
 //   空手收集（#913：認領全被搶，最新一筆 collect 行的每一項都是 `left out`）後一小時內印 RETRO_RUNNING empty-<key>：認領者還活著時不一輪開一個空手分頁，滿一小時後認領者已停就由下一個收集者 --take-stale 接手。
 //   暫停中的收集（#725：1127a 暫停在安全點，恢復後這裡印 RETRO_DUE、開新分頁送 /retro-collect，和接手 worker 撞同一批候選）：
 //     --collect-in 的 `.scratch/retro/<key>/paused`（--pause 寫，`<ISO 時刻> <原因>`；不改計畫檔格式）在、而且該 key 還沒有報告或 collect 行時，
@@ -322,9 +322,10 @@ export function stuckSince(collectIn, now) {
 }
 
 /**
- * key 的 retro commit 已落在非 retro 分支上（#874）：本機 refs/heads、refs/remotes 底下短名稱不含 `retro/` 的 ref，有 commit message（`--grep` 比對整個 message）
+ * key 的 retro commit 已落在非 retro、非 `ci/` 分支上（#874）：本機 refs/heads、refs/remotes 底下短名稱不含 `retro/`、也不是 `ci/<sha>` 的 ref，有 commit message（`--grep` 比對整個 message）
  * 符合 `retro[ /]<key>`（key 後面不是英數字）的 commit，例如 `chore: retro 1208c …`、`Merge pull request #867 from <owner>/retro/1208c`、
- * `Merge branch 'retro/1208c' into 'main'`。`retro/<key>` 與 `origin/retro/<key>` 落地前就有那個 commit，不算。不 fetch。
+ * `Merge branch 'retro/1208c' into 'main'`。`retro/<key>` 與 `origin/retro/<key>` 落地前就有那個 commit，不算。
+ * CI 的暫存分支 `ci/<sha>` 與 `origin/ci/<sha>` 指向還沒落地的 retro commit，也不算（#1014）。不 fetch。
  * 只算 committer date 在 `since`（計畫檔的 mtime；拿不到用現在）往前 LANDED_WINDOW_DAYS 天之後的 commit：key 是 `<MMDD><字母>`，
  * 明年同一天的 key 不能撞到今年已在 main 上的 commit，舊 commit 內文提到 `retro <key>` 也不算；落地在計畫檔之後，7 天留給暫停後接續的收集。
  * 不是 git repo、git 失敗、沒有符合的 ref 時當作沒落地。
@@ -333,7 +334,7 @@ export function retroLanded(collectIn, key, since = Date.now()) {
   const git = args => spawnSync('git', args, { cwd: collectIn, encoding: 'utf8', timeout: 30000, killSignal: 9, maxBuffer: 16 * 1024 * 1024 });
   const refs = git(['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes']);
   if (refs.error || refs.status !== 0) return false;
-  const names = refs.stdout.split('\n').filter(ref => ref && !/^refs\/(heads|remotes)\/(.*\/)?retro\//.test(ref) && !/\/HEAD$/.test(ref));
+  const names = refs.stdout.split('\n').filter(ref => ref && !/^refs\/(heads|remotes)\/(.*\/)?retro\//.test(ref) && !/^refs\/(heads|remotes\/[^/]+)\/ci\//.test(ref) && !/\/HEAD$/.test(ref));
   if (!names.length) return false;
   const pattern = `retro[ /]${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^A-Za-z0-9]|$)`;
   const found = git(['log', '-E', '-i', '-1', '--format=%H', `--since=${new Date(since - LANDED_WINDOW_DAYS * 24 * HOUR).toISOString()}`, `--grep=${pattern}`, ...names, '--']);
