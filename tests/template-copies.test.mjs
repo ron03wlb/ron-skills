@@ -45,8 +45,7 @@ function staleStamps(entries, cwd) {
   }).map(([path, { commit }]) => `${path} ${commit}`);
 }
 const STALE_FIX = '清單的 commit 不是 HEAD 的祖先（多半是 --staged 在 wip commit 上記下 HEAD，之後 wip 被 squash 或 rebase）：'
-  + '副本內容與正本不同時，在 squash 後的分支 git add 正本後重跑 ' + RECOPY + '（stamp 改記現在的 HEAD）；'
-  + '內容相同時它印 SAME、不改 stamp（#769），把清單那筆 commit 改成 git log -1 --format=%H -- <正本> 印的祖先 commit 再一起 commit（#674）';
+  + '在 squash 後的分支重跑 ' + RECOPY + '（正本有改先 git add）：內容相同印 SAME，過時的 stamp 一樣改記現在的 HEAD（#998），再把清單一起 commit';
 
 test('合併進行中：另一邊帶進來的 stamp 是 MERGE_HEAD 的祖先也算，兩邊都不是才算過時（retro 1206a）', () => {
   const repo = mkdtempSync(join(realTmpdir(), 'template-copies-merge-'));

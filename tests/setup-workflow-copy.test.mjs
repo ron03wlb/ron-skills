@@ -508,6 +508,50 @@ test('--staged：只有 COPY／UPDATE 的副本記 HEAD，SAME 且 sha256 一致
   assert.equal(after['scripts/a.mjs'].sha256, sha256(join(target, 'scripts/a.mjs')));
 });
 
+// #998：wip commit 上複製、壓成單一 commit 後重跑，SAME 的項目整筆不動就留著不是 HEAD 祖先的 stamp，commit 被擋。
+const stamps = target => Object.fromEntries(Object.entries(JSON.parse(readFileSync(join(target, MANIFEST), 'utf8')).copies).map(([path, entry]) => [path, entry.commit]));
+const all = commit => ({ 'scripts/a.mjs': commit, 'scripts/b.mjs': commit, 'scripts/lib/pre.mjs': commit });
+
+test('--staged：SAME 的副本（含帶入的相依）記的 commit 不再是 HEAD 的祖先（wip 被 squash，物件在或已不在）時改記 HEAD', t => {
+  const { source, target, copier, commit } = fixture(t);
+  write(join(source, TPL), { 'b.mjs': 'export const b = 2;\n' });
+  git(source, 'commit', '-qam', 'wip');
+  const wip = git(source, 'rev-parse', 'HEAD');
+  assert.equal(run(copier, target, '--no-tests', '--staged', 'a').status, 0);
+  assert.deepEqual(stamps(target), all(wip));
+  git(source, 'reset', '-q', '--soft', commit);
+  const result = run(copier, target, '--no-tests', '--staged', 'a');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^SAME scripts\/b\.mjs$/m);
+  assert.deepEqual(stamps(target), all(commit));
+  // 壓掉的 commit 被 gc 之後 merge-base 是 exit 128，不是 1。
+  const manifest = JSON.parse(readFileSync(join(target, MANIFEST), 'utf8'));
+  for (const entry of Object.values(manifest.copies)) entry.commit = 'f'.repeat(40);
+  write(target, { [MANIFEST]: `${JSON.stringify(manifest, null, 2)}\n` });
+  assert.equal(run(copier, target, '--no-tests', '--staged', 'a').status, 0);
+  assert.deepEqual(stamps(target), all(commit));
+});
+
+test('--staged：合併進行中 MERGE_HEAD 的祖先 stamp、淺 clone 查不到祖先關係時，SAME 的項目不動', t => {
+  const { source, target, copier, commit } = fixture(t);
+  git(source, 'switch', '-qc', 'other');
+  git(source, 'commit', '-qm', 'other', '--allow-empty');
+  const theirs = git(source, 'rev-parse', 'HEAD');
+  assert.equal(run(copier, target, '--no-tests', '--staged', 'a').status, 0);
+  git(source, 'switch', '-q', 'main');
+  git(source, 'commit', '-qm', 'mine', '--allow-empty');
+  git(source, 'merge', '-q', '--no-ff', '--no-commit', 'other');
+  assert.equal(run(copier, target, '--no-tests', '--staged', 'a').status, 0);
+  assert.deepEqual(stamps(target), all(theirs));
+  git(source, 'commit', '-qm', 'merged');
+  const shallow = join(source, '../shallow');
+  git(source, 'clone', '-q', '--depth', '1', `file://${source}`, shallow);
+  assert.notEqual(spawnSync('git', ['-C', shallow, 'cat-file', '-e', theirs], { env }).status, 0);
+  const result = run(join(shallow, 'skills/engineering/setup-workflow/scripts/copy-templates.mjs'), target, '--no-tests', '--staged', 'a');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(stamps(target), all(theirs));
+});
+
 // #454 第 2 項：--staged 對每個 UPDATE 印整份 diff（就是剛暫存的改動，git diff --cached 已有），agent 得接 grep 才看得到結果行。
 test('--staged 的 UPDATE 只印結果行、不接 diff；沒帶 --staged 照舊接 diff', t => {
   const { source, target, copier } = fixture(t);

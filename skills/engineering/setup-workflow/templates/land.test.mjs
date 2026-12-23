@@ -8,7 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { mergeSample } from './test/fake-orca.mjs';
 import { GH_SAMPLES } from './test/gh-samples.mjs';
-import { checksVerdict, failedLogLines, firstSentence, pickMergedPr, pickPr, rollupBucket, rollupChecks } from './land.mjs';
+import { checksTimeoutReason, checksVerdict, failedLogLines, firstSentence, pickMergedPr, pickPr, rollupBucket, rollupChecks } from './land.mjs';
 import { gateLoop, killGroup } from './test/gate-loop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
@@ -762,7 +762,7 @@ test('PR 的 head 一直沒更新到 push 的 SHA：STOP checks-timeout，不合
 
   const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' });
   assert.equal(result.status, 4);
-  assert.equal(last(result), `STOP checks-timeout 40 → 重跑同一指令接著等（pending：尚無 checks）：node ${script} feature --body-file ${body}`);
+  assert.equal(last(result), `STOP checks-timeout 40 → 重跑同一指令接著等（pending：尚無 checks）：LAND_CHECKS_TIMEOUT_MS=500 node ${script} feature --body-file ${body}`);
   assert.doesNotMatch(calls(), /^gh pr merge /m);
   assert.equal(prs()[0].state, 'OPEN');
 });
@@ -775,7 +775,7 @@ test('checks pass、checks-macos 還在跑時逾時：STOP checks-timeout 帶 pe
 
   const result = land(['feature', '--body-file', body, '--check-command', 'bin/check --upstream'], wt, { LAND_CHECKS_TIMEOUT_MS: '500' });
   assert.equal(result.status, 4, result.stdout + result.stderr);
-  assert.equal(last(result), `STOP checks-timeout 40 → 重跑同一指令接著等（pending：checks-macos）：node scripts/land.mjs feature --body-file ${body} --check-command 'bin/check --upstream'`);
+  assert.equal(last(result), `STOP checks-timeout 40 → 重跑同一指令接著等（pending：checks-macos）：LAND_CHECKS_TIMEOUT_MS=500 node scripts/land.mjs feature --body-file ${body} --check-command 'bin/check --upstream'`);
   assert.doesNotMatch(calls(), /^gh pr merge /m);
   assert.equal(prs()[0].state, 'OPEN');
 });
@@ -899,6 +899,27 @@ test('沒有只被略過的檢查：不查必要檢查，讀一次就合併（#9
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.doesNotMatch(calls(), BRANCH_QUERY);
   assert.equal(calls().match(CHECK_POLL).length, 1);
+});
+
+// #991 第 1 項（#702 再犯）：箭頭後的指令沒帶期限時，照著重跑會一直停在預設 480 秒。上面的整合測試涵蓋「呼叫端有設」；
+// 「沒設」要等 480 秒才走得到，直接測匯出的函式。
+const reasonWith = env => checksTimeoutReason(40, [{ name: 'checks-macos', bucket: 'pending' }], 'node scripts/land.mjs feature', [], env);
+
+test('STOP checks-timeout：沒設 LAND_CHECKS_TIMEOUT_MS 時指令帶 1800000，並註明要在背景跑（#991）', () => {
+  // 空字串照 CHECKS_TIMEOUT_MS 的讀法等於沒設；不是數字的值不能原樣貼回 shell，也當沒設。
+  for (const env of [{}, { LAND_CHECKS_TIMEOUT_MS: '' }, { LAND_CHECKS_TIMEOUT_MS: '  ' }, { LAND_CHECKS_TIMEOUT_MS: '8m; true' }]) {
+    assert.equal(reasonWith(env), 'checks-timeout 40 → 重跑同一指令接著等，須用 Bash run_in_background 在背景跑（前景呼叫 600 秒就被中斷）（pending：checks-macos）：LAND_CHECKS_TIMEOUT_MS=1800000 node scripts/land.mjs feature', JSON.stringify(env));
+  }
+});
+
+test('STOP checks-timeout：設了 LAND_CHECKS_TIMEOUT_MS 時指令沿用該值，前後空白不帶進那一行（#991）', () => {
+  assert.equal(reasonWith({ LAND_CHECKS_TIMEOUT_MS: ' 900000\n' }), 'checks-timeout 40 → 重跑同一指令接著等（pending：checks-macos）：LAND_CHECKS_TIMEOUT_MS=900000 node scripts/land.mjs feature');
+});
+
+test('STOP checks-timeout：有 LAND_RERUN_COMMAND 時那一行不加期限也不加註記（#991）', () => {
+  for (const extra of [{}, { LAND_CHECKS_TIMEOUT_MS: '500' }]) {
+    assert.equal(reasonWith({ LAND_RERUN_COMMAND: 'node scripts/land.mjs feature', ...extra }), 'checks-timeout 40 → 重跑同一指令接著等（pending：checks-macos）：node scripts/land.mjs feature');
+  }
 });
 
 test('LAND_RERUN_COMMAND：呼叫端指定的重跑指令取代 land 自己的指令（pilot-land.mjs push）', t => {
