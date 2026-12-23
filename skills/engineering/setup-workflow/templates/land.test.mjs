@@ -826,6 +826,35 @@ for (const [name, required] of [['非必要檢查只有 skipping', ['checks']], 
   });
 }
 
+// 合入前不跑 macOS 的 repo（必要檢查只有 checks）：PR 的 run 一定帶一筆 skipped 的 checks-macos，它可能比 checks 早登記。
+test('只登記了略過的非必要檢查、必要檢查 checks 還沒登記：不判通過，等它通過才合併', t => {
+  const skipped = [PUSH_RUN[1]];
+  const { body, land, calls, prs, last } = fixture(t, { checks: [skipped, skipped, PUSH_RUN], required: ['checks'] });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /^CHECKS_PASSED 40 2$/m);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+  assert.equal(calls().match(CHECK_POLL).length, 3);
+});
+
+test('必要檢查 checks 一直沒登記：期限到 STOP checks-timeout 列出 checks，不合併', t => {
+  const { body, land, calls, last } = fixture(t, { checks: [[PUSH_RUN[1]]], required: ['checks'] });
+
+  const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.match(last(result), /^STOP checks-timeout 40 .*（pending：checks）/);
+  assert.doesNotMatch(calls(), /^gh pr merge /m);
+});
+
+test('PR 上只有 checks、沒有 checks-macos：通過就合併', t => {
+  const { body, land, prs, last } = fixture(t, { checks: [[PUSH_RUN[0]]], required: ['checks'] });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+});
+
 test('必要檢查讀的是 PR 的目標分支（名稱含 / 時編碼），不是 repo 的預設分支（#988）', t => {
   const { body, land, calls } = fixture(t, { checks: [PUSH_RUN], required: REQUIRED, prBase: 'release/1' });
 
@@ -1477,6 +1506,10 @@ test('checksVerdict：帶必要檢查時，只有 skipping 的必要檢查是 pe
   assert.equal(checksVerdict(only, ['checks']), 'pass');
   assert.equal(checksVerdict(only, ['checks', 'checks-macos']), 'pending');
   assert.equal(checksVerdict(only, null), 'pending');
+  // 清單讀得到而必要檢查還沒登記：pending；沒有失敗以外的東西能蓋過它。
+  assert.equal(checksVerdict([skip('checks-macos')], ['checks']), 'pending');
+  assert.equal(checksVerdict([skip('checks-macos'), pass('other')], ['checks']), 'pending');
+  assert.equal(checksVerdict([skip('checks-macos'), { name: 'other', bucket: 'fail' }], ['checks']), 'fail');
   for (const required of [['checks-macos'], null]) {
     assert.equal(checksVerdict([...only, pass('checks-macos')], required), 'pass');
     assert.equal(checksVerdict([...only, { name: 'checks', bucket: 'fail' }], required), 'fail');

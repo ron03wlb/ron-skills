@@ -36,7 +36,7 @@
 //   CI_PENDING <sha> <run url|->                 exit 75（時限內沒跑完；稍後重跑同一行）
 //   CI_UNAVAILABLE <sha> <原因> [<run url>]      exit 76（呼叫端退回本機：heavy-slot.mjs run --fallback）
 //     --job 列多個、其他要求的 job 都已 success、只剩一個 0 個 step 而 failure 級 annotation 寫 `not acquired by Runner` 時，原因是
-//     `<job>:runner-not-acquired`（#989）：其他 job 已驗過，呼叫端可以不在本機重跑（bin/check）。人工取消、取得 runner 後取消、
+//     `<job>:runner-not-acquired`（#989）：其他 job 已驗過，呼叫端可以不在本機重跑。人工取消、取得 runner 後取消、
 //     annotations 讀不到、別的 job 還沒結束或沒通過時，原因照舊（例：`<job>:cancelled`）。
 //   用法錯誤 exit 2。
 import { spawnSync } from 'node:child_process';

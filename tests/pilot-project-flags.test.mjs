@@ -10,10 +10,9 @@ import { pilotDocs } from './helpers/pilot-docs.mjs';
 const FILES = pilotDocs.map(({ path }) => path);
 const LAND_FLAGS = "--check-command 'bin/check --upstream' --resolver scripts/pilot-resolve.mjs";
 const CLOSE_FLAGS = '--repo ron03wlb/ron-skills';
-// #857：batch 的 Stage（`<key>`、`req-<n> --branch …`）另帶 `--macos-job checks-macos`，改到腳本的批次才會在 Regression 加跑 macOS；
-// 少了它指令照樣跑完，只是又回到 Push gate 的 PR 才看到 macOS 專屬的失敗。sync-main 與 push 不用它。
-const STAGE_FLAGS = '--macos-job checks-macos';
-const landOk = command => command.includes(LAND_FLAGS) && (/pilot-land\.mjs (sync-main|push)(\s|$)/.test(command) || command.includes(STAGE_FLAGS));
+// 合入前只看 Linux（owner 2026-12-23，取代 #857）：任何一條都不帶 `--macos-job`。checks.yml 對 pilot/stage-* 的 dispatch 會略過 checks-macos，
+// 帶了它 Regression 會停在 `CI_FAIL … checks-macos:skipped`。
+const landOk = command => command.includes(LAND_FLAGS) && !command.includes('--macos-job');
 
 /** 文字裡反引號包住、以 `node ` 開頭的 pilot-land／pilot-close 指令，缺了 ron-skills 旗標的那些。 */
 export function missingFlags(text) {
@@ -22,7 +21,7 @@ export function missingFlags(text) {
     .map(([, command]) => command);
 }
 
-test('adapter 的 pilot-land、pilot-close 指令都帶 ron-skills 的專案值', () => {
+test('adapter 的 pilot-land、pilot-close 指令都帶 ron-skills 的專案值，而且不要求 macOS', () => {
   let seen = 0;
   for (const file of FILES) {
     const text = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
@@ -33,12 +32,10 @@ test('adapter 的 pilot-land、pilot-close 指令都帶 ron-skills 的專案值'
   assert.ok(seen >= 4, `只找到 ${seen} 條指令`);
 });
 
-test('缺旗標的寫法被抓到', () => {
+test('缺旗標或要求 macOS 的寫法被抓到', () => {
   assert.deepEqual(missingFlags('跑 `node scripts/pilot-land.mjs <key>`，再 `node scripts/pilot-close.mjs <key> <pr> <merge sha>`'),
     ['node scripts/pilot-land.mjs <key>', 'node scripts/pilot-close.mjs <key> <pr> <merge sha>']);
   assert.deepEqual(missingFlags(`\`node <stage worktree>/scripts/pilot-land.mjs sync-main ${LAND_FLAGS}\`、\`node scripts/pilot-close.mjs 1 2 abc ${CLOSE_FLAGS}\``), []);
-  // #857：Stage 的指令少了 --macos-job 也算缺；push 與 sync-main 不必帶。
-  assert.deepEqual(missingFlags(`\`node scripts/pilot-land.mjs <key> ${LAND_FLAGS}\`、\`node scripts/pilot-land.mjs req-<行號> --branch retro/<x> ${LAND_FLAGS}\``),
-    [`node scripts/pilot-land.mjs <key> ${LAND_FLAGS}`, `node scripts/pilot-land.mjs req-<行號> --branch retro/<x> ${LAND_FLAGS}`]);
-  assert.deepEqual(missingFlags(`\`node scripts/pilot-land.mjs <key> ${LAND_FLAGS} ${STAGE_FLAGS}\`、\`node scripts/pilot-land.mjs push --title 'x' ${LAND_FLAGS}\``), []);
+  assert.deepEqual(missingFlags(`\`node scripts/pilot-land.mjs <key> ${LAND_FLAGS} --macos-job checks-macos\``), [`node scripts/pilot-land.mjs <key> ${LAND_FLAGS} --macos-job checks-macos`]);
+  assert.deepEqual(missingFlags(`\`node scripts/pilot-land.mjs <key> ${LAND_FLAGS}\`、\`node scripts/pilot-land.mjs req-<行號> --branch retro/<x> ${LAND_FLAGS}\`、\`node scripts/pilot-land.mjs push --title 'x' ${LAND_FLAGS}\``), []);
 });

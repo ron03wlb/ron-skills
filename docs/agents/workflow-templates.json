@@ -62,8 +62,8 @@
     },
     "scripts/ci-run.mjs": {
       "template": "skills/engineering/setup-workflow/templates/ci-run.mjs",
-      "commit": "107671d0e26dd87292b119582078c34fa79a5189",
-      "sha256": "17d486c470398fdf2976e12d27b943916bec74d8feee73ed7d07d824764c7146"
+      "commit": "bcc6a62735c5de823cfda6cf273aaf24eccb6e60",
+      "sha256": "ccdfe112e67d80f51cf5dbc2e0750c8a9aa0ea087d67512b2884b79b3e3588fd"
     },
     "scripts/claude-hook-bang-space.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-bang-space.mjs",
@@ -132,8 +132,8 @@
     },
     "scripts/land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/land.mjs",
-      "commit": "a3d595602bc90fb8032e1d73082d8c6847ebebe2",
-      "sha256": "5ac15283d61f54dcf4066d50765c48e1d9d3184fd35439c9b64e520f96b9bbfc"
+      "commit": "bcc6a62735c5de823cfda6cf273aaf24eccb6e60",
+      "sha256": "6eb73c5f71cfbfc3f3bde82f33a33000ff451e4f1efc3c1deca88606fbd8a09a"
     },
     "scripts/lib/changed-units.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/changed-units.mjs",

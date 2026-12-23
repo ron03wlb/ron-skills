@@ -61,6 +61,7 @@
 //   （預設 480000：手動在 Bash 前景跑的 600 秒上限內），每次等 CI 各自起算；以背景執行的呼叫端帶更長的值（pilot-land.mjs push 帶 $PILOT_CI_TIMEOUT_S，#665 第 4 項）。retro spay2 1dce1925#2：checks pass、只剩 checks-macos pending 時
 //   原本只印 `STOP checks-timeout 682`，要另查 `gh pr checks` 才知道在等什麼、該重跑哪一行。
 // 只有 skipping、沒有任何一筆 pass 的必要檢查不算通過（#988：同一個 SHA 的舊 `ci/<sha>` push run 會留下 skipped 的 checks-macos）：照 pending 等到期限，也列在上面的 pending。
+//   有只被略過的檢查、而必要檢查還沒登記時也一樣（合入前不跑 macOS 的 repo，PR 的 run 一定帶一筆 skipped 的 checks-macos，不能只憑它判通過）；略過的檢查不是必要檢查時不擋。
 //   必要檢查是 PR 目標分支 branch protection 的 required status check contexts（不含 repository rulesets）；讀不到時把每個只有 skipping 的檢查都當成必要。
 // exit：0 已合入；4 STOP；2 用法錯誤；1 其他失敗。
 import { spawnSync } from 'node:child_process';
@@ -124,12 +125,12 @@ export function rerunCommand(argv = process.argv, cwd = process.cwd(), override 
 }
 
 /**
- * 等 CI 逾時的 STOP 原因（不含 `STOP `）：帶還在等的 checks（含只被略過的必要檢查，required 同 checksVerdict）與接續指令（retro spay2 1dce1925#2）。
+ * 等 CI 逾時的 STOP 原因（不含 `STOP `）：帶還在等的 checks（含只被略過、還沒登記的必要檢查，required 同 checksVerdict）與接續指令（retro spay2 1dce1925#2）。
  * env 有 LAND_RERUN_COMMAND 時 command 就是呼叫端的指令，原樣印；否則前面加上期限（#991 第 1 項）。
  */
 export function checksTimeoutReason(number, checks, command, required = [], env = process.env) {
   const running = checks.filter(check => check.bucket === 'pending').map(check => check.name);
-  const pending = [...running, ...skippedRequired(checks, required).filter(name => !running.includes(name))];
+  const pending = [...running, ...skippedRequired(checks, required).filter(name => !running.includes(name)), ...missingRequired(checks, required)];
   let note = '';
   let rerun = command;
   if (!env.LAND_RERUN_COMMAND) {
@@ -197,6 +198,9 @@ export function pickMergedPr(prs, tip) {
   return (tip && prs.find(pr => pr.state === 'MERGED' && pr.headRefOid === tip)) || null;
 }
 
+/** 必要檢查清單裡、rollup 還沒有任何一筆的名稱；清單讀不到（null）時不知道缺什麼，回空陣列。 */
+const missingRequired = (checks, required) => (required ?? []).filter(name => !checks.some(check => check.name === name));
+
 /** 有 skipping、沒有任何一筆 pass 的必要檢查名稱（#988）。required 是必要檢查的名稱；null 是讀不到清單，每個名稱都當成必要。 */
 function skippedRequired(checks, required) {
   const passed = new Set(checks.filter(check => check.bucket === 'pass').map(check => check.name));
@@ -204,10 +208,10 @@ function skippedRequired(checks, required) {
   return [...skipped].filter(name => !passed.has(name) && (required === null || required.includes(name)));
 }
 
-/** checks 的總結：fail（有失敗或取消）、pass（有檢查而且全部通過或略過，必要檢查不能只有略過）、pending（其他，含還沒登記）。required 同 skippedRequired。 */
+/** checks 的總結：fail（有失敗或取消）、pass（有檢查而且全部通過或略過，必要檢查不能只有略過或還沒登記）、pending（其他，含還沒登記）。required 同 skippedRequired。 */
 export function checksVerdict(checks, required = []) {
   if (checks.some(check => check.bucket === 'fail' || check.bucket === 'cancel')) return 'fail';
-  if (skippedRequired(checks, required).length > 0) return 'pending';
+  if (skippedRequired(checks, required).length > 0 || missingRequired(checks, required).length > 0) return 'pending';
   if (checks.length > 0 && checks.every(check => check.bucket === 'pass' || check.bucket === 'skipping')) return 'pass';
   return 'pending';
 }
