@@ -177,6 +177,15 @@ test('別處來的 TERM：不印 CHECK_SUPERSEDED_BY（通知檔記別的 pid �
   assert.equal(existsSync(fx.lock), false);
 });
 
+// 取代別份的那一份中途被中止會留下通知檔；之後拿到同一個 pid 的檢查不能誤認自己被取代（retro 1223d review）。
+test('殘留的通知檔剛好記自己的 pid（pid 重用）：照常檢查，不印 CHECK_SUPERSEDED_BY', t => {
+  const fx = fixture(t);
+  const run = spawnSync('bash', ['-c', 'echo "$$ 999 deadtree" > .git/check.superseded; exec bash bin/check'], { cwd: fx.repo, encoding: 'utf8', env: { ...env, HOLD_MS: '0' } });
+  assert.doesNotMatch(run.stdout, /CHECK_SUPERSEDED_BY/);
+  assert.match(run.stdout, /^CHECK_FAIL /m, '照常開跑（fixture 走到不存在的檢查腳本才停）');
+  assert.notEqual(run.status, 143);
+});
+
 test('完整跑的持有者檢查的是同一棵樹：--changed 照舊印 CHECK_BUSY <pid>、exit 3，不收掉它', async t => {
   const fx = fixture(t);
   const pid = await startHolder(t, fx);
