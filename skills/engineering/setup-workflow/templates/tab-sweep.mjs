@@ -32,11 +32,15 @@
 //   通過後：待 Retro → `terminal send --text /retro --enter`，記 sent[handle]（同一 handle 只送一次）；待關閉 → `terminal close --terminal <handle> --tab`。
 //   關成功、或 close 回 `terminal_handle_stale`（分頁已不在，結果行仍是 TAB_FAILED）時刪掉 tab-state 的標題記錄（tab-state.mjs 的 forgetTitleRecord）：
 //   沒刪的記錄會讓 `/retro-collect` 的關來源分頁把早已關掉的分頁當成待關閉再關一次（retro 1208a，#843 第 1 項）。
+//   同兩種情況（分頁確定不在了）也釋出它在全機名額帳本的 session 列（同目錄 pilot-capacity.mjs 的 closeSession，帳本 $PILOT_WORKERS_LEDGER；
+//   retro 930ce448#2：關掉 retro 收集分頁後帳本仍算它一格，派工印 `STOP capacity 4/3 spay2=2 spay2:retro=1 +1`，要等下一次 Probe 或 2 小時過期）；
+//   其他原因關閉失敗時分頁還在跑，不釋出。沒有這個 handle 的列時不寫帳本、不印東西。
 //   --roster <指令>：以 sh -c 在主 checkout 跑，輸出每行 `<DONE|PENDING|COLLECTED> <session> <handle|-> …`（spay2 的 `node scripts/retro-collect.mjs --status`）；
 //     只在有待關閉分頁時跑。沒給時待關閉直接可關（ron-skills：/retro 已把候選開成 Issue 才換待關閉）。
 // stdout 每個主 checkout 分頁一行，最後一行 SUMMARY（decisions.md 有一列沒記到時，其後再多一行 TAB_RECORD_FAILED）：
 //   TAB_RETRO_SENT <handle> <標題>
 //   TAB_CLOSED <handle> <標題>
+//   SESSION_CLOSED <handle>（接在 TAB_CLOSED 或 stale 的 TAB_FAILED 後：全機名額已釋出；不需處理，不記進 decisions.md，不計入 SUMMARY）
 //   TAB_SKIP <handle> <原因>：self、coordinator、working、no-state、split-pane、already-sent <ISO>、not-idle <分>m、idle-unknown、
 //     screen-busy、screen-no-prompt、screen-draft <draft 前 40 字>、not-idle <分>m <畫面原因>、screen-unreadable <錯誤>、retro-uncollected <DONE|PENDING> <session8>、roster-failed、shared-tab <handle,…>
 //   TAB_FAILED <handle> <retro-send|close> <原因>（沒記入 sent，下個 tick 再試）
@@ -45,6 +49,7 @@
 //   TAB_SWEEP_OFF（tab-sweep.json 的 "enabled": false：用量吃緊時人暫停，每個 /retro 都花用量；不呼叫 Orca）
 //   SUMMARY sent=<n> closed=<n> skipped=<n> failed=<n> other=<其他 worktree 分頁數>
 //   TAB_RECORD_FAILED <exit> <stderr 首行>（有一列沒記進 decisions.md；印在最後、exit 1，其他行照印，#646）
+// stderr：WARN capacity <handle> <原因> → node scripts/pilot-capacity.mjs close <handle>（帳本讀寫失敗，名額沒釋出；關閉結果與 exit 不變。actionable：跑箭頭後的指令）
 // 寫入（--dry-run 都不寫，動作行尾加 ` dry-run`）：
 //   `.scratch/pilot/decisions.md`（同目錄 pilot-decision.mjs）：TAB_RETRO_SENT、TAB_CLOSED、TAB_FAILED、TAB_SWEEP_FAILED、TAB_SWEEP_OFF 各一列，
 //     每輪最後的 SUMMARY 也記一列（全是 TAB_SKIP 時也記：看守靠它分得出「跑了但沒事」與「沒跑」，#646）；
@@ -59,6 +64,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { orca as orcaCall } from './orca-session-send.mjs';
+import { closeSession, ledgerPath, readLedger, sessionRows } from './pilot-capacity.mjs';
 import { forgetTitleRecord, launchPrompts, recordLaunchPrompt, recordedTitle, tabTitleOf } from './tab-state.mjs';
 
 export const IDLE_MS = 10 * 60_000;
@@ -217,12 +223,14 @@ export function readState(file) {
  * 整支流程；Orca（async）、roster、decisions 寫入都可注入，測試不碰真的 terminal。
  * @param {{ main: string, orca: (...args: string[]) => Promise<any>, roster?: (() => string) | null, record?: (line: string, reason: string) => void,
  *   self?: string|null, now: number, dryRun?: boolean, log?: (line: string) => void, recorded?: (handle: string) => string|null,
- *   launched?: (handle: string) => string[], remember?: (handle: string, prompt: string) => void, forget?: (handle: string) => void }} ctx
+ *   launched?: (handle: string) => string[], remember?: (handle: string, prompt: string) => void, forget?: (handle: string) => void,
+ *   release?: (handle: string) => boolean }} ctx
  *   launched／remember：讀、記這個分頁的啟動 prompt（CLI 用 tab-state.mjs 的 launchPrompts／recordLaunchPrompt；缺省不讀不寫）。
  *   forget：關掉（或 stale）之後刪這個 handle 的標題記錄（CLI 用 tab-state.mjs 的 forgetTitleRecord；缺省不刪）；刪不掉只在 stderr 說，不影響結果行。
+ *   release：同樣時機釋出這個 handle 的全機名額，有釋出時回 true（CLI 用 releaseSession；缺省不動帳本）；失敗只在 stderr 印 WARN。
  */
 export async function sweep({ main, orca, roster = null, record = () => {}, self = null, now, dryRun = false, log = () => {}, recorded = () => null,
-  launched = () => [], remember = () => {}, forget = () => {} }) {
+  launched = () => [], remember = () => {}, forget = () => {}, release = () => false }) {
   const lines = [];
   const emit = (line, reason) => {
     const out = dryRun && /^TAB_(RETRO_SENT|CLOSED)/.test(line) ? `${line} dry-run` : line;
@@ -278,6 +286,13 @@ export async function sweep({ main, orca, roster = null, record = () => {}, self
   const counts = { sent: 0, closed: 0, skipped: 0, failed: 0 };
   const forgetRecord = handle => {
     try { forget(handle); } catch (error) { console.error(`TAB_RECORD_KEPT ${handle} ${firstLine(error)}`); }
+  };
+  const releaseSlot = handle => {
+    try {
+      if (release(handle)) emit(`SESSION_CLOSED ${handle}`);
+    } catch (error) {
+      console.error(`WARN capacity ${handle} ${firstLine(error)} → node scripts/pilot-capacity.mjs close ${handle}`);
+    }
   };
   const noted = {};
   const skip = (handle, reason, key = reason.split(' ')[0]) => {
@@ -336,12 +351,15 @@ export async function sweep({ main, orca, roster = null, record = () => {}, self
         delete state.sent[handle];
         counts.closed++;
         emit(`TAB_CLOSED ${handle} ${action.title}`, '待關閉分頁閒置 ≥10 分鐘、畫面閒置、retro 已收或沒有 roster');
+        if (!dryRun) releaseSlot(handle);
       }
     } catch (error) {
       // 分頁已不在（手動關掉、list 之後才關）：記錄留著也沒用，刪掉；結果行照舊是 TAB_FAILED。
-      if (step === 'close' && (error?.code === STALE || String(error?.message ?? '').includes(STALE))) forgetRecord(handle);
+      const gone = step === 'close' && (error?.code === STALE || String(error?.message ?? '').includes(STALE));
+      if (gone) forgetRecord(handle);
       counts.failed++;
       emit(`TAB_FAILED ${handle} ${step} ${firstLine(error)}`, '失敗只記錄，不開 gate；下個 tick 再試');
+      if (gone) releaseSlot(handle); // 其他失敗：分頁還在跑，名額不能釋出（retro 930ce448#2）
     }
   }
   const open = new Set(terminals.map(t => t.handle));
@@ -359,6 +377,11 @@ export async function sweep({ main, orca, roster = null, record = () => {}, self
   emit(`SUMMARY sent=${counts.sent} closed=${counts.closed} skipped=${counts.skipped} failed=${counts.failed} other=${other}`,
     '每輪都記一列（全是 TAB_SKIP 也記），看守分得出跑了但沒事與沒跑（#646）');
   return { lines, state };
+}
+
+/** 刪掉 handle 在全機名額帳本的 session 列；沒有這一列時不寫帳本（closeSession 會建出空帳本）、回 false。 */
+export function releaseSession(handle, file = ledgerPath()) {
+  return sessionRows(readLedger(file)).some(row => row.handle === handle) && closeSession(file, handle);
 }
 
 /** draft 的前 40 字（單行化）：screen-draft 的結果行帶著它，下次被擋時看得出草稿是什麼（#734）。 */
@@ -418,7 +441,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       await sweep({
         main, roster, record, now, dryRun, self: process.env.ORCA_TERMINAL_HANDLE || null,
         orca: (...rest) => orcaCall({ cli, signal: AbortSignal.timeout(ORCA_MS) }, ...rest),
-        recorded: recordedTitle, launched: launchPrompts, remember: recordLaunchPrompt, forget: forgetTitleRecord, log: line => console.log(line),
+        recorded: recordedTitle, launched: launchPrompts, remember: recordLaunchPrompt, forget: forgetTitleRecord, release: releaseSession, log: line => console.log(line),
       });
     } finally {
       finish(); // sweep 意外拋錯時，先前漏記的列也要報

@@ -293,11 +293,11 @@ test('--capacity：帳本合計加上這批人數超過上限時 STOP capacity�
   const capped = { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '4' };
   const over = dispatch(['23-133', '23:pilot-probe', '133:pilot-dispatch', '--capacity'], capped);
   assert.equal(over.status, 4, over.stdout + over.stderr);
-  assert.deepEqual(lines(over), ['CAPACITY ok repo 2/4', 'STOP capacity 5/4 acme=2 investing=1 +2', 'RELEASED 23', 'RELEASED 133']);
+  assert.deepEqual(lines(over), ['CAPACITY ok repo 2/4', 'STOP capacity 5/4 acme=2 investing=1 +2 → node scripts/pilot-capacity.mjs wait 2', 'RELEASED 23', 'RELEASED 133']);
   assert.equal(calls(), '');
   assert.equal(existsSync(join(repo, '.scratch/pilot/batch-23-133.md')), false);
   const fresh = dispatch(['133', '--fresh', '133:pilot-dispatch', '--note', ledger, '--capacity'], { ...capped, PILOT_MACHINE_WORKER_CAP: '3' });
-  assert.deepEqual(lines(fresh), ['CAPACITY ok repo 1/4', 'STOP capacity 4/3 acme=2 investing=1 +1', 'RELEASED 133']);
+  assert.deepEqual(lines(fresh), ['CAPACITY ok repo 1/4', 'STOP capacity 4/3 acme=2 investing=1 +1 → node scripts/pilot-capacity.mjs wait 1', 'RELEASED 133']);
   assert.equal(calls(), '');
   const ok = dispatch(['23', '23:pilot-probe', '--capacity'], capped);
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
@@ -317,7 +317,7 @@ test('--capacity：$PILOT_MACHINE_WORKER_CAP 空白時先印 CAPACITY_ENV_MISSIN
   const blank = { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '' };
   const over = dispatch(['23-133', '23:pilot-probe', '133:pilot-dispatch', '--capacity'], blank);
   assert.equal(over.status, 4, over.stdout + over.stderr);
-  assert.deepEqual(lines(over), ['CAPACITY ok repo 2/4', CAP_MISSING, 'STOP capacity 5/4 acme=3 +2', 'RELEASED 23', 'RELEASED 133']);
+  assert.deepEqual(lines(over), ['CAPACITY ok repo 2/4', CAP_MISSING, 'STOP capacity 5/4 acme=3 +2 → node scripts/pilot-capacity.mjs wait 2', 'RELEASED 23', 'RELEASED 133']);
   const ok = dispatch(['23', '23:pilot-probe', '--capacity'], blank);
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
   assert.deepEqual(lines(ok), ['CAPACITY ok repo 1/4', CAP_MISSING, 'CAPACITY ok 4/4', 'DISPATCHED 23 term_23', 'REPORTED repo 1 4/4']);
@@ -414,7 +414,7 @@ test('STOP capacity：放掉本 session 認領的成員並印 RELEASED，別人�
   writeFileSync(ledger, `acme\t3\t${new Date().toISOString()}\n`);
   const result = dispatch(['23-133-134', '23:a', '133:b', '134:c', '--capacity'], { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '4' });
   assert.equal(result.status, 4, result.stdout + result.stderr);
-  assert.deepEqual(lines(result), ['CAPACITY ok repo 3/4', 'STOP capacity 6/4 acme=3 +3', 'RELEASED 23']);
+  assert.deepEqual(lines(result), ['CAPACITY ok repo 3/4', 'STOP capacity 6/4 acme=3 +3 → node scripts/pilot-capacity.mjs wait 3', 'RELEASED 23']);
   assert.match(result.stderr, /^WARN release 134 edit /m);
   assert.deepEqual(assigned('23'), []);
   assert.deepEqual(assigned('133'), ['me']);
@@ -844,7 +844,7 @@ test('--claim：認領完重查容量已滿時，有 running 列的成員不放�
   writeFileSync(ledger, `acme\t2\t${new Date().toISOString()}\n`);
   const result = dispatch(['23-46', '23:a', '46:b', '--claim', '--capacity'], { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '4' });
   assert.equal(result.status, 4, result.stdout + result.stderr);
-  assert.deepEqual(lines(result), ['CAPACITY ok repo 2/4', 'CAPACITY ok 4/4', 'CLAIMED 23', 'CLAIMED 46', 'STOP capacity 6/4 acme=2 other=2 +2', 'RELEASED 23']);
+  assert.deepEqual(lines(result), ['CAPACITY ok repo 2/4', 'CAPACITY ok 4/4', 'CLAIMED 23', 'CLAIMED 46', 'STOP capacity 6/4 acme=2 other=2 +2 → node scripts/pilot-capacity.mjs wait 2', 'RELEASED 23']);
   assert.doesNotMatch(calls(), /^worktree create /m);
   assert.deepEqual(assigned('23'), []);
   assert.deepEqual(assigned('46'), ['me']);
@@ -868,7 +868,7 @@ test('--claim：認領期間帳本被填滿時重查容量，STOP capacity 只�
   writeFileSync(ledger, `acme\t2\t${new Date().toISOString()}\n`);
   const result = dispatch(['23-134', '23:a', '134:c', '--claim', '--capacity'], { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '4' });
   assert.equal(result.status, 4, result.stdout + result.stderr);
-  assert.deepEqual(lines(result), ['CAPACITY ok repo 2/4', 'CAPACITY ok 4/4', 'CLAIMED 23', 'LANDED 134 abc123', 'STOP capacity 5/4 acme=2 other=2 +1', 'RELEASED 23']);
+  assert.deepEqual(lines(result), ['CAPACITY ok repo 2/4', 'CAPACITY ok 4/4', 'CLAIMED 23', 'LANDED 134 abc123', 'STOP capacity 5/4 acme=2 other=2 +1 → node scripts/pilot-capacity.mjs wait 1', 'RELEASED 23']);
   assert.doesNotMatch(calls(), /^worktree create /m);
   assert.deepEqual(assigned('23'), []);
   assert.deepEqual(assigned('134'), ['me']);

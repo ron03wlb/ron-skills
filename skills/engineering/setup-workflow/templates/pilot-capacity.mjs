@@ -27,24 +27,37 @@
 //       node scripts/pilot-capacity.mjs open <repo> fix|retro <handle>
 //       node scripts/pilot-capacity.mjs close <handle>
 //       node scripts/pilot-capacity.mjs env [<環境變數名稱>...]
-// stdout：$PILOT_MACHINE_WORKER_CAP 空白時 report、check、open 先印 `CAPACITY_ENV_MISSING PILOT_MACHINE_WORKER_CAP default 4 → 告訴人：…`（同上）；env 見上；report 印 `REPORTED <repo> <running> <合計>/<上限>`；
-//         check 在「合計＋新增人數」不超過上限時印 `CAPACITY ok <合計>/<上限>`，超過時印 `STOP capacity <合計>/<上限> [<repo>=<n>...] +<新增人數>`（合計已含新增人數；中間列出計入且 running 大於 0 的列，#408；
-//         session 列依 repo 與 kind 合成 `<repo>:<kind>=<n>`，#622）；
+//       node scripts/pilot-capacity.mjs wait [<新增人數>] [--cap-minutes <分鐘>]（retro 8bb6eb83#2）：名額滿時放背景跑（Bash run_in_background），等其他 repo 釋出名額。
+//         每 30 秒用和 check 相同的加總（含 session 列）讀一次帳本，放得下 <新增人數>（預設 1）就結束；只讀、不預留、不改帳本，所以醒來後派工前仍要 check
+//         （派工腳本的 --capacity 本來就會查）。--cap-minutes 是最多等幾分鐘（大於 0，可帶小數，預設 120）；
+//         $PILOT_CAPACITY_POLL_MS（正整數毫秒）改輪詢間隔，測試用。<新增人數> 大於上限時永遠等不到，當用法錯誤：分批派。
+// stdout：$PILOT_MACHINE_WORKER_CAP 空白時 report、check、open、wait 先印 `CAPACITY_ENV_MISSING PILOT_MACHINE_WORKER_CAP default 4 → 告訴人：…`（同上）；env 見上；report 印 `REPORTED <repo> <running> <合計>/<上限> [<repo>=<n>...]`
+//         （行尾明細和 STOP capacity 同格式、含自己那一列；retro 8bb6eb83#2：只印 `REPORTED spay2 3 4/3` 時看不出第 4 個是 ron-skills，被當成殘留列）；
+//         check 在「合計＋新增人數」不超過上限時印 `CAPACITY ok <合計>/<上限>`，超過時印 `STOP capacity <合計>/<上限> [<repo>=<n>...] +<新增人數> → node scripts/pilot-capacity.mjs wait <新增人數>`（合計已含新增人數；中間列出計入且 running 大於 0 的列，#408；
+//         session 列依 repo 與 kind 合成 `<repo>:<kind>=<n>`，#622；箭頭後是等名額的指令，人數相同，在主 checkout 放背景跑，新增人數大於上限時不附）；
+//         wait 有空位時印 `SLOT_FREE <合計>/<上限>`（合計已含新增人數，同 CAPACITY ok；actionable：重跑剛才被擋的派工），
+//         等滿時限仍沒有空位印 `SLOT_WAIT_TIMEOUT <合計>/<上限> [<repo>=<n>...] +<新增人數>`（actionable：重跑派工或再 wait 一次；明細看得出是誰占著）；
 //         open 印 `SESSION_OPENED <handle> <repo> <kind> <合計>/<上限>`（同一個 handle 再 open 只刷新那一列）；close 印 `SESSION_CLOSED <handle>`，沒有這列時 `SESSION_NONE <handle>`。
 //         open 只記帳、不檢查上限：開之前先 check 1（orca-session-split.mjs 的 --capacity 這樣做）。
-// exit：0 report、open、close 完成、CAPACITY ok 或 env；4 STOP capacity；2 用法錯誤；1 其他失敗（讀寫帳本失敗）。
+// exit：0 report、open、close 完成、CAPACITY ok、SLOT_FREE 或 env；3 SLOT_WAIT_TIMEOUT；4 STOP capacity；2 用法錯誤；1 其他失敗（讀寫帳本失敗）。
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
-const USAGE = '用法：node scripts/pilot-capacity.mjs report <repo> <running> | check <新增人數> | open <repo> fix|retro <handle> | close <handle> | env [<環境變數名稱>...]（帳本 $PILOT_WORKERS_LEDGER，上限 $PILOT_MACHINE_WORKER_CAP，預設 4）';
+const USAGE = '用法：node scripts/pilot-capacity.mjs report <repo> <running> | check <新增人數> | open <repo> fix|retro <handle> | close <handle> | env [<環境變數名稱>...] | wait [<新增人數>] [--cap-minutes <分鐘>]（帳本 $PILOT_WORKERS_LEDGER，上限 $PILOT_MACHINE_WORKER_CAP，預設 4）';
 export const DEFAULT_CAP = 4;
 const FRESH_MS = 2 * 60 * 60 * 1000;
 const COUNT = /^\d+$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const CAP_ENV = 'PILOT_MACHINE_WORKER_CAP';
+/** wait：預設新增人數、最多等幾分鐘、輪詢間隔。 */
+const WAIT_ADD = 1;
+const WAIT_CAP_MINUTES = 120;
+const WAIT_POLL_MS = 30 * 1000;
+const MINUTES = /^\d+(\.\d+)?$/;
 const LOCK_STALE_MS = 30 * 1000;
 const LOCK_WAIT_MS = 10 * 1000;
 /** session 列的第一欄（#622）。 */
@@ -177,13 +190,23 @@ export function holders(rows, now = new Date()) {
   return out;
 }
 
-/** STOP capacity 行：合計之後列出計入的列（running 大於 0 的 `<repo>=<n>`，依帳本順序）與這次新增的人數，一眼看出佔名額的是誰（#408）。 */
+/** 合計與計入的列：`<合計>/<上限> [<repo>=<n>...]`，STOP capacity、REPORTED、SLOT_WAIT_TIMEOUT 共用。 */
+const tally = ({ total, cap, rows }) => [`${total}/${cap}`, ...rows.map(row => `${row.repo}=${row.running}`)].join(' ');
+
+/** REPORTED 行：行尾附各 repo 明細，看得出佔名額的是誰（retro 8bb6eb83#2）；參數是 repo 加 report 的回傳值。 */
+export const reportedLine = ({ repo, running, ...result }) => `REPORTED ${repo} ${running} ${tally(result)}`;
+
+/**
+ * STOP capacity 行：合計之後列出計入的列（running 大於 0 的 `<repo>=<n>`，依帳本順序）與這次新增的人數，一眼看出佔名額的是誰（#408）；
+ * 行尾附同人數的等名額指令（retro 8bb6eb83#2）。新增人數大於上限時永遠等不到，不附。
+ */
 export function stopLine({ total, cap, rows, add }) {
-  return ['STOP capacity', `${total}/${cap}`, ...rows.map(row => `${row.repo}=${row.running}`), `+${add}`].join(' ');
+  const wait = add > cap ? '' : ` → node scripts/pilot-capacity.mjs wait ${add}`;
+  return `STOP capacity ${tally({ total, cap, rows })} +${add}${wait}`;
 }
 
 /**
- * 改寫 <repo> 那一列（沒有就加在最後），其他列原樣保留；傳回改寫後的 `{ running, total, cap }`。
+ * 改寫 <repo> 那一列（沒有就加在最後），其他列原樣保留；傳回改寫後的 `{ running, total, cap, rows }`（rows 同 check）。
  * `add` 為真時寫入的是那一列的現值（2 小時內更新過才算，否則 0）加上 `running`，讀與寫在同一把鎖裡（#353：dispatch 派出後加上派出人數）。
  */
 export function report(file, repo, running, { now = new Date(), cap = machineCap(), add = false } = {}) {
@@ -198,7 +221,7 @@ export function report(file, repo, running, { now = new Date(), cap = machineCap
     writeLedger(file, before.some(own) ? before.map(row => (own(row) ? mine : row)) : [...before, mine], now);
     return readLedger(file);
   });
-  return { running, total: machineTotal(rows, now), cap };
+  return { running, total: machineTotal(rows, now), cap, rows: holders(rows, now) };
 }
 
 /** 持有帳本鎖改寫 session 列：fn(rows) 回新的列；沒有帳本時建出來。傳回改寫後的列。 */
@@ -284,16 +307,43 @@ export function check(file, add, { now = new Date(), cap = machineCap() } = {}) 
   return { ok: total <= cap, total, cap, rows: holders(ledger, now), add };
 }
 
+/**
+ * 等到放得下 add 個（retro 8bb6eb83#2）：每 pollMs 毫秒 check 一次，有空位或等滿 capMs 毫秒就回那一次 check 的結果（逾時時 ok 是 false；到時限那一刻會再查一次）。
+ * 只讀帳本，不預留、不拿鎖（改寫帳本是 rename，讀不到半份）。sleep 可注入，測試不必真的等。
+ */
+export async function waitForSlot(file, add = WAIT_ADD, { cap = machineCap(), capMs = WAIT_CAP_MINUTES * 60_000, pollMs = WAIT_POLL_MS, sleep = delay } = {}) {
+  const deadline = Date.now() + capMs;
+  for (;;) {
+    const left = deadline - Date.now();
+    const result = check(file, add, { cap });
+    if (result.ok || left <= 0) return result;
+    await sleep(Math.min(pollMs, left));
+  }
+}
+
+/** wait 的參數 → `{ add, capMs, pollMs }`；用法錯誤（含新增人數大於上限）回 null。 */
+function waitArgs(rest, cap, env = process.env) {
+  const args = [...rest];
+  const at = args.indexOf('--cap-minutes');
+  const minutes = at < 0 ? String(WAIT_CAP_MINUTES) : args.splice(at, 2)[1];
+  const add = args.length ? args[0] : String(WAIT_ADD);
+  const poll = env.PILOT_CAPACITY_POLL_MS || String(WAIT_POLL_MS);
+  if (args.length > 1 || !COUNT.test(add) || Number(add) > cap) return null;
+  if (!MINUTES.test(minutes ?? '') || Number(minutes) === 0 || !/^[1-9]\d*$/.test(poll)) return null;
+  return { add: Number(add), capMs: Number(minutes) * 60_000, pollMs: Number(poll) };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [command, ...rest] = process.argv.slice(2);
   const cap = machineCap();
-  // env 只檢查名稱，上限寫壞也照跑；report、check 要上限是正整數。
+  // env 只檢查名稱，上限寫壞也照跑；report、check、wait 要上限是正整數。
   const validators = {
     env: () => rest.every(name => ENV_NAME.test(name)),
     report: () => cap !== undefined && rest.length === 2 && validRepo(rest[0]) && COUNT.test(rest[1]),
     check: () => cap !== undefined && rest.length === 1 && COUNT.test(rest[0]),
     open: () => cap !== undefined && rest.length === 3 && validRepo(rest[0]) && SESSION_KINDS.includes(rest[1]) && validHandle(rest[2]),
     close: () => rest.length === 1 && validHandle(rest[0]),
+    wait: () => cap !== undefined && waitArgs(rest, cap) !== null,
   };
   const valid = Object.hasOwn(validators, command) && validators[command]();
   if (!valid) {
@@ -316,8 +366,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const { total } = openSession(file, { repo: rest[0], kind: rest[1], handle: rest[2] }, { cap });
       console.log(`SESSION_OPENED ${rest[2]} ${rest[0]} ${rest[1]} ${total}/${cap}`);
     } else if (command === 'report') {
-      const { total } = report(file, rest[0], Number(rest[1]), { cap });
-      console.log(`REPORTED ${rest[0]} ${rest[1]} ${total}/${cap}`);
+      console.log(reportedLine({ repo: rest[0], ...report(file, rest[0], Number(rest[1]), { cap }) }));
+    } else if (command === 'wait') {
+      const { add, ...options } = waitArgs(rest, cap);
+      const result = await waitForSlot(file, add, { cap, ...options });
+      console.log(result.ok ? `SLOT_FREE ${result.total}/${cap}` : `SLOT_WAIT_TIMEOUT ${tally(result)} +${add}`);
+      if (!result.ok) process.exit(3);
     } else {
       const result = check(file, Number(rest[0]), { cap });
       console.log(result.ok ? `CAPACITY ok ${result.total}/${cap}` : stopLine(result));

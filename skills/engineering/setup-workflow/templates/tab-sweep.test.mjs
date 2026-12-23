@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { IDLE_MS, STATE_FILE, coordinatorHandle, inMain, lastDoneAt, rosterRows, screenBusy, sweep } from './tab-sweep.mjs';
+import { IDLE_MS, STATE_FILE, coordinatorHandle, inMain, lastDoneAt, releaseSession, rosterRows, screenBusy, sweep } from './tab-sweep.mjs';
 import { ORCA_SAMPLES, mergeSample, orcaReplySource } from './test/fake-orca.mjs';
 import { scriptClosure } from './test/script-deps.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
@@ -386,6 +386,43 @@ test('關成功、close 回 terminal_handle_stale 時刪標題記錄（forget）
   }
 });
 
+// retro 930ce448#2：關掉 retro 收集分頁後帳本仍算它一格，派工印 STOP capacity 4/3 spay2=2 spay2:retro=1 +1。
+test('關成功或 stale 時釋出帳本的 session 列；其他關閉失敗與 dry-run 不釋出；沒有列時不寫不印；帳本失敗只印 WARN', async t => {
+  const main = fixture();
+  const file = join(main, 'state/pilot-workers.tsv');
+  t.after(() => rmSync(main, { recursive: true, force: true }));
+  const time = new Date().toISOString();
+  const others = `spay2\t2\t${time}\nron-skills\t1\t${time}\nsession\tspay2\tretro\tterm_retro\t${time}\n`;
+  const full = `${others}session\tspay2\tretro\tterm_close\t${time}\n`;
+  const release = handle => releaseSession(handle, file);
+  assert.equal(release('term_close'), false);
+  assert.ok(!existsSync(join(main, 'state')), '沒有這一列時不建帳本');
+  mkdirSync(join(main, 'state'));
+  const cases = [
+    { name: '關成功', fake: fakeOrca(), left: others, line: 'TAB_CLOSED term_close 待關閉｜issue-queue 1125' },
+    { name: 'stale', fake: fakeOrca({ fail: { close: 'terminal_handle_stale' } }), left: others, line: 'TAB_FAILED term_close close terminal_handle_stale' },
+    { name: '其他失敗：分頁還在跑', fake: fakeOrca({ fail: { close: 'internal_error' } }), left: full, line: 'TAB_FAILED term_close close internal_error' },
+    { name: 'dry-run', fake: fakeOrca(), dryRun: true, left: full, line: 'TAB_CLOSED term_close 待關閉｜issue-queue 1125 dry-run' },
+  ];
+  for (const { name, left, line, ...extra } of cases) {
+    writeFileSync(file, full);
+    const { lines, recorded } = await run(main, { release, ...extra });
+    assert.equal(readFileSync(file, 'utf8'), left, name);
+    const at = lines.indexOf(line);
+    assert.ok(at >= 0, `${name}\n${lines.join('\n')}`);
+    assert.equal(lines[at + 1] === 'SESSION_CLOSED term_close', left === others, name);
+    assert.ok(!recorded.some(row => row.startsWith('SESSION_CLOSED')), '不記進 decisions');
+  }
+  writeFileSync(file, others);
+  assert.ok(!(await run(main, { release })).lines.some(line => line.startsWith('SESSION_CLOSED')), '沒有這一列時不印');
+  const errors = t.mock.method(console, 'error', () => {});
+  const broken = await run(main, { release: () => { throw new Error('EACCES: 帳本寫不進去'); } });
+  assert.ok(broken.lines.includes('TAB_CLOSED term_close 待關閉｜issue-queue 1125'));
+  assert.match(broken.lines.at(-1), /^SUMMARY sent=0 closed=1 .* failed=0 /);
+  assert.deepEqual(errors.mock.calls.map(call => call.arguments[0]),
+    ['WARN capacity term_close EACCES: 帳本寫不進去 → node scripts/pilot-capacity.mjs close term_close']);
+});
+
 test('inMain、coordinatorHandle、rosterRows', () => {
   assert.ok(inMain(MAIN, MAIN));
   assert.ok(inMain(`${MAIN}/`, MAIN));
@@ -424,7 +461,8 @@ else fail('unknown');
 `);
     chmodSync(join(bin, 'orca'), 0o755);
     const cli = (env, ...args) => spawnSync(process.execPath, [join(main, 'scripts/tab-sweep.mjs'), main, ...args], {
-      encoding: 'utf8', env: { ...process.env, TAB_SWEEP_NOW: new Date(NOW).toISOString(), TAB_STATE_DIR: join(temp, 'titles'), ...env },
+      encoding: 'utf8', env: { ...process.env, TAB_SWEEP_NOW: new Date(NOW).toISOString(), TAB_STATE_DIR: join(temp, 'titles'),
+        PILOT_WORKERS_LEDGER: join(temp, 'state/pilot-workers.tsv'), ...env },
     });
     const none = cli({});
     assert.equal(none.status, 0, none.stderr);
@@ -433,8 +471,16 @@ else fail('unknown');
     mkdirSync(join(temp, 'titles'));
     writeFileSync(join(temp, 'titles/term_c'), '待關閉｜c');
     writeFileSync(join(temp, 'titles/term_r'), '待 Retro｜r');
+    // 全機名額帳本（retro 930ce448#2）：關掉的分頁釋出它的 session 列，其他列一字不動。
+    const ledger = join(temp, 'state/pilot-workers.tsv');
+    const time = new Date().toISOString();
+    const kept = `spay2\t2\t${time}\nsession\tspay2\tretro\tterm_r\t${time}\n`;
+    mkdirSync(join(temp, 'state'));
+    writeFileSync(ledger, `${kept}session\tspay2\tretro\tterm_c\t${time}\n`);
     const result = cli({ ORCA_CLI_COMMAND: join(bin, 'orca'), ORCA_TERMINAL_HANDLE: 'term_me' });
     assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(ledger, 'utf8'), kept);
+    assert.match(result.stdout, /^TAB_CLOSED term_c 待關閉｜c\nSESSION_CLOSED term_c$/m);
     assert.match(result.stdout, /^TAB_RETRO_SENT term_r 待 Retro｜r$/m);
     assert.match(result.stdout, /^TAB_CLOSED term_c 待關閉｜c$/m);
     assert.ok(!existsSync(join(temp, 'titles/term_c')), '關掉的分頁標題記錄已刪');
