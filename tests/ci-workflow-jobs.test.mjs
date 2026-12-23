@@ -65,3 +65,12 @@ test('ubuntu 與 macOS job 都有 timeout-minutes: 45', () => {
     assert.match(byRunner(runner), /^ {4}timeout-minutes: 45$/m, `${runner} job 沒有 timeout-minutes: 45`);
   }
 });
+
+// pilot-land 的 Stage 會沿用同一個 tree 在 ci/<sha> 上剛通過的 run（ci-run.mjs --reuse-since）：前提是 checks job 不管怎麼觸發都跑同一套完整檢查。
+// 依事件、分支或輸入值少跑的寫法會讓「通過」的意思不同；要那樣寫就先改沿用的條件。
+test('ubuntu job 不依觸發方式改變內容，檢查步驟是完整的 bin/check --upstream', () => {
+  const block = byRunner('ubuntu-latest');
+  assert.match(block, /^ {8}run: bin\/check --upstream$/m);
+  assert.doesNotMatch(block, /\$\{\{|^ +if:|continue-on-error|GITHUB_(?:REF|EVENT|HEAD|BASE)|\bmatrix:/m);
+  assert.doesNotMatch(workflow, /^ {4}inputs:|^env:/m);
+});

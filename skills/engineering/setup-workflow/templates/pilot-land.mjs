@@ -55,6 +55,10 @@
 //                 CI_PENDING     記 `<sha> exit 75 CI_PENDING <run url>`，印 `STOP load ci-pending <run url>`：負載關卡；重跑時 tip、stage 分支與成員都沒變就
 //                                不重新 stage，印 `RESUME <key> <sha> ci-pending`，接著等同一個 SHA 的 run；
 //                 CI_UNAVAILABLE 以 `heavy-slot.mjs run --fallback` 在本機排隊重跑（結果照上面的本機 Regression 判讀）。
+//               批次的 staged SHA 內容（tree SHA）與成員剛通過完整 CI 的 commit 相同時，ci-run 沿用那次結果、不再跑（owner 2026-12-23；條件見 ci-run.mjs 的 --reuse-since，一項不成立就照上面真的跑）：
+//                 regression 行記 `<sha> exit 0 CI_REUSED <來源 run url> tree <tree> from <來源 commit> checked <開始時間>`（PR body 照抄這一行），並印 `REUSED <key> <sha> <來源 run url> tree …`；
+//                 時限是 $PILOT_CI_REUSE_MAX_AGE_S 秒（預設 7200，從來源檢查開始時起算；上游兩個 repo 合計每天約 4 個 commit，候選到 Stage 實測不到 45 分鐘），設 0 就關掉、每次都真的跑。
+//                 任何 batch 記過同一個 tree 的 Regression 沒過、或 stage 之後沒留下結論時不沿用；沿用後停下（例如 hold）再重跑時，已關掉或超過時限就不 RESUME、重新 stage；CI_PENDING 之後的重跑、sync-main、本機跑的 Regression（名額大於 0）都不沿用。
 //               有 --macos-job <名稱>、而且批次相對整合分支 tip 的變更檔（`git diff --name-only <tip> <staged sha>`）有 `.mjs`、`.sh` 或任何一層 `bin/` 底下的檔時
 //               （needsMacos；全是文件的批次照舊），ci-run 多帶 `--job checks,<名稱> --dispatch`（#857：macOS 專屬的失敗在 Stage 就擋下，不等 Push gate 的 PR）：
 //               以 workflow_dispatch 在 pilot/stage-<key> 觸發，兩個 job 都 success 才是 CI_PASS；同一個 SHA 上 push 觸發的 run（那個 job 是 skipped）
@@ -76,7 +80,7 @@
 //               同一次執行從頭重來，照下面「重跑」的判斷重新 stage（再印一次 STAGED）、跑它自己的 Regression。期間沒人改成員就不重來。RESUME 也經過這一關。
 //   Integrate   整合分支的 tip 要還是 stage 時記下的那個（不數 parent：ron-skills batch-40-51 用 `$SHA^1` 誤判兩個成員的 batch）；
 //               `switch <整合分支>`、`merge --ff-only`、`branch -d` stage 分支，`current:` 寫成 `merged <sha>`。
-// 重跑：`current:` 是 `staged <sha> onto <tip>`、tip 沒變、stage 分支還在那個 SHA、成員組合與各分支都沒變、最後一個 regression 行是它的 exit 0 時，
+// 重跑：`current:` 是 `staged <sha> onto <tip>`、tip 沒變、stage 分支還在那個 SHA、成員組合與各分支都沒變、最後一個 regression 行是它的 exit 0 時（CI_REUSED 還要在時限內、沒關掉），
 //   不重新 stage、不重跑 Regression，直接從 hold 檢查繼續；其他情況一律從 Stage 重來。已經 `merged <sha>` 時只再印一次 MERGED（之前照樣印 POSTLAND_PENDING，#502），
 //   但有 done 成員的 candidate 不是 <sha> 的祖先（成員修好衝突後重報 DONE 的新候選，<sha> 不含它）時從 Stage 重來：疊到現在的整合分支 tip、
 //   跑自己的 Regression（舊的 regression 行不算），印新的 STAGED、MERGED（#500：#504 重報 DONE 4d28b541 後只回舊的 MERGED be82eb7，要手改 checkpoint）。
@@ -140,7 +144,7 @@
 //     例：`STOP conflict 108 scripts/lib/hosts.mjs=member 79:code docs/notes.md=integration:other`。以及 `STOP checkpoint …`、`STOP member <n> <state>`、`STOP dirty <worktree>`、
 //   `STOP no-stage-worktree`、`STOP busy <子命令> <key> pid=<pid>`（另一支 pilot-land 還持有執行鎖）、`STOP create …`、`STOP merge <n> …`、`STOP git …`、`STOP load <load> <門檻>`、`STOP load slot-timeout <秒數>s`、`STOP load ci-pending <run url>`，
 //   `STOP member <n> running (<WORKER 狀態>)，先跑 pilot-probe.mjs --apply`。之前的行：`WORKER <n> DONE <sha>`、`WORKER <n> STOP <cause>`（讀畫面寫回的 running 成員）、`STAGED <key> <sha> onto <tip>`、
-//   `RESUME <key> <sha>`、`RESUME <key> <sha> ci-pending`、`RESOLVED <n> <解法> <檔案…>`，Bare guard 還原主 checkout 時的 `UNBARE <主 checkout>`；
+//   `RESUME <key> <sha>`、`RESUME <key> <sha> ci-pending`、`REUSED <key> <sha> <來源 run url> tree <tree> from <來源 commit> checked <時間>`（Regression 沿用、沒有重新跑）、`RESOLVED <n> <解法> <檔案…>`，Bare guard 還原主 checkout 時的 `UNBARE <主 checkout>`；
 //   MERGED 之前（已 merged 的重跑也印）對 checkpoint 每個 done 成員的每條 `postland: #<n> <command>` 印 `POSTLAND_PENDING <n> <command>`（#502，依成員號碼；沒有 postland 行時不印）。
 // exit：0 MERGED；4 STOP；3 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，#345）；2 用法錯誤；1 其他失敗（程式錯誤，不印 STOP；例外是脫離時讀不到工作行程 pid 的 `STOP detach`，見下方脫離 session）。
 import { spawnSync } from 'node:child_process';
@@ -161,8 +165,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 // 脫離用的 PILOT_LAND_DETACHED、PILOT_LAND_RELAY 只給本檔與 runInStageWorktree 轉交的同名腳本：Regression 裡的測試起的 pilot-land 要照常脫離（#844）。
 const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE', 'PILOT_LAND_DETACHED', 'PILOT_LAND_RELAY'].includes(key)));
 
-/** 專案值：命令列解析完填入。resolver 是載入後的模組（沒有時是空物件）；workerState 是 worker checkpoint 的路徑樣式（--worker-state）；macosJob 是 --macos-job（沒帶時 undefined，#857）；loadWait、loadPoll 是 load 關卡最多等幾秒、隔幾秒重讀（$PILOT_LOAD_WAIT_SECONDS、$PILOT_LOAD_POLL_SECONDS）。 */
-const config = { check: 'bin/check', integration: 'pilot/integration', main: 'main', resolver: {}, loadWait: 480, loadPoll: 15, ciTimeout: '1800', workerState: WORKER_STATE, macosJob: undefined };
+/** 專案值：命令列解析完填入。resolver 是載入後的模組（沒有時是空物件）；workerState 是 worker checkpoint 的路徑樣式（--worker-state）；macosJob 是 --macos-job（沒帶時 undefined，#857）；loadWait、loadPoll 是 load 關卡最多等幾秒、隔幾秒重讀（$PILOT_LOAD_WAIT_SECONDS、$PILOT_LOAD_POLL_SECONDS）；reuseMaxAge 是沿用 CI 結果的時限秒數，0 是關閉（$PILOT_CI_REUSE_MAX_AGE_S）。 */
+const config = { check: 'bin/check', integration: 'pilot/integration', main: 'main', resolver: {}, loadWait: 480, loadPoll: 15, ciTimeout: '1800', reuseMaxAge: 7200, workerState: WORKER_STATE, macosJob: undefined };
 
 /** 停下：訊息就是 `STOP ` 後面那段。 */
 class Stop extends Error {}
@@ -497,6 +501,7 @@ export function needsMacos(paths) {
  * repo 名額 0（heavy-slot 印 SLOT_DELEGATED、exit 76，CoS item 67）時改交給同目錄的 ci-run.mjs（`<sha> --ref pilot/stage-<key>`），見 ciRegression。
  * ciOnly 是 CI_PENDING 之後的重跑：不經 slot，直接再呼叫 ci-run 接著等同一個 run。
  * macosJob（#857）：交給 CI 時另外要求的 job 名稱（ci-run `--job <預設 job>,<macosJob> --dispatch`）；undefined 時照舊只等預設 job。本機跑的 Regression 用不到它。
+ * reuseSince：交給 CI 時可沿用 <reuseSince>..<sha> 裡同一個 tree 剛通過的結果（ci-run --reuse-since）；undefined 時不沿用。
  * 沒過（不是負載關卡）時 `drift` 是 log 裡的上游漂移名稱（#810，見 regressionStop）。
  */
 function regression(main, tree, key, sha, options = {}) {
@@ -511,7 +516,7 @@ function regressionStop({ code, drift = [] }, scope = '') {
   return new Stop(drift.length ? `upstream-drift ${at}${drift.join(' ')}` : `regression ${at}${code}`);
 }
 
-function runRegression(main, tree, key, sha, { ciOnly = false, macosJob } = {}) {
+function runRegression(main, tree, key, sha, { ciOnly = false, macosJob, reuseSince } = {}) {
   const log = join(main, `.scratch/pilot/reg-${key}.log`);
   mkdirSync(dirname(log), { recursive: true });
   const label = `${basename(main)}:regression`;
@@ -532,7 +537,8 @@ function runRegression(main, tree, key, sha, { ciOnly = false, macosJob } = {}) 
     const code = step(slotCommand(label, ['sh', '-c', config.check]), 'w');
     if (!slotDelegatedLine(code, readFileSync(log, 'utf8'))) return local(code);
   }
-  const ciArgs = [join(here, 'ci-run.mjs'), sha, '--ref', `pilot/stage-${key}`, '--timeout', config.ciTimeout, ...(macosJob ? ['--job', `${DEFAULT_JOB},${macosJob}`, '--dispatch'] : [])];
+  const ciArgs = [join(here, 'ci-run.mjs'), sha, '--ref', `pilot/stage-${key}`, '--timeout', config.ciTimeout, ...(macosJob ? ['--job', `${DEFAULT_JOB},${macosJob}`, '--dispatch'] : []),
+    ...(reuseSince ? ['--reuse-since', reuseSince, '--reuse-base', `origin/${config.main}`, '--reuse-max-age', String(config.reuseMaxAge)] : [])];
   const ci = ciRegression(sha, () => step([process.execPath, ciArgs], 'a'), log);
   if (ci) return ci;
   // CI 不可用：以 --fallback 回到本機排隊（排在名額大於 0 的 repo 後面），結果照本機 Regression 判讀。
@@ -544,6 +550,7 @@ function runRegression(main, tree, key, sha, { ciOnly = false, macosJob } = {}) 
 /**
  * Regression 交給 CI：跑 ci-run（輸出接在 log 後面），以它的 exit 與最後一行判讀；CI 不可用（CI_UNAVAILABLE）傳回 undefined，呼叫端退回本機。
  *   CI_PASS     `<sha> exit 0 CI_PASS <run url>`；
+ *   CI_REUSED   `<sha> exit 0 CI_REUSED <來源 run url> tree <tree> from <來源 commit> checked <開始時間>`，`reused` 是 CI_REUSED 後面那段（沒有重新跑）；
  *   CI_FAIL     `<sha> exit 1 CI_FAIL <run url> <失敗的 step>`（job 有跑、沒過：不退回本機重跑）；
  *   CI_PENDING  `<sha> exit 75 CI_PENDING <run url>`，`ciPending` 是 run url：呼叫端 STOP load ci-pending，重跑時接著等同一個 run（land 的 ciResume）；
  *   其他（ci-run 的用法錯誤、程式錯誤）照它的 exit 記，當成沒過。
@@ -553,11 +560,39 @@ function ciRegression(sha, runCi, log) {
   const [verdict, , ...rest] = (readFileSync(log, 'utf8').trimEnd().split('\n').pop() ?? '').split(' ');
   const detail = rest.join(' ');
   if (code === 0 && verdict === 'CI_PASS') return { code: 0, pass: `CI_PASS ${rest[0]}`, line: `${sha} exit 0 CI_PASS ${rest[0]}` };
+  if (code === 0 && verdict === 'CI_REUSED') return { code: 0, pass: `CI_REUSED ${detail}`, reused: detail, line: `${sha} exit 0 CI_REUSED ${detail}` };
   if (code === CI_UNAVAILABLE_EXIT && verdict === 'CI_UNAVAILABLE') return undefined;
   if (code === CI_PENDING_EXIT && verdict === 'CI_PENDING') return { code, ciPending: rest[0], line: `${sha} exit ${code} CI_PENDING ${rest[0]}` };
   if (verdict === 'CI_FAIL') return { code: 1, line: `${sha} exit 1 CI_FAIL ${detail}` };
   const failed = code === 0 ? 1 : code;
   return { code: failed, line: `${sha} exit ${failed}` };
+}
+
+/**
+ * 同一個 tree 的 Regression 有沒有沒過的紀錄：有的話不能拿成員較早的通過蓋掉它。看每個 batch checkpoint（成員可能移過批；before 是這批在這次 stage 之前的內文）：
+ *   `regression:` 行的 exit 不是 0（含沒等到結論的 75），或 `current: staged <sha>` 而沒有那個 SHA 的 exit 0（上次 stage 之後被中斷，結論沒寫下來）。
+ * 這批自己記的 SHA 已讀不到 tree 時也當成有；別批的讀不到就略過。
+ */
+function failedBefore(main, file, before, sha) {
+  const treeOf = rev => gitIn(main, 'rev-parse', '-q', '--verify', `${rev}^{tree}`).stdout.trim();
+  const unproven = text => {
+    const runs = [...text.matchAll(/^regression:[ \t]*(\S+)(?: exit (\S+))?/gm)].map(([, rev, code]) => ({ rev, passed: code === '0' }));
+    const staged = text.match(/^current:[ \t]*staged ([0-9a-f]{7,40})\b/m)?.[1];
+    const revs = runs.filter(run => !run.passed).map(run => run.rev);
+    if (staged && !runs.some(run => run.passed && run.rev === staged)) revs.push(staged);
+    return revs;
+  };
+  const tree = treeOf(sha);
+  if (!tree || unproven(before).some(rev => [tree, ''].includes(treeOf(rev)))) return true;
+  const dir = dirname(file);
+  const others = readdirSync(dir).filter(name => /^batch-.+\.md$/.test(name) && name !== basename(file));
+  return [...new Set(others.flatMap(name => unproven(readFileSync(join(dir, name), 'utf8'))))].some(rev => treeOf(rev) === tree);
+}
+
+/** 可以 RESUME 的 regression 行：沿用的結果（CI_REUSED）還要沿用沒關掉、而且仍在時限內；自己跑過的照舊。 */
+function resumable(regression) {
+  const checked = regression.match(/^\S+ exit 0 CI_REUSED\b(?:.* checked (\S+))?/);
+  return !checked || Date.now() - Date.parse(checked[1]) <= config.reuseMaxAge * 1000 && config.reuseMaxAge > 0;
 }
 
 /** 等 slot 逾時是負載關卡，不是 Regression 沒過：`STOP load slot-timeout <已等秒數>s`。 */
@@ -654,7 +689,7 @@ async function land(key, loadMax) {
   const unchanged = staged && onto === tip
     && gitIn(main, 'rev-parse', '-q', '--verify', `refs/heads/${branch}`).stdout.trim() === staged
     && sameMembers(main, checkpoint.members, staged, tip);
-  const resume = unchanged && checkpoint.regression?.startsWith(`${staged} exit 0`);
+  const resume = unchanged && checkpoint.regression?.startsWith(`${staged} exit 0`) && resumable(checkpoint.regression);
   // CoS item 67：上一輪 CI 在時限內沒跑完（STOP load ci-pending）時不重新 stage（新的合併 SHA 會是另一個 run），接著等同一個 SHA 的 run。
   const ciResume = unchanged && checkpoint.regression?.startsWith(`${staged} exit ${CI_PENDING_EXIT} CI_PENDING `);
   const getTree = () => stageWorktree(main) ?? createStageWorktree(main, key);
@@ -673,6 +708,7 @@ async function land(key, loadMax) {
   }
   const tree = getTree();
   if (must(tree, 'status', '--porcelain')) throw new Stop(`dirty ${tree}`);
+  const before = readFileSync(file, 'utf8');
   let sha;
   if (resume) {
     sha = staged;
@@ -689,8 +725,10 @@ async function land(key, loadMax) {
     }
     // #857：批次相對整合分支 tip 的變更檔有腳本時，交給 CI 的 Regression 加跑 --macos-job；CI_PENDING 之後的重跑以同一對 SHA 重算，結論相同。
     const changed = config.macosJob ? must(main, 'diff', '--name-only', '--no-renames', '-z', tip, sha).split('\0').filter(Boolean) : [];
-    const result = regression(main, tree, key, sha, { ciOnly: ciResume, macosJob: needsMacos(changed) ? config.macosJob : undefined });
+    const reuseSince = config.reuseMaxAge > 0 && !ciResume && !failedBefore(main, file, before, sha) ? tip : undefined;
+    const result = regression(main, tree, key, sha, { ciOnly: ciResume, macosJob: needsMacos(changed) ? config.macosJob : undefined, reuseSince });
     appendRegression(file, result.line);
+    if (result.reused) console.log(`REUSED ${key} ${sha} ${result.reused}`);
     const load = regressionLoadStop(result);
     if (load) throw load;
     if (result.code !== 0) throw regressionStop(result);
@@ -1065,7 +1103,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const loadWait = process.env.PILOT_LOAD_WAIT_SECONDS || String(config.loadWait);
   const loadPoll = process.env.PILOT_LOAD_POLL_SECONDS || String(config.loadPoll);
   const ciTimeout = process.env.PILOT_CI_TIMEOUT_S || config.ciTimeout;
-  if (bad || !/^[a-z0-9][a-z0-9-]*$/.test(key ?? '') || !LOAD.test(loadMax) || !LOAD.test(loadWait) || !LOAD.test(loadPoll) || !LOAD.test(ciTimeout) || !check.trim()
+  const reuseMaxAge = process.env.PILOT_CI_REUSE_MAX_AGE_S || String(config.reuseMaxAge);
+  if (bad || !/^[a-z0-9][a-z0-9-]*$/.test(key ?? '') || !LOAD.test(loadMax) || !LOAD.test(loadWait) || !LOAD.test(loadPoll) || !LOAD.test(ciTimeout) || !LOAD.test(reuseMaxAge) || !check.trim()
     || !branchName.test(integration) || integration.startsWith('pilot/stage-') || !branchName.test(main) || !workerState.trim()
     || (resolverPath !== undefined && !existsSync(resolverPath))
     || (macosJob !== undefined && !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(macosJob))
@@ -1073,7 +1112,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error(USAGE);
     process.exit(2);
   }
-  Object.assign(config, { check, integration, main, workerState, macosJob, loadWait: Number(loadWait), loadPoll: Number(loadPoll), ciTimeout: ciTimeout });
+  Object.assign(config, { check, integration, main, workerState, macosJob, loadWait: Number(loadWait), loadPoll: Number(loadPoll), ciTimeout: ciTimeout, reuseMaxAge: Number(reuseMaxAge) });
   if (resolverPath) config.resolver = await import(pathToFileURL(resolverPath).href);
   try {
     holdLanding(key);
