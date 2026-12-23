@@ -1,8 +1,9 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
+import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
@@ -150,4 +151,184 @@ test('--head 與 --list 同用是用法錯誤 exit 2；不帶 --head 的輸出�
   assert.equal(run(root, '--list', '--head').status, 2);
   assert.equal(run(root, '--head').status, 2);
   assert.equal(run(root, 'Summary').stdout, '== docs/agents/pilot.md:14\n- **Summary.** 摘要句（括號內。不切）用 `a. b` 收尾。其餘本文 `x`. 不該印出\n  縮排的子行也不印\n');
+});
+
+// #1010：開頭是 `Summary:`／`摘要：` 的條目預設只印摘要，末行給取全文的指令；coordinator 不必記得加 --head。
+const SUMMARIZED = {
+  Zh: '- **Zh.** 摘要：跑 `a`。中文本文。\n  縮排的本文',
+  En: '- **En.** Summary: run `a`. English body.',
+  'Long name `x`': '- **Long name `x`.** 摘要：前綴摘要。前綴本文。',
+  節: '## 節\n\n摘要：節摘要。節本文。\n\n節第二段。',
+  Lines: '- **Lines.** 摘要：印 `SHOWN` 就好。本文：`HIDDEN_LINE <n>` 時重跑。',
+};
+function summarized(t, prefix = 'adapter-line-') {
+  const root = mkdtempSync(join(realTmpdir(), prefix));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'scripts'));
+  mkdirSync(join(root, 'docs/agents'), { recursive: true });
+  writeFileSync(join(root, 'scripts/adapter-size-budget.json'), JSON.stringify({ 'docs/agents/pilot.md': 14000 }));
+  writeFileSync(join(root, 'docs/agents/pilot.md'), `${[
+    SUMMARIZED.Zh, SUMMARIZED.En, SUMMARIZED['Long name `x`'], SUMMARIZED.Lines, '- **Plain.** 第一句。第二句。', SUMMARIZED.節,
+  ].join('\n\n')}\n`);
+  return root;
+}
+/** 輸出的末行提示與其餘部分；沒有提示時 command 是 undefined。 */
+function split(stdout) {
+  const lines = stdout.trimEnd().split('\n');
+  const command = lines.at(-1).match(/^ADAPTER_LINE_SUMMARY ｜ (.*)$/)?.[1];
+  return { command, body: command === undefined ? stdout : `${lines.slice(0, -1).join('\n')}\n` };
+}
+
+for (const [name, wanted, line, head] of [
+  ['摘要：', 'Zh', 1, '- **Zh.** 摘要：跑 `a`。'],
+  ['Summary:', 'En', 4, '- **En.** Summary: run `a`.'],
+  ['前綴命中', 'Long name', 6, '- **Long name `x`.** 摘要：前綴摘要。'],
+  ['標題節', '節', 12, '## 節\n摘要：節摘要。'],
+]) {
+  test(`有摘要的條目預設只印摘要，末行的指令執行後得到全文：${name}（#1010）`, t => {
+    const root = summarized(t);
+    const actual = wanted === 'Long name' ? 'Long name `x`' : wanted;
+    const result = run(root, wanted);
+    assert.equal(result.status, 0, result.stderr);
+    const { command, body } = split(result.stdout);
+    const prefix = wanted === actual ? '' : `ADAPTER_LINE_PREFIX ${wanted} → ${actual}\n`;
+    assert.equal(body, `${prefix}== docs/agents/pilot.md:${line}\n${head}\n`);
+    assert.match(command ?? '', / --full /);
+    const full = spawnSync('sh', ['-c', command], { encoding: 'utf8' });
+    assert.equal(full.status, 0, full.stderr);
+    assert.equal(full.stdout, `== docs/agents/pilot.md:${line}\n${SUMMARIZED[actual]}\n`);
+  });
+}
+
+test('提示只列被摘要的條目、一次輸出只有一行；--root 含空白與引號時指令照樣能跑；沒有條目被摘要時不印', t => {
+  const root = summarized(t, "adapter line's ");
+  const { command, body } = split(run(root, 'Zh', 'Plain', 'En', 'Zh').stdout);
+  assert.ok(body.includes('- **Plain.** 第一句。第二句。\n'));
+  assert.doesNotMatch(command, /Plain/);
+  const full = spawnSync('sh', ['-c', command], { encoding: 'utf8' });
+  assert.equal(full.status, 0, full.stderr);
+  assert.equal(full.stdout, `== docs/agents/pilot.md:1\n${SUMMARIZED.Zh}\n== docs/agents/pilot.md:4\n${SUMMARIZED.En}\n`);
+  assert.equal(run(root, 'Plain').stdout, '== docs/agents/pilot.md:10\n- **Plain.** 第一句。第二句。\n');
+});
+
+test('--full 印全文、不加提示行；--head 照舊只印第一句、不加提示行', t => {
+  const root = summarized(t);
+  const full = run(root, '--full', 'Zh', 'Plain', 'Long name');
+  assert.equal(full.status, 0, full.stderr);
+  assert.equal(full.stdout, [
+    '== docs/agents/pilot.md:1', SUMMARIZED.Zh, '== docs/agents/pilot.md:10', '- **Plain.** 第一句。第二句。',
+    'ADAPTER_LINE_PREFIX Long name → Long name `x`', '== docs/agents/pilot.md:6', SUMMARIZED['Long name `x`'], '',
+  ].join('\n'));
+  assert.equal(run(root, '--head', 'Zh', 'Plain').stdout, '== docs/agents/pilot.md:1\n- **Zh.** 摘要：跑 `a`。\n== docs/agents/pilot.md:10\n- **Plain.** 第一句。\n');
+});
+
+test('--full 與 --head、--list 併用是用法錯誤 exit 2', t => {
+  const root = summarized(t);
+  for (const args of [['--full', '--head', 'Zh'], ['--head', '--full', 'Zh'], ['--full', '--list'], ['--list', '--full'], ['--full']]) {
+    const result = run(root, ...args);
+    assert.equal(result.status, 2, args.join(' '));
+    assert.match(result.stderr, /用法/);
+  }
+});
+
+test('結果行只出現在有摘要條目的本文時仍查得到，有沒有 --full 輸出相同、不印提示行', t => {
+  const root = summarized(t);
+  for (const args of [['HIDDEN_LINE'], ['--full', 'HIDDEN_LINE']]) {
+    const result = run(root, ...args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '== docs/agents/pilot.md:8 Lines\n本文：`HIDDEN_LINE <n>` 時重跑。\n');
+  }
+});
+
+// #1010：adapter ref 較新的檔由 pilot-register 與 probe 存在 .scratch/pilot/adapter/，沒有任何一處會刪；只讀仍有效的副本。
+const COPY = '.scratch/pilot/adapter/pilot.md';
+const COPY_TEXT = '# 副本\n\n- **Zh.** 摘要：副本摘要。副本本文 `COPY_LINE`。\n';
+/** HEAD 上 pilot.md 有 versions 各版（各一個 commit，時間是 committed 秒數）的 repo。 */
+function versioned(t, versions, committed = 1_700_000_000) {
+  const root = summarized(t);
+  const git = (...args) => {
+    const result = spawnSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8',
+      env: { ...process.env, GIT_AUTHOR_DATE: `${committed} +0000`, GIT_COMMITTER_DATE: `${committed} +0000` } });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  git('init', '-q', '-b', 'main');
+  for (const text of versions) {
+    writeFileSync(join(root, 'docs/agents/pilot.md'), text);
+    git('add', 'docs');
+    git('commit', '-qm', 'adapter');
+  }
+  return { root, git };
+}
+function saveCopy(root, text, at) {
+  mkdirSync(join(root, '.scratch/pilot/adapter'), { recursive: true });
+  writeFileSync(join(root, COPY), text);
+  if (at !== undefined) utimesSync(join(root, COPY), at, at);
+}
+const CHECKOUT_TEXT = '- **Zh.** 摘要：checkout 摘要。checkout 本文 `COPY_LINE`。\n';
+const CHECKOUT_OUT = `== docs/agents/pilot.md:1\n${CHECKOUT_TEXT}`;
+
+test('有效的副本取代 checkout 那份：標頭是副本路徑與行號，摘要、--full、--head、結果行查詢都讀它（#1010）', t => {
+  const { root } = versioned(t, [CHECKOUT_TEXT]);
+  saveCopy(root, COPY_TEXT);
+  const { command, body } = split(run(root, 'Zh').stdout);
+  assert.equal(body, `== ${COPY}:3\n- **Zh.** 摘要：副本摘要。\n`);
+  assert.equal(spawnSync('sh', ['-c', command], { encoding: 'utf8' }).stdout, `== ${COPY}:3\n- **Zh.** 摘要：副本摘要。副本本文 \`COPY_LINE\`。\n`);
+  assert.equal(run(root, '--head', 'Zh').stdout, body);
+  assert.equal(run(root, 'COPY_LINE').stdout, `== ${COPY}:3 Zh\n副本本文 \`COPY_LINE\`。\n`);
+});
+
+test('--list 有有效副本時列副本的條目，檔案欄仍是 repo 路徑', t => {
+  const { root } = versioned(t, [CHECKOUT_TEXT]);
+  saveCopy(root, `${COPY_TEXT}\n- **New.** 只在副本\n`);
+  assert.equal(run(root, '--list').stdout, 'docs/agents/pilot.md Zh\ndocs/agents/pilot.md New\n');
+});
+
+test('副本內容是 HEAD 歷史出現過的版本（checkout 已追上又往前走）：讀 checkout，mtime 較新也一樣', t => {
+  const { root } = versioned(t, [COPY_TEXT, CHECKOUT_TEXT]);
+  saveCopy(root, COPY_TEXT);
+  assert.equal(run(root, '--full', 'Zh').stdout, CHECKOUT_OUT);
+});
+
+test('副本的版本只在合併進來的分支上出現過、合併結果與它不同：仍算 HEAD 歷史，讀 checkout', t => {
+  const { root, git } = versioned(t, ['# base\n']);
+  git('switch', '-qc', 'side');
+  writeFileSync(join(root, 'docs/agents/pilot.md'), COPY_TEXT);
+  git('commit', '-qam', 'side');
+  git('switch', '-q', 'main');
+  git('merge', '-q', '--no-ff', '--no-commit', 'side');
+  writeFileSync(join(root, 'docs/agents/pilot.md'), '# base\n');
+  git('commit', '-qam', 'merge');
+  writeFileSync(join(root, 'docs/agents/pilot.md'), CHECKOUT_TEXT);
+  git('commit', '-qam', 'next');
+  saveCopy(root, COPY_TEXT);
+  assert.equal(run(root, '--full', 'Zh').stdout, CHECKOUT_OUT);
+});
+
+test('副本 mtime 早於 HEAD 最後改該檔的 commit（squash 合併後 HEAD 沒有那一版）：讀 checkout；晚於才讀副本', t => {
+  const { root } = versioned(t, [CHECKOUT_TEXT], 1_700_000_000);
+  saveCopy(root, COPY_TEXT, 1_699_999_000);
+  assert.equal(run(root, '--full', 'Zh').stdout, CHECKOUT_OUT);
+  saveCopy(root, COPY_TEXT, 1_700_000_100);
+  assert.match(run(root, '--full', 'Zh').stdout, /^== \.scratch\/pilot\/adapter\/pilot\.md:3\n/);
+});
+
+test('HEAD 從沒有這個路徑：不以 commit 時間擋，讀副本', t => {
+  const { root, git } = versioned(t, []);
+  git('commit', '-q', '--allow-empty', '-m', 'empty');
+  saveCopy(root, COPY_TEXT, 1);
+  assert.match(run(root, '--full', 'Zh').stdout, /^== \.scratch\/pilot\/adapter\/pilot\.md:3\n/);
+});
+
+test('不是 git repo、或 git 指令失敗（還沒有 commit）：有副本也讀 checkout', t => {
+  const root = summarized(t);
+  writeFileSync(join(root, 'docs/agents/pilot.md'), CHECKOUT_TEXT);
+  saveCopy(root, COPY_TEXT);
+  const plain = run(root, '--full', 'Zh');
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal(plain.stdout, CHECKOUT_OUT);
+  assert.equal(plain.stderr, '');
+  const { root: unborn } = versioned(t, []);
+  writeFileSync(join(unborn, 'docs/agents/pilot.md'), CHECKOUT_TEXT);
+  saveCopy(unborn, COPY_TEXT);
+  assert.equal(run(unborn, '--full', 'Zh').stdout, CHECKOUT_OUT);
 });
