@@ -8,7 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { mergeSample } from './test/fake-orca.mjs';
 import { GH_SAMPLES } from './test/gh-samples.mjs';
-import { checksTimeoutReason, checksVerdict, failedLogLines, firstSentence, pickMergedPr, pickPr, rollupBucket, rollupChecks } from './land.mjs';
+import { checksTimeoutReason, checksVerdict, failedLogLines, firstSentence, runsOnEveryPr, pickMergedPr, pickPr, rollupBucket, rollupChecks } from './land.mjs';
 import { gateLoop, killGroup } from './test/gate-loop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
@@ -38,9 +38,10 @@ const CHECK_POLL = /^gh pr view \S+ --json headRefOid,statusCheckRollup/gm;
  * （預設是 run 41164091250 的真實樣本，`'error'` 是讀不到）；visibility 是 `gh repo view --json visibility` 的值。
  * conflictStderr：合併因衝突被拒時假 gh 印的 stderr（預設是 PR #168 的舊訊息；gh 2.101.0 改了字樣，#899）；mergeRefusal：`pr merge` 一律先印這段 stderr 並 exit 1，不合併（非衝突的拒絕：分支保護、必要檢查沒過）。
  * required：目標分支 branch protection 的必要檢查名稱（#988），`[]` 是沒有保護，`'error'` 是讀不到，`'malformed'` 是回應沒有 protection，`'hang'` 是 30 秒才回應，物件是分支名稱 → 上述的值；prBase：PR 的 baseRefName（預設是 base），`checks` 的 `{ base, checks }` 只改那次查詢。
+ * runInfo：run id → 那個 run 另外的欄位（event、path；預設是樣本的 pull_request）。
  * jobLogs：job id → `gh api …/actions/jobs/<id>/logs` 的全文（#859），沒列的 job 讀不到 log；prDiff：`gh pr diff <pr> --name-only` 印的檔，`'error'` 是查不到。
  */
-function fixture(t, { seed = {}, mainMovesAtMerge = null, checks = [PASS], orcaFails = false, selfHosted = false, branchSelectorMissing = false, notOrcaWorktree = false, localCheckExit = 0, unstartedJobs = [], jobAttempts = {}, runStatuses = ['completed'], missingJobs = [], annotations = GH_SAMPLES['check-run-annotations'], visibility = 'PUBLIC', base = 'main', jobLogs = {}, runJobs = {}, prDiff = [], conflictStderr = 'GraphQL: Pull Request has merge conflicts', mergeRefusal = null, required = [], prBase = null } = {}) {
+function fixture(t, { seed = {}, mainMovesAtMerge = null, checks = [PASS], orcaFails = false, selfHosted = false, branchSelectorMissing = false, notOrcaWorktree = false, localCheckExit = 0, unstartedJobs = [], jobAttempts = {}, runStatuses = ['completed'], missingJobs = [], annotations = GH_SAMPLES['check-run-annotations'], visibility = 'PUBLIC', base = 'main', jobLogs = {}, runJobs = {}, prDiff = [], conflictStderr = 'GraphQL: Pull Request has merge conflicts', mergeRefusal = null, required = [], prBase = null, runInfo = {} } = {}) {
   const temp = mkdtempSync(join(realTmpdir(), 'land-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const sh = (cwd, ...args) => {
@@ -147,7 +148,7 @@ else if (cmd === 'api' && /\\/actions\\/runs\\/\\d+\\/jobs$/.test(sub)) {
 }
 else if (cmd === 'api' && sub.includes('/actions/runs/')) {
   const status = s.justReran ? 'in_progress' : s.runStatuses.length > 1 ? s.runStatuses.shift() : s.runStatuses[0]; s.justReran = false; save();
-  console.log(JSON.stringify(mergeSample(SAMPLES['actions-run'], { status, run_attempt: 1 + s.reran }, 'run')));
+  console.log(JSON.stringify(mergeSample(SAMPLES['actions-run'], { status, run_attempt: 1 + s.reran, ...${JSON.stringify(runInfo)}[sub.split('/').at(-1)] }, 'run')));
 }
 else if (cmd === 'api' && sub.endsWith('/annotations')) {
   const annotations = ${JSON.stringify(annotations)};
@@ -826,6 +827,75 @@ for (const [name, required] of [['非必要檢查只有 skipping', ['checks']], 
   });
 }
 
+// 合入前不跑 macOS 的 repo（必要檢查只有 checks）：PR 的 run 一定帶一筆 skipped 的 checks-macos，它可能比 checks 早登記。
+test('只登記了略過的非必要檢查、必要檢查 checks 還沒登記：不判通過，等它通過才合併', t => {
+  const skipped = [PUSH_RUN[1]];
+  const { body, land, calls, prs, last } = fixture(t, { checks: [skipped, skipped, PUSH_RUN], required: ['checks'] });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /^CHECKS_PASSED 40 2$/m);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+  assert.equal(calls().match(CHECK_POLL).length, 3);
+});
+
+test('必要檢查 checks 一直沒登記：期限到 STOP checks-timeout 列出 checks，不合併', t => {
+  const { body, land, calls, last } = fixture(t, { checks: [[PUSH_RUN[1]]], required: ['checks'] });
+
+  const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.match(last(result), /^STOP checks-timeout 40 .*（pending：checks）/);
+  assert.doesNotMatch(calls(), /^gh pr merge /m);
+});
+
+// ci-run 先在 ci/<sha> 驗過同一個 SHA 時，PR 一開 rollup 就有那筆舊的 checks 通過；macOS 不是必要檢查後不能只憑它合併。
+const CHECKS_YML = '.github/workflows/checks.yml';
+const PUSH_INFO = { event: 'push', path: CHECKS_YML };
+const EVERY_PR = 'on:\n  push:\n  pull_request:\n  schedule:\n';
+const PR_LINUX = [PR_RUN[0], { ...PR_RUN[1], conclusion: 'SKIPPED' }];
+
+test('只有 push run 的 checks 通過、PR 自己的 run 還沒登記 checks：等它通過才合併', t => {
+  const { body, land, prs, last } = fixture(t, { seed: { [CHECKS_YML]: EVERY_PR }, checks: [PUSH_RUN, PUSH_RUN, [...PUSH_RUN, PR_LINUX[1]], [...PUSH_RUN, ...PR_LINUX]], required: ['checks'], runInfo: { 5: PUSH_INFO } });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /^CHECKS_PASSED 40 4$/m);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+});
+
+test('PR 自己的 run 一直沒登記：期限到 STOP checks-timeout 寫明在等它，不合併', t => {
+  const { body, land, calls, last } = fixture(t, { seed: { [CHECKS_YML]: EVERY_PR }, checks: [PUSH_RUN], required: ['checks'], runInfo: { 5: PUSH_INFO } });
+
+  const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.match(last(result), /^STOP checks-timeout 40 .*（pending：checks（PR 自己的 run））/);
+  assert.doesNotMatch(calls(), /^gh pr merge /m);
+});
+
+test('workflow 的 pull_request 觸發有條件（PR 可能沒有 run）：不等，push run 通過就合併', t => {
+  const { body, land, prs, last } = fixture(t, { seed: { [CHECKS_YML]: 'on:\n  push:\n  pull_request:\n    paths: [src/**]\n' }, checks: [PUSH_RUN], required: ['checks'], runInfo: { 5: PUSH_INFO } });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+});
+
+test('runsOnEveryPr：只認不帶條件的 pull_request；本 repo 的 checks.yml 這類寫法是 true', () => {
+  assert.equal(runsOnEveryPr(EVERY_PR), true);
+  assert.equal(runsOnEveryPr('on:\n  pull_request:\n    # 註解\n  push:\n'), true);
+  assert.equal(runsOnEveryPr('on:\n  pull_request:\n    branches: [main]\n'), false);
+  assert.equal(runsOnEveryPr('on:\n  push:\n'), false);
+  assert.equal(runsOnEveryPr(''), false);
+});
+
+test('PR 上只有 checks、沒有 checks-macos：通過就合併', t => {
+  const { body, land, prs, last } = fixture(t, { checks: [[PUSH_RUN[0]]], required: ['checks'] });
+
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+});
+
 test('必要檢查讀的是 PR 的目標分支（名稱含 / 時編碼），不是 repo 的預設分支（#988）', t => {
   const { body, land, calls } = fixture(t, { checks: [PUSH_RUN], required: REQUIRED, prBase: 'release/1' });
 
@@ -1477,6 +1547,10 @@ test('checksVerdict：帶必要檢查時，只有 skipping 的必要檢查是 pe
   assert.equal(checksVerdict(only, ['checks']), 'pass');
   assert.equal(checksVerdict(only, ['checks', 'checks-macos']), 'pending');
   assert.equal(checksVerdict(only, null), 'pending');
+  // 清單讀得到而必要檢查還沒登記：pending；沒有失敗以外的東西能蓋過它。
+  assert.equal(checksVerdict([skip('checks-macos')], ['checks']), 'pending');
+  assert.equal(checksVerdict([skip('checks-macos'), pass('other')], ['checks']), 'pending');
+  assert.equal(checksVerdict([skip('checks-macos'), { name: 'other', bucket: 'fail' }], ['checks']), 'fail');
   for (const required of [['checks-macos'], null]) {
     assert.equal(checksVerdict([...only, pass('checks-macos')], required), 'pass');
     assert.equal(checksVerdict([...only, { name: 'checks', bucket: 'fail' }], required), 'fail');

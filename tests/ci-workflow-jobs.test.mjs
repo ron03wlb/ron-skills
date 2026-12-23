@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-// #87：macOS runner 排隊久，所以 macOS job 只在 PR、每天的排程與手動觸發時跑，push 只跑 ubuntu。
+// macOS runner 常排不到（#87），合入前只看 ubuntu（owner 2026-12-23）：macOS job 只在每天的排程與對 main 的手動觸發（夜間檢查 automation 用 `gh workflow run --ref main`）跑。
 const workflow = readFileSync(new URL('../.github/workflows/checks.yml', import.meta.url), 'utf8');
 
 // 依 `jobs:` 底下兩格縮排的 key 切出每個 job 的文字。
@@ -34,10 +34,24 @@ test('ubuntu job 沒有 if，每種觸發都跑', () => {
   assert.doesNotMatch(byRunner('ubuntu-latest'), /^ {4}if:/m);
 });
 
-test('macOS job 只在 pull_request、schedule、workflow_dispatch 跑：以正向清單寫，on: 新增觸發也不會跟著跑', () => {
+// if 只用 ==、&&、||、括號與單引號字串，這些在 JavaScript 的寫法與結果相同，所以直接求值。
+const macosRuns = (event_name, ref) => {
   const [, condition] = byRunner('macos-latest').match(/^ {4}if: (.*)$/m) ?? [];
-  assert.equal(condition, `contains(fromJSON('["pull_request", "schedule", "workflow_dispatch"]'), github.event_name)`);
-});
+  assert.match(condition ?? '', /^(?:github\.(?:event_name|ref)|'[\w/-]*'|==|&&|\|\||[() ])+$/, '用到這個測試不會求值的語法');
+  return new Function('github', `return ${condition};`)({ event_name, ref });
+};
+
+for (const [name, event, ref, runs] of [
+  ['pull_request', 'pull_request', 'refs/pull/1/merge', false],
+  ['對 ci/** 的 workflow_dispatch（ci-run.mjs）', 'workflow_dispatch', 'refs/heads/ci/0123456789ab', false],
+  ['對 pilot/stage-* 的 workflow_dispatch（pilot-land.mjs）', 'workflow_dispatch', 'refs/heads/pilot/stage-1', false],
+  ['對名稱含 main 的其他分支的 workflow_dispatch', 'workflow_dispatch', 'refs/heads/ci/main', false],
+  ['push 到 main', 'push', 'refs/heads/main', false],
+  ['對 main 的 workflow_dispatch（夜間檢查 automation）', 'workflow_dispatch', 'refs/heads/main', true],
+  ['schedule', 'schedule', 'refs/heads/main', true],
+]) {
+  test(`macOS job：${name} 時${runs ? '跑' : '不跑'}`, () => assert.equal(macosRuns(event, ref), runs));
+}
 
 test('macOS job 除了 if 與 runs-on，內容（steps、node-version）與 ubuntu job 相同', () => {
   const ubuntu = shared(byRunner('ubuntu-latest'));

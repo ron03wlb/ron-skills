@@ -105,7 +105,7 @@
 //      （印 RECORDED、SYNCED；它的 STOP 就以那行結束，不 land），再從 1 重來一次；第二次還是 behind-main 就照印 land.mjs 的 STOP 行結束。
 //   最後一行與 exit 是 land.mjs 的（`LANDED <pr> <merge sha>` exit 0，`STOP <原因>` exit 4）；pilot-pr-body.mjs 或 sync-main STOP 時是它們的 STOP 行（exit 4）。coordinator 以背景執行，
 //   所以 land.mjs 等 CI 的期限不是它為 Bash 前景設的約 8 分鐘，而是經環境變數 LAND_CHECKS_TIMEOUT_MS 傳入的 $PILOT_CI_TIMEOUT_S（預設 1800 秒，同 ci-run；#665 第 4 項：
-//   checks-macos 排隊常超過 600 秒，每批多一次 STOP checks-timeout 與重跑）。期限在每次等 CI 時起算：sync-main 的 Regression 不算在內，
+//   runner 排隊常超過 600 秒，每批多一次 STOP checks-timeout 與重跑）。期限在每次等 CI 時起算：sync-main 的 Regression 不算在內，
 //   sync-main 之後那輪 CI（第 3 步的第二次 land.mjs）有自己完整的期限。仍 `STOP checks-timeout <pr> → …` 時重跑同一行，PR 沿用、body 重產：land.mjs 經環境變數 LAND_RERUN_COMMAND
 //   收到本檔這一行（`node <本檔相對 cwd 的路徑> push …`），箭頭後印的就是它，不是 land.mjs 自己的指令（retro spay2 1dce1925#2）。
 // 執行鎖（#693：#679 接手時前任的 push 還在等 CI、#685 Stage 與 push 撞同一個 stage worktree）：push、sync-main 與 batch（Stage）在轉交 stage worktree 之後、

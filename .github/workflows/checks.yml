@@ -2,7 +2,7 @@ name: Overlay and link checks
 
 on:
   # 只列沒有 PR 也需要結果的分支：main 是合入後的檢查，ci/** 與 pilot/stage-* 由 scripts/ci-run.mjs push 後等這個 run。
-  # 其他分支合入前都要開 PR，必要檢查 checks、checks-macos 由 pull_request 跑；不列就不會對同一個 SHA 多跑一次。
+  # 其他分支合入前都要開 PR，必要檢查 checks 由 pull_request 跑；不列就不會對同一個 SHA 多跑一次。
   push:
     branches: [main, 'ci/**', 'pilot/stage-*']
   pull_request:
@@ -29,10 +29,11 @@ jobs:
           node-version: '24.21.0'
       - name: Checks on upstream main
         run: bin/check --upstream
-  # macOS runner 少、排隊久（#87）：只在 PR、每天的排程與手動觸發時跑，push 只跑上面的 ubuntu。
+  # macOS runner 常排不到（#87），合入前只看上面的 ubuntu（owner 2026-12-23）：只在每天的排程與對 main 的手動觸發時跑。
+  # 後者不能拿掉：夜間檢查 automation 以 `gh workflow run checks.yml --ref main` 觸發；對 ci/**、pilot/stage-* 的手動觸發是合入前的檢查，不跑。
   # 除了 if 與 runs-on，內容與 ubuntu job 一字不差（tests/ci-workflow-jobs.test.mjs 比對）。
   checks-macos:
-    if: contains(fromJSON('["pull_request", "schedule", "workflow_dispatch"]'), github.event_name)
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: macos-latest
     # #840：卡住時 45 分鐘收場，不佔 runner 6 小時（近況 Linux 約 7 分鐘、macOS 6～18 分鐘）。
     timeout-minutes: 45
