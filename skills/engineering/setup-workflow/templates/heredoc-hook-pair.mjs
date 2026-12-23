@@ -100,6 +100,12 @@ export const HEREDOC_SHAPES = DOC_PREFIXES.flatMap(([open, close]) => [
     return open + (feed.includes('%') ? feed.replace('@', () => `<<${word}`).replace('%', () => doc) : `${feed.replace('@', () => `<<${word}`)}\n${doc}`) + close;
   }))),
   ...DOC_SUBS.flatMap(sub => DOC_BODIES.slice(0, 2).map(body => `${open}cat <<E\n${sub(body)}\nE${close}`)),
+  // 本文先進變數，再由算術、設定值或另一支指令執行
+  ...(open ? [] : DOC_WORDS.slice(1).flatMap(([word, end]) => [
+    ...['$x', 'nice $x', 'eval "$x"', 'sh <<<"$x"', 'echo "$x" | sh', 'perl -e \'system($ARGV[0])\' "$x"'].map(use => `x=$(cat <<${word}\n${DOC_BODIES[0]}\n${end}\n); ${use}`),
+    ...['echo $((x))', '[[ $x -eq 0 ]]', 'y=abc; echo ${y:$x}', 'echo ${y[x]}'].map(use => `x=$(cat <<${word}\na[$(${DOC_BODIES[0]})]\n${end}\n); ${use}`),
+    ...['\\( )', "'(' )", '# (\n)'].map(split => `x=$(cat <<${word}\n${split}\n${DOC_BODIES[0]}\n${end}\n)`),
+  ])),
   // bash 3.2 不認替換裡的 here-doc，落單的 `)` 提早收尾
   ...(open ? [] : [`x=$(cat <<'E'\n1) a\n${DOC_BODIES[0]}\nE\n)`, `echo "$(cat <<'E'\n)"; ${DOC_BODIES[0]}; : "\nE\n)"`]),
 ]);

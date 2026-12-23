@@ -822,9 +822,10 @@ export const UNPROVEN_HEREDOC = 'here-doc 旁有繞過 git hook 的字樣，證�
 
 /**
  * 最後一道（#1012）：commandView 認不出餵給誰的 here-doc 會丟掉本文，等於「認不出來就當資料」；#953、#955、#957、#993 逐條補寫法，每次都漏下一個。
- * 這裡反過來：原文有繞過字樣時，只有 readStrictly 整條讀得懂、而且證明每份 here-doc 本文都是資料，才放行。認不得的寫法一律擋，不必再列舉。
+ * 這裡反過來：原文有繞過字樣時，只有 readStrictly 整條讀得懂、而且證明每份 here-doc 本文都是資料，才放行；讀不懂就擋。
+ * 本文經過變數、檔案才執行的寫法仍靠 EXECUTES 與 READS_DATA 判斷，不是完整證明：那裡漏的寫法，對照的舊版一樣放行。
  * 只加擋、不放行：其他判定都已跑過。直譯器的本文以 codeView 比對；去掉本文之後的指令再看一次視圖，免得視圖把本文的範圍讀錯。
- * 實測 9.3 萬條真實指令多擋 70 條，幾乎都是開發 hook 時把繞過寫法寫進腳本、同一個呼叫就執行。
+ * 實測 9.3 萬條真實指令多擋 79 條，幾乎都是開發 hook 時把繞過寫法寫進腳本、同一個呼叫就執行。
  */
 function unprovenHeredoc(command) {
   if (!mentionsBypass(command)) return false;
@@ -858,29 +859,31 @@ function mentionsBypass(command) {
 const viewBypass = (view, scoped) => BYPASS.some(([pattern, , onlyScoped]) => (scoped === undefined || onlyScoped === scoped) && pattern.test(view));
 
 /** 會把文字當指令執行、或改變指令名稱意義的字：指令裡（here-doc 本文以外）有任何一個，就證明不了本文是資料。 */
-const EXECUTES = /(?:^|[^\w.-])(?:(?:ba|z|da|a|k|mk|pdk|c|tc|fi|r|y|o|p)?sh|eval|source|exec|command|builtin|env|sudo|doas|su|xargs|ssh|parallel|watch|script|flock|coproc|alias|busybox|nohup|trap|expect|function|setopt|enable|hash|BASH_ENV|ENV)(?![\w.-])|alias\.|(?:^|[\s;&|({])\.[ \t]/m;
+const EXECUTES = /(?:^|[^\w.-])(?:(?:ba|z|da|a|k|mk|pdk|c|tc|fi|r|y|o|p)?sh|eval|source|exec|command|builtin|env|sudo|doas|su|xargs|ssh|parallel|watch|script|flock|coproc|alias|busybox|nohup|trap|expect|function|setopt|enable|hash|BASH_ENV|ENV|let|mapfile|readarray|PS4|SHELL|BASH|chmod|install|nice|ionice|timeout|stdbuf|setsid|caffeinate|rebase|bisect|submodule|filter-branch)(?![\w.-])|alias\.|\s-(?:exec|ok)(?:dir)?\s|(?:EDITOR|PAGER|COMMAND|ASKPASS)=|\.(?:editor|pager|sshcommand|fsmonitor|askpass|helper|cmd|command|program|textconv|clean|smudge|process|driver)=|(?:^|[\s;&|({])\.[ \t]/im;
 /** 讀 stdin 而不執行它的指令；sed 的 `-f -`、awk 會執行程式文字，不列。 */
 const READS_DATA = new Set(['cat', 'tee', 'head', 'tail', 'grep', 'egrep', 'rg', 'wc', 'sort', 'uniq', 'tr', 'cut', 'jq', 'diff', 'cmp', 'shasum', 'sha256sum', 'gh', 'glab', 'pbcopy']);
 const GIT_READS_DATA = /^git(?: -C \S+)? (?:commit|tag|notes|hash-object|apply|interpret-trailers|stripspace)(?: |$)/;
 const STRICT_INTERPRETER = /^(?:\S*\/)?(?:python[\d.]*|node|perl|ruby)$/;
 /** 直譯器自帶程式碼（`perl -e '…'`）：stdin 由那段程式處理，可能拿去執行。 */
 const INLINE_CODE = /^(?:-[a-zA-Z]*[cepn]|--eval|--print)(?:=|$)/;
-/** 不執行檔案的常用指令：見 readStrictly 的 odd。 */
-const PLAIN = new Set(['', ')', ':', 'true', 'false', 'echo', 'printf', 'cd', 'pwd', 'ls', 'mkdir', 'test', '[', '[[', 'exit', 'return', 'fi', 'done', '}', 'for', 'sleep', 'date', 'git', 'break', 'continue']);
+/** 只印字、換目錄的指令：見 readStrictly 的 odd。`[[`、`printf -v`、git 都可能執行變數的內容，不列。 */
+const PLAIN = new Set(['', ':', 'true', 'false', 'echo', 'cd', 'pwd', 'ls', 'mkdir', 'date']);
 const STRICT_KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '{', '!', 'time']);
 /** `<<` 後的分隔字：只收 `\w.-` 組成、可以部分加引號的字。 */
 const STRICT_DELIMITER = /<<(-?)[ \t]*((?:[\w.-]|'[\w.-]+'|"[\w.-]+"|\\[\w.-])+)(?=[\s;&|<>)]|$)/y;
 /** `${…}` 只收單純的名稱接一般字元（值裡可以再有 `$(…)`、`${…}`）；`${x@P}`、`${(e)x}`、巢狀引號都不收。 */
 const STRICT_PARAMETER = /\$\{[#!]?(?:\w+|[@*#?])(?=[:#%/+=?[}-])/y;
-/** 純數字與名稱的單行算術：各 shell 讀法相同，沒有東西會執行。 */
+/** 只含數字、名稱與運算子的單行算術：各 shell 切出的範圍相同。名稱的值會再求值，見 EVALUATED。 */
 const STRICT_ARITHMETIC = /\$\(\([\w \t+*/%<>=&|!?:,-]*\)\)/y;
+/** 變數值拿去算術求值（`$((x))`、`[[ x -eq 0 ]]`、`${y:x}`、`test -v`）時，bash 會執行下標裡的替換：本文有這種字就不讓它進變數。 */
+const EVALUATED = /\[[^\]]*(?:\$\(|`)/;
 /** `$'…'` 只收不含十六進位、八進位跳脫的寫法。 */
 const STRICT_ANSI = /\$'((?:[^'\\]|\\[\\'"abefnrtv])*)'/y;
 
 /**
  * 小文法的 shell 讀法：只認得單純的字、引號、`$(…)`、`${名稱…}`、註解、清單與 here-doc，遇到其他寫法回 null（#1012）。不猜，所以不必和各 shell 的邊角一致。
  * @returns {{heredocs: number, unsafe: boolean, codes: string[], outline: string, rest: string}|null}
- *   unsafe 是本文可能流進不明的指令；codes 是餵給直譯器的本文；outline 是本文以外的字（含空白的引號字串換成 `_`）；rest 是去掉 here-doc 的指令
+ *   unsafe 是本文可能流進不明的指令；codes 是餵給直譯器的本文；outline 是本文以外的字（字裡的空白與分隔符換成 `_`）；rest 是去掉 here-doc 的指令
  */
 function readStrictly(command) {
   const text = command;
@@ -892,18 +895,23 @@ function readStrictly(command) {
   const bodies = [];
   const codes = [];
   const cuts = [];
-  const subs = [];
   let outline = '';
   let pending = [];
   let fedToInterpreter = false;
   let unsafe = false;
   let heredocs = 0;
-  let inBody = false;
-  // 用了別的 parser 容易讀錯的寫法：本文除了直接流進指令，也可能先寫成檔案再執行，所以只收全是 PLAIN 的指令。
+  // 用了別的 parser 容易讀錯的寫法（部分加引號的分隔字、`$'\''`、`$((1<<2))`）：本文可能經變數、檔案或設定值繞一圈才執行，
+  // 所以只收單純印出或寫出本文的指令，而且不能有任何替換。
   let odd = false;
+  let expands = false;
   // 目前在幾層 `$(…)` 裡、其中有沒有不在雙引號裡的：bash 3.2 不認替換裡的 here-doc，只數括號與引號（見 bash3Splits）。
   let within = { depth: 0, bare: false };
   let skewed = false;
+  // 本文進了變數或參數，而且有直譯器自帶程式碼：`perl -e 'system($ARGV[0])' "$x"`
+  let captured = false;
+  let inlineCode = false;
+  let evaluates = false;
+  let nestedBodies = 0;
   const names = [];
   const targets = new Set();
 
@@ -934,18 +942,17 @@ function readStrictly(command) {
 
   /** `$(…)` 或 `${…}`，回傳結尾之後的位置；quoted 是在雙引號裡。 */
   const expansion = (start, quoted = false) => {
+    expands = true;
     if (text.startsWith('((', start + 1)) {
       const [all] = stick(STRICT_ARITHMETIC, start);
       if (all.includes('<<')) odd = true;
       return start + all.length;
     }
     if (text[start + 1] === '(') {
-      const outer = [inBody, within];
-      inBody = false;
+      const outer = within;
       within = { depth: within.depth + 1, bare: within.bare || !quoted };
       const close = list(start + 2, true);
-      [inBody, within] = outer;
-      if (inBody) subs.push(text.slice(start + 2, close - 1));
+      within = outer;
       return close;
     }
     for (let i = start + stick(STRICT_PARAMETER, start)[0].length; i < text.length;) {
@@ -958,10 +965,8 @@ function readStrictly(command) {
     return refuse();
   };
 
-  /** 沒加引號的本文：`$(…)` 會執行，照指令讀，內容收進 subs；反引號、算術與行尾接續不收。 */
+  /** 沒加引號的本文：`$(…)` 會執行，照指令讀，字收進 outline；反引號、算術與行尾接續不收。 */
   const expandBody = (from, end) => {
-    const outer = inBody;
-    inBody = true;
     for (let i = from; i < end;) {
       const c = text[i];
       if (c === '`' || (c === '\\' && text[i + 1] === '\n') || (c === '$' && text[i + 1] === '[')) refuse();
@@ -971,22 +976,28 @@ function readStrictly(command) {
         i = close;
       } else i += c === '\\' ? 2 : 1;
     }
-    inBody = outer;
   };
 
   /**
-   * bash 3.2（macOS 的 /bin/bash）讀 `$(…)` 時把 here-doc 本文當一般文字數括號：落單的 `)` 提早收尾，之後的本文成了指令（在雙引號裡則要再遇到 `"`）。
+   * bash 3.2（macOS 的 /bin/bash）讀 `$(…)` 時把 here-doc 本文當一般文字：落單的 `)` 提早收尾，之後的本文成了指令（在雙引號裡則要再遇到 `"`）。
+   * 哪些括號算數要看跳脫、引號與註解，不模擬：有這些字又有 `)` 就當成會提早收尾。
    * 引號不成對時從這裡起全部錯開，記在 skewed：其餘文字有繞過字樣就不放行。
    */
   const bash3Splits = body => {
-    if (/['"`]/.test(body) && ["'", '"', '`'].some(quote => body.split(quote).length % 2 === 0)) {
+    const close = body.indexOf(')');
+    // 不含括號的雙引號字串不影響括號
+    const mixed = /["'`\\#]/.test(body.replace(/"[^"'`\\#()]*"/g, ''));
+    if (["'", '"', '`'].some(quote => body.split(quote).length % 2 === 0)) {
       if (within.bare) return true;
       skewed = true;
     }
+    if (close < 0) return false;
+    if (!within.bare && !body.includes('"', close)) return false;
+    if (mixed) return true;
     let depth = 0;
-    for (let i = 0; i < body.length; i++) {
-      if (body[i] === '(') depth++;
-      else if (body[i] === ')' && --depth < 0) return within.bare || body.includes('"', i);
+    for (const c of body) {
+      if (c === '(') depth++;
+      else if (c === ')' && --depth < 0) return true;
     }
     return false;
   };
@@ -999,8 +1010,15 @@ function readStrictly(command) {
       const line = text.slice(at, end);
       if ((strip ? line.replace(/^\t+/, '') : line) === word) {
         const body = text.slice(from, at);
-        if (bare) expandBody(from, at);
+        if (bare) {
+          // 每一層都要把本文從頭掃到自己的結尾：層數不設上限就是平方級
+          if (++nestedBodies > 8) refuse();
+          expandBody(from, at);
+          nestedBodies--;
+        }
         if (within.depth && bash3Splits(body)) refuse();
+        evaluates ||= !bare && EVALUATED.test(body);
+        if (within.depth) captured = true;
         bodies.push(body);
         if (kind === 'code') codes.push(body);
         cuts.push([from, end]);
@@ -1033,7 +1051,7 @@ function readStrictly(command) {
         redirected = false;
         // 字串裡的 here-doc：交給 eval、`bash -c` 時照樣執行
         if (word.replace(/\\\n|["'\\]/g, '').includes('<<')) heredocs++;
-        shown += ` ${/\s/.test(word) ? '_' : word}`;
+        shown += ` ${word.replace(/[\s;&|()<>`]/g, '_')}`;
         word = null;
       }
     };
@@ -1047,9 +1065,11 @@ function readStrictly(command) {
         if (name === 'case') refuse();
         if (name.includes('$')) unsafe = true;
         names.push(name);
+        inlineCode ||= name === 'awk' || (STRICT_INTERPRETER.test(name) && words.some(item => INLINE_CODE.test(item)));
       }
       if (piped) {
-        const kind = consumer(words);
+        // 複合指令裡後面的指令也讀同一個 stdin
+        const kind = STRICT_KEYWORDS.has(words[0]) ? null : consumer(words);
         if (!kind) unsafe = true;
         if (kind === 'code') fedToInterpreter = true;
       }
@@ -1118,13 +1138,17 @@ function readStrictly(command) {
         i++;
         if (text[i] === '(') {
           // process substitution 可能把本文接到任何指令
+          const outer = within;
           unsafe = true;
+          within = { depth: within.depth + 1, bare: true };
           i = list(i + 1, true);
+          within = outer;
           word = '$';
           continue;
         }
+        if (c === '>' && text[i] === '!') refuse(); // zsh 的 `>!`
+        redirected = c === '>' || text[i] === '>';
         if (/[>&|]/.test(text[i] ?? '')) i++;
-        redirected = c === '>';
         shown += ` ${c}`;
         if (text[i] === '(') refuse();
       } else if (c === '|') {
@@ -1142,6 +1166,7 @@ function readStrictly(command) {
         if (word !== null || words.some(item => !STRICT_KEYWORDS.has(item)) || text[i + 1] === '(') refuse();
         if (piped) unsafe = true;
         piped = false;
+        words = [];
         depth++;
         i++;
       } else if (c === ')') {
@@ -1173,7 +1198,9 @@ function readStrictly(command) {
     if (error instanceof StrictRefusal || error instanceof RangeError) return null;
     throw error;
   }
-  if (odd && names.some(name => !PLAIN.has(name) && !READS_DATA.has(name))) unsafe = true;
+  if (captured && inlineCode) unsafe = true;
+  if (evaluates && (captured || names.includes('read'))) unsafe = true;
+  if (odd && (expands || names.some(name => !PLAIN.has(name) && !READS_DATA.has(name)))) unsafe = true;
   if (names.some(name => targets.has(basename(name)))) unsafe = true;
   let rest = '';
   let at = 0;
@@ -1182,7 +1209,7 @@ function readStrictly(command) {
     rest += text.slice(at, from);
     at = to;
   }
-  rest = [rest + text.slice(at), ...subs].join('\n;\n');
+  rest += text.slice(at);
   if (skewed && mentionsBypass(rest)) unsafe = true;
   return { heredocs: heredocs + bodies.length, unsafe, codes: fedToInterpreter ? bodies : codes, outline, rest };
 }
