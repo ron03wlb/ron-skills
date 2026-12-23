@@ -1,8 +1,8 @@
 diff --git a/SKILL.md b/SKILL.md
-index bfbc297..09efdb8 100644
+index bfbc297..a5155e7 100644
 --- a/SKILL.md
 +++ b/SKILL.md
-@@ -1,22 +1,23 @@
+@@ -1,30 +1,81 @@
  ---
  name: grilling
  description: Grill the user relentlessly about a plan, decision, or idea. Use when the user wants to stress-test their thinking, or uses any 'grill' trigger phrases.
@@ -12,7 +12,7 @@ index bfbc297..09efdb8 100644
  Interview the user relentlessly until you reach a shared understanding. Map this as a **design tree**: every decision branches into the decisions that hang off it.
  
 -Work the tree in **rounds**. The **frontier** is every decision whose prerequisites are already settled: the questions you can ask _now_ without guessing at answers you haven't heard yet. Ask the whole frontier in one round: number each question and give your recommended answer. Then wait for the user's answers before the next round.
-+Work the tree in **rounds**. The **frontier** is every decision whose prerequisites are already settled: the questions you can ask _now_ without guessing at answers you haven't heard yet. Ask the whole frontier in one round: number each question `R<round>-Q<n>` and give your recommended answer. Round numbers run from R1 for the whole session, so a later write-up cites each decision by its `R<n>-Q<m>`. Then wait for the user's answers before the next round.
++Work the tree in **rounds**. The **frontier** is every decision whose prerequisites are already settled: the questions you can ask _now_ without guessing at answers you haven't heard yet. Once the [opening checks](#opening-checks) are done, settle the frontier decisions that are yours first ([Who decides](#who-decides)): they may unblock more of the tree. Then ask everything left on the frontier in one round: number each question `R<round>-Q<n>` and give your recommended answer. Round numbers run from R1 for the whole session, so a later write-up cites each decision by its `R<n>-Q<m>`, or `R<n>-D<m>` for one you settled. Then wait for the user's answers before the next round.
  
  Format a round like so:
  
@@ -29,25 +29,63 @@ index bfbc297..09efdb8 100644
  
  ➡️ <your recommended answer>
  ```
-@@ -25,6 +26,20 @@ Word each question so "yes" accepts your recommended answer.
  
+ Word each question so "yes" accepts your recommended answer.
+ 
++Below the questions, list what you settled yourself since the last round, one line each, numbered `R<round>-D<n>`, for the user to read and overrule rather than answer:
++
++```
++🔧 **Decided**
++- **R1-D1** <decision>: <evidence>. Undo: <how>
++```
++
++A frontier with nothing for the user makes no round: carry on down the tree, and list those decisions in the next round, or in the closing summary under the next unused round number.
++
  Each round the user answers reshapes the tree: settled decisions push the frontier outward and unblock questions that depended on them. Recompute the frontier and ask the next round. A question whose answer depends on another question still open in this round belongs to a _later_ round, not this one.
  
 -Finding _facts_ is your job, never the user's. When a frontier question needs a fact from the environment (filesystem, tools, etc.), dispatch a sub-agent with a fresh context window to find it; don't ask the user for anything you could look up yourself. The _decisions_ are the user's: put each to them and wait.
-+Finding _facts_ is your job, never the user's. When a frontier question needs a fact from the environment (filesystem, tools, etc.), look it up yourself with your own tools, reaching for a sub-agent with a fresh context window only when the sweep is broad; the user answers nothing you could look up. The _decisions_ are the user's: put each to them and wait.
++Finding _facts_ is your job, never the user's. When a frontier question needs a fact from the environment (filesystem, tools, etc.), look it up yourself with your own tools, reaching for a sub-agent with a fresh context window only when the sweep is broad; the user answers nothing you could look up.
++
++## Who decides
++
++**You decide** when all three hold: the choice sits inside the scope the user agreed to, undoing it is cheap, and evidence supports it. Evidence ranks: the user's explicit decisions and the project's contracts, then the code's consistent conventions, then established practice. Take the simplest option that fits. Several plausible options, or a detail unfamiliar to you, call for more looking up first; ask only when the evidence still favours none.
++
++**The user decides**, on your recommendation, when any of these holds, however small the change looks:
++
++- The overall goal or the business meaning is unclear.
++- It sets or changes an architecture direction, a module or system boundary, an external interface, or trust or authorization.
++- It involves table DDL (columns, types, constraints, and indexes included), a data correction, or destructive or expensive SQL. Ask for the exact change set as one question, not column by column. Ordinary reversible queries are yours.
++- It carries any migration cost: moving existing data or state, adapting existing consumers, or transitioning a running workflow. Name the transition and its cost.
++- It goes beyond the agreed scope or the permissions you were given, including replacing the operation the user named.
++- It departs from an accepted decision.
++- It is an irreversible or costly commitment.
++- The caller reserves it for the user, as a `wayfinder` grilling ticket does with the decision it names; while charting a `wayfinder` map, open decisions become tickets.
++
++A choice that fits neither side, or that you can't place, is the user's: ask. A settled decision stays settled: reopen it only when the user overrules it or new evidence undercuts it (name that evidence), then recompute whatever hung off it.
++
++## Before you recommend or decide
++
++These checks bind your own decisions as much as your recommended answers; for your own, what the question would quote or name goes in the decision's evidence.
 +
 +A recommended answer that changes existing behaviour cites the decision record governing that behaviour (the repo's ADRs, its glossary's `_Avoid_` terms, the topic's contract), looked up before you recommend. When the recommendation departs from an accepted decision, the question names that decision and says it supersedes it, so the user decides the departure knowingly. Before recommending a departure, also find the decisions that build on the one you would supersede and the open tracker items citing either (a later decision may already carry it into delivery); the question names each such item and what happens to it.
 +
 +A recommended answer that names a class, bean, configuration key, or SQL declaration form is checked against the current code first (for example `git grep <name>`), and the question quotes what the check found. Before recommending that two pieces of work don't block each other, or that one is `Blocked by` the other, run the repo's pre-creation overlap check when its adapter names one, and base the recommendation on its result.
 +
-+Before round 1, count the sources the frontier's facts span (files, ADRs, specs, tracker items). At three or more, don't read them in sequence yourself: first send the user one line saying what you are gathering, then dispatch one `sonnet` sub-agent with a fresh context window to gather them and report only its conclusions, each with its source path; ask round 1 once it reports.
-+
-+Before round 1, list the tracker's open Issues whose title or body names the topic's files or skills. An open Issue outranks a doc describing current behaviour: a recommendation overlapping one names that Issue and how the two fit (build on it, wait for it, or drop yours).
-+
 +A recommendation that replaces the operation the user named with a different one (they said edit, you propose retire-and-recreate) says so in the question's title, in the user's own word.
++
++## Opening checks
++
++Do both before you settle or ask anything.
++
++Count the sources the frontier's facts span (files, ADRs, specs, tracker items). At three or more, don't read them in sequence yourself: first send the user one line saying what you are gathering, then dispatch one `sonnet` sub-agent with a fresh context window to gather them and report only its conclusions, each with its source path; start on the frontier once it reports.
++
++List the tracker's open Issues whose title or body names the topic's files or skills. An open Issue outranks a doc describing current behaviour: a recommendation overlapping one names that Issue and how the two fit (build on it, wait for it, or drop yours).
++
++## Ending the session
 +
 +Before the session ends, state each decided operation as the user will observe it: its identity, its state afterwards, and when it takes effect.
 +
 +When the session ends by writing a spec outside `to-spec` (which runs it itself), run the `spec-review` skill on the draft before showing the user the final version.
  
- The session is done when the frontier is empty: every branch of the design tree visited, every fact looked up, nothing left silently assumed. Do not act on it until the user confirms you have reached a shared understanding.
+-The session is done when the frontier is empty: every branch of the design tree visited, every fact looked up, nothing left silently assumed. Do not act on it until the user confirms you have reached a shared understanding.
++The session is done when the frontier is empty: every branch of the design tree visited, every fact looked up, nothing left silently assumed. Close with one summary of the user's decisions and yours; what is already settled needs no second confirmation. The session settles the design and authorizes nothing further: start on the work only where the user has already asked for it, otherwise stop at the summary and wait for their go-ahead.
