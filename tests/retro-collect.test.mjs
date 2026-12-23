@@ -85,3 +85,41 @@ test('retro-collect 沒認領到任何 Issue 時仍以 --log-collect 記下這�
   assert.ok(empty.length < roster.length, '空手結束的那句不見了');
   assert.match(empty, /^[^;]*--log-collect <key> --item '#<n>=left out: claimed elsewhere'[^;]*no `--stopped`/);
 });
+
+// #1002：認領之後、關單之前補在 Issue 上的證據沒人讀，隨關單遺失（investing 同一天兩次）。起點是 Plan 記的留言數，寫在計畫檔讓接手的收集也看得到。
+const stepText = name => skill.split('\n\n').find(paragraph => paragraph.includes(`**${name}.**`));
+
+test('#1002 Plan 按 Issue 把讀到的留言數記進計畫檔，和內文同一次讀取', () => {
+  const plan = stepText('Plan');
+  assert.match(plan, /`comments read #<n>: <count>`/);
+  assert.match(plan, /--json body,comments --jq '[^']*\.comments\s*\|\s*length[^']*\.body[^']*\.comments\[\]\.body/, '留言數和留言要來自同一次呼叫，分兩次讀中間補的留言會被算成讀過');
+  assert.match(plan, /Done when[^.]*comment count/);
+});
+
+test('#1002 Close 的順序是重讀、處理新留言、結案留言、關單、清記憶，起點是 Plan 記的留言數', () => {
+  const close = stepText('Close');
+  const order = ['reread its comments', 'beyond the count step 2 recorded', 'Give each new comment', 'Then comment on the Issue', 'then close it', 'delete from memory'];
+  const at = order.map(phrase => close.indexOf(phrase));
+  at.forEach((index, i) => assert.notEqual(index, -1, `Close 沒寫：${order[i]}`));
+  assert.deepEqual(at, [...at].sort((a, b) => a - b), '順序不對：先結案再重讀等於沒讀');
+  assert.match(close, /one Issue at a time/, '多張 Issue 合成一個 batch 結案，重讀就不緊接結案留言');
+});
+
+test('#1002 Close 對已被 Closes #<n> 關掉的 Issue 也重讀', () => {
+  assert.match(stepText('Close'), /reread[^.]*already closed[^.]*`Closes #<n>`/);
+});
+
+test('#1002 Close 的新留言三選一，沒做完的新候選過 Issue bar 另開 retro Issue，結果進結案留言與報告', () => {
+  const close = stepText('Close');
+  const outcomes = close.slice(close.indexOf('Give each new comment'), close.indexOf('Then comment on the Issue'));
+  assert.match(outcomes, /merged into/);
+  assert.match(outcomes, /forwarded → #<n>/);
+  assert.match(outcomes, /new candidate[^.]*no code change[^.]*step 3[^.]*`retro` Issue[^.]*\*\*Issue bar\*\*[^.]*tracker-duplicates/);
+  assert.match(outcomes, /`dropped below issue bar: <reason>`/);
+  assert.match(close, /Then comment on the Issue[^.]*each new comment/);
+  assert.match(close.slice(close.indexOf('Also write the part the owner may veto')), /each new comment/);
+});
+
+test('#1002 宣告 Close command: 的專案不重讀，仍只跑宣告的指令', () => {
+  assert.match(stepText('Close'), /With a declared `Close command:`, run it[^.]*instead of the rereads, comments, closes, and source-tab closing below/);
+});
