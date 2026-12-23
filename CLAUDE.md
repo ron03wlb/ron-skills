@@ -22,7 +22,7 @@ Land a manual branch with `LAND_CHECKS_TIMEOUT_MS=1800000 node scripts/land.mjs 
 
 ### Registering workers
 
-This repo runs at most one worker, fix unit, or retro session at a time, bot-dispatched ones included. A person or bot starting a worker or fix unit without `pilot-dispatch.mjs` opens it with `node scripts/orca-session-split.mjs --title <title> --prompt <brief> --worktree <path> --capacity ron-skills --kind fix` (it checks only the machine-wide cap); for a tab already open, record it with `node scripts/pilot-capacity.mjs open ron-skills fix <terminal handle>` (#1025).
+This repo runs at most one worker, fix unit, or retro session at a time, bot-dispatched ones included. A person or bot starting a worker or fix unit without `pilot-dispatch.mjs` opens it with `node scripts/orca-session-split.mjs --title <title> --prompt <brief> --worktree <path> --capacity ron-skills --kind fix --repo-cap 1`; for a tab already open, record it with `node scripts/pilot-capacity.mjs open ron-skills fix <terminal handle>` (#1025).
 
 ### Other Repos
 
