@@ -139,6 +139,27 @@ test('WAITING 的 worker 之後變成 RUNNING 或 STUCK：新行喚醒（#864）
   assert.equal(stuck.run(['--max-wait', '30']).stdout, 'WAKE probe WORKER 7 STUCK stuck-after 95\n');
 });
 
+// #1001：超過 stuck-after 但仍在前進的 worker 印 `WORKER <n> SLOW <分鐘> <來源>`，沒有可做的事，不喚醒；真的停住（STUCK）才喚醒。
+test('RUNNING 或 SLOT_HELD 變 SLOW、SLOW 的分鐘數增加、來源改變：不喚醒（#1001）', t => {
+  const round = (...states) => ({ lines: states.map((state, i) => `WORKER ${i + 7} ${state}`) });
+  const { run, calls } = fixture(t, [
+    round('RUNNING 88', 'SLOW 91 checkpoint', 'SLOT_HELD 600'),
+    round('SLOW 93 commit', 'SLOW 96 checkpoint', 'SLOW 95 checkpoint'),
+    round('SLOW 98 check', 'SLOW 101 check', 'SLOW 100 check'),
+  ]);
+  const result = run(['--max-wait', '1']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'IDLE_TIMEOUT 1\n');
+  assert.ok(calls().length >= 2);
+});
+
+test('SLOW 變 STUCK 喚醒；WAITING 的等待結束變 SLOW 也喚醒（#1001）', t => {
+  const stuck = fixture(t, [{ lines: ['WORKER 7 SLOW 170 check'] }, { lines: ['WORKER 7 SLOW 175 check'] }, { lines: ['WORKER 7 STUCK stuck-after 181'] }]);
+  assert.equal(stuck.run(['--max-wait', '30']).stdout, 'WAKE probe WORKER 7 STUCK stuck-after 181\n');
+  const waited = fixture(t, [waiting, { lines: ['WORKER 7 SLOW 95 checkpoint', 'POOL_EMPTY'] }]);
+  assert.equal(waited.run(['--max-wait', '30']).stdout, 'WAKE probe WORKER 7 SLOW 95 checkpoint\n');
+});
+
 test('gate 檔變了：結束並印 WAKE gates', t => {
   const { run } = fixture(t, [idle, { ...idle, act: 'gates' }]);
   const result = run(['--max-wait', '30']);

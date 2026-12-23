@@ -49,7 +49,7 @@ test('超過預算：stderr 每檔一行 ADAPTER_SIZE_OVER 加拆檔提示，exi
   assert.equal(result.status, 1);
   const [first, hint] = result.stderr.split('\n');
   assert.equal(first, 'ADAPTER_SIZE_OVER docs/agents/issue-run.md 6 > 5');
-  assert.match(hint, /adapter-line\.mjs/);
+  assert.match(hint, /adapter-line\.mjs --full /);
 });
 
 test('沒有預算表 exit 2；範本附的預算表把兩個必讀核心各訂 14000 bytes、PILOT-ROUND-TEMPLATE 的拆出檔 58000', t => {

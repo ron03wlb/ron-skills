@@ -3004,7 +3004,11 @@ test('waiting-until：已過期照舊 STUCK stuck-after、解析不了印 STUCK 
   const worktree = n => join(temp, 'w', `issue-${n}`);
   const state = (n, text) => {
     mkdirSync(join(worktree(n), `.scratch/issue-run-${n}`), { recursive: true });
-    writeFileSync(join(worktree(n), `.scratch/issue-run-${n}/state.md`), text);
+    const file = join(worktree(n), `.scratch/issue-run-${n}/state.md`);
+    writeFileSync(file, text);
+    // checkpoint 很久沒更新：剛寫的檔算有進展，會印 SLOW（#1001）。
+    const old = new Date(Date.now() - 60 * 60000);
+    utimesSync(file, old, old);
   };
   const future = new Date(Date.now() + 3600000).toISOString();
   state(851, `waiting-until: ${future}\n- waiting-until: 2026-01-01T00:00:00+08:00\n`);
@@ -3022,6 +3026,151 @@ test('waiting-until：已過期照舊 STUCK stuck-after、解析不了印 STUCK 
   assert.ok(out.some(line => /^WORKER 854 STUCK stuck-after 12[01]$/.test(line)), result.stdout);
   assert.ok(out.some(line => /^WORKER 855 RUNNING 1[01]$/.test(line)), result.stdout);
   assert.ok(!out.some(line => /WAITING/.test(line)), result.stdout);
+});
+
+// #1001（investing#1068）：機器負載高時正常的 worker 也超過 stuck-after，Probe 印 STUCK、idle wait 喚醒 coordinator 白跑一輪。
+// 超過 stuck-after 而仍在前進（checkpoint 或分支 commit 在 30 分鐘內、worktree 裡有還活著的完整檢查）印 SLOW <分鐘> <來源>；超過 2 倍照舊 STUCK。
+// `ps`：給了就用假的 ps／lsof（{ ps, lsof } 的輸出，ps 是 null 時 exit 1），其他測試用真的行程。
+function slowFixture(t, ns, { ps, lsof = '' } = {}) {
+  const f = fixture(t, { screens: Object.fromEntries(ns.map(n => [`term_${n}`, { status: 'running', tail: ['❯'] }])) });
+  const worktree = n => join(f.temp, 'w', `issue-${n}`);
+  for (const n of ns) mkdirSync(worktree(n), { recursive: true });
+  const checkpoint = (n, minutes) => {
+    const file = join(worktree(n), `.scratch/issue-run-${n}/state.md`);
+    mkdirSync(join(file, '..'), { recursive: true });
+    writeFileSync(file, '# issue-run\n');
+    const at = new Date(Date.now() - minutes * 60000);
+    utimesSync(file, at, at);
+  };
+  const commit = (n, minutes) => {
+    const date = ago(minutes);
+    const result = spawnSync('git', ['-C', f.repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', '-m', 'x', '-p', 'main', 'main^{tree}'], { encoding: 'utf8', env: { ...env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } });
+    assert.equal(result.status, 0, result.stderr);
+    f.git('update-ref', `refs/heads/issue/${n}-x`, result.stdout.trim());
+  };
+  let extraEnv = {};
+  if (ps !== undefined) {
+    const bin = join(f.temp, 'psbin');
+    mkdirSync(bin);
+    writeFileSync(join(f.temp, 'ps.out'), typeof ps === 'function' ? ps(worktree) : ps ?? '');
+    writeFileSync(join(f.temp, 'lsof.out'), typeof lsof === 'function' ? lsof(worktree) : lsof);
+    writeFileSync(join(bin, 'ps'), ps === null ? '#!/bin/sh\nexit 1\n' : `#!/bin/sh\ncat '${join(f.temp, 'ps.out')}'\n`);
+    writeFileSync(join(bin, 'lsof'), `#!/bin/sh\ncat '${join(f.temp, 'lsof.out')}'\n`);
+    for (const name of ['ps', 'lsof']) chmodSync(join(bin, name), 0o755);
+    extraEnv = { PATH: `${bin}:${f.probeEnv.PATH}` };
+  }
+  const run = (rows, args = []) => {
+    f.batch('slow', 'dispatched 2026-12-23T10:00:00+08:00', rows.map(row => ({ worktree: worktree(row.n), started: ago(120), ...row })));
+    const result = f.probe({ args, extraEnv });
+    assert.equal(result.status, 0, result.stderr);
+    return lines(result);
+  };
+  return { ...f, worktree, checkpoint, commit, run };
+}
+// 在 cwd 起一支活著的行程（detached：收掉整組，不留 sleep 孤兒），等它印出 ready。
+async function alive(t, cwd, command, args) {
+  const child = spawn(command, args, { cwd, detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* 已結束 */ } });
+  await new Promise((done, fail) => {
+    child.stdout.once('data', done);
+    child.on('error', fail);
+    child.on('exit', code => fail(new Error(`${command} exited ${code}`)));
+  });
+}
+const CHECK_BODY = '#!/usr/bin/env bash\necho ready\nsleep 300\nexit 0\n';
+function writeCheck(worktree, path) {
+  const file = join(worktree, path);
+  mkdirSync(join(file, '..'), { recursive: true });
+  writeFileSync(file, CHECK_BODY);
+  chmodSync(file, 0o755);
+}
+const row = (out, n) => out.find(line => line.startsWith(`WORKER ${n} `));
+
+test('超過 stuck-after、checkpoint 30 分鐘內更新過：印 SLOW <分鐘> checkpoint，超過 30 分鐘的照舊 STUCK（#1001）', t => {
+  const { checkpoint, run } = slowFixture(t, [1, 2]);
+  checkpoint(1, 20);
+  checkpoint(2, 40);
+  const out = run([{ n: 1 }, { n: 2 }]);
+  assert.match(row(out, 1), /^WORKER 1 SLOW 12[01] checkpoint$/);
+  assert.match(row(out, 2), /^WORKER 2 STUCK stuck-after 12[01]$/);
+});
+
+test('超過 stuck-after、只有分支 30 分鐘內的新 commit：印 SLOW <分鐘> commit；舊 commit 或早於 started 的不算（#1001）', t => {
+  const { commit, run } = slowFixture(t, [1, 2, 3]);
+  commit(1, 10);
+  commit(2, 40);
+  // 剛從新的 base 開出、還沒有自己的 commit：tip 在 30 分鐘內，但早於 started。
+  commit(3, 25);
+  const out = run([{ n: 1 }, { n: 2 }, { n: 3, started: ago(20), stuckAfter: '15m' }]);
+  assert.match(row(out, 1), /^WORKER 1 SLOW 12[01] commit$/);
+  assert.match(row(out, 2), /^WORKER 2 STUCK stuck-after 12[01]$/);
+  assert.match(row(out, 3), /^WORKER 3 STUCK stuck-after 2[01]$/);
+});
+
+test('超過 stuck-after、worktree 裡的完整檢查還活著、超過 30 分鐘沒有寫入：印 SLOW <分鐘> check（#1001）', async t => {
+  const { worktree, checkpoint, commit, run } = slowFixture(t, [1, 2, 3]);
+  for (const n of [1, 2, 3]) { checkpoint(n, 60); commit(n, 60); }
+  writeCheck(worktree(1), 'bin/check');
+  writeCheck(worktree(2), 'scripts/check.sh');
+  await Promise.all([alive(t, worktree(1), 'bin/check', ['--upstream']), alive(t, worktree(2), 'bash', ['scripts/check.sh'])]);
+  const out = run([{ n: 1 }, { n: 2 }, { n: 3 }]);
+  assert.match(row(out, 1), /^WORKER 1 SLOW 12[01] check$/);
+  assert.match(row(out, 2), /^WORKER 2 SLOW 12[01] check$/);
+  // 別的 worktree 的檢查不算。
+  assert.match(row(out, 3), /^WORKER 3 STUCK stuck-after 12[01]$/);
+});
+
+test('worktree 裡只有 agent、閒置 shell、language server、MCP server：命令列提到檢查指令也不算，照舊 STUCK（#1001）', async t => {
+  const { worktree, run } = slowFixture(t, [1]);
+  const cwd = worktree(1);
+  const hold = "process.stdout.write('ready'); setTimeout(() => {}, 300000)";
+  await Promise.all([
+    alive(t, cwd, 'bash', ['-c', 'echo ready; sleep 300; : bin/check']),
+    alive(t, cwd, 'node', ['-e', hold, 'claude', '跑 bin/check 與 bash scripts/check.sh']),
+    alive(t, cwd, 'node', ['-e', hold, 'bin/check', '--stdio']),
+  ]);
+  assert.match(row(run([{ n: 1 }]), 1), /^WORKER 1 STUCK stuck-after 12[01]$/);
+});
+
+test('沒有 /proc 的平台（macOS）以 lsof 讀檢查行程的 cwd：在 worktree 裡印 SLOW check，字首相同的別的 worktree 不算（#1001）', t => {
+  // pid 不存在，/proc 一定讀不到；lsof 輸出照 `lsof -a -d cwd -p <pid,…> -Fpn` 的實際格式（有的版本沒有 `fcwd` 那行）。
+  const { run } = slowFixture(t, [56, 560], {
+    ps: '4999991 node /opt/claude\n4999992 /bin/bash scripts/check.sh --full\n',
+    lsof: worktree => `p4999992\nfcwd\nn${worktree(560)}\n`,
+  });
+  const out = run([{ n: 56 }, { n: 560 }]);
+  assert.match(row(out, 560), /^WORKER 560 SLOW 12[01] check$/);
+  assert.match(row(out, 56), /^WORKER 56 STUCK stuck-after 12[01]$/);
+});
+
+test('進展時間都讀不到（沒有 checkpoint、沒有分支、ps 失敗）：照舊 STUCK stuck-after（#1001）', t => {
+  const { run } = slowFixture(t, [1], { ps: null });
+  assert.match(row(run([{ n: 1 }]), 1), /^WORKER 1 STUCK stuck-after 12[01]$/);
+});
+
+test('超過 stuck-after 的 2 倍：仍有進展也印 STUCK，上限照成員自己的 stuck-after 算（#1001）', async t => {
+  const { worktree, checkpoint, commit, run } = slowFixture(t, [1, 2, 3]);
+  for (const n of [1, 2, 3]) { checkpoint(n, 1); commit(n, 1); }
+  writeCheck(worktree(1), 'bin/check');
+  await alive(t, worktree(1), 'bin/check', []);
+  const out = run([{ n: 1, started: ago(182) }, { n: 2, started: ago(175) }, { n: 3, started: ago(65), stuckAfter: '30m' }]);
+  assert.match(row(out, 1), /^WORKER 1 STUCK stuck-after 18[23]$/);
+  assert.match(row(out, 2), /^WORKER 2 SLOW 17[56] checkpoint$/);
+  assert.match(row(out, 3), /^WORKER 3 STUCK stuck-after 6[56]$/);
+});
+
+test('SLOW 的成員算進容量，--apply 不改它的列（#1001）', t => {
+  const { checkpoint, pilot, run, probe, temp } = slowFixture(t, [1]);
+  checkpoint(1, 5);
+  run([{ n: 1 }]);
+  const file = join(pilot, 'batch-slow.md');
+  const before = readFileSync(file, 'utf8');
+  const ledger = join(temp, 'ledger.md');
+  const result = probe({ args: ['--apply', '--capacity', 'acme/app'], extraEnv: { PILOT_WORKERS_LEDGER: ledger } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(row(lines(result), 1), /^WORKER 1 SLOW 12[01] checkpoint$/);
+  assert.equal(readFileSync(file, 'utf8'), before);
+  assert.match(readFileSync(ledger, 'utf8'), /acme\/app\D+1\b/);
 });
 
 // #368：交接門檻（合入 2 批）原本由 coordinator 自己數；investing 66e552ea 把前任派的 381、383 算進來，誤判已達門檻。
