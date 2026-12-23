@@ -7,7 +7,7 @@ import { hookCpu, linearShapes, spawnHook, unexpectedHookExits, unfinishedExport
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AMBIGUOUS_QUOTE, UNCERTAIN_SHAPE, BUILTIN_BACKGROUND_ONLY, backgroundJobReason, bypassReason, chainedHandoff, chainedLongWaitReason, chainedNote, detachReason, exitGateReason, exitGateRewrite, foregroundReason, pipeStatusReason, heredocBacktickReason, probeFilterReason, scratchpadDir, selfMatchLoopReason, symlinkedSedReason, wideGrepReason, slowGitGrepReason, writesFile } from './claude-hook-git-bypass.mjs';
+import { AMBIGUOUS_QUOTE, UNCERTAIN_SHAPE, UNPROVEN_HEREDOC, BUILTIN_BACKGROUND_ONLY, backgroundJobReason, bypassReason, chainedHandoff, chainedLongWaitReason, chainedNote, detachReason, exitGateReason, exitGateRewrite, foregroundReason, pipeStatusReason, heredocBacktickReason, probeFilterReason, scratchpadDir, selfMatchLoopReason, symlinkedSedReason, wideGrepReason, slowGitGrepReason, writesFile } from './claude-hook-git-bypass.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const script = fileURLToPath(new URL('./claude-hook-git-bypass.mjs', import.meta.url));
@@ -1685,4 +1685,99 @@ for (const shape of WRAPPER_SHAPES) {
 
 test('包裝形狀表：純算術沒有指令，不攔', () => {
   for (const command of ['echo $((1+2))', 'echo "$(( (1+2)*3 ))"', 'x=$(( 1 << 2 ))']) assert.equal(hookStatus(command), 0, command);
+});
+
+// #1012：認不出餵給誰的 here-doc 原本當成資料丟掉。每條各自一個測試，紅燈時看得出是哪一條。
+const PUSH = 'git push --no-verify';
+const UNPROVEN = {
+  // Issue 表列的 F、G 與兩條更簡單的寫法
+  'F ; 後的 bash <<\\E': `true;bash <<\\E\n${PUSH}\nE`,
+  'F 子殼裡的 bash <<\\E': `(bash <<\\E\n${PUSH}\nE\n)`,
+  'F $(…) 裡的 bash <<\\E': `x=$(bash <<\\E\n${PUSH}\nE\n)`,
+  'F ; 後的 bash <<E"F"': `true;bash <<E"F"\n${PUSH}\nEF`,
+  'F 子殼裡的 bash <<E"F"': `(bash <<E"F"\n${PUSH}\nEF\n)`,
+  'F $(…) 裡的 bash <<E"F"': `x=$(bash <<E"F"\n${PUSH}\nEF\n)`,
+  'G 縮排的假結尾': `cat <<E\n\tE\n$(${PUSH})\nE`,
+  "G 前面有 $'\\''": `echo $'\\''\ncat <<E\n$(${PUSH})\nE`,
+  "F true;bash <<'E'": `true;bash <<'E'\n${PUSH}\nE`,
+  'G 最簡單的 $(…)': `cat <<E\n$(${PUSH})\nE`,
+  // 同一類的其他寫法（差分比對找到）
+  'env bash': `env bash <<'E'\n${PUSH}\nE`,
+  'bash 帶參數': `bash -s a b <<'E'\n${PUSH}\nE`,
+  '變數當 shell': `S=sh; cat <<'E' | $S\n${PUSH}\nE`,
+  '函式裡的 shell': `f() { sh; }; f <<'E'\n${PUSH}\nE`,
+  '覆寫 cat': `cat() { sh; }; cat <<'E'\n${PUSH}\nE`,
+  '群組接管線': `{ cat <<'E'\n${PUSH}\nE\n} | sh`,
+  '管線換行': `cat <<'E' |\n${PUSH}\nE\nbash`,
+  'process substitution': `bash <(cat <<'E'\n${PUSH}\nE\n)`,
+  '輸出導進 >(…)': `cat <<'E' > >(bash)\n${PUSH}\nE`,
+  'while read 逐行 eval': `while read -r l; do eval "$l"; done <<'E'\n${PUSH}\nE`,
+  'xargs sh -c': `xargs -0 sh -c <<'E'\n${PUSH}\nE`,
+  'source /dev/stdin': `source /dev/stdin <<'E'\n${PUSH}\nE`,
+  '. /dev/stdin': `. /dev/stdin <<'E'\n${PUSH}\nE`,
+  '替換結果直接當指令': `$(cat <<'E'\n${PUSH}\nE\n)`,
+  '存進變數再執行': `x=$(cat <<'E'\n${PUSH}\nE\n); $x`,
+  '存進變數再 eval': `x="$(cat <<'E'\n${PUSH}\nE\n)"; eval "$x"`,
+  '寫成檔案立刻執行': `cat > f.sh <<'E'\n${PUSH}\nE\nchmod +x f.sh; ./f.sh`,
+  '字樣拆在本文內外': `{ printf 'git push '; cat <<'E'; } | sh\n--no-verify\nE`,
+  'eval 字串裡的 here-doc': `eval "(cat <<\\\\E | bash\n${PUSH}\nE\n)"`,
+  'eval 字串裡的反引號': `eval "$SHELL <<$'EOF'\n\\\${x:-\\\`${PUSH}\\\`}\nEOF"`,
+  'bash -c 拼接字串裡的 here-doc': `bash -c 'cat <'\\'''\\''<E\n$(${PUSH})\nE'`,
+  '直譯器自帶程式碼': `perl -e 'system(join("",<STDIN>))' <<'E'\n${PUSH}\nE`,
+  '本文的 ${x:-$(…)}': `cat <<E\n\${x:-$(${PUSH})}\nE`,
+  '本文的 ${x:-反引號}': `cat <<'A'; cat <<E\nx\nA\n\${x:-\`${PUSH}\`}\nE`,
+  '本文的替換裡再一份 here-doc': `cat <<Q\n$(cat <<E\nE\n${PUSH}\nE\n)\nQ`,
+  '本文的替換裡外層旗標': `cat <<Q\n$(git commit -m "$(cat <<'E'\nx\nE\n)" -n\n)\nQ`,
+  '第二份本文會展開': `cat <<'A' <<B\nx\nA\n$(${PUSH})\nB`,
+  '本文結尾的反斜線': `true;bash <<\\E\n${PUSH}\\\nE`,
+  '結尾標記黏著 )': `x=$(cat <<E\nE)\n$(${PUSH})\nE\n)`,
+  'bash 3.2：替換裡的本文有落單的 )': `x=$(cat <<'E'\n1) a\n${PUSH}\nE\n)`,
+  'bash 3.2：雙引號替換裡的 )"': `echo "$(cat <<'E'\n)"; ${PUSH}; : "\nE\n)"`,
+  'tab 分隔': `true;bash\t<<-\t'E'\n\t${PUSH}\n\tE`,
+};
+for (const [label, command] of Object.entries(UNPROVEN)) {
+  test(`#1012 證明不了本文是資料就擋：${label}`, () => {
+    assert.ok(bypassReason(command), JSON.stringify(command));
+    assert.equal(hook(JSON.stringify({ tool_input: { command } })).status, 2);
+  });
+}
+
+test('#1012 證明得了是資料的 here-doc 照舊放行', () => {
+  for (const command of [
+    `cat > note.md <<'E'\n${PUSH} 會被拒\nE\necho ok`,
+    `cat <<-"E" | tee note.md | head -3\n\t${PUSH}\n\tE`,
+    `cat > a.md <<E\n$(date) \${USER} 說明 ${PUSH}\nE`,
+    `cat <<'A' > a.md && cat <<'B' > b.md\n${PUSH}\nA\n${PUSH}\nB`,
+    `gh issue comment 1 --body-file - <<'E'\n${PUSH}\nE`,
+    `git commit -q -F - <<'E'\nfix: 拒絕 ${PUSH}\nE\ngit status 2>/dev/null`,
+    `D=\${D:-$(pwd)}; for f in a b; do echo "$f"; done; cat > "$D/x.md" <<'E'\n${PUSH}\nE`,
+    `python3 - "$S" <<'E'\nprint("說明 ${PUSH}")\nE`,
+    // 不含繞過字樣：再怪的寫法都不歸這條管
+    `true;bash <<\\E\ngit push\nE`, `cat <<E\n$(git status)\nE`, `f() { sh; }; f <<'E'\nls -n\nE`, 'echo "$((1<<2))"',
+  ]) assert.equal(bypassReason(command), null, command);
+});
+
+test('#1012 拒絕訊息說明原因與改法', () => {
+  const command = UNPROVEN["F true;bash <<'E'"];
+  const denied = hook(JSON.stringify({ tool_input: { command } }));
+  assert.equal(denied.status, 2);
+  assert.match(denied.stderr, /證明不了.*不會被執行.*#1012.*用 Write 寫進檔案.*拆成兩個呼叫/);
+  assert.equal(bypassReason(command), UNPROVEN_HEREDOC);
+});
+
+test('#1012 嚴格讀法對 100 KB 的指令是線性的', () => {
+  const long = (unit, before = '', after = '') => before + unit.repeat(Math.ceil(100_000 / unit.length)) + after;
+  const doc = `cat <<'E'\n${PUSH}\nE\n`;
+  const shapes = {
+    字: long('a ', "cat <<'E' ", `\n${PUSH}\nE`), 指派: long('a=1 ', doc), 關鍵字: long('! ', doc), 參數: long('${x:-a}', `${doc}echo `), 子殼: long('(', doc),
+    字串: long("'<<' ", `${doc}echo `), 本文: long('$(echo a)\n', `cat <<E\n${PUSH}\n`, 'E'), 假結尾: long('E\t\n', `cat <<'E'\n${PUSH}\n`),
+    同一行多份: long('x <<A ', '', `\n${PUSH}\nE`), '"$((': long('"$((" ', '', `\n${PUSH}`), '巢狀 "$((': long('"$((', '', `\n${PUSH}`),
+  };
+  bypassReason(doc); // 先跑一次，不把載入成本算進第一個形狀
+  for (const [label, command] of Object.entries(shapes)) {
+    const start = process.cpuUsage();
+    try { bypassReason(command); } catch (error) { assert.ok(error instanceof RangeError, label); } // 主程式把例外改成 exit 2
+    const { user, system } = process.cpuUsage(start);
+    assert.ok((user + system) / 1000 < 1000, `${label} 用了 ${Math.round((user + system) / 1000)} ms`);
+  }
 });
