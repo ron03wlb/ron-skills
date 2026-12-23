@@ -5,7 +5,7 @@ import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +29,9 @@ for (const [file, text] of Object.entries(step.write ?? {})) writeFileSync(file,
 if (step.first) process.stdout.write(step.first + '\\n');
 // 等 release 檔出現才往下；暫存目錄被清掉（測試中途失敗）時也結束，不留孤兒迴圈。
 if (step.wait) while (!existsSync(step.wait) && existsSync(dir)) await new Promise(done => setTimeout(done, 25));
+if (step.delay) await new Promise(done => setTimeout(done, step.delay));
+// 只殺工作行程（本 stub 的父行程），不殺群組：它的 exit hook 不跑，不寫 exit 檔。
+if (step.killWorker) { process.kill(process.ppid, 'SIGKILL'); process.exit(1); }
 if (step.stderr) process.stderr.write(step.stderr + '\\n');
 process.stdout.write((step.lines ?? []).join('\\n') + (step.noNewline || !(step.lines ?? []).length ? '' : '\\n'));
 process.exit(step.code ?? 0);
@@ -288,3 +291,81 @@ test('鏈自己出錯（batch checkpoint 讀不了）：照樣印 STOP push erro
   assert.deepEqual(f.calls(), []);
   assert.ok(!existsSync(f.lock), '結束時移除 land-main.pid');
 });
+
+/**
+ * #1008（同 #965）：PATH 最前面放一支假 ps，查 lstart 的呼叫才動手，其餘照轉真的 ps。
+ * `drift`：每次在 lstart 後面多接一個遞增的序號，模擬 WSL 牆鐘被調整時同一個行程的 lstart 字串改變；
+ * `flaky`：第 2 到第 7 次查 lstart 時 exit 1、什麼都不印（重負載下 ps 暫時失敗，連續六次）。
+ */
+function fakePs(f, mode) {
+  const dir = join(f.temp, 'fake-ps');
+  mkdirSync(dir);
+  const real = spawnSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim();
+  const count = join(dir, 'count');
+  writeFileSync(join(dir, 'ps'), `#!/bin/sh
+case " $* " in *lstart=*) ;; *) exec '${real}' "$@" ;; esac
+n=$(cat '${count}' 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > '${count}'
+${mode === 'drift'
+    ? `'${real}' "$@" | sed "s/\\$/ +$n/"`
+    : `[ "$n" -ge 2 ] && [ "$n" -le 7 ] && exit 1\nexec '${real}' "$@"`}
+`);
+  chmodSync(join(dir, 'ps'), 0o755);
+  f.env = { ...f.env, PATH: `${dir}:${f.env.PATH}` };
+  return () => Number(existsSync(count) ? readFileSync(count, 'utf8') : 0);
+}
+
+/** 讓前景那支看不到 /proc（macOS 的樣子）：讀 /proc 一律 ENOENT，existsSync 也說沒有。 */
+function hideProc(f) {
+  const preload = join(f.temp, 'no-proc.cjs');
+  writeFileSync(preload, "const fs = require('node:fs'); const { readFileSync, existsSync } = fs; const proc = file => /^\\/proc\\//.test(String(file));\n"
+    + "fs.readFileSync = (file, ...rest) => { if (proc(file)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return readFileSync(file, ...rest); };\n"
+    + "fs.existsSync = file => !proc(file) && existsSync(file); require('node:module').syncBuiltinESMExports();\n");
+  f.env = { ...f.env, NODE_OPTIONS: `--require=${preload}` };
+}
+
+const hasProc = existsSync('/proc/self/stat'); // portability-ok: 只用來決定 skip，macOS 跳過
+const noDrift = { skip: !hasProc && '沒有 /proc：lstart 不會因牆鐘漂移' };
+
+test('#1008 lstart 在執行中改變（牆鐘被調整）：前景那支等到 LANDED_MAIN、exit 0，不印沒留下 exit code', noDrift, t => {
+  const f = fixture(t);
+  f.plan({ land: { delay: 3000, lines: [f.landed], code: 0 } });
+  fakePs(f, 'drift');
+  const result = f.run('--title', 'x', ...REPO);
+  assert.doesNotMatch(result.stderr, /沒留下 exit code/);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.last, `LANDED_MAIN 12 ${f.merge} closed 7-42,req-12`);
+});
+
+test('#1008 lstart 在執行中改變、push 印 STOP：前景那支以工作行程的 exit 4 結束', noDrift, t => {
+  const f = fixture(t);
+  f.plan({ land: { delay: 3000, lines: ['STOP checks 12'], code: 4 } });
+  fakePs(f, 'drift');
+  const result = f.run('--title', 'x', ...REPO);
+  assert.doesNotMatch(result.stderr, /沒留下 exit code/);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(result.last, 'STOP push checks 12');
+});
+
+test('#1008 沒有 /proc、ps 暫時失敗（連續六次 exit 1）：改用 ps，查不出結果時繼續等到 LANDED_MAIN、exit 0', t => {
+  const f = fixture(t);
+  f.plan({ land: { delay: 9000, lines: [f.landed], code: 0 } });
+  const calls = fakePs(f, 'flaky');
+  hideProc(f);
+  const result = f.run('--title', 'x', ...REPO);
+  assert.doesNotMatch(result.stderr, /沒留下 exit code/);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.last, `LANDED_MAIN 12 ${f.merge} closed 7-42,req-12`);
+  assert.ok(calls() > 7, `沒有 /proc 時要以 ps 判斷：只查了 ${calls()} 次`);
+});
+
+for (const [name, hide] of [['', false], ['（沒有 /proc，改用 ps）', true]]) {
+  test(`#1008 工作行程被 kill -9、沒寫 exit code${name}：照舊印沒留下 exit code、exit 1`, t => {
+    const f = fixture(t);
+    f.plan({ land: { killWorker: true } });
+    if (hide) hideProc(f);
+    const result = f.run('--title', 'x', ...REPO);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /^pilot-land-main: 工作行程 \d+ 沒留下 exit code 就結束（被 kill？）$/m);
+    assert.deepEqual(f.calls().map(call => call.script), ['pilot-land']);
+  });
+}
