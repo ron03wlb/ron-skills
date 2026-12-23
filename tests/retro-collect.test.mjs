@@ -92,7 +92,7 @@ const stepText = name => skill.split('\n\n').find(paragraph => paragraph.include
 test('#1002 Plan 按 Issue 把讀到的留言數記進計畫檔，和內文同一次讀取', () => {
   const plan = stepText('Plan');
   assert.match(plan, /`comments read #<n>: <count>`/);
-  assert.match(plan, /--json body,comments --jq '[^']*\.comments\s*\|\s*length[^']*\.body[^']*\.comments\[\]\.body/, '留言數和留言要來自同一次呼叫，分兩次讀中間補的留言會被算成讀過');
+  assert.match(plan, /--json body,comments --jq '[^']*\.comments \| length[^']*\.body, \(\.comments \| to_entries\[\] \| "comment \\\(\.key \+ 1\):", \.value\.body\)'/, '留言數和留言要來自同一次呼叫，而且每則帶編號：沒有邊界就認不出哪些超出記錄的留言數');
   assert.match(plan, /Done when[^.]*comment count/);
 });
 
@@ -103,6 +103,7 @@ test('#1002 Close 的順序是重讀、處理新留言、結案留言、關單�
   at.forEach((index, i) => assert.notEqual(index, -1, `Close 沒寫：${order[i]}`));
   assert.deepEqual(at, [...at].sort((a, b) => a - b), '順序不對：先結案再重讀等於沒讀');
   assert.match(close, /one Issue at a time/, '多張 Issue 合成一個 batch 結案，重讀就不緊接結案留言');
+  assert.match(stepText('Implement'), /one file for the tracker doc's batch command[^.]*step 5's closing[^.]*one Issue at a time/, '第 3 步的 batch 規則要排除第 5 步的結案');
 });
 
 test('#1002 Close 對已被 Closes #<n> 關掉的 Issue 也重讀', () => {
