@@ -35,6 +35,9 @@
 //     讀不到 log 或沒有這些行時只印 CI_FAIL 行（照舊）。結果行一律是 stdout 最後一行。
 //   CI_PENDING <sha> <run url|->                 exit 75（時限內沒跑完；稍後重跑同一行）
 //   CI_UNAVAILABLE <sha> <原因> [<run url>]      exit 76（呼叫端退回本機：heavy-slot.mjs run --fallback）
+//     --job 列多個、其他要求的 job 都已 success、只剩一個 0 個 step 而 failure 級 annotation 寫 `not acquired by Runner` 時，原因是
+//     `<job>:runner-not-acquired`（#989）：其他 job 已驗過，呼叫端可以不在本機重跑（bin/check）。人工取消、取得 runner 後取消、
+//     annotations 讀不到、別的 job 還沒結束或沒通過時，原因照舊（例：`<job>:cancelled`）。
 //   用法錯誤 exit 2。
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
@@ -154,6 +157,16 @@ export function runVerdict(jobs, run, names) {
   return { state: 'pass', detail: `${Math.max(...verdicts.map(verdict => Number.parseInt(verdict.detail, 10)))}s` };
 }
 
+/**
+ * #989：要求多個 job、其他的都 pass、只有一個以 0 個 step 結束（cancelled 或 failure）時傳回那個 job，否則 undefined。
+ * 是不是沒取得 runner 還要讀它的 annotations（排隊中被人工取消也是 0 個 step）。
+ */
+export function unstartedJob(jobs, names) {
+  const rest = names.map(name => jobs?.find(item => item.name === name)).filter(job => jobVerdict(job).state !== 'pass');
+  const [job] = rest;
+  return names.length > 1 && rest.length === 1 && job?.status === 'completed' && ['cancelled', 'failure'].includes(job.conclusion) && job.steps?.length === 0 ? job : undefined;
+}
+
 /** 預設的外部命令：gh 與 git 在 cwd 執行，傳回 { status, stdout, stderr }。 */
 export function shell(cwd = process.cwd()) {
   const run = (command, args) => {
@@ -231,6 +244,14 @@ export async function ciRun(options, { gh, git, now = Date.now, sleep = ms => ne
     }
     return undefined;
   };
+  /** #989：job 的 failure 級 annotation 寫沒取得 runner（同 land.mjs 的 unacquiredRuns）；job id 就是 check run id。讀不到時 false，原因照舊。 */
+  const notAcquired = job => {
+    const result = gh(['api', `repos/{owner}/{repo}/check-runs/${job.databaseId}/annotations`]);
+    if (result.status !== 0) return false;
+    try {
+      return JSON.parse(result.stdout).some(item => item.annotation_level === 'failure' && /not acquired by Runner/.test(item.message ?? ''));
+    } catch { return false; }
+  };
   const QUEUED = ['queued', 'waiting', 'pending', 'requested'];
   /** 第一個還沒被 runner 接單的要求 job（還沒出現也算）；都接了傳回 undefined。 */
   const queuedJob = () => names.find(name => {
@@ -277,7 +298,11 @@ export async function ciRun(options, { gh, git, now = Date.now, sleep = ms => ne
           const drift = failedLog.status === 0 ? upstreamDriftLines(failedLog.stdout) : [];
           return { ...finish(`CI_FAIL ${sha} ${url} ${verdict.detail}`, 1), ...(drift.length ? { drift } : {}) };
         }
-        if (verdict.state === 'unavailable') return finish(`CI_UNAVAILABLE ${sha} ${verdict.detail} ${url}`, CI_UNAVAILABLE_EXIT);
+        if (verdict.state === 'unavailable') {
+          const unstarted = unstartedJob(found.jobs, names);
+          const detail = unstarted && notAcquired(unstarted) ? `${unstarted.name}:runner-not-acquired` : verdict.detail;
+          return finish(`CI_UNAVAILABLE ${sha} ${detail} ${url}`, CI_UNAVAILABLE_EXIT);
+        }
         const queued = queuedJob();
         if (queued && now() - Date.parse(found.run.createdAt) > options.queueTimeoutSec * 1000) return finish(`CI_UNAVAILABLE ${sha} ${names.length > 1 ? `${queued}:` : ''}queued ${url}`, CI_UNAVAILABLE_EXIT);
       } else if (pushedAt !== undefined && now() - pushedAt > options.startTimeoutSec * 1000) {
