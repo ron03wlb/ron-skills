@@ -14,13 +14,10 @@
 #   --changed 子集不經 slot（pre-commit 自己判斷子集大小，#605）；CI（環境變數 CI）與沒有 scripts/heavy-slot.mjs 的 fixture repo 直接跑。
 # heavy-slot 給 ron-skills 的名額是 0（~/.config/orca-heavy-check/repo-slots，CoS item 67）時，完整跑改交給 GitHub Actions：
 #   工作樹乾淨、不是 CHECK_FULL=1 時跑 `node scripts/ci-run.mjs HEAD`（push 到 ci/<sha>、等 checks.yml 的 checks job，最多 $CHECK_CI_TIMEOUT_S 秒，預設 3600）；
-#   相對 merge-base(origin/main，沒有時 main) 的變更檔過 scripts/pilot-land.mjs 的 needsMacos（有 .mjs、.sh 或 bin/ 底下的檔）時多帶 `--job checks,checks-macos --dispatch`，
-#   macOS 專屬的失敗（bash 3.2）在這裡就擋下、不等 land（#980-1）；全是文件、或查不到 base／needsMacos 時照舊只等 checks，
+#   只等 checks：checks-macos 不在合入前跑（owner 2026-12-23），留給每天的檢查。
 #   照它的結果行（ci-run stdout 的最後一行）：CI_PASS → 最後一行 `CHECK_PASS ci <sha> <run url> <秒數>s`、記 stamp、exit 0；CI_FAIL → `CHECK_FAIL ci <run url> <step>`、exit 1
 #   （ci-run 在 CI_FAIL 之前印的上游漂移行 `OVERLAY_FAILED …`、`NEW <上游> <skill>…` 照印在它之前，#810）；
 #   CI_PENDING → `CHECK_CI_PENDING <run url>`、exit 75（稍後重跑同一行接著等）；CI_UNAVAILABLE → 印 `CHECK_CI_FALLBACK <原因>`，以 `heavy-slot.mjs run --fallback` 在本機排隊。
-#   例外（#989）：原因是 `checks-macos:runner-not-acquired`（checks 已通過，只有 checks-macos 沒取得 runner）時不在本機重跑（本機補不到 macOS），
-#   最後一行 `CHECK_PASS_NO_MACOS ci <sha> <run url> checks-macos:runner-not-acquired`、exit 0、不記 stamp：macOS 未驗，由 PR 的必要檢查把關。
 #   工作樹不乾淨（CI 只能檢查 commit）或 CHECK_FULL=1（使用者明確要本機完整跑）時印 `CHECK_CI_SKIP <dirty|check-full>`，直接 --fallback 在本機排隊。
 # 失敗而輸出有上游漂移行（`OVERLAY_FAILED …`、`NEW <上游> <skill>…`、`MISSING <上游> <skill>…`：ci-run 印在 CI_FAIL 之前的，或本機 bin/sync-skills --check 印到 stderr 的）時，
 #   HEAD 落後本機整合分支（環境變數 CHECK_INTEGRATION_BRANCH，預設 pilot/integration）、而且整合分支那一側（`git diff --name-only HEAD...<整合分支>`）動到
@@ -145,14 +142,7 @@ if [[ -z ${HEAVY_SLOT_HELD:-} && -z ${CI:-} && -z $light && ( -z $changed || -n 
     if [[ -n ${CHECK_FULL:-} ]]; then echo "CHECK_CI_SKIP check-full"
     elif [[ -n $(git status --porcelain 2>/dev/null) ]]; then echo "CHECK_CI_SKIP dirty"
     elif [[ -f scripts/ci-run.mjs ]]; then
-      # #980-1：變更檔（相對 merge-base(origin/main，沒有時 main)）過 pilot-land 的 needsMacos 時多要 checks-macos（push 不跑它，要 --dispatch）；查不到就只等 checks。
-      ci_jobs=()
-      ci_base=$(git rev-parse --verify -q origin/main 2>/dev/null || git rev-parse --verify -q main 2>/dev/null) || ci_base=
-      if [[ -n $ci_base && -f scripts/pilot-land.mjs ]] && git diff --name-only "$(git merge-base "$ci_base" HEAD 2>/dev/null)" HEAD 2>/dev/null \
-        | node --input-type=module -e "import { needsMacos } from './scripts/pilot-land.mjs'; import { readFileSync } from 'node:fs'; process.exit(needsMacos(readFileSync(0, 'utf8').split('\n').filter(Boolean)) ? 0 : 1)" 2>/dev/null; then
-        ci_jobs=(--job checks,checks-macos --dispatch)
-      fi
-      ci_out=$(node scripts/ci-run.mjs HEAD ${ci_jobs[@]+"${ci_jobs[@]}"} --timeout "${CHECK_CI_TIMEOUT_S:-3600}") || status=$?
+      ci_out=$(node scripts/ci-run.mjs HEAD --timeout "${CHECK_CI_TIMEOUT_S:-3600}") || status=$?
       echo "$ci_out"
       # 結果行是最後一行：CI_FAIL 之前可能有上游漂移行（#810），讀第一行會把它們當成結果、誤退回本機。
       read -r ci_kind ci_sha ci_url ci_rest <<<"${ci_out##*$'\n'}" || true
@@ -162,13 +152,10 @@ if [[ -z ${HEAVY_SLOT_HELD:-} && -z ${CI:-} && -z $light && ( -z $changed || -n 
         CI_FAIL) behind_integration "$ci_out" || true
           echo "CHECK_FAIL ci $ci_url $ci_rest" ;;
         CI_PENDING) echo "CHECK_CI_PENDING $ci_url" ;;
-        # #989：這種行的第三欄是原因、第四欄是 run url。不記 stamp，字首也不是 `CHECK_PASS `：macOS 未驗，不能當成完整通過。
-        CI_UNAVAILABLE) if [[ $ci_url == checks-macos:runner-not-acquired ]]; then ci_kind=CI_NO_MACOS; status=0
-            echo "CHECK_PASS_NO_MACOS ci $ci_sha $ci_rest $ci_url"
-          else echo "CHECK_CI_FALLBACK $ci_out"; status=0; fi ;;
+        CI_UNAVAILABLE) echo "CHECK_CI_FALLBACK $ci_out"; status=0 ;;
         *) echo "CHECK_CI_FALLBACK ${ci_out:-ci-run exit $status}"; status=0 ;;
       esac
-      if [[ $ci_kind == CI_PASS || $ci_kind == CI_NO_MACOS || $ci_kind == CI_FAIL || $ci_kind == CI_PENDING ]]; then
+      if [[ $ci_kind == CI_PASS || $ci_kind == CI_FAIL || $ci_kind == CI_PENDING ]]; then
         [[ $(lock_pid) != "$$" ]] || rm -f "$lock"
         exit $status
       fi

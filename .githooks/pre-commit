@@ -7,7 +7,7 @@
 # worker 兩次各等 1800 秒 SLOT_TIMEOUT，而不經 slot 的完整 bin/check 一跑就過；限流只罰到最輕的那條。
 # heavy-slot 給 ron-skills 的名額是 0（~/.config/orca-heavy-check/repo-slots，CoS item 67：完整檢查改走 GitHub Actions）時，原本要經 slot 的情況
 # （子集大、退回完整、算不出子集）改跑 `bin/check --changed --light`：只跑靜態步驟與 docs-rules 測試，不經 slot、不記 stamp，stderr 印
-# `CHECK_DELEGATED <tests <n>|full>`；完整的部分由 PR 的 required checks（checks、checks-macos 跑 bin/check --upstream）補位。小子集照舊直接跑。
+# `CHECK_DELEGATED <tests <n>|full>`；完整的部分由 PR 的 required check（checks 跑 bin/check --upstream）補位。小子集照舊直接跑。
 # CHECK_FULL=1 是使用者明確要本機完整跑：名額 0 時帶 --fallback 照舊排隊（排在 spay2 後面）。
 # 啟用：bin/sync-skills 會建連結（#300）；手動是 ln -s ../../.githooks/pre-commit .git/hooks/pre-commit
 set -euo pipefail
