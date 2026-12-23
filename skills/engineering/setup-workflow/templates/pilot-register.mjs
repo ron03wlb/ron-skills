@@ -14,7 +14,9 @@
 //   最後（checkout 是 git repo 時）照 pilot-probe 的 ADAPTER_AHEAD 判斷 adapter ref（`- **Adapter ref.**`，沒有時是 --integration，預設 pilot/integration；
 //   遠端 ref 先 fetch）比 --main（預設 main）新的 adapter 檔，把 adapter ref 那份寫到 `<checkout>/.scratch/pilot/adapter/<檔名>`，每檔印
 //   `ADAPTER_FILE <存檔路徑> <repo 內路徑>`：Entry 讀這幾份，不讀 checkout 上的舊版（#467：investing Entry 先讀主 checkout 過期的 pilot.md，
-//   再從 origin/develop 讀 50.6KB 整份）；已存且內容相同的照印。判斷失敗印 `ADAPTER_CHECK_FAILED <錯誤>`（照常登記、exit 0），fetch 失敗照上次 fetch 的 ref 比。
+//   再從 origin/develop 讀 50.6KB 整份）；已存且內容相同的照印。
+//   那份有摘要條目時行尾接 ` ｜ <指令>`（#1010）：用 `<checkout>/scripts/adapter-line.mjs` 只印那份各條目的摘要，可直接執行；沒有摘要條目，或那支腳本讀不到這份副本時不接。
+//   判斷失敗印 `ADAPTER_CHECK_FAILED <錯誤>`（照常登記、exit 0），fetch 失敗照上次 fetch 的 ref 比。
 //   接著（#764：Entry 的第一次 Probe 用主 checkout 的舊版，SCRIPT_AHEAD 由 probe 自己印、晚了一步）照 pilot-probe 的 SCRIPT_AHEAD 判斷，只看 pilot-probe.mjs 與 pilot-register.mjs：
 //   落後整合分支、stage worktree 有那個檔時每檔印 `PROBE_USE node <stage worktree>/scripts/<檔名>`（probe 在前；指令只換腳本路徑、參數不變；路徑含空白等字元時加單引號），
 //   stage worktree 沒有的印 `SCRIPT_AHEAD sync-main <scripts/路徑>...`（與 probe 同形）；判斷失敗同樣印 `ADAPTER_CHECK_FAILED`。
@@ -28,6 +30,8 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
+// 同下一條 import：consumer 的舊版 adapter-line 可能沒有 summarizedNames。
+import * as adapterLine from './adapter-line.mjs';
 import { adapterAhead, adapterRef } from './pilot-probe.mjs';
 // namespace：consumer 可能保留沒有這些 export 的舊版 probe，named import 會讓登記前就失敗（#764）。
 import * as probe from './pilot-probe.mjs';
@@ -132,7 +136,7 @@ function register() {
 
 /**
  * adapter ref 比主分支新的 adapter 檔（`ahead` 是 adapterAhead 印的行）寫到 `.scratch/pilot/adapter/<檔名>`，
- * 每檔一行 `ADAPTER_FILE <存檔路徑> <repo 內路徑>`（#467）。
+ * 每檔一行 `ADAPTER_FILE <存檔路徑> <repo 內路徑>`（#467），有摘要條目時接 ` ｜ <指令>`（#1010）。
  */
 function adapterFiles(checkout, source, ahead) {
   const paths = ahead.map(line => line.split(' ')[1]);
@@ -143,11 +147,25 @@ function adapterFiles(checkout, source, ahead) {
     const shown = spawnSync('git', ['-C', checkout, 'show', `${source.ahead}:${path}`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     if (shown.status !== 0) throw new Error(`git show ${source.ref}:${path}：${shown.stderr.trim()}`);
     writeFileSync(join(saved, basename(path)), shown.stdout);
-    return `ADAPTER_FILE ${join(saved, basename(path))} ${path}`;
+    const command = summaryCommand(checkout, basename(path), shown.stdout);
+    return `ADAPTER_FILE ${join(saved, basename(path))} ${path}${command ? ` ｜ ${command}` : ''}`;
   });
 }
 
-/** 含空白等 shell 特殊字元的路徑加單引號，讓印出的指令能直接跑。 */
+/**
+ * 印副本 `<檔名>` 各摘要的指令；沒有摘要條目時 undefined。先實跑一次，exit 0 且讀到副本才回傳：
+ * register 可能是 stage worktree 的新版（PROBE_USE），主 checkout 的 adapter-line 還是只讀 checkout 的舊版，或根本沒有。
+ */
+function summaryCommand(checkout, name, content) {
+  const names = adapterLine.summarizedNames?.(content) ?? [];
+  if (!names.length) return undefined;
+  const root = resolve(checkout);
+  const args = [join(root, 'scripts/adapter-line.mjs'), '--root', root, ...names];
+  const ran = spawnSync('node', args, { encoding: 'utf8' });
+  return ran.status === 0 && ran.stdout.includes(`== .scratch/pilot/adapter/${name}:`) ? ['node', ...args].map(quoted).join(' ') : undefined;
+}
+
+/** 含空白等 shell 特殊字元的參數加單引號，讓印出的指令能直接跑。 */
 const quoted = path => (/^[\w./@%+:,-]+$/.test(path) ? path : `'${path.replaceAll("'", `'\\''`)}'`);
 
 /** scriptsAhead 的行只留 probe 與 register：`run-in` 的改成每檔一行 PROBE_USE，`sync-main` 的同形（#764）。stage 由 stageWorktree 取得，不從行裡拆（路徑可能含空白）。 */
