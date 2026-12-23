@@ -6,6 +6,11 @@ name: Workflow site publish
 on:
   push:
     branches: [main]
+    # 站點內容沒變就不重跑完整檢查、不重新部署；main 的檢查由 checks.yml 跑。
+    paths: ['docs/workflow/**', '.github/workflows/workflow-site.yml', 'scripts/verify-workflow-deploy.mjs']
+  schedule:
+    # 每天台北 04:00（UTC 20:00）：某次部署失敗、修復的合入又沒動到上面的路徑時，隔天自動補上，不必等人手動觸發。
+    - cron: '0 20 * * *'
   workflow_dispatch:
 
 permissions:

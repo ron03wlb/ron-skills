@@ -1,7 +1,10 @@
 name: Overlay and link checks
 
 on:
+  # 只列沒有 PR 也需要結果的分支：main 是合入後的檢查，ci/** 與 pilot/stage-* 由 scripts/ci-run.mjs push 後等這個 run。
+  # 其他分支合入前都要開 PR，必要檢查 checks、checks-macos 由 pull_request 跑；不列就不會對同一個 SHA 多跑一次。
   push:
+    branches: [main, 'ci/**', 'pilot/stage-*']
   pull_request:
   schedule:
     # 每天台北 03:00（UTC 19:00）：取代本機夜間完整檢查（Orca automation 67d557bd，CoS item 67：heavy-slot 給 ron-skills 0 個名額）。
@@ -26,7 +29,7 @@ jobs:
           node-version: '24.21.0'
       - name: Checks on upstream main
         run: bin/check --upstream
-  # private repo 的 macOS runner 以 10 倍計費（#87）：只在 PR、每天的排程與手動觸發時跑，push 只跑上面的 ubuntu。
+  # macOS runner 少、排隊久（#87）：只在 PR、每天的排程與手動觸發時跑，push 只跑上面的 ubuntu。
   # 除了 if 與 runs-on，內容與 ubuntu job 一字不差（tests/ci-workflow-jobs.test.mjs 比對）。
   checks-macos:
     if: contains(fromJSON('["pull_request", "schedule", "workflow_dispatch"]'), github.event_name)
