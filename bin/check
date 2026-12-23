@@ -19,6 +19,8 @@
 #   照它的結果行（ci-run stdout 的最後一行）：CI_PASS → 最後一行 `CHECK_PASS ci <sha> <run url> <秒數>s`、記 stamp、exit 0；CI_FAIL → `CHECK_FAIL ci <run url> <step>`、exit 1
 #   （ci-run 在 CI_FAIL 之前印的上游漂移行 `OVERLAY_FAILED …`、`NEW <上游> <skill>…` 照印在它之前，#810）；
 #   CI_PENDING → `CHECK_CI_PENDING <run url>`、exit 75（稍後重跑同一行接著等）；CI_UNAVAILABLE → 印 `CHECK_CI_FALLBACK <原因>`，以 `heavy-slot.mjs run --fallback` 在本機排隊。
+#   例外（#989）：原因是 `checks-macos:runner-not-acquired`（checks 已通過，只有 checks-macos 沒取得 runner）時不在本機重跑（本機補不到 macOS），
+#   最後一行 `CHECK_PASS_NO_MACOS ci <sha> <run url> checks-macos:runner-not-acquired`、exit 0、不記 stamp：macOS 未驗，由 PR 的必要檢查把關。
 #   工作樹不乾淨（CI 只能檢查 commit）或 CHECK_FULL=1（使用者明確要本機完整跑）時印 `CHECK_CI_SKIP <dirty|check-full>`，直接 --fallback 在本機排隊。
 # 失敗而輸出有上游漂移行（`OVERLAY_FAILED …`、`NEW <上游> <skill>…`、`MISSING <上游> <skill>…`：ci-run 印在 CI_FAIL 之前的，或本機 bin/sync-skills --check 印到 stderr 的）時，
 #   HEAD 落後本機整合分支（環境變數 CHECK_INTEGRATION_BRANCH，預設 pilot/integration）、而且整合分支那一側（`git diff --name-only HEAD...<整合分支>`）動到
@@ -135,9 +137,13 @@ if [[ -z ${HEAVY_SLOT_HELD:-} && -z ${CI:-} && -z $light && ( -z $changed || -n 
         CI_FAIL) behind_integration "$ci_out" || true
           echo "CHECK_FAIL ci $ci_url $ci_rest" ;;
         CI_PENDING) echo "CHECK_CI_PENDING $ci_url" ;;
+        # #989：這種行的第三欄是原因、第四欄是 run url。不記 stamp，字首也不是 `CHECK_PASS `：macOS 未驗，不能當成完整通過。
+        CI_UNAVAILABLE) if [[ $ci_url == checks-macos:runner-not-acquired ]]; then ci_kind=CI_NO_MACOS; status=0
+            echo "CHECK_PASS_NO_MACOS ci $ci_sha $ci_rest $ci_url"
+          else echo "CHECK_CI_FALLBACK $ci_out"; status=0; fi ;;
         *) echo "CHECK_CI_FALLBACK ${ci_out:-ci-run exit $status}"; status=0 ;;
       esac
-      if [[ $ci_kind == CI_PASS || $ci_kind == CI_FAIL || $ci_kind == CI_PENDING ]]; then
+      if [[ $ci_kind == CI_PASS || $ci_kind == CI_NO_MACOS || $ci_kind == CI_FAIL || $ci_kind == CI_PENDING ]]; then
         [[ $(lock_pid) != "$$" ]] || rm -f "$lock"
         exit $status
       fi
