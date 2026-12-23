@@ -361,6 +361,61 @@ test('adapter ref 比主分支新：寫出 adapter ref 那份並印 ADAPTER_FILE
   assert.doesNotMatch(result.stdout, /ADAPTER_/);
 });
 
+// #1010：ADAPTER_FILE 只給路徑時，coordinator 用 grep、sed 把副本的長條目整行印出（約 24,000 tokens）；有摘要條目就附讀摘要的指令。
+function summaryRepo(t, { tool = 'copy', budget = ['docs/agents/pilot.md'], next } = {}) {
+  const parent = checkout(t);
+  const dir = join(parent, "my repo's");
+  const git = (...args) => {
+    const result = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const write = (path, text) => { mkdirSync(dirname(join(dir, path)), { recursive: true }); writeFileSync(join(dir, path), text); };
+  mkdirSync(dir);
+  git('init', '-q', '-b', 'main');
+  write('.gitignore', '.scratch/\n');
+  write('docs/agents/issue-run.md', '# Adapter\n\n## Pilot\n\n見 [pilot.md](pilot.md)。\n');
+  write('docs/agents/pilot.md', '# Pilot\n\n- **Probe.** 舊版。\n');
+  write('scripts/adapter-size-budget.json', JSON.stringify(Object.fromEntries(budget.map(path => [path, 14000]))));
+  if (tool === 'copy') cpSync(join(dirname(SCRIPT), 'adapter-line.mjs'), join(dir, 'scripts/adapter-line.mjs'));
+  else if (tool) write('scripts/adapter-line.mjs', tool);
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  git('switch', '-q', '-c', 'pilot/integration');
+  write('docs/agents/pilot.md', next ?? '# Pilot\n\n- **Probe.** 摘要：新摘要。新本文。\n\n- **Watch.** 沒有摘要。本文。\n\n- **Use `x` now.** Summary: short. Body.\n\n## 節 名\n\n摘要：節摘要。節本文。\n');
+  git('commit', '-qam', 'adapter');
+  git('switch', '-q', 'main');
+  const result = run(dir, ARGS);
+  assert.equal(result.status, 0, result.stderr);
+  const line = result.stdout.split('\n').find(text => text.startsWith('ADAPTER_FILE '));
+  return { dir, line, plain: `ADAPTER_FILE ${join(dir, '.scratch/pilot/adapter/pilot.md')} docs/agents/pilot.md` };
+}
+
+test('副本有摘要的條目：ADAPTER_FILE 行接 ` ｜ <指令>`，照原樣執行 exit 0、印的是副本每個有摘要條目的摘要（#1010）', t => {
+  const { line, plain } = summaryRepo(t);
+  assert.ok(line.startsWith(`${plain} ｜ `), line);
+  assert.doesNotMatch(line, /Watch/);
+  const ran = spawnSync('sh', ['-c', line.slice(`${plain} ｜ `.length)], { encoding: 'utf8', cwd: '/' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.equal(ran.stdout.split('\n').slice(0, -2).join('\n'), [
+    '== .scratch/pilot/adapter/pilot.md:3', '- **Probe.** 摘要：新摘要。',
+    '== .scratch/pilot/adapter/pilot.md:7', '- **Use `x` now.** Summary: short.',
+    '== .scratch/pilot/adapter/pilot.md:9', '## 節 名', '摘要：節摘要。',
+  ].join('\n'));
+});
+
+test('副本沒有摘要條目：ADAPTER_FILE 行不變', t => {
+  const { line, plain } = summaryRepo(t, { next: '# Pilot\n\n- **Probe.** 新版。本文。\n' });
+  assert.equal(line, plain);
+});
+
+test('主 checkout 的 adapter-line 讀不到副本（沒有這支、舊版、檔不在預算表）：不附跑不動或讀到舊檔的指令', t => {
+  const old = "console.log('== docs/agents/pilot.md:3\\n- **Probe.** 舊版。');\n";
+  for (const options of [{ tool: null }, { tool: old }, { budget: [] }]) {
+    const { line, plain } = summaryRepo(t, options);
+    assert.equal(line, plain, JSON.stringify(options));
+  }
+});
+
 // #764（investing retro 1202a）：Entry 的第一次 Probe 用主 checkout 的舊版 pilot-probe，SCRIPT_AHEAD 由 probe 自己印，晚了一步。
 // 登記時就印 probe、register 該改用的路徑；判斷同 pilot-probe 的 SCRIPT_AHEAD，其他腳本落後不管。
 function staleRepo(t, { changed = ['scripts/pilot-probe.mjs'], stage = true, stageName = 'stage' } = {}) {
