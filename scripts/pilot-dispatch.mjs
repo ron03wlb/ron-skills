@@ -55,7 +55,7 @@
 //   prior 已在、分支又有了 commit 就是第二次重派：印 `STOP refresh-twice <n>`，由 coordinator 開 gate；gate 選了再重派時帶 --again，另存成 `-prior2`（依序編號）。
 //   認領不在這裡做：coordinator 照 Dispatch 先跑 claim；這裡只在動手前同樣檢查認領，不是這個 session 的就 `STOP <n> not-claimed`，什麼都不動。
 //   沒帶 --note（#227）時只寫 `<主 checkout>/.scratch/pilot/fresh-<n>.md` 草稿、印 `NOTE_DRAFT <path>`，不派工：唯讀（只有 gh 讀 Issue 標題），
-//   不檢查認領、不需要 ORCA_CLI_COMMAND，不改名分支、不開關分頁、不留言；帶派工才用的 --again、--capacity、--no-capacity、--repo-cap、--stuck-after 是用法錯誤（exit 2）。
+//   不檢查認領、不需要 ORCA_CLI_COMMAND，不改名分支、不開關分頁、不留言；帶派工才用的 --again、--capacity、--no-capacity、--repo-cap、--repo-cap-sessions、--stuck-after 是用法錯誤（exit 2）。
 //   寫草稿前先做帶 --note 時同一套重疊檢查（#425：coordinator 補完整併範圍帶 --note 重跑才撞上 `STOP <n> overlap`，那份範圍要等 #m 合入後重寫）：
 //   有重疊印 `STOP <n> overlap <m> …`（比對失敗是 `STOP <n> overlap-check …`），不寫草稿；--allow-overlap 照寫。
 //   成員分支不在時印 `STOP <n> git 沒有分支 <分支>`；batch-<key>.md 有這個成員的列、分支不同時（slug 打錯）行尾再接 `；checkpoint batch-<key>.md 的分支是 <分支>`（#469，帶 --note 的 --fresh 同）。
@@ -110,15 +110,18 @@
 //   Probe 的 `--capacity <repo>` 要用同一個名稱。寫不進帳本時 stderr 印 `WARN capacity-report <原因>`，exit 不變。
 // 單一 repo 上限（#353）：帶 --repo-cap <n> 時，動手前先數本 repo `.scratch/pilot/` 開著（current 不是 closed）的 batch checkpoint 的 running 列
 //   （這次要派的成員自己的列不算，免得重跑時重複計），加上這次要派的人數：超過 <n> 就只印 `STOP capacity repo <合計>/<n>`、exit 4，什麼都不動；
+//   另帶 --repo-cap-sessions <kind>[,<kind>]（#1025；kind 是 pilot-capacity.mjs 的 SESSION_KINDS：fix、retro）時，合計再加上帳本裡本 repo（主 checkout 的目錄名）、
+//   kind 在清單內、2 小時內刷新過的 session 列（bot 派的 worker、fix unit、收集者，含 `pending:` 預留列）；沒帶時不數它們。要和 --repo-cap 一起帶，
+//   未知、重複或空的 kind 是用法錯誤。
 //   沒超過先印 `CAPACITY ok repo <合計>/<n>`。只讀 checkpoint（pilot-probe.mjs 的 parseBatch）。兩個旗標都帶時先比 repo、再比全機。
 // 放掉認領（#353）：印 `STOP capacity …`（全機或 repo）之後，逐一讀成員最近一則認領留言，屬這個 session 的就以同目錄 gh-tracker.mjs
 //   `edit <n> --remove-assignee @me` 放掉指派、印 `RELEASED <n>`；別人的認領不動。讀不到留言時 stderr 印 `WARN release <n> claim-check …`（或 `timeout`，認領者不明，不放），
 //   放掉失敗時印 `WARN release <n> edit <原因>`；exit 都仍是 4。
 //
-// 用法：node scripts/pilot-dispatch.mjs <batch key> <n>:<slug>... [--claim] [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]（在主 checkout 跑，需要 ORCA_CLI_COMMAND）
-//       node scripts/pilot-dispatch.mjs <batch key> --fresh <n>:<slug> --note <檔> [--again] [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]
+// 用法：node scripts/pilot-dispatch.mjs <batch key> <n>:<slug>... [--claim] [--allow-overlap] [--capacity] [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]（在主 checkout 跑，需要 ORCA_CLI_COMMAND）
+//       node scripts/pilot-dispatch.mjs <batch key> --fresh <n>:<slug> --note <檔> [--again] [--allow-overlap] [--capacity] [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]
 //       node scripts/pilot-dispatch.mjs <batch key> --fresh <n>:<slug> [--allow-overlap] [--integration <分支>]（草稿，不需要 ORCA_CLI_COMMAND）
-//       node scripts/pilot-dispatch.mjs req-<n> --unit <brief 檔> --branch retro/<x> [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]
+//       node scripts/pilot-dispatch.mjs req-<n> --unit <brief 檔> --branch retro/<x> [--allow-overlap] [--capacity] [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]
 //   --integration worktree 的 base 與表頭的整合分支，預設 pilot/integration；--stuck-after 成員行的 stuck-after，預設 90m；--repo-cap 預設 4（見上）。
 // stdout：--claim 時 claim 轉印的行（見上）、容量行（CAPACITY_ENV_MISSING PILOT_MACHINE_WORKER_CAP default 4 → …、CAPACITY ok repo …、CAPACITY ok …，或 STOP capacity repo …、STOP capacity … 接 RELEASED <n>）、Orca 不能用時唯一的成員外 STOP orca-unavailable <第一行>（見上）、最後的 REPORTED <repo> …（見上）；
 //   stderr 另有 WARN release …、WARN capacity-report …、WARN orca-register …、WARN stamp-files …。每個成員一行 DISPATCHED <n> <terminal handle> 或 STOP <n> <原因>（not-claimed、claim-check（讀不到留言）、running、overlap、overlap-check、worktree-branch、create、unbare、terminal、claude-not-started、checkpoint、branch-taken（這三個只有 --unit）、tui-timeout、send、orca、timeout、signal；--unit 的 <n> 是 `req-<n>`），Env sync 失敗是 `STOP sync <n> exit <code>`（見上）；
@@ -138,13 +141,13 @@ import { claimedBy, defaultSession } from './issue-pool.mjs';
 import { orca, reportScreenTail, sendPrompt, sendToSession, waitTuiReady } from './orca-session-send.mjs';
 import { closeIfAllMoved, dropHeld, exitIfLocked, updateCheckpoint, withCheckpointLock } from './lib/pilot-store.mjs';
 import { ADAPTER, changedUnits, claudeOnScreen, memberOverlaps, parseBatch, pilotFiles, pilotSection, sameWorktreePath } from './pilot-probe.mjs';
-import { envMissingLines, check as capacityCheck, ledgerPath, machineCap, report as capacityReport, reportedLine, stopLine as capacityStopLine } from './pilot-capacity.mjs';
+import { envMissingLines, check as capacityCheck, ledgerPath, machineCap, report as capacityReport, reportedLine, repoSessions, sessionKinds, stopLine as capacityStopLine } from './pilot-capacity.mjs';
 import { recordTitle, withState } from './tab-state.mjs';
 
-const USAGE = '用法：node scripts/pilot-dispatch.mjs <batch key> <n>:<slug>... [--claim] [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]（需要 ORCA_CLI_COMMAND；容量檢查預設做，--repo-cap 預設 4）\n'
-  + '      node scripts/pilot-dispatch.mjs <batch key> --fresh <n>:<slug> --note <檔> [--again] [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]\n'
+const USAGE = '用法：node scripts/pilot-dispatch.mjs <batch key> <n>:<slug>... [--claim] [--allow-overlap] [--capacity] [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]（需要 ORCA_CLI_COMMAND；容量檢查預設做，--repo-cap 預設 4）\n'
+  + '      node scripts/pilot-dispatch.mjs <batch key> --fresh <n>:<slug> --note <檔> [--again] [--allow-overlap] [--capacity] [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]\n'
   + '      node scripts/pilot-dispatch.mjs <batch key> --fresh <n>:<slug> [--allow-overlap] [--integration <分支>]（只寫 fresh-<n>.md 草稿、不派工）\n'
-  + '      node scripts/pilot-dispatch.mjs req-<n> --unit <brief 檔> --branch retro/<x> [--allow-overlap] [--capacity] [--repo-cap <n>|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]（非 Issue 的 fix unit）';
+  + '      node scripts/pilot-dispatch.mjs req-<n> --unit <brief 檔> --branch retro/<x> [--allow-overlap] [--capacity] [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]（非 Issue 的 fix unit）';
 const GUARD = join(dirname(fileURLToPath(import.meta.url)), 'pilot-unbare.sh');
 const WORKTREE_CREATE = fileURLToPath(new URL('./orca-worktree-create.mjs', import.meta.url));
 const TRACKER = fileURLToPath(new URL('./gh-tracker.mjs', import.meta.url));
@@ -1148,7 +1151,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (args[i] === '--claim') { bad ||= 'claim' in given; given.claim = true; continue; }
     if (args[i] === '--capacity') { bad ||= 'capacity' in given; given.capacity = true; continue; }
     if (args[i] === '--no-capacity') { bad ||= 'noCapacity' in given; given.noCapacity = true; continue; }
-    const name = new Map(Object.entries({ '--integration': 'integration', '--stuck-after': 'stuckAfter', '--fresh': 'fresh', '--note': 'note', '--repo-cap': 'repoCap', '--unit': 'unit', '--branch': 'branch' })).get(args[i]);
+    const name = new Map(Object.entries({ '--integration': 'integration', '--stuck-after': 'stuckAfter', '--fresh': 'fresh', '--note': 'note', '--repo-cap': 'repoCap', '--repo-cap-sessions': 'repoCapSessions', '--unit': 'unit', '--branch': 'branch' })).get(args[i]);
     const value = args[++i];
     if (!name || !value || value.startsWith('--') || name in given) bad = true;
     else given[name] = value;
@@ -1163,6 +1166,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // 派工路徑預設做容量檢查（#534）；--no-capacity 是唯一的略過方式，和要求檢查的旗標一起帶是矛盾。
   if (given.noCapacity && (given.capacity || 'repoCap' in given)) bad = true;
   const capacity = !draft && !given.noCapacity;
+  // --repo-cap-sessions（#1025）改變的是 --repo-cap 的算法，所以要一起帶（--no-capacity、草稿因此也不接受）。
+  const repoCapKinds = 'repoCapSessions' in given ? sessionKinds(given.repoCapSessions) : [];
+  if (!repoCapKinds || ('repoCapSessions' in given && !('repoCap' in given))) bad = true;
   if (fresh ? specs.length : 'note' in given || given.again) bad = true;
   // --unit（#590）：key 就是 unit 的號碼 req-<n>（requests.md 的行號），分支是 retro/<x>（pilot-land 的請求分支規則），不帶 <n>:<slug> 與 --fresh；--branch 只跟 --unit 一起用。
   const unit = 'unit' in given;
@@ -1212,7 +1218,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const capacityStop = (list, report) => {
       if (!capacity) return undefined;
       const count = list.length;
-      const repoTotal = repoRunning(main, new Set(list.map(({ n }) => n))) + count;
+      const repoTotal = repoRunning(main, new Set(list.map(({ n }) => n))) + count + repoSessions(ledgerPath(), basename(main), repoCapKinds);
       const repoCap = Number(given.repoCap ?? DEFAULT_REPO_CAP);
       if (repoTotal > repoCap) return `STOP capacity repo ${repoTotal}/${repoCap}`;
       if (report) console.log(`CAPACITY ok repo ${repoTotal}/${repoCap}`);

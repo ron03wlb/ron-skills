@@ -4,7 +4,7 @@
 // 每個 running 成員的 terminal 與 tracker 上的母單，各印一行狀態，不必再手動拼 `orca terminal read` 的 JSON（手拼時漏過 exited 卻沒有結果行的 worker）。
 // 存檔格式照 issue-pilot 的 PILOT-STORE.md；專案不同的值由參數傳入。
 //
-// 用法：node scripts/pilot-probe.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--apply] [--status] [--capacity <repo>] [--skip-labels <label>,...] [--handoff-after <n>] [--worker-state <路徑>] [--retro-collect-in <checkout>]
+// 用法：node scripts/pilot-probe.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--apply] [--status] [--capacity <repo> [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]]] [--skip-labels <label>,...] [--handoff-after <n>] [--worker-state <路徑>] [--retro-collect-in <checkout>]
 //   --integration 整合分支，預設 pilot/integration；--main 主分支，預設 main。讀 running 成員要 ORCA_CLI_COMMAND，沒有時其他檢查照跑。
 //   --skip-labels：adapter 宣告的「不進分級的 label」（逗號分隔，同 issue-pool.mjs 的 --skip-labels，#326）：掛著的單與 retro-candidates 一樣，
 //            不進 POOL_READY／POOL_TRIAGE／COUNTERPART_BARE 的 ready 桶，也不算 DEPS_PROSE「最後做」的新單。沒帶時只有內建的 retro-candidates、parent。
@@ -29,6 +29,11 @@
 //            retro 列的 handle 等於 collect-in 的 `.scratch/retro/collector` 紀錄、且啟動後已收完（reports 或 triggers.log collect 行）時，分頁還活著也刪（#736）。
 //            session 列算進合計，CAPACITY_FULL 把它們列成 `<repo>:<kind>=<n>`。不印額外的行。
 //            <repo> 空白或帶 tab、換行，或上限不是正整數時是用法錯誤（exit 2）。
+//   --repo-cap <n>（#1025，要和 --capacity 一起帶）：這一輪還在跑的成員數（同上）>= <n> 時，在 OVER_CAP／CAPACITY_FULL 之前印 REPO_CAP_FULL <合計>/<n>：
+//            再派別的 Issue 時 pilot-dispatch --repo-cap 會 STOP capacity repo，coordinator 這一輪不 Pick、不 claim、不 dispatch；
+//            用同一個 key 重派已占名額的成員（分頁已不在）照跑 pilot-dispatch：它不數那個成員自己的列，其他列仍占滿時才 STOP capacity repo。
+//   --repo-cap-sessions <kind>[,<kind>]（要和 --repo-cap 一起帶；kind 是 fix、retro）：合計再加上帳本裡 <repo>、kind 在清單內的 session 列（維護之後才數，
+//            數法同 pilot-dispatch 的同名旗標）；沒帶時不數。<n> 不是正整數、kind 未知、重複或空的，或缺一起帶的旗標時是用法錯誤（exit 2）。
 //   --handoff-after <n>（#368）：交接門檻，本 coordinator session 合入幾批就交接（adapter 的 Defaults 帶入），預設 2；不是正整數時是用法錯誤（exit 2）。
 //   --worker-state <路徑>（#466）：worker checkpoint 的路徑，`<worktree>`、`<n>` 換成成員列的 worktree 與號碼，預設 `<worktree>/.scratch/issue-run-<n>/state.md`；
 //            terminal 已結束卻沒有結果行時讀它，見下面的 WORKER … from-state。
@@ -42,7 +47,7 @@
 // stdout 每行一項，沒事的項目不印（全部正常且沒有 batch 時只印池子那一行）：
 //   主 checkout：UNBARE <checkout>（Bare guard 剛還原 core.bare）｜NOT_MAIN <分支>｜HOLD｜DIRTY <git status --short 的一行>
 //            ｜PAUSED <原因>（#724：hold 檔是 pilot-hold pause 寫的 `kind: "pause"`，緊接在 HOLD 之後；這一輪整份輸出不印 Pick／Dispatch 行
-//            POOL_READY／POOL_TRIAGE／POOL_EMPTY、UNPARK、UNPARK_FRESH、UNBLOCKED，也不印 HANDOFF_DUE；其他行照印）
+//            POOL_READY／POOL_TRIAGE／POOL_EMPTY、REPO_CAP_FULL、UNPARK、UNPARK_FRESH、UNBLOCKED，也不印 HANDOFF_DUE；其他行照印）
 //            ｜SETTINGS_INVALID <.claude/settings[.local].json> json <錯誤>｜SETTINGS_INVALID <檔案> <allow|ask|deny>[<index>] <規則的 JSON>
 //            （#537：格式錯的權限規則讓主 checkout 新開的 Claude 停在 Settings Warning 對話框；規則格式同 check-claude-settings.mjs）
 //   adapter：ADAPTER_AHEAD <檔案> [<名稱>[,<名稱>…]] ｜ mkdir -p <主 checkout>/.scratch/pilot/adapter && [git -C <主 checkout> fetch <remote> <分支> && ]
@@ -196,7 +201,7 @@
 //          input＋cache_creation＋cache_read；transcript 是 $PILOT_TRANSCRIPT，沒有時是 ${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/$CLAUDE_CODE_SESSION_ID.jsonl；
 //          門檻取主分支的 adapter 與它 Pilot 段連到的檔裡的 `Handoff context: <n>`，沒宣告時 200000），達門檻時 HANDOFF_DUE 帶 ` context=<tokens>`
 //          （批數也到期時合成同一行）；讀不到 transcript 或沒有 usage 時印 HANDOFF_CONTEXT ?/<門檻> WARN <原因>，不觸發
-//   全機上限：CAPACITY_ENV_MISSING PILOT_MACHINE_WORKER_CAP、OVER_CAP <合計> <上限>｜CAPACITY_FULL <合計>/<上限> [<repo>=<n>...]（帶 --capacity 時，見上）
+//   名額：CAPACITY_ENV_MISSING PILOT_MACHINE_WORKER_CAP、REPO_CAP_FULL <合計>/<n>（帶 --repo-cap 時，見上）、OVER_CAP <合計> <上限>｜CAPACITY_FULL <合計>/<上限> [<repo>=<n>...]（帶 --capacity 時，見上）
 // exit：0 印完；2 用法錯誤；4 `STOP retro-collect-in <path> missing`（只印這一行）；3 `--apply` 的 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，該 batch 沒寫、其他行照印，#345）；1 其他失敗（Bare guard 或 git status 失敗、APPLY_MISS、PARENT_APPLY_FAILED 等）。
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -209,7 +214,7 @@ import { mergeConflicts } from './lib/merge-tree.mjs';
 import { hasRefs, templateRefs } from './lib/template-refs.mjs';
 import { batchMembers, CheckpointLocked, checkpointCandidate, gateIssues, gateLines, gateSections, heldIssues, heldLine, isResolvedSection, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, pidAlive, readWorkerCheckpoint, regressingMark, requestBatchKey, tableCells, unaskedConfirms, updateCheckpoint, workerCheckpointPath, WORKER_STATE } from './lib/pilot-store.mjs';
 import { SPINNER, orca } from './orca-session-send.mjs';
-import { PENDING, check as capacityCheck, closeSession, envMissingLines, ledgerPath, machineCap, readLedger, report, sessionRows, touchSessions, validRepo } from './pilot-capacity.mjs';
+import { PENDING, check as capacityCheck, closeSession, envMissingLines, ledgerPath, machineCap, readLedger, repoSessions, report, sessionKinds, sessionRows, touchSessions, validRepo } from './pilot-capacity.mjs';
 import { POOL_FIELDS, blockerOpenScope, landedOn, mainPause, pool, prerequisiteOf } from './issue-pool.mjs';
 import { counterparts, declaredProjects } from './pilot-counterpart.mjs';
 import { MEMORY_AUDIT_FILE, declaredDays, memoryAuditLine } from './memory-audit.mjs';
@@ -225,7 +230,7 @@ const TRACKER_QUERY = `query($owner:String!,$name:String!,$cursor:String){reposi
 export const ORCA_UNAVAILABLE = /Unable to locate Orca\.exe/i;
 export const ALWAYS_LINES = /^(POOL_|HANDOFF_COUNT |HANDOFF_CONTEXT )/;
 
-const USAGE = '用法：node scripts/pilot-probe.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--apply] [--status] [--capacity <repo>] [--skip-labels <label>,...] [--handoff-after <n>] [--worker-state <路徑>] [--retro-collect-in <checkout>]｜node scripts/pilot-probe.mjs --tail <handle> [--lines <n>]';
+const USAGE = '用法：node scripts/pilot-probe.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--apply] [--status] [--capacity <repo> [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]]] [--skip-labels <label>,...] [--handoff-after <n>] [--worker-state <路徑>] [--retro-collect-in <checkout>]｜node scripts/pilot-probe.mjs --tail <handle> [--lines <n>]';
 const GUARD = join(dirname(fileURLToPath(import.meta.url)), 'pilot-unbare.sh');
 const TRACKER = join(dirname(fileURLToPath(import.meta.url)), 'gh-tracker.mjs');
 
@@ -254,7 +259,7 @@ export function pauseHold(checkout) {
 }
 
 /** 暫停中（#724）不印的 Pick／Dispatch 行與 HANDOFF_DUE。 */
-const PAUSED_OMITS = /^(POOL_(READY|TRIAGE|EMPTY)\b|UNPARK(_FRESH)? |UNBLOCKED |HANDOFF_DUE\b)/;
+const PAUSED_OMITS = /^(POOL_(READY|TRIAGE|EMPTY)\b|REPO_CAP_FULL |UNPARK(_FRESH)? |UNBLOCKED |HANDOFF_DUE\b)/;
 
 /** 主 checkout 的狀態行：Bare guard（時機 probe）、不在主分支、hold 檔、`git status --short` 的每一行。 */
 export function checkoutState(checkout, main = 'main') {
@@ -2104,7 +2109,7 @@ export async function maintainSessions(ctx, repo, file = ledgerPath(), now = new
   return { live, gone };
 }
 
-export async function probe(ctx, checkout, { integration = 'pilot/integration', main = 'main', apply = false, status = false, capacity, skipLabels = [], handoffAfter = 2, retroCollectIn } = {}) {
+export async function probe(ctx, checkout, { integration = 'pilot/integration', main = 'main', apply = false, status = false, capacity, repoCap, repoCapSessions = [], skipLabels = [], handoffAfter = 2, retroCollectIn } = {}) {
   const pilot = join(checkout, '.scratch/pilot');
   // 範本比對可能等 fetch 到 30 秒：最先做，之後才讀 batch、gate、hold 與 tracker，這一輪的判斷才不會用等待前的狀態（Wait then act）。
   const templates = templatesBehind(checkout, { main, pilot });
@@ -2239,6 +2244,10 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
   }
   if (capacity) {
     const { total, cap } = report(ledgerPath(), capacity, running);
+    // 單一 repo 名額（#1025）：session 列的算法和 pilot-dispatch 共用；成員數用這一輪讀到的，已 exited 或已有結果的不算，
+    // 而 pilot-dispatch 只讀 checkpoint、數所有 running 列，所以沒印這一行時它仍可能 STOP capacity repo。session 列在上面 maintainSessions 刷新、清掉之後才數。
+    const repoTotal = running + repoSessions(ledgerPath(), capacity, repoCapSessions);
+    if (repoTotal >= repoCap) out.push(`REPO_CAP_FULL ${repoTotal}/${repoCap}`);
     if (total > cap) out.push(`OVER_CAP ${total} ${cap}`);
     // 剛好滿（#685 第 1 項）：再派 1 個就會 STOP capacity，Pool 這一輪不 claim；列出計入的列，格式同 pilot-capacity 的 STOP capacity 行（不含 +<人數>）。
     else if (total === cap) out.push(['CAPACITY_FULL', `${total}/${cap}`, ...capacityCheck(ledgerPath(), 0, { cap }).rows.map(row => `${row.repo}=${row.running}`)].join(' '));
@@ -2283,7 +2292,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       options[flag] = true;
       continue;
     }
-    const name = new Map(Object.entries({ '--integration': 'integration', '--main': 'main', '--capacity': 'capacity', '--skip-labels': 'skipLabels', '--handoff-after': 'handoffAfter', '--worker-state': 'workerState', '--retro-collect-in': 'retroCollectIn' })).get(args[i]);
+    const name = new Map(Object.entries({ '--integration': 'integration', '--main': 'main', '--capacity': 'capacity', '--repo-cap': 'repoCap', '--repo-cap-sessions': 'repoCapSessions', '--skip-labels': 'skipLabels', '--handoff-after': 'handoffAfter', '--worker-state': 'workerState', '--retro-collect-in': 'retroCollectIn' })).get(args[i]);
     const value = args[++i];
     if (!name || !value || value.startsWith('--') || name in options) bad = true;
     else options[name] = value;
@@ -2293,6 +2302,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if ('handoffAfter' in options) {
     if (!/^[1-9]\d*$/.test(options.handoffAfter)) bad = true;
     options.handoffAfter = Number(options.handoffAfter);
+  }
+  if ('repoCap' in options) {
+    if (!/^[1-9]\d*$/.test(options.repoCap) || !('capacity' in options)) bad = true;
+    options.repoCap = Number(options.repoCap);
+  }
+  if ('repoCapSessions' in options) {
+    options.repoCapSessions = sessionKinds(options.repoCapSessions);
+    if (!options.repoCapSessions || !('repoCap' in options)) bad = true;
   }
   if (bad || positional.length !== 1 || ('capacity' in options && (!validRepo(options.capacity) || machineCap() === undefined))) {
     console.error(USAGE);

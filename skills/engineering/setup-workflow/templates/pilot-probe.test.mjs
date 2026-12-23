@@ -592,6 +592,82 @@ test('--capacity：session 列算進合計，剛好滿時 CAPACITY_FULL 列出 <
   assert.ok(out.includes('CAPACITY_FULL 2/2 other=1 acme:fix=1'), out.join('\n'));
 });
 
+// #1025：Probe 只看全機上限，repo 名額已滿仍印 POOL_READY，coordinator 多跑一次注定 STOP capacity repo 2/1 的派工。
+// 帶 --repo-cap <n> 時合計這一輪還占名額的成員，另帶 --repo-cap-sessions 時加上帳本裡 acme、kind 在清單內的 session 列；合計 >= n 印 REPO_CAP_FULL。
+const REPO_CAP_ARGS = ['--capacity', 'acme', '--repo-cap', '1', '--repo-cap-sessions', 'fix,retro'];
+const repoCapProbe = (t, { screens = {}, rows = [], members = [], args = REPO_CAP_ARGS, hold } = {}) => {
+  const { batch, probe, repo, pilot } = fixture(t, { screens });
+  if (members.length) batch(members.map(({ n }) => n).join('-'), 'dispatched 2026-12-23T10:00:00+08:00', members);
+  if (hold) writeFileSync(join(pilot, 'hold'), hold);
+  const ledger = join(repo, '..', 'pilot-workers.tsv');
+  writeFileSync(ledger, rows.map(([name, kind, handle]) => `session\t${name}\t${kind}\t${handle}\t${new Date().toISOString()}\n`).join(''));
+  const result = probe({ args, extraEnv: { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '4' } });
+  assert.equal(result.status, 0, result.stderr);
+  return lines(result);
+};
+const repoCapLines = out => out.filter(line => line.startsWith('REPO_CAP_FULL'));
+const ALIVE = { status: 'running', tail: ['❯'] };
+
+for (const kind of ['fix', 'retro']) {
+  test(`--repo-cap --repo-cap-sessions：本 repo 有 ${kind} session 列、沒有成員在跑時印 REPO_CAP_FULL 1/1`, t => {
+    const out = repoCapProbe(t, { screens: { term_bot: ALIVE }, rows: [['acme', kind, 'term_bot']] });
+    assert.deepEqual(repoCapLines(out), ['REPO_CAP_FULL 1/1'], out.join('\n'));
+  });
+}
+
+test('--repo-cap：在跑的成員占滿名額時印 REPO_CAP_FULL，加上 session 列時合計相加', t => {
+  const members = [{ n: 1 }];
+  const screens = { term_1: ALIVE, term_bot: ALIVE };
+  const alone = repoCapProbe(t, { members, screens, args: ['--capacity', 'acme', '--repo-cap', '1'] });
+  assert.deepEqual(repoCapLines(alone), ['REPO_CAP_FULL 1/1'], alone.join('\n'));
+  const both = repoCapProbe(t, { members, screens, rows: [['acme', 'fix', 'term_bot']] });
+  assert.deepEqual(repoCapLines(both), ['REPO_CAP_FULL 2/1'], both.join('\n'));
+});
+
+test('--repo-cap --repo-cap-sessions：還有空名額時不印 REPO_CAP_FULL', t => {
+  const out = repoCapProbe(t, { screens: { term_bot: ALIVE }, rows: [['acme', 'fix', 'term_bot']], args: ['--capacity', 'acme', '--repo-cap', '2', '--repo-cap-sessions', 'fix,retro'] });
+  assert.deepEqual(repoCapLines(out), [], out.join('\n'));
+});
+
+test('--repo-cap-sessions：清單外的 kind 與別的 repo 的 session 列不算', t => {
+  const out = repoCapProbe(t, { screens: { term_retro: ALIVE }, rows: [['acme', 'retro', 'term_retro'], ['other', 'fix', 'term_other']], args: ['--capacity', 'acme', '--repo-cap', '1', '--repo-cap-sessions', 'fix'] });
+  assert.deepEqual(repoCapLines(out), [], out.join('\n'));
+});
+
+test('--repo-cap --repo-cap-sessions：分頁已結束的 session 列在同一輪清掉，不算進 REPO_CAP_FULL', t => {
+  const out = repoCapProbe(t, { screens: { term_bot: { status: 'exited', tail: ['Bye!'] } }, rows: [['acme', 'fix', 'term_bot']] });
+  assert.deepEqual(repoCapLines(out), [], out.join('\n'));
+});
+
+test('--capacity 沒帶 --repo-cap：本 repo 有 session 列也不印 REPO_CAP_FULL', t => {
+  const out = repoCapProbe(t, { screens: { term_bot: ALIVE }, rows: [['acme', 'fix', 'term_bot']], args: ['--capacity', 'acme'] });
+  assert.deepEqual(repoCapLines(out), [], out.join('\n'));
+});
+
+test('--repo-cap：PAUSED 時不印 REPO_CAP_FULL', t => {
+  const out = repoCapProbe(t, { screens: { term_bot: ALIVE }, rows: [['acme', 'fix', 'term_bot']], hold: PAUSE_HOLD });
+  assert.ok(out.some(line => line.startsWith('PAUSED ')), out.join('\n'));
+  assert.deepEqual(repoCapLines(out), [], out.join('\n'));
+});
+
+for (const [name, args] of [
+  ['未知的 kind', ['--capacity', 'acme', '--repo-cap', '1', '--repo-cap-sessions', 'fix,worker']],
+  ['重複的 kind', ['--capacity', 'acme', '--repo-cap', '1', '--repo-cap-sessions', 'fix,fix']],
+  ['空值', ['--capacity', 'acme', '--repo-cap', '1', '--repo-cap-sessions', '']],
+  ['清單裡有空的一項', ['--capacity', 'acme', '--repo-cap', '1', '--repo-cap-sessions', 'fix,']],
+  ['--repo-cap 缺 --capacity', ['--repo-cap', '1']],
+  ['兩個旗標都帶卻缺 --capacity', ['--repo-cap', '1', '--repo-cap-sessions', 'fix']],
+  ['--repo-cap-sessions 沒有同時帶 --repo-cap', ['--capacity', 'acme', '--repo-cap-sessions', 'fix']],
+  ['--repo-cap 不是正整數', ['--capacity', 'acme', '--repo-cap', '0']],
+]) {
+  test(`--repo-cap 用法錯誤：${name}，exit 2`, t => {
+    const { probe, repo } = fixture(t, {});
+    const result = probe({ args, extraEnv: { PILOT_WORKERS_LEDGER: join(repo, '..', 'pilot-workers.tsv'), PILOT_MACHINE_WORKER_CAP: '4' } });
+    assert.equal(result.status, 2, result.stdout + result.stderr);
+    assert.match(result.stderr, /--repo-cap-sessions <kind>/);
+  });
+}
+
 // #396：$PILOT_MACHINE_WORKER_CAP 空白時照預設 4 寫帳本，但先印 CAPACITY_ENV_MISSING，不再默默用預設值。
 test('--capacity 時 $PILOT_MACHINE_WORKER_CAP 空白印 CAPACITY_ENV_MISSING PILOT_MACHINE_WORKER_CAP；有值時不印', t => {
   const { batch, probe, repo } = fixture(t, { screens: { term_1: { status: 'running', tail: ['❯'] } } });
