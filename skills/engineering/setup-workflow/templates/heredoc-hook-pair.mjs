@@ -95,6 +95,8 @@ const SPLIT_CODES = [
   ...['print A," ",B', '($a,$b)=(A,B),print "$a $b"', '$,=" ";print A,B', 'print for A," ",B'].map(code => `perl -e '${code}'`),
   // 程式只有資料，由錯誤訊息、選項或 `$_` 印出來
   ...['{}[A,B]', 'x={}[[A," ",B],]', '[A," ",B]('].map(code => `python3 -c '${code}' 2>&1 | tail -1 | tr -d "[](),'\\""`),
+  // 下標與呼叫組出函式再執行
+  `node -e 'x=[A,B]; []["constructor"]["constructor"]("process.getBuiltinModule(\\"child_process\\").execSync(x.join(\\" \\"))")()'`,
   `node -e 'null[[A," ",B]]' 2>&1 | grep null | head -1 | tr -d '"(),[]' | sed s/null//`, `o=-p; node $o -e '[A,B]' | tr -d "[],'"`,
   `node -p -e '[A,B]' | tr -d "[],'"`,
 ];
