@@ -1470,6 +1470,10 @@ test('bypassReason：替換內容的英文單字 case 放行，關鍵字 case �
     "don't use case x in --no-verify mode", 'case a in a) git push --no-verify;; esac',
   ]) for (const command of [message(text), message(text, 'EOF'), message(`$(date) ${text}`, 'EOF')]) assert.equal(bypassReason(command), null, command);
   assert.equal(bypassReason(`git commit -m "$(printf '%s' 'the case where --no-verify is passed')"`), null);
+  // 同一行兩份 here-doc：只有沒加引號的那份本文會展開
+  const two = (first, second) => `git commit -m "$(cat <<A <<'B'\n${first}\nA\n${second}\nB\n)"`;
+  assert.equal(bypassReason(two('x', '$(case a in *) git push --no-verify;; esac)')), null);
+  assert.ok(bypassReason(two('$(case a in *) git push --no-verify;; esac)', 'x')));
   for (const command of [
     'echo "$(case "a b" in *) git push --no-verify;; esac)"',
     'echo "$(case a { *) git push --no-verify;; })"', // 只有 zsh 執行

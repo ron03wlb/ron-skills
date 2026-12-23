@@ -64,12 +64,13 @@ const WRAPS = [
 ];
 
 /** 直譯器字串的形狀：sh -c 的位置參數、格式化、join、`+` 與 f-string 把後面的字串接成同一個 git 指令。 */
-const CODE_SHAPES = ['"--no-verify"', '"origin","--no-verify"', '"echo --no-verify"'].flatMap(rest => [
+export const CODE_SHAPES = ['"--no-verify"', '"origin","--no-verify"', '"echo --no-verify"'].flatMap(rest => [
   `subprocess.run(["sh","-c","true; git push $0 $1",${rest}])`,
   `subprocess.run(["sh","-c","true; git push $@","x",${rest}])`,
   `subprocess.run(["sh","-c","true; eval \\"$0 $*\\"","true; git push",${rest}])`,
   `os.system(" ".join(["true; git push",${rest}]))`,
-  `subprocess.run(["git","push","-o","a; git is","echo x",${rest}])`,
+  // `"echo --no-verify"` 在這裡只是一個參數值，不是繞過
+  ...(rest.includes('echo') ? [] : [`subprocess.run(["git","push","-o","a; git is","echo x",${rest}])`]),
 ]).concat('os.system("%s %s" % ("true; git push", "--no-verify"))', 'os.system("{} {}".format("true; git push", "--no-verify"))')
   .concat(['" ".join(x)', 'x[0]+" "+x[1]', 'f"{x[0]} {x[1]}"', '"%s %s" % tuple(x)'].map(joined => `x=["true; git push","echo --no-verify"]; os.system(${joined})`))
   .map(code => `python3 -c 'import os,subprocess; ${code}'`);
