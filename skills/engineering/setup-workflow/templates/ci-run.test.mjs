@@ -11,7 +11,7 @@ const job = (status, conclusion, steps = [{ name: 'Checks on upstream main', con
  * 假的 gh／git 與時鐘：runs 是 `gh run list` 依序回的陣列（用完停在最後一個），views 是 `gh run view` 依序回的物件。
  * 每次 sleep 前進 pollMs；記下呼叫過的 git 參數。dispatch 是 `gh workflow run` 的結果；`gh run cancel` 一律成功（都不佔用 views）。
  */
-function fakes({ runs = [[]], views = [], push = { status: 0, stdout: '', stderr: '' }, remote = `${SHA}\trefs/heads/ci/x\n`, ghFail = false, failedLog, logAfterDone = false, dispatch = { status: 0, stdout: '', stderr: '' } } = {}) {
+function fakes({ runs = [[]], views = [], push = { status: 0, stdout: '', stderr: '' }, remote = `${SHA}\trefs/heads/ci/x\n`, ghFail = false, failedLog, logAfterDone = false, annotations, dispatch = { status: 0, stdout: '', stderr: '' } } = {}) {
   let clock = Date.parse('2026-11-26T00:00:00Z');
   const calls = { git: [], gh: [] };
   let r = 0, v = 0, lastView;
@@ -24,6 +24,8 @@ function fakes({ runs = [[]], views = [], push = { status: 0, stdout: '', stderr
       return failedLog ?? { status: 1, stdout: '', stderr: 'log not found' };
     }
     if (args[0] === 'workflow') return dispatch;
+    // annotations：`gh api …/check-runs/<job id>/annotations` 的回應；沒給時讀不到。
+    if (args[0] === 'api') return annotations ? { status: 0, stdout: JSON.stringify(annotations), stderr: '' } : { status: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
     if (args[1] === 'cancel') return { status: 0, stdout: '', stderr: '' };
     if (args[1] === 'list') return { status: 0, stdout: JSON.stringify(runs[Math.min(r++, runs.length - 1)]), stderr: '' };
     lastView = views[Math.min(v++, views.length - 1)];
@@ -210,6 +212,52 @@ test('--dispatch 的 CI 不可用：gh workflow run 失敗、macOS job 被取消
   r = await ciRun(parseArgs([...DISPATCH, '--timeout', '9999', '--queue-timeout', '60'], {}), queued.deps);
   assert.deepEqual(r, { line: `CI_UNAVAILABLE ${SHA} checks-macos:queued https://x/runs/2`, code: CI_UNAVAILABLE_EXIT });
   assert.ok(queued.calls.gh.includes('run cancel 2'), '放棄等待時取消，macOS job 之後才接單也不白跑');
+});
+
+// #989：真實 run 51087999006（checks success、checks-macos cancelled、0 個 step）的 job 與 annotations。
+const NOT_ACQUIRED = [
+  { path: '.github', annotation_level: 'failure', message: 'The job was not acquired by Runner of type hosted even after multiple attempts' },
+  { path: '.github', annotation_level: 'notice', message: 'Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.' },
+];
+const MACOS_JOB_ID = 157750219994;
+const unstarted = (conclusion = 'cancelled') => ({ ...macos('completed', conclusion, []), databaseId: MACOS_JOB_ID });
+const unacquired = async (jobs, annotations, { args = DISPATCH, status = 'completed' } = {}) => {
+  const { calls, deps } = fakes({ runs: [[dispatched(2)]], views: [view(jobs, { status, conclusion: status === 'completed' ? 'failure' : null, url: 'https://x/runs/2' })], annotations });
+  return { calls, ...(await ciRun(parseArgs(args, {}), deps)) };
+};
+
+test('#989：checks 通過、checks-macos 沒取得 runner：原因是 checks-macos:runner-not-acquired，仍是 CI_UNAVAILABLE exit 76（pilot-land 照舊退回本機）', async () => {
+  for (const conclusion of ['cancelled', 'failure']) {
+    const r = await unacquired([job('completed', 'success'), unstarted(conclusion)], NOT_ACQUIRED);
+    assert.equal(r.line, `CI_UNAVAILABLE ${SHA} checks-macos:runner-not-acquired https://x/runs/2`, conclusion);
+    assert.equal(r.code, CI_UNAVAILABLE_EXIT);
+    assert.ok(r.calls.gh.includes(`api repos/{owner}/{repo}/check-runs/${MACOS_JOB_ID}/annotations`));
+  }
+});
+
+test('#989：人工取消、annotations 讀不到、取得 runner 後取消、checks 沒通過或還沒結束：原因照舊', async () => {
+  const passed = job('completed', 'success');
+  const NOTICE_ONLY = [{ annotation_level: 'notice', message: NOT_ACQUIRED[0].message }];
+  const MANUAL = [{ annotation_level: 'failure', message: 'The run was canceled by @someone.' }];
+  for (const [name, jobs, annotations, detail, options] of [
+    ['排隊中被人工取消', [passed, unstarted()], MANUAL, 'checks-macos:cancelled'],
+    ['沒有 annotation', [passed, unstarted()], [], 'checks-macos:cancelled'],
+    ['只有 notice 級', [passed, unstarted()], NOTICE_ONLY, 'checks-macos:cancelled'],
+    ['annotations 讀不到', [passed, unstarted()], undefined, 'checks-macos:cancelled'],
+    ['annotations 不是陣列', [passed, unstarted()], { message: 'Not Found' }, 'checks-macos:cancelled'],
+    ['取得 runner 後取消', [passed, { ...macos('completed', 'cancelled'), databaseId: MACOS_JOB_ID }], NOT_ACQUIRED, 'checks-macos:cancelled'],
+    ['checks 被取消', [job('completed', 'cancelled'), unstarted()], NOT_ACQUIRED, 'checks:cancelled'],
+    ['checks 還在跑', [job('in_progress', null), unstarted()], NOT_ACQUIRED, 'checks-macos:cancelled', { status: 'in_progress' }],
+    ['只要求一個 job', [passed, unstarted()], NOT_ACQUIRED, 'cancelled', { args: ['--ref', 'pilot/stage-9', '--job', 'checks-macos', '--dispatch'] }],
+  ]) {
+    const r = await unacquired(jobs, annotations, options);
+    assert.equal(r.line, `CI_UNAVAILABLE ${SHA} ${detail} https://x/runs/2`, name);
+    assert.equal(r.code, CI_UNAVAILABLE_EXIT, name);
+  }
+  const failed = await unacquired([job('completed', 'failure'), unstarted()], NOT_ACQUIRED);
+  assert.equal(failed.line, `CI_FAIL ${SHA} https://x/runs/2 checks:Checks_on_upstream_main`);
+  const macosFailed = await unacquired([passed, macos('completed', 'failure')], NOT_ACQUIRED);
+  assert.equal(macosFailed.line, `CI_FAIL ${SHA} https://x/runs/2 checks-macos:Checks_on_upstream_main`);
 });
 
 // #857 review：同一個 SHA 上可以有別的 workflow_dispatch run（真實例子：每天從 main 觸發的那一個）。
