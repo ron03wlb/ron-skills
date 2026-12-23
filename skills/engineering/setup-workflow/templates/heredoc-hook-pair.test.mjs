@@ -49,8 +49,16 @@ for (const shell of ['bash', 'zsh']) {
     const bypassed = await bypassedShapes(differentialShapes(11), { dir, shell });
     assert.ok(bypassed.length > 500, `只有 ${bypassed.length} 個形狀執行到繞過，語料或假 git 壞了`);
     const ran = new Set(bypassed);
-    assert.deepEqual([...CASE_SHAPES, ...CODE_SHAPES].filter(command => !ran.has(command)), [], 'case 與直譯器形狀每一條都要真的執行到繞過（直譯器形狀需要 python3）');
+    assert.deepEqual(CASE_SHAPES.filter(command => !ran.has(command)), [], 'case 形狀每一條都要真的執行到繞過');
     const allowed = bypassed.filter(command => !bypassReason(command) && !heredocBacktickReason(command));
     assert.equal(allowed.length, 0, `${allowed.length}/${bypassed.length} 個放行，例如：\n${allowed.slice(0, 10).map(c => JSON.stringify(c)).join('\n')}`);
   });
 }
+
+// 直譯器形狀靠 python3 執行，下游機器不一定有：另立一支，沒裝時明白標成略過；裝了就每一條都要真的執行到。
+const noPython = spawnSync('python3', ['-c', '']).error?.code === 'ENOENT';
+test('差分：直譯器形狀每一條都真的執行到繞過，而且都被擋', { skip: noPython && 'python3 不存在' }, async () => {
+  const bypassed = await bypassedShapes(CODE_SHAPES, { dir: mkdtempSync(join(outsideRepo, 'code-')) });
+  assert.deepEqual(CODE_SHAPES.filter(command => !bypassed.includes(command)), [], '沒有執行到繞過');
+  assert.deepEqual(CODE_SHAPES.filter(command => !bypassReason(command)), [], '放行');
+});

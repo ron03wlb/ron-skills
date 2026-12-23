@@ -1470,6 +1470,14 @@ test('bypassReason：替換內容的英文單字 case 放行，關鍵字 case �
     "don't use case x in --no-verify mode", 'case a in a) git push --no-verify;; esac',
   ]) for (const command of [message(text), message(text, 'EOF'), message(`$(date) ${text}`, 'EOF')]) assert.equal(bypassReason(command), null, command);
   assert.equal(bypassReason(`git commit -m "$(printf '%s' 'the case where --no-verify is passed')"`), null);
+  // 沒加引號的本文：跳脫的 `\$(` 不展開，`$(…)` 裡引號內的 case 不是關鍵字
+  const push = '*) git push --no-verify;; esac)';
+  for (const text of [`\\$(case a in ${push}`, "$(printf '%s' 'in case we pass it in --no-verify form')", '$(date) $(echo "case x in --no-verify mode")']) {
+    assert.equal(bypassReason(message(text, 'EOF')), null, text);
+  }
+  for (const text of [`\\\\$(case a in ${push}`, `$\\\n(case a in ${push}`, `\\\\\n$(case a in ${push}`, `$(echo "$(case a in ${push}")`, `$(echo ')'; case a in ${push}`, `$(cat <<X\n$(case a in ${push}\nX\n)`]) {
+    assert.ok(bypassReason(message(text, 'EOF')), text);
+  }
   // 同一行兩份 here-doc：只有沒加引號的那份本文會展開
   const two = (first, second) => `git commit -m "$(cat <<A <<'B'\n${first}\nA\n${second}\nB\n)"`;
   assert.equal(bypassReason(two('x', '$(case a in *) git push --no-verify;; esac)')), null);
