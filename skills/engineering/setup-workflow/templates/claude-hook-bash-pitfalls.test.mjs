@@ -119,6 +119,12 @@ test('grep 文件後接 cut -c／head -c／awk substr：exit 2，改用 doc-exce
   ]) assert.equal(bash(command).status, 2, command);
 });
 
+test('截斷提示寫明 doc-excerpt 的目錄參數只搜 *.md，程式目錄改用不截斷的 grep（#1016）', () => {
+  const { stderr } = bash(ISSUE_571);
+  assert.match(stderr, /目錄參數只搜 \*\.md/);
+  assert.match(stderr, /程式目錄.*`grep -l`.*導到檔案/);
+});
+
 test('欄位切、head -n、grep 程式碼、沒截斷、引號裡的字放行（#571 反例）', () => {
   for (const command of [
     'grep -rn "local-checks" docs/agents GLOSSARY.md docs/adr',

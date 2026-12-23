@@ -163,9 +163,10 @@
 //          current 是 merged／pushed 的 batch 在 git fetch 後比 origin/<主分支>，印 IN_MAIN <key>｜NOT_IN_MAIN <key>（no-sha：checkpoint 沒有 SHA）｜FETCH_FAILED <錯誤>；
 //          還沒進 origin/<主分支> 的 merged batch 改印 RESUME_PUSH <key>（整合分支的 tip 等於最後一次 regression SHA，且那一行是 exit 0），
 //          但主 checkout 的 `.scratch/pilot/landing.pid` 是 `command=push`、它的 pid 還是 pilot-land（landAlive）時改印
-//          PUSHING <key> pid=<pid> out=<輸出檔>（#693：前任背景跑的 push 還在等 CI；等它用 `pilot-watch.mjs --pid <pid> --out <輸出檔>`），
+//          PUSHING <key> pid=<pid> out=<輸出檔>（#693：前任背景跑的 push 還在等 CI；等它用 `pilot-watch.mjs --pid <pid> --out <輸出檔>`；
+//          此時 tip 不等於 regression SHA 的 batch 也印這行，不印 NOT_IN_MAIN <key> tip，#1007：已推的 batch 在 sync-main 後 tip 一定不同），
 //          不符合時印 NOT_IN_MAIN <key> no-regression（沒有 regression 行或 SHA 解析不到）｜NOT_IN_MAIN <key> regression-failed <code 或 none>
-//          （#130：最後一行 regression 的 exit 不是 0，或 SHA 後面沒緊接 exit <code>）｜NOT_IN_MAIN <key> tip <tip 前 7 碼或 none>
+//          （#130：最後一行 regression 的 exit 不是 0，或 SHA 後面沒緊接 exit <code>）｜NOT_IN_MAIN <key> tip <tip 前 7 碼或 none>（沒有活著的 push 鎖時）
 //          gates.md 有開著的 gate 的 parked 以 `all-push` 開頭（擋住所有 push）時，上面所有 NOT_IN_MAIN／RESUME_PUSH 合成一行
 //          PUSH_PARKED <gate id> <batch 數> batches（多個這種 gate 取第一個：表格列先於 `## G<n>` 段落，各照檔案順序；IN_MAIN、FETCH_FAILED 照印；#136）；
 //          沒有這種 gate、而 main 暫停旗標有效（`.scratch/pilot/main-paused`，`pilot-hold.mjs set-main <reason> --until <YYYY-MM-DD>` 寫，until 當天仍有效；
@@ -1564,15 +1565,18 @@ export async function heavySlotState(worktree, now = Date.now()) {
  * 還沒進 origin/<主分支> 的 `merged` batch：Push gate 的前提是整合分支的 tip 等於最後一次 Regression SHA。
  * 符合時 coordinator 從 Push gate 第 1 步接著做；Integrate 之後又有 commit、沒有 regression 行，
  * 或最後一行 regression 的 exit 不是 0、沒寫 exit 時（#130：exit 1 被誤判為通過、ff 進了整合分支），直接推會送出沒驗過的內容。
- * `pushing` 是還活著的 push 鎖（landingHolder）時，符合的 batch 印 PUSHING 而不是 RESUME_PUSH（#693：push 還在跑，不必從第 1 步重做）。
+ * `pushing` 是還活著的 push 鎖（landingHolder）時，符合的 batch 印 PUSHING 而不是 RESUME_PUSH（#693：push 還在跑，不必從第 1 步重做）；
+ * tip 不符的也印 PUSHING（#1007：已推的 batch 在 sync-main 後保留舊 regression 行，push 期間印 NOT_IN_MAIN 會被當成要回報人）。
+ * no-regression、regression-failed 不受 push 鎖影響。
  */
 function mergedNotInMain(checkout, integration, key, regression, regressionExit, pushing) {
   const regressionSha = regression && rev(checkout, `${regression}^{commit}`);
   if (!regressionSha) return `NOT_IN_MAIN ${key} no-regression`;
   if (regressionExit !== '0') return `NOT_IN_MAIN ${key} regression-failed ${regressionExit ?? 'none'}`;
   const tip = rev(checkout, `refs/heads/${integration}`);
+  if (pushing) return `PUSHING ${key} pid=${pushing.pid} out=${pushing.out}`;
   if (tip !== regressionSha) return `NOT_IN_MAIN ${key} tip ${tip.slice(0, 7) || 'none'}`;
-  return pushing ? `PUSHING ${key} pid=${pushing.pid} out=${pushing.out}` : `RESUME_PUSH ${key}`;
+  return `RESUME_PUSH ${key}`;
 }
 
 /**

@@ -3440,6 +3440,34 @@ test('merged 的 batch 待推、push 鎖的 pid 還活著：印 PUSHING <key> pi
   assert.ok(!lines_.some(line => line.startsWith('PUSHING ')), lines_.join('\n'));
 });
 
+// #1007：已推的 batch 在 sync-main 後保留舊 regression 行（#523），tip 一定不同；push 還在跑時印 NOT_IN_MAIN <key> tip 會讓後繼 coordinator 誤報。
+test('merged 的 batch 在 sync-main 後 tip 前進：push 鎖的 pid 還活著印 PUSHING，pid 已死印 NOT_IN_MAIN <key> tip', t => {
+  const { batch, probe, git, pilot, temp } = fixture(t);
+  git('switch', '-q', '-c', 'pilot/integration');
+  git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'staged');
+  const staged = git('rev-parse', 'HEAD');
+  git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'sync-main');
+  const tip = git('rev-parse', 'HEAD').slice(0, 7);
+  git('switch', '-q', 'main');
+  batch('11', `merged ${staged}`, [{ n: 11, state: 'done', candidate: 'abc1234' }]);
+  writeFileSync(join(pilot, 'batch-11.md'), readFileSync(join(pilot, 'batch-11.md'), 'utf8') + `regression: ${staged} exit 0 CHECK_PASS tests 1\n`);
+  const file = join(temp, 'pilot-land.mjs');
+  writeFileSync(file, 'setTimeout(() => {}, 60000);\n');
+  const child = spawn(process.execPath, [file], { stdio: 'ignore' });
+  t.after(() => child.kill());
+  const out = join(pilot, 'landing-push.out');
+  const lock = join(pilot, 'landing.pid');
+  writeFileSync(lock, `pid=${child.pid} command=push key=pilot/integration out=${out}\n`);
+  let lines_ = lines(probe());
+  assert.ok(lines_.includes(`PUSHING 11 pid=${child.pid} out=${out}`), lines_.join('\n'));
+  assert.ok(!lines_.some(line => line.startsWith('NOT_IN_MAIN ')), lines_.join('\n'));
+  const gone = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout;
+  writeFileSync(lock, `pid=${gone} command=push key=pilot/integration out=${out}\n`);
+  lines_ = lines(probe());
+  assert.ok(lines_.includes(`NOT_IN_MAIN 11 tip ${tip}`), lines_.join('\n'));
+  assert.ok(!lines_.some(line => line.startsWith('PUSHING ')), lines_.join('\n'));
+});
+
 // #837：Stage 與 push 共用 `.scratch/pilot/landing.pid`；前一批的 push（或 Stage）還在跑時，另一批全員 done 印 STAGEABLE，
 // coordinator 照跑 Stage 只得到 `STOP busy push pilot/integration pid=…`（exit 4）。鎖的 pid 還活著時改印 `STAGE_WAIT <key> <command> pid=<pid> out=<檔>`，
 // 不印 STAGEABLE、也不印 CONFLICT；pid 已死照舊 STAGEABLE。
