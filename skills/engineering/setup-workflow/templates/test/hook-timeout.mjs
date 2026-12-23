@@ -90,6 +90,12 @@ export const SHELL_SHAPES = [
   'cat <<EOF\n\tEOF\n`x`\nEOF',
   'echo $((1<<2))\ncat <<EOF\n`x`\nEOF',
   'echo $((1<<2',
+  'echo "$(((x=1<<2)); git status\n)"',
+  "echo $'\\'' $'open",
+  "(true)# it's\ncat <<E\"OF\"\nx\nEOF",
+  'cat <<E${x:-"a"}\nx',
+  '"$((x<<a" '.repeat(50),
+  'echo "$(case "a b" in *) git status;; esac)" "$(ca\\\nse a in *) :;; esac)"',
   '((',
   "cat <<EOF it's\n`x`\nEOF",
   'echo "$((1<<2))"\ncat <<EOF "\nx',
@@ -127,6 +133,34 @@ export const DEEP_SHAPES = [
   '"$(( 1 #))"\n'.repeat(9000),
   `echo ${'"$(( '.repeat(3000)}x${' ))"'.repeat(3000)}`,
 ];
+
+/**
+ * 重複片段到約 bytes 長（預設 100 KB），整支 hook 要在 1 秒內結束（ron-skills #993）：逾時不擋，平方成長等於放行。
+ * @param {number} [bytes]
+ */
+export const linearShapes = (bytes = 100_000) => {
+  const fill = unit => unit.repeat(Math.ceil(bytes / unit.length));
+  return ['"$((" ', '"$(case a)" ', '$(( ', "$'\\'' ", '(")" ', '<<a '].map(fill)
+    // 讀法不確定時的原文比對也要線性
+    .concat(['git;', 'git status;', 'git commit;'].map(unit => `: $(true)#x\n${fill(unit)}`));
+};
+
+/**
+ * 整支 hook 跑一條 Bash 指令用掉的 CPU 毫秒（含 node 啟動）。量 CPU 而不是牆鐘時間：機器忙時等排程的時間不算（#993，macOS CI 併發時牆鐘是單獨跑的八倍）；
+ * `--single-threaded` 讓 V8 的平行編譯與 GC 不另外計入 CPU。
+ * @param {string} script hook 路徑
+ * @param {string} command
+ * @param {{cwd?: string}} [options]
+ * @returns {{cpu: number, status: number|null, stderr: string}}
+ */
+export function hookCpu(script, command, { cwd } = {}) {
+  const report = "import { writeSync } from 'node:fs'; process.on('exit', () => { const { user, system } = process.cpuUsage(); writeSync(2, `\\n@@CPU ${user + system}`); });";
+  const result = spawnHook(process.execPath, ['--single-threaded', '--import', `data:text/javascript,${encodeURIComponent(report)}`, script], {
+    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', cwd, timeout: 30_000,
+  });
+  const [stderr, micros] = result.stderr.split('\n@@CPU ');
+  return { cpu: Number(micros) / 1000, status: result.status, stderr };
+}
 
 /**
  * spawnSync 加上逾時；逾時時丟出寫明指令與 stdin 開頭的錯誤。
