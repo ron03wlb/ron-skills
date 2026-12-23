@@ -90,6 +90,12 @@ export const SHELL_SHAPES = [
   'cat <<EOF\n\tEOF\n`x`\nEOF',
   'echo $((1<<2))\ncat <<EOF\n`x`\nEOF',
   'echo $((1<<2',
+  'echo "$(((x=1<<2)); git status\n)"',
+  "echo $'\\'' $'open",
+  "(true)# it's\ncat <<E\"OF\"\nx\nEOF",
+  'cat <<E${x:-"a"}\nx',
+  '"$((x<<a" '.repeat(50),
+  'echo "$(case "a b" in *) git status;; esac)" "$(ca\\\nse a in *) :;; esac)"',
   '((',
   "cat <<EOF it's\n`x`\nEOF",
   'echo "$((1<<2))"\ncat <<EOF "\nx',
@@ -127,6 +133,13 @@ export const DEEP_SHAPES = [
   '"$(( 1 #))"\n'.repeat(9000),
   `echo ${'"$(( '.repeat(3000)}x${' ))"'.repeat(3000)}`,
 ];
+
+/**
+ * 約 100 KB 的重複片段，整支 hook 要在 1 秒內結束（ron-skills #993）：逾時不擋，平方成長等於放行。
+ */
+export const LINEAR_SHAPES = ['"$((" ', '"$(case a)" ', '$(( ', "$'\\'' ", '(")" ', '<<a '].map(unit => unit.repeat(Math.ceil(100_000 / unit.length)))
+  // 讀法不確定時的原文比對也要線性
+  .concat(['git;', 'git status;', 'git commit;'].map(unit => `: $(true)#x\n${unit.repeat(Math.ceil(100_000 / unit.length))}`));
 
 /**
  * spawnSync 加上逾時；逾時時丟出寫明指令與 stdin 開頭的錯誤。
