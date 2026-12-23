@@ -396,10 +396,14 @@ function parenFrom(text, start) {
       i = word ? word.end : i + 2;
     } else if (c === '\n' && delimiters.length) {
       if (delimiters.some(({ suspect }) => suspect)) uncertain.found = true;
-      const body = i + 1;
-      i = heredocEnd(text, body, delimiters);
-      if (i < 0) return fail();
-      if (delimiters.some(({ bare }) => bare) && bodyHasCase(text.slice(body, i))) cases.push(body);
+      i++;
+      // 逐份找結尾：同一行可以有多份 here-doc，只有沒加引號的那幾份本文會展開。
+      for (const delimiter of delimiters) {
+        const body = i;
+        i = heredocEnd(text, body, [delimiter]);
+        if (i < 0) return fail();
+        if (delimiter.bare && bodyHasCase(text.slice(body, i))) cases.push(body);
+      }
       delimiters = [];
     } else {
       nest.feed(text, i);
