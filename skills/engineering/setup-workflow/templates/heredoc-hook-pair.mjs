@@ -93,13 +93,15 @@ const SPLIT_CODES = [
     'print(str([A,B]).translate({39:None,44:None,91:None,93:None}))'].map(code => `python3 -c '${code}'`),
   ...['console.log(A,B)', 'console.log(...[A,B])', 'process.stdout.write([A,B].toString().replace(","," "))', 'for (const s of [A," ",B]) process.stdout.write(s)'].map(code => `node -e '${code}'`),
   ...['print A," ",B', '($a,$b)=(A,B),print "$a $b"', '$,=" ";print A,B', 'print for A," ",B'].map(code => `perl -e '${code}'`),
-  // 程式只有資料，由 -p 印出來
+  // 程式只有資料，由錯誤訊息、選項或 `$_` 印出來
+  ...['{}[A,B]', 'x={}[[A," ",B],]', '[A," ",B]('].map(code => `python3 -c '${code}' 2>&1 | tail -1 | tr -d "[](),'\\""`),
+  `node -e 'null[[A," ",B]]' 2>&1 | grep null | head -1 | tr -d '"(),[]' | sed s/null//`, `o=-p; node $o -e '[A,B]' | tr -d "[],'"`,
   `node -p -e '[A,B]' | tr -d "[],'"`,
 ];
 export const SPLIT_SHAPES = SPLIT_CODES.flatMap(code => SPLIT_PAIRS.flatMap(([a, b]) => {
   const command = code.replaceAll(/\b[AB]\b/g, name => `"${name === 'A' ? a : b}"`);
   const feeds = [`${command} > x$SHAPE; sh x$SHAPE`, `sh -c "$(${command})"`];
-  if (!command.startsWith('python3')) return feeds;
+  if (!/^python3.*'$/.test(command)) return feeds;
   return [...feeds, `python3 - <<'E' > x$SHAPE; sh x$SHAPE\n${/'([^]*)'$/.exec(command)[1].replaceAll('; ', '\n')}\nE`];
 }));
 
