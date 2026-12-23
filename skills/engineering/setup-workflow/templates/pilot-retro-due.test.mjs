@@ -723,3 +723,88 @@ test('真實畫面：問句與輸入框之間有 `✻ <動詞> for <時間> · d
   ];
   assert.match(askingFixture(t, screen)().stdout, /^RETRO_ASKING term_new 要我重跑 run 50372473011 失敗的 macOS job，再用同一條 land 指令合入 PR #976 嗎？ → /);
 });
+
+// #1032：Retro trigger 填了 repo-cap 時，本 repo 名額已滿就不印會開分頁的指令。
+const REPO_CAP = '- **Retro trigger.** `Retro trigger: count=5 age=8h repo-cap=1`';
+const ledgerRow = (line, hours = 0) => `${line}\t${new Date(Date.now() - hours * HOUR).toISOString()}\n`;
+
+test('宣告行 repo-cap=<n>：正整數才認', () => {
+  assert.deepEqual(declaredThreshold(REPO_CAP), { count: 5, ageHours: 8, repoCap: 1 });
+});
+
+for (const value of ['0', 'x', '', '1.5', '-1']) {
+  test(`宣告行 repo-cap=${value} 不合法：RETRO_FAILED bad-declaration、exit 1`, t => {
+    const result = fixture(t, { trigger: `- **Retro trigger.** \`Retro trigger: count=5 age=8h repo-cap=${value}\``, issues: [issue(1, 9)] }).run();
+    assert.equal(result.stdout, 'RETRO_FAILED bad-declaration（格式：Retro trigger: count=<n> age=<h>h [repo-cap=<n>]）\n', value);
+    assert.equal(result.status, 1);
+  });
+}
+
+for (const line of ['repo\t1', 'session\trepo\tfix\tterm_a', 'session\trepo\tretro\tterm_a', 'session\trepo\tfix\tpending:1.a']) {
+  test(`repo-cap=1 而帳本有 ${line.replaceAll('\t', ' ')}：到期印 RETRO_WAIT repo-cap 2/1、不附指令`, t => {
+    const { run, ledger } = fixture(t, { trigger: REPO_CAP, issues: [issue(1, 9)] });
+    writeFileSync(ledger, ledgerRow(line));
+    const waiting = run();
+    assert.equal(waiting.stdout, 'RETRO_WAIT repo-cap 2/1 1 oldest=9.0h\n', waiting.stderr);
+    assert.equal(waiting.status, 0);
+  });
+}
+
+test('repo-cap=1 而名額空出（別的 repo 的列、超過 2 小時的列不數）：恢復印 RETRO_DUE', t => {
+  const { root, run, ledger } = fixture(t, { trigger: REPO_CAP, issues: [issue(1, 9)] });
+  writeFileSync(ledger, ledgerRow('repo\t0') + ledgerRow('other\t1') + ledgerRow('session\trepo\tfix\tterm_a', 2.1));
+  assert.equal(run().stdout, `RETRO_DUE 1 oldest=9.0h → node scripts/pilot-retro-due.mjs ${root} --start\n`);
+});
+
+test('repo-cap=1 名額已滿：沒到期仍印 RETRO_IDLE，已有收集者仍印 RETRO_RUNNING；沒填 repo-cap 時照印 RETRO_DUE', t => {
+  const idle = fixture(t, { trigger: REPO_CAP, issues: [issue(1, 1)] });
+  writeFileSync(idle.ledger, ledgerRow('repo\t1'));
+  assert.match(idle.run().stdout, /^RETRO_IDLE 1 /);
+  const running = fixture(t, { trigger: REPO_CAP, orca: true, issues: [issue(1, 9)] });
+  assert.equal(running.run('--start').stdout, 'RETRO_STARTED term_new\n');
+  writeFileSync(running.tab, '處理中｜retro-collect');
+  assert.equal(running.run().stdout, 'RETRO_RUNNING term_new 1 oldest=9.0h\n', '收集者自己的 retro 列占著名額');
+  const plain = fixture(t, { issues: [issue(1, 9)] });
+  writeFileSync(plain.ledger, ledgerRow('repo\t1'));
+  assert.match(plain.run().stdout, /^RETRO_DUE 1 /);
+});
+
+test('repo-cap=1 名額已滿：暫停中的收集印 RETRO_WAIT repo-cap，不印 RETRO_RESUME；空出後恢復', t => {
+  const { run, ledger } = paused(t, { trigger: REPO_CAP });
+  writeFileSync(ledger, ledgerRow('repo\t1'));
+  assert.equal(run().stdout, 'RETRO_WAIT repo-cap 2/1 1 oldest=2.0h\n');
+  rmSync(ledger);
+  assert.match(run().stdout, /^RETRO_RESUME 1127a /);
+});
+
+const created = log => (existsSync(log) ? readFileSync(log, 'utf8') : '').includes('create');
+
+test('--start：repo-cap=1 名額已滿時印 RETRO_WAIT、不開分頁', t => {
+  const { run, ledger, log } = fixture(t, { trigger: REPO_CAP, orca: true, issues: [issue(1, 9)] });
+  writeFileSync(ledger, ledgerRow('repo\t1'));
+  assert.equal(run('--start').stdout, 'RETRO_WAIT repo-cap 2/1 1 oldest=9.0h\n');
+  assert.equal(created(log), false);
+});
+
+test('--start：判斷之後 repo 名額才被占走時由預留擋下，印 RETRO_START_FAILED capacity repo 2/1、不開分頁', t => {
+  const { root, run, ledger, log } = fixture(t, { trigger: REPO_CAP, orca: true, issues: [issue(1, 9)] });
+  // 判斷不拿帳本鎖，預留才拿：在第一次建鎖時寫入別人的列，就是「判斷之後才被占走」。
+  const preload = join(root, 'take-slot.mjs');
+  writeFileSync(preload, `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const mkdirSync = fs.mkdirSync;
+fs.mkdirSync = (path, ...rest) => {
+  if (path === ${JSON.stringify(`${ledger}.lock`)}) fs.writeFileSync(${JSON.stringify(ledger)}, ${JSON.stringify(ledgerRow('repo\t1'))});
+  return mkdirSync(path, ...rest);
+};
+syncBuiltinESMExports();
+`);
+  process.env.NODE_OPTIONS = `--import ${preload}`;
+  t.after(() => { delete process.env.NODE_OPTIONS; });
+  const raced = run('--start');
+  assert.equal(raced.stdout, 'RETRO_START_FAILED capacity repo 2/1\n', raced.stderr);
+  assert.equal(raced.status, 4);
+  assert.equal(created(log), false);
+  assert.equal(existsSync(join(root, '.scratch/retro/collector')), false);
+  assert.doesNotMatch(readFileSync(ledger, 'utf8'), /pending:/);
+});

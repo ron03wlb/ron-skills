@@ -195,6 +195,19 @@ test('reserveSession：同一把鎖裡檢查並寫一筆 pending 列，名額只
   assert.deepEqual(sessionRows(readLedger(file)).map(row => row.handle), ['term_fix']);
 });
 
+// #1032：開 fix／retro 分頁時也查單一 repo 上限，和全機上限在同一把鎖裡判斷。
+test('reserveSession 帶 repoCap：本 repo 的 repo 列加 session 列再加 1 超過上限時不預留，stopLine 印 repo 合計', t => {
+  const file = ledger(t);
+  report(file, 'ron-skills', 1, { now: NOW, cap: 9 });
+  const before = readFileSync(file, 'utf8');
+  const full = reserveSession(file, { repo: 'ron-skills', kind: 'fix' }, { now: NOW, cap: 9, repoCap: 1 });
+  assert.equal(full.ok, false);
+  assert.equal(stopLine(full), 'STOP capacity repo 2/1');
+  assert.equal(readFileSync(file, 'utf8'), before);
+  assert.equal(reserveSession(file, { repo: 'ron-skills', kind: 'fix' }, { now: NOW, cap: 9, repoCap: 2 }).ok, true);
+  assert.equal(stopLine(reserveSession(file, { repo: 'ron-skills', kind: 'retro' }, { now: NOW, cap: 9, repoCap: 2 })), 'STOP capacity repo 3/2', '預留列也算');
+});
+
 // retro 8bb6eb83#2：`REPORTED spay2 3 4/3` 看不出第 4 個是 ron-skills，被當成殘留列回報。
 test('REPORTED 行尾列出佔名額的每個 repo（含 session 列），不列 running 0 的列', t => {
   const file = ledger(t);

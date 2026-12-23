@@ -1,6 +1,7 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { FAST, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
@@ -187,6 +188,61 @@ test('openCountedSession 兩個同時開、只剩一個名額：只開一個，�
   assert.equal(results.filter(result => result.handle && !result.stop).length, 1, JSON.stringify(results));
   assert.match(results.find(result => result.stop).stop, /^capacity 2\/1 ron-skills:fix=1 \+1 → node scripts\/pilot-capacity\.mjs wait 1$/);
   assert.match(readFileSync(ledger, 'utf8'), /^session\tron-skills\tfix\tterm_new\t/m);
+});
+
+// #1032：worker 在跑、全機還有空名額時，--repo-cap 擋住第二個 fix／retro 分頁。
+const REPO_CAP = ['--title', 'fix', '--prompt', 'y', '--tab', '--capacity', 'ron-skills', '--kind', 'fix', '--repo-cap', '1'];
+const at = (hours = 0) => new Date(Date.now() - hours * 3_600_000).toISOString();
+for (const [name, row] of [
+  ['worker 在跑', () => `ron-skills\t1\t${at()}\n`],
+  ['已有 fix 列', () => `session\tron-skills\tfix\tterm_a\t${at()}\n`],
+  ['已有 retro 列', () => `session\tron-skills\tretro\tterm_a\t${at()}\n`],
+  ['已有 pending: 預留列', () => `session\tron-skills\tfix\tpending:1.a\t${at()}\n`],
+]) {
+  test(`--repo-cap 1：${name}時印 STOP capacity repo 2/1、exit 4，不開分頁、帳本不變`, t => {
+    const { log, open, ledger } = fixture(t);
+    const rows = row();
+    writeFileSync(ledger, rows);
+    const result = open(REPO_CAP, { PILOT_MACHINE_WORKER_CAP: '4' });
+    assert.equal(result.stdout, 'STOP capacity repo 2/1\n', result.stderr);
+    assert.equal(result.status, 4);
+    assert.equal(readFileSync(log, 'utf8'), '');
+    assert.equal(readFileSync(ledger, 'utf8'), rows);
+  });
+}
+
+test('--repo-cap 1：別的 repo 的列與超過 2 小時的列不數，照常開分頁；全機上限照樣檢查', t => {
+  const { open, ledger } = fixture(t);
+  writeFileSync(ledger, [`spay2\t1\t${at()}`, `session\tspay2\tfix\tterm_a\t${at()}`, `ron-skills\t1\t${at(2.1)}`, `session\tron-skills\tretro\tterm_b\t${at(2.1)}`, ''].join('\n'));
+  const opened = open(REPO_CAP, { PILOT_MACHINE_WORKER_CAP: '4' });
+  assert.equal(opened.stdout, 'OPENED term_new\n', opened.stderr);
+  writeFileSync(ledger, `spay2\t2\t${at()}\n`);
+  assert.equal(open(REPO_CAP).stdout, 'STOP capacity 3/2 spay2=2 +1 → node scripts/pilot-capacity.mjs wait 1\n');
+});
+
+const COUNTED = ['--capacity', 'ron-skills', '--kind', 'fix'];
+for (const [name, extra] of [
+  ...['0', '-1', '1.5', 'x', ''].map(value => [`值是「${value}」`, [...COUNTED, '--repo-cap', value]]),
+  ['缺值', [...COUNTED, '--repo-cap']],
+  ['沒帶 --capacity 與 --kind', ['--repo-cap', '1']],
+  ['沒帶 --kind', ['--capacity', 'ron-skills', '--repo-cap', '1']],
+]) {
+  test(`--repo-cap 用法錯誤：${name}，exit 2，不開分頁`, t => {
+    const { open, log } = fixture(t);
+    const result = open(['--title', 'x', '--prompt', 'y', ...extra]);
+    assert.equal(result.status, 2, result.stdout);
+    assert.match(result.stderr, /--repo-cap <n>/);
+    assert.equal(readFileSync(log, 'utf8'), '');
+  });
+}
+
+test('兩個呼叫者同時搶本 repo 最後一個名額（全機有空）：只有一個開成', async t => {
+  const { ledger, repo } = fixture(t);
+  const args = [script, ...REPO_CAP];
+  const env = { ...process.env, ...FAST, ORCA_CLI_COMMAND: join(repo, '..', 'orca'), ORCA_TERMINAL_HANDLE: '', TAB_STATE_DIR: join(repo, '..', 'titles'), PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: '4' };
+  const open = () => new Promise(resolve => execFile('node', args, { cwd: repo, env }, (error, stdout) => resolve(stdout.trim())));
+  assert.deepEqual((await Promise.all([open(), open()])).sort(), ['OPENED term_new', 'STOP capacity repo 2/1']);
+  assert.equal(readFileSync(ledger, 'utf8').match(/^session\t/gm).length, 1);
 });
 
 // #622 review 2：送出後確認失敗（STOP 帶 handle）時分頁還開著，預留列換成它的 handle，由 Probe 在 terminal 結束時清掉。
