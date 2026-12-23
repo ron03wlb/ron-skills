@@ -110,7 +110,7 @@
 //                 （#994：handle 失效，例如重開機後 Orca 全部換掉。依序是 worktree 還在而剛好一個分頁是 agent session、worktree 已不存在、分不出來；
 //                 前兩種跑箭頭後的指令，分不出來時只列候選，不猜。--apply 不代做；改列之前仍算容量。已存下的結果優先，不走到這裡）｜
 //                 WORKER <n> WAITING until <時間>（#849：超過 stuck-after、worker checkpoint 最後一行 `waiting-until: <ISO 時間>` 還沒到：
-//                 worker 照決策等排程時點，不是卡住；算 running、--apply 不寫。已過期、`none`、沒有這行時照舊判 SLOT_*／STUCK）｜
+//                 worker 照決策等排程時點，不是卡住；算 running、--apply 不寫。已過期、`none`、沒有這行時往下判 SLOT_*／SLOW／STUCK）｜
 //                 WORKER <n> CHANGED <現在的 state|missing|result>（#994：這一輪等 Orca 期間該列已被別的指令改掉，或 watch 存下了結果（result），讀到的狀態作廢；下一輪重讀）｜
 //                 ORCA_UNAVAILABLE <訊息>（#665 第 3 項：讀 terminal 的錯誤是 Orca 本身不能用，例如自動更新期間的 `Unable to locate Orca.exe next to "…"`：
 //                 整輪只印一行（第一個讀到的訊息），這些成員不印 WORKER 行、不算 STUCK、--apply 不寫，照 running 算容量；下一輪重試）｜
