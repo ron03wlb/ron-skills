@@ -58,7 +58,7 @@
 //               批次的 staged SHA 內容（tree SHA）與成員剛通過完整 CI 的 commit 相同時，ci-run 沿用那次結果、不再跑（owner 2026-12-23；條件見 ci-run.mjs 的 --reuse-since，一項不成立就照上面真的跑）：
 //                 regression 行記 `<sha> exit 0 CI_REUSED <來源 run url> tree <tree> from <來源 commit> checked <開始時間>`（PR body 照抄這一行），並印 `REUSED <key> <sha> <來源 run url> tree …`；
 //                 時限是 $PILOT_CI_REUSE_MAX_AGE_S 秒（預設 7200，從來源檢查開始時起算；上游兩個 repo 合計每天約 4 個 commit，候選到 Stage 實測不到 45 分鐘），設 0 就關掉、每次都真的跑。
-//                 這個 batch 記過同一個 tree 的 Regression 沒過（或那個 SHA 已讀不到）時不沿用；CI_PENDING 之後的重跑、sync-main、本機跑的 Regression（名額大於 0）都不沿用。
+//                 任何 batch 記過同一個 tree 的 Regression 沒過、或 stage 之後沒留下結論時不沿用；沿用後停下（例如 hold）再重跑時，已關掉或超過時限就不 RESUME、重新 stage；CI_PENDING 之後的重跑、sync-main、本機跑的 Regression（名額大於 0）都不沿用。
 //               有 --macos-job <名稱>、而且批次相對整合分支 tip 的變更檔（`git diff --name-only <tip> <staged sha>`）有 `.mjs`、`.sh` 或任何一層 `bin/` 底下的檔時
 //               （needsMacos；全是文件的批次照舊），ci-run 多帶 `--job checks,<名稱> --dispatch`（#857：macOS 專屬的失敗在 Stage 就擋下，不等 Push gate 的 PR）：
 //               以 workflow_dispatch 在 pilot/stage-<key> 觸發，兩個 job 都 success 才是 CI_PASS；同一個 SHA 上 push 觸發的 run（那個 job 是 skipped）
@@ -80,7 +80,7 @@
 //               同一次執行從頭重來，照下面「重跑」的判斷重新 stage（再印一次 STAGED）、跑它自己的 Regression。期間沒人改成員就不重來。RESUME 也經過這一關。
 //   Integrate   整合分支的 tip 要還是 stage 時記下的那個（不數 parent：ron-skills batch-40-51 用 `$SHA^1` 誤判兩個成員的 batch）；
 //               `switch <整合分支>`、`merge --ff-only`、`branch -d` stage 分支，`current:` 寫成 `merged <sha>`。
-// 重跑：`current:` 是 `staged <sha> onto <tip>`、tip 沒變、stage 分支還在那個 SHA、成員組合與各分支都沒變、最後一個 regression 行是它的 exit 0 時，
+// 重跑：`current:` 是 `staged <sha> onto <tip>`、tip 沒變、stage 分支還在那個 SHA、成員組合與各分支都沒變、最後一個 regression 行是它的 exit 0 時（CI_REUSED 還要在時限內、沒關掉），
 //   不重新 stage、不重跑 Regression，直接從 hold 檢查繼續；其他情況一律從 Stage 重來。已經 `merged <sha>` 時只再印一次 MERGED（之前照樣印 POSTLAND_PENDING，#502），
 //   但有 done 成員的 candidate 不是 <sha> 的祖先（成員修好衝突後重報 DONE 的新候選，<sha> 不含它）時從 Stage 重來：疊到現在的整合分支 tip、
 //   跑自己的 Regression（舊的 regression 行不算），印新的 STAGED、MERGED（#500：#504 重報 DONE 4d28b541 後只回舊的 MERGED be82eb7，要手改 checkpoint）。
@@ -569,14 +569,30 @@ function ciRegression(sha, runCi, log) {
 }
 
 /**
- * 這個 batch 記過同一個 tree 的 Regression 沒過（exit 不是 0，含沒等到結論的 75）：重跑時不能拿成員較早的通過蓋掉它。
- * 那個 SHA 的 tree 已讀不到時也當成是。
+ * 同一個 tree 的 Regression 有沒有沒過的紀錄：有的話不能拿成員較早的通過蓋掉它。看每個 batch checkpoint（成員可能移過批；before 是這批在這次 stage 之前的內文）：
+ *   `regression:` 行的 exit 不是 0（含沒等到結論的 75），或 `current: staged <sha>` 而沒有那個 SHA 的 exit 0（上次 stage 之後被中斷，結論沒寫下來）。
+ * 這批自己記的 SHA 已讀不到 tree 時也當成有；別批的讀不到就略過。
  */
-function failedBefore(main, file, sha) {
+function failedBefore(main, file, before, sha) {
   const treeOf = rev => gitIn(main, 'rev-parse', '-q', '--verify', `${rev}^{tree}`).stdout.trim();
+  const unproven = text => {
+    const runs = [...text.matchAll(/^regression:[ \t]*(\S+)(?: exit (\S+))?/gm)].map(([, rev, code]) => ({ rev, passed: code === '0' }));
+    const staged = text.match(/^current:[ \t]*staged ([0-9a-f]{7,40})\b/m)?.[1];
+    const revs = runs.filter(run => !run.passed).map(run => run.rev);
+    if (staged && !runs.some(run => run.passed && run.rev === staged)) revs.push(staged);
+    return revs;
+  };
   const tree = treeOf(sha);
-  return [...readFileSync(file, 'utf8').matchAll(/^regression:[ \t]*(\S+)(?: exit (\S+))?/gm)]
-    .some(([, rev, code]) => code !== '0' && [tree, ''].includes(treeOf(rev)));
+  if (!tree || unproven(before).some(rev => [tree, ''].includes(treeOf(rev)))) return true;
+  const dir = dirname(file);
+  const others = readdirSync(dir).filter(name => /^batch-.+\.md$/.test(name) && name !== basename(file));
+  return [...new Set(others.flatMap(name => unproven(readFileSync(join(dir, name), 'utf8'))))].some(rev => treeOf(rev) === tree);
+}
+
+/** 可以 RESUME 的 regression 行：沿用的結果（CI_REUSED）還要沿用沒關掉、而且仍在時限內；自己跑過的照舊。 */
+function resumable(regression) {
+  const checked = regression.match(/^\S+ exit 0 CI_REUSED\b(?:.* checked (\S+))?/);
+  return !checked || Date.now() - Date.parse(checked[1]) <= config.reuseMaxAge * 1000 && config.reuseMaxAge > 0;
 }
 
 /** 等 slot 逾時是負載關卡，不是 Regression 沒過：`STOP load slot-timeout <已等秒數>s`。 */
@@ -673,7 +689,7 @@ async function land(key, loadMax) {
   const unchanged = staged && onto === tip
     && gitIn(main, 'rev-parse', '-q', '--verify', `refs/heads/${branch}`).stdout.trim() === staged
     && sameMembers(main, checkpoint.members, staged, tip);
-  const resume = unchanged && checkpoint.regression?.startsWith(`${staged} exit 0`);
+  const resume = unchanged && checkpoint.regression?.startsWith(`${staged} exit 0`) && resumable(checkpoint.regression);
   // CoS item 67：上一輪 CI 在時限內沒跑完（STOP load ci-pending）時不重新 stage（新的合併 SHA 會是另一個 run），接著等同一個 SHA 的 run。
   const ciResume = unchanged && checkpoint.regression?.startsWith(`${staged} exit ${CI_PENDING_EXIT} CI_PENDING `);
   const getTree = () => stageWorktree(main) ?? createStageWorktree(main, key);
@@ -692,6 +708,7 @@ async function land(key, loadMax) {
   }
   const tree = getTree();
   if (must(tree, 'status', '--porcelain')) throw new Stop(`dirty ${tree}`);
+  const before = readFileSync(file, 'utf8');
   let sha;
   if (resume) {
     sha = staged;
@@ -708,7 +725,7 @@ async function land(key, loadMax) {
     }
     // #857：批次相對整合分支 tip 的變更檔有腳本時，交給 CI 的 Regression 加跑 --macos-job；CI_PENDING 之後的重跑以同一對 SHA 重算，結論相同。
     const changed = config.macosJob ? must(main, 'diff', '--name-only', '--no-renames', '-z', tip, sha).split('\0').filter(Boolean) : [];
-    const reuseSince = config.reuseMaxAge > 0 && !ciResume && !failedBefore(main, file, sha) ? tip : undefined;
+    const reuseSince = config.reuseMaxAge > 0 && !ciResume && !failedBefore(main, file, before, sha) ? tip : undefined;
     const result = regression(main, tree, key, sha, { ciOnly: ciResume, macosJob: needsMacos(changed) ? config.macosJob : undefined, reuseSince });
     appendRegression(file, result.line);
     if (result.reused) console.log(`REUSED ${key} ${sha} ${result.reused}`);

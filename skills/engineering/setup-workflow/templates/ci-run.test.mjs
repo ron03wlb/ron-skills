@@ -348,7 +348,7 @@ const TREE = 'd'.repeat(40);
 const OLD = 'f'.repeat(40);
 const NOW = Date.parse('2026-12-23T06:00:00Z');
 const REUSE = { sha: SHA, since: TIP, base: 'origin/main', workflow: 'checks.yml', names: ['checks'], maxAgeSec: 7200 };
-const apiRun = (extra = {}) => ({ id: 9, head_sha: HEAD, event: 'push', path: '.github/workflows/checks.yml', status: 'completed', conclusion: 'success', html_url: 'https://x/runs/9',
+const apiRun = (extra = {}) => ({ id: 9, head_sha: HEAD, event: 'push', path: '.github/workflows/checks.yml', status: 'completed', conclusion: 'success', run_attempt: 1, html_url: 'https://x/runs/9',
   repository: { full_name: 'o/r' }, head_repository: { full_name: 'o/r' }, ...extra });
 const apiJob = (extra = {}) => ({ name: 'checks', head_sha: HEAD, status: 'completed', conclusion: 'success', started_at: '2026-12-23T05:30:00Z', completed_at: '2026-12-23T05:38:00Z',
   steps: [{ name: 'Set up job', conclusion: 'success' }, { name: 'Checks on upstream main', conclusion: 'success' }], ...extra });
@@ -382,44 +382,48 @@ test('reusableRun：內容相同、完整檢查都 success、夠新：傳回 tre
 });
 
 const macosJob = extra => apiJob({ name: 'checks-macos', ...extra });
-for (const [name, broken, options = {}] of [
-  ['tree 不同', { headTree: 'e'.repeat(40) }],
-  ['來源檢查開始時相對主分支的變更檔少了一個（依變更檔挑的步驟沒跑到）', { seen: ['b.mjs'], seenNow: ['a.mjs'] }],
-  ['來源相對現在主分支的變更檔少了一個', { seen: ['a.mjs'], seenNow: [] }],
-  ['沒有 run', { runs: [] }],
-  ['run 失敗', { runs: [apiRun({ conclusion: 'failure' })] }],
-  ['run 被取消', { runs: [apiRun({ conclusion: 'cancelled' })] }],
-  ['run 是 skipped', { runs: [apiRun({ conclusion: 'skipped' })] }],
-  ['run 是 neutral', { runs: [apiRun({ conclusion: 'neutral' })] }],
-  ['run 還在跑', { runs: [apiRun({ status: 'in_progress', conclusion: null })] }],
-  ['有一個成功、另一個失敗的 run', { runs: [apiRun(), apiRun({ id: 10, conclusion: 'failure' })] }],
-  ['run 太多，一頁看不完', { total: 101 }],
-  ['pull_request 的 run（跑的是合併 ref，tree 不一定相同）', { runs: [apiRun({ event: 'pull_request' })] }],
-  ['schedule 的 run', { runs: [apiRun({ event: 'schedule' })] }],
-  ['別的 workflow', { runs: [apiRun({ path: '.github/workflows/light-checks.yml' })] }],
-  ['head SHA 不是那個 commit', { runs: [apiRun({ head_sha: TIP })] }],
-  ['fork 的 run', { runs: [apiRun({ head_repository: { full_name: 'x/r' } })] }],
-  ['gh 解析到的不是 origin', { origin: 'git@github.com:x/r.git' }],
-  ['要求的 job 不在', { jobs: [apiJob({ name: 'lint' })] }],
-  ['缺一個要求的 job', {}, { names: ['checks', 'checks-macos'] }],
-  ['一個要求的 job 是 skipped', { jobs: [apiJob(), macosJob({ conclusion: 'skipped', steps: [] })] }, { names: ['checks', 'checks-macos'] }],
-  ['job 是 skipped', { jobs: [apiJob({ conclusion: 'skipped', steps: [] })] }],
-  ['job success 但沒有 step', { jobs: [apiJob({ steps: [] })] }],
-  ['有 step 被跳過（只跑了一部分）', { jobs: [apiJob({ steps: [{ name: 'Set up job', conclusion: 'success' }, { name: 'Checks on upstream main', conclusion: 'skipped' }] })] }],
-  ['job 的 head SHA 不同', { jobs: [apiJob({ head_sha: TIP })] }],
-  ['超過時限（以開始時間算）', { jobs: [apiJob({ started_at: '2026-12-23T03:59:59Z' })] }],
-  ['開始時間在未來', { jobs: [apiJob({ started_at: '2026-12-23T06:00:01Z' })] }],
-  ['沒有開始時間', { jobs: [apiJob({ started_at: null })] }],
-  ['查 run 失敗', { failApi: 'runs' }],
-  ['查 job 失敗', { failApi: 'jobs' }],
-  ['回應不是 JSON', { body: '<html>' }],
-  ['回應形狀不對', { body: '{}' }],
-  ['回應是 null', { body: 'null' }],
+for (const [reason, name, broken, options = {}] of [
+  ['no-same-tree', 'tree 不同', { headTree: 'e'.repeat(40) }],
+  ['base-diff-differs', '來源檢查開始時相對主分支的變更檔少了一個（依變更檔挑的步驟沒跑到）', { seen: ['b.mjs'], seenNow: ['a.mjs'] }],
+  ['base-diff-differs', '來源相對現在主分支的變更檔少了一個', { seen: ['a.mjs'], seenNow: [] }],
+  ['no-run', '沒有 run', { runs: [] }],
+  ['run-failure', 'run 失敗', { runs: [apiRun({ conclusion: 'failure' })] }],
+  ['run-cancelled', 'run 被取消', { runs: [apiRun({ conclusion: 'cancelled' })] }],
+  ['run-skipped', 'run 是 skipped', { runs: [apiRun({ conclusion: 'skipped' })] }],
+  ['run-neutral', 'run 是 neutral', { runs: [apiRun({ conclusion: 'neutral' })] }],
+  ['run-in_progress', 'run 還在跑', { runs: [apiRun({ status: 'in_progress', conclusion: null })] }],
+  ['run-retried', '重跑後才通過（前一次可能就是檢查沒過）', { runs: [apiRun({ run_attempt: 2 })] }],
+  ['jobs-incomplete', 'job 沒過但 step 都是 success', { jobs: [apiJob({ conclusion: 'failure' })] }],
+  ['jobs-incomplete', '同名的 job 有兩個', { jobs: [apiJob(), apiJob()] }],
+  ['run-in_progress', 'run 還在跑但已有 conclusion', { runs: [apiRun({ status: 'in_progress' })] }],
+  ['run-failure', '有一個成功、另一個失敗的 run', { runs: [apiRun(), apiRun({ id: 10, conclusion: 'failure' })] }],
+  ['gh-incomplete', 'run 太多，一頁看不完', { total: 101 }],
+  ['no-eligible-run', 'pull_request 的 run（跑的是合併 ref，tree 不一定相同）', { runs: [apiRun({ event: 'pull_request' })] }],
+  ['no-eligible-run', 'schedule 的 run', { runs: [apiRun({ event: 'schedule' })] }],
+  ['no-eligible-run', '別的 workflow', { runs: [apiRun({ path: '.github/workflows/light-checks.yml' })] }],
+  ['no-eligible-run', 'head SHA 不是那個 commit', { runs: [apiRun({ head_sha: TIP })] }],
+  ['no-eligible-run', 'fork 的 run', { runs: [apiRun({ head_repository: { full_name: 'x/r' } })] }],
+  ['no-eligible-run', 'gh 解析到的不是 origin', { origin: 'git@github.com:x/r.git' }],
+  ['jobs-incomplete', '要求的 job 不在', { jobs: [apiJob({ name: 'lint' })] }],
+  ['jobs-incomplete', '缺一個要求的 job', {}, { names: ['checks', 'checks-macos'] }],
+  ['jobs-incomplete', '一個要求的 job 是 skipped', { jobs: [apiJob(), macosJob({ conclusion: 'skipped', steps: [] })] }, { names: ['checks', 'checks-macos'] }],
+  ['jobs-incomplete', 'job 是 skipped', { jobs: [apiJob({ conclusion: 'skipped', steps: [] })] }],
+  ['jobs-incomplete', 'job success 但沒有 step', { jobs: [apiJob({ steps: [] })] }],
+  ['jobs-incomplete', '有 step 被跳過（只跑了一部分）', { jobs: [apiJob({ steps: [{ name: 'Set up job', conclusion: 'success' }, { name: 'Checks on upstream main', conclusion: 'skipped' }] })] }],
+  ['jobs-incomplete', 'job 的 head SHA 不同', { jobs: [apiJob({ head_sha: TIP })] }],
+  ['too-old', '超過時限（以開始時間算）', { jobs: [apiJob({ started_at: '2026-12-23T03:59:59Z' })] }],
+  ['too-old', '開始時間在未來', { jobs: [apiJob({ started_at: '2026-12-23T06:00:01Z' })] }],
+  ['too-old', '沒有開始時間', { jobs: [apiJob({ started_at: null })] }],
+  ['gh-failed', '查 run 失敗', { failApi: 'runs' }],
+  ['gh-failed', '查 job 失敗', { failApi: 'jobs' }],
+  ['gh-bad-json', '回應不是 JSON', { body: '<html>' }],
+  ['gh-incomplete', '回應形狀不對', { body: '{}' }],
+  ['gh-incomplete', '回應是 null', { body: 'null' }],
 ]) {
   test(`reusableRun：${name}：不沿用`, () => {
     const result = reusableRun({ ...REUSE, ...options }, reuseDeps(broken));
     assert.deepEqual(Object.keys(result), ['reason'], JSON.stringify(result));
-    assert.match(result.reason, /^\S/);
+    assert.equal(result.reason.split(' ')[0], reason);
   });
 }
 
