@@ -11,7 +11,7 @@ import { execFile, spawnSync } from 'node:child_process';
 
 export const HOOK_TIMEOUT_MS = 10_000;
 
-/** shell 形狀語料：多個 `VAR=` 前綴、LEADING_WORD、`time`、`!`、`env`、子 shell、管線、here-doc、沒收尾的引號與只有關鍵字的指令。 */
+/** shell 形狀語料：多個 `VAR=` 前綴、LEADING_WORD、`time`、`!`、`env`、子 shell、管線、here-doc、沒收尾的引號、由幾段引號接成的引數與只有關鍵字的指令。 */
 export const SHELL_SHAPES = [
   '',
   ' ',
@@ -25,6 +25,14 @@ export const SHELL_SHAPES = [
   'A=1 B=2 git -C . checkout --detach develop',
   'A=1 B=2 node scripts/job-watch.mjs | tail -1',
   'A=1 B=2 node scripts/batch-merge.mjs restage 1 2>&1 | tail -n 25; echo "x $?"',
+  'eval ""git" push" origin',
+  'eval a"',
+  'eval "a"$(',
+  'eval "a" >"$(b',
+  'eval "a" > ; sh -c',
+  'sh -c a\\',
+  'bash -c ${x:-"a',
+  'eval "a">&2 "b\\\nc"&>d >|',
   'time git status',
   'time A=1 B=2 git status',
   'time time time git status',
@@ -140,8 +148,11 @@ export const DEEP_SHAPES = [
  */
 export const linearShapes = (bytes = 100_000) => {
   const fill = unit => unit.repeat(Math.ceil(bytes / unit.length));
-  return ['"$((" ', '"$(case a)" ', '$(( ', "$'\\'' ", '(")" ', '<<a '].map(fill)
+  return ['"$((" ', '"$(case a)" ', '$(( ', "$'\\'' ", '(")" ', '<<a ', 'eval a"b"; '].map(fill)
     // 讀法不確定時的原文比對也要線性
+    .concat(['sh ', 'python '].map(unit => `${fill(unit)}-e x`))
+    // 沒有 runner 與有 runner 的長清單：每個旗標後的字都要判定會不會執行（#1034）
+    .concat(['-e a ', '-c a ', '-e "a" '].map(unit => `x ${fill(unit)}`), `node ${fill('-e a ')}`)
     .concat(['git;', 'git status;', 'git commit;'].map(unit => `: $(true)#x\n${fill(unit)}`));
 };
 
