@@ -38,7 +38,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { acquireLanding, pidAlive, storeDir } from './lib/pilot-store.mjs';
+import { acquireLanding, pidAlive, storeDir, workerAlive, workerStart } from './lib/pilot-store.mjs';
 
 const USAGE = '用法：node scripts/pilot-land-main.mjs --title <標題> --repo [<host>/]<owner>/<repo> [--check-command <指令>] [--integration <分支>] [--main <分支>] [--resolver <模組>] [--load-max <n>] [--protect-path <路徑>]...（在主 checkout 跑，需要 ORCA_CLI_COMMAND）';
 /** 整條鏈的執行鎖檔名（格式同 landing.pid，lib/pilot-store.mjs 的 acquireLanding）。 */
@@ -170,22 +170,6 @@ const [exec, args, cwd, out, err, pidFile] = JSON.parse(process.argv[1]);
 const child = spawn(exec, args, { cwd, detached: true, stdio: ['ignore', openSync(out, 'a'), openSync(err, 'a')] });
 child.unref(); writeFileSync(pidFile, String(child.pid));`;
 
-/** 行程的開始時間（`ps -o lstart=`），讀不到時 undefined。 */
-function workerStart(pid) {
-  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', env: gitEnv, stdio: ['ignore', 'pipe', 'ignore'] });
-  return ps.status === 0 ? ps.stdout.trim() || undefined : undefined;
-}
-
-/** 自己起的工作行程還在：kill 0 成功（或 EPERM）、不是殭屍，而且開始時間還是起它時讀到的（pid 沒被重用）。不看命令列（--title 或 ps 的寬度會讓它對不上，#844）。 */
-function workerAlive(pid, since) {
-  if (!pidAlive(pid)) return false;
-  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'stat=', '-o', 'lstart='], { encoding: 'utf8', env: gitEnv, stdio: ['ignore', 'pipe', 'ignore'] });
-  if (ps.error) return true;
-  const [, stat, start] = ps.stdout.trim().match(/^(\S+)\s+(.*)$/) ?? [];
-  if (ps.status !== 0 || !stat || stat.startsWith('Z')) return false;
-  return since === undefined || start === since;
-}
-
 /**
  * 前景那支：把整份工作交給脫離的工作行程（經中介行程 double fork），轉印它的 stdout／stderr，傳回它的 exit code（沒留下 exit code 就結束時 1）。
  * 轉印檔準備不起來或中介行程起不來時傳回 undefined（工作行程還沒起，由呼叫端在本行程跑）；中介行程起了卻讀不到 pid 時印 STOP detach、傳回 1
@@ -233,13 +217,13 @@ function detachAndRelay(main) {
     }
   };
   const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  // 工作行程結束時寫 exit 檔；沒寫就不在了（被 kill）時每秒查一次。
-  for (let i = 1; !existsSync(files.exit) && (i % 20 || workerAlive(pid, since)); i++) {
+  // 工作行程結束時寫 exit 檔；沒寫就不在了（被 kill）時每秒查一次。查不出結果（ps 暫時失敗，kill 0 仍成功）不算死，繼續等（#1008）。
+  for (let i = 1; !existsSync(files.exit) && (i % 20 || workerAlive(pid, since) !== false); i++) {
     drain();
     pause(50);
   }
   // exit 檔寫在工作行程的 exit hook 裡：等它真的結束（執行鎖已移除）再返回，呼叫端緊接著重跑不會撞 STOP busy。
-  for (let i = 0; i < 100 && workerAlive(pid, since); i++) pause(20);
+  for (let i = 0; i < 100 && workerAlive(pid, since) !== false; i++) pause(20);
   drain();
   const exitText = existsSync(files.exit) ? readFileSync(files.exit, 'utf8').trim() : '';
   for (const fd of Object.values(fds)) closeSync(fd);
