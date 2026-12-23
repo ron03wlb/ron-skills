@@ -19,6 +19,7 @@ const SOURCES = [
   'skills/engineering/retro-collect/SKILL.md',
   'skills/engineering/setup-workflow/SKILL.md',
   'skills/engineering/issue-run/ADAPTER.md',
+  'skills/engineering/issue-run/POOL.md',
 ];
 const DAY_SESSIONS = 'skills/productivity/daily-summary/scripts/day-sessions.mjs';
 
