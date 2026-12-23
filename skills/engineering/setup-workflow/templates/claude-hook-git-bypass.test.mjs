@@ -1560,6 +1560,40 @@ test('bypassReason：直譯器字串後面的字串可能是同一個 git 的參
   assert.equal(bypassReason(`python3 -c 'cases = ["echo hi && git status", "echo --no-verify"]'`), null);
 });
 
+// #1035（investing#987）：看不出字串會不會被接起來時照擋；只有整段程式都是資料（字串、數字、括號與指派）才切。
+test('bypassReason：直譯器程式不只是資料時，字串之間不切（#1035）', () => {
+  const pair = '"cd .; git push","echo --no-verify"';
+  for (const code of [
+    `print(${pair})`, `x=[${pair}]; print(*x)`, `x=[${pair}]\nfor s in x: f(s)`, `import a; a.b([${pair}])`, `f"",[${pair}]`, `x=[${pair},"git"]; print(*x)`,
+    // 沒有括號的呼叫：python 2、perl、ruby
+    `print ${pair}`, `system ${pair}`, `throw [${pair}]`,
+    // 註解與不成對的引號：後面的內容讀不準
+    `x=[${pair}] # it is`, `x=[${pair}, "`,
+  ]) assert.ok(bypassReason(`python3 -c '${code}'`), code);
+  // 資料由選項印出來，再由後面的指令接成一行
+  assert.equal(bypassReason(`node -p -e '[${pair}]' | tr -d "[],"`), '--no-verify');
+  assert.ok(bypassReason(`node -p -e '[${pair}]' | tr -d "[],'" | sh`));
+  assert.equal(bypassReason(`python3 -i - <<'E' > x\n${pair}\nE`), '--no-verify');
+  for (const code of [`x=[${pair}]`, `const x = [${pair}, null, 1];`, `x={"a": (${pair}), "b": None}`]) assert.equal(bypassReason(`python3 -c '${code}'`), null, code);
+});
+
+test('bypassReason：shell 不當空白的字元後面的 # 不是註解（#1035）', () => {
+  for (const lead of ['標題\u3000#498', 'a\u00a0#1', 'a\r#1', 'a\\ \\\n#b', 'a\\\n\\\n#b']) {
+    assert.ok(bypassReason(`echo ${lead}; git push --no-verify`), JSON.stringify(lead));
+  }
+  assert.equal(bypassReason('echo a # git push --no-verify'), null);
+  assert.equal(bypassReason('echo 標題\u3000#498'), null);
+});
+
+test('hook：here-doc 反引號的保底判定不拖慢巢狀的形狀（#1035）', () => {
+  for (const unit of ['"$((" ', '"$((', '"$(', '<<E ', '" `', '$(']) {
+    const command = `${unit.repeat(100_000 / unit.length)}\ncat <<EOF\n\`x\`\nEOF`;
+    const result = hookCpu(script, command, { cwd: outsideRepo });
+    assert.equal(result.status, 2, unit);
+    assert.ok(result.cpu < 5_000, `${unit} took ${result.cpu} ms`);
+  }
+});
+
 test('heredocBacktickReason：) 後的註解、含 $ 的分隔字與空分隔字（#993）', () => {
   for (const command of ["(true)# it's\ncat <<EOF\n`x`\nEOF", 'cat <<E${x:-"a"}\n`x`', 'cat <<E\\\nF\n`x`\nEF', ': $((1<<2))\n\t2\ncat <<EOF\n`x`\nEOF\n2', ': $(true)#\'a\'\ncat <<EOF\n`x`\nEOF']) {
     assert.ok(heredocBacktickReason(command), command);
