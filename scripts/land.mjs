@@ -62,6 +62,8 @@
 //   原本只印 `STOP checks-timeout 682`，要另查 `gh pr checks` 才知道在等什麼、該重跑哪一行。
 // 只有 skipping、沒有任何一筆 pass 的必要檢查不算通過（#988：同一個 SHA 的舊 `ci/<sha>` push run 會留下 skipped 的 checks-macos）：照 pending 等到期限，也列在上面的 pending。
 //   有只被略過的檢查、而必要檢查還沒登記時也一樣（合入前不跑 macOS 的 repo，PR 的 run 一定帶一筆 skipped 的 checks-macos，不能只憑它判通過）；略過的檢查不是必要檢查時不擋。
+//   這時也不能只憑同一個 SHA 上 push（`ci/<sha>`、`pilot/stage-*`）留下的 run 判通過：workflow 有不帶條件的 pull_request 觸發時，等 PR 自己的 run 也登記了必要檢查（它驗的是和目標分支合併後的結果），
+//   期限到時 pending 列成 `<check>（PR 自己的 run）`。
 //   必要檢查是 PR 目標分支 branch protection 的 required status check contexts（不含 repository rulesets）；讀不到時把每個只有 skipping 的檢查都當成必要。
 // exit：0 已合入；4 STOP；2 用法錯誤；1 其他失敗。
 import { spawnSync } from 'node:child_process';
@@ -421,9 +423,42 @@ function requiredChecks(cwd, branch) {
   }
 }
 
+/** workflow 檔有沒有不帶任何條件（branches、paths、types…）的 pull_request 觸發：有條件時 PR 可能本來就沒有 run，不能等它。 */
+export function runsOnEveryPr(workflow) {
+  const lines = String(workflow ?? '').split(/\r?\n/).filter(line => line.trim() && !line.trim().startsWith('#'));
+  const at = lines.findIndex(line => /^ {2}pull_request:\s*(?:#.*)?$/.test(line));
+  return at >= 0 && !/^ {3,}/.test(lines[at + 1] ?? '');
+}
+
+/**
+ * 必要檢查裡，還只有 PR 以外的 run（同一個 SHA 的 `ci/<sha>`、`pilot/stage-*` push）登記、PR 自己的 run 還沒登記的名稱。
+ * 只在有只被略過的檢查時看：以前 macOS 是必要檢查，push run 裡 skipped 的那筆會讓 land 等到 PR 的 run；只剩 checks 必要時由這裡等。
+ * 不是 Actions 的 check、head 上讀不到 workflow 檔、或它的 pull_request 觸發有條件時不等；run 讀不到時當成還沒好，下一輪再查。
+ * events 記 run id → { event, path }，一個 run 只查一次。
+ */
+function awaitingPrRun(cwd, head, checks, required, events) {
+  if (!required?.length || !skippedRequired(checks, null).length) return [];
+  const runInfo = check => {
+    const id = check.link?.match(/\/actions\/runs\/(\d+)\//)?.[1];
+    if (!id) return null;
+    if (!events.has(id)) {
+      const info = ghJson(cwd, 'api', `repos/{owner}/{repo}/actions/runs/${id}`);
+      if (!info) return {};
+      events.set(id, { event: info.event, path: info.path });
+    }
+    return events.get(id);
+  };
+  return required.filter(name => {
+    const infos = checks.filter(check => check.name === name).map(runInfo);
+    if (infos.some(info => info === null || info.event?.startsWith('pull_request'))) return false;
+    return infos.some(({ event, path }) => !event || (path && runsOnEveryPr(run('git', ['show', `${head}:${path}`], cwd).stdout)));
+  });
+}
+
 async function waitChecks(cwd, number, head) {
   const deadline = Date.now() + CHECKS_TIMEOUT_MS;
   const rerunDone = new Set();
+  const events = new Map();
   let list = null;
   let listOf = null;
   const read = () => {
@@ -455,8 +490,12 @@ async function waitChecks(cwd, number, head) {
       }
       rerunUnacquired(cwd, number, unacquired, links, rerunDone);
     }
-    if (verdict === 'pass' && !rerunPending(cwd, checks, rerunDone)) return checks.length;
-    if (Date.now() >= deadline) throw new Stop(checksTimeoutReason(number, checks, rerunCommand(), required));
+    const awaiting = verdict === 'pass' ? awaitingPrRun(cwd, head, checks, required, events) : [];
+    if (verdict === 'pass' && !awaiting.length && !rerunPending(cwd, checks, rerunDone)) return checks.length;
+    if (Date.now() >= deadline) {
+      const waiting = awaiting.map(name => ({ name: `${name}（PR 自己的 run）`, bucket: 'pending' }));
+      throw new Stop(checksTimeoutReason(number, [...checks, ...waiting], rerunCommand(), required));
+    }
     await sleep(CHECKS_POLL_MS);
   }
 }
