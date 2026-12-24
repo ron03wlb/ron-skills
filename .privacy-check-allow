@@ -1,0 +1,83 @@
+# 個資檢查（.github/workflows/privacy.yml）的允許清單。格式：規則 | 檔案 | 內容 | 原因。
+# 每條只准一個檔案的一種內容；新增前先確認不是真的個資。UNCHECKED 的檔案內容換了就要重新看過。
+# 內容裡的 ? 代表一個字元：照原樣寫，這個檔自己會被掃到。
+
+EMAIL | hooks/orca-tab-title.test.sh | fixture?example.invalid | 測試用的假信箱
+EMAIL | scripts/check-template-standalone.mjs | check?example.com | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/check-secrets.test.mjs | 'someone?example.com | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/ci-run.test.mjs | 'git?github.com | git remote 網址的固定帳號 git，不是人的信箱
+EMAIL | skills/engineering/setup-workflow/templates/claude-hook-tab-state.test.mjs | fixture?example.invalid | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/git-env.test.mjs | 'fixture?example.invalid | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/issue-pool.test.mjs | 'git?gitlab.example.com | git remote 網址的固定帳號 git，不是人的信箱
+EMAIL | skills/engineering/setup-workflow/templates/issue-pool.test.mjs | fixture?example.invalid | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/memory-audit.test.mjs | x?x.invalid | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/pilot-dispatch.test.mjs | 'fixture?example.invalid | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/pilot-pr-body.test.mjs | t?example.com | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/report-push-scope.test.mjs | 'fixture?example.invalid | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/report-push-scope.test.mjs | secret?example.invalid | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/run-codex-review.test.mjs | 'nobody?example.invalid | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/run-codex-review.test.mjs | fixture?example.invalid | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/test/repo-fixture.mjs | 'fixture?example.invalid | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/unit-cascade.test.mjs | t?example.invalid | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/worktree-overlap.test.mjs | 'fixture?example.invalid | 測試用的假信箱
+EMAIL | skills/engineering/setup-workflow/templates/worktree-overlap.test.mjs | fixture?example.invalid | 測試用的假信箱
+EMAIL | tests/bin-check-guards.test.mjs | t?example.com | 測試用的假信箱
+EMAIL | tests/branch-audit.test.mjs | 't?example.com | 測試用的假信箱
+EMAIL | tests/build-workflow-site.test.mjs | a_b?example.com | 測試用的假信箱
+EMAIL | tests/check-git-isolation.test.mjs | t?example.com | 測試用的假信箱
+EMAIL | tests/check-stamp.test.mjs | 't?example.com | 測試用的假信箱
+EMAIL | tests/check-subset.test.mjs | fixture?example.com | 測試用的假信箱
+EMAIL | tests/pilot-probe-templates.test.mjs | t?example.com | 測試用的假信箱
+EMAIL | tests/pre-commit-index-tree.test.mjs | fixture?example.com | 測試用的假信箱
+EMAIL | tests/pre-commit-tree-unchanged.test.mjs | fixture?example.com | 測試用的假信箱
+EMAIL | tests/setup-workflow-ci.test.mjs | 'git?github.com | git remote 網址的固定帳號 git，不是人的信箱
+EMAIL | tests/setup-workflow-detect.test.mjs | 'git?github.com | git remote 網址的固定帳號 git，不是人的信箱
+EMAIL | tests/setup-workflow-health.test.mjs | 'git?github.com | git remote 網址的固定帳號 git，不是人的信箱
+EMAIL | tests/setup-workflow-host.test.mjs | 'git?github.com | git remote 網址的固定帳號 git，不是人的信箱
+EMAIL | tests/setup-workflow-host.test.mjs | 'git?gitlab.acme.corp | git remote 網址的固定帳號 git，不是人的信箱
+EMAIL | tests/setup-workflow-host.test.mjs | git?gitlab.example.org | git remote 網址的固定帳號 git，不是人的信箱
+
+HOME-PATH | scripts/lib/claude-projects.mjs | ?home?u | 假的家目錄路徑
+HOME-PATH | skills/engineering/setup-workflow/templates/brief-check.test.mjs | ?home?ron | 測試用家目錄路徑，只有常見名字
+HOME-PATH | skills/engineering/setup-workflow/templates/claude-hook-bash-pitfalls.test.mjs | ?home?ron | 測試用家目錄路徑，只有常見名字
+HOME-PATH | skills/engineering/setup-workflow/templates/claude-hook-git-bypass.test.mjs | ?home?ron | 測試用家目錄路徑，只有常見名字
+HOME-PATH | skills/engineering/setup-workflow/templates/claude-hook-git-bypass.test.mjs | ?home?u | 假的家目錄路徑
+HOME-PATH | skills/engineering/setup-workflow/templates/claude-hook-language.test.mjs | ?home?user | 假的家目錄路徑
+HOME-PATH | skills/engineering/setup-workflow/templates/claude-hook-zsh-equals.test.mjs | ?Users?ron | 測試用家目錄路徑，只有常見名字
+HOME-PATH | skills/engineering/setup-workflow/templates/issue-pool.test.mjs | ?Users?ron | 測試用家目錄路徑，只有常見名字
+HOME-PATH | skills/engineering/setup-workflow/templates/lib/claude-projects.mjs | ?home?u | 假的家目錄路徑
+HOME-PATH | skills/engineering/setup-workflow/templates/memory-audit.test.mjs | ?home?u | 假的家目錄路徑
+HOME-PATH | skills/engineering/setup-workflow/templates/pilot-probe.test.mjs | ?Users??ron | 測試用家目錄路徑，只有常見名字
+HOME-PATH | skills/engineering/setup-workflow/templates/pilot-probe.test.mjs | ?Users?ron | 測試用家目錄路徑，只有常見名字
+HOME-PATH | skills/engineering/setup-workflow/templates/pilot-stop-retro.test.mjs | ?home?u | 假的家目錄路徑
+HOME-PATH | skills/engineering/setup-workflow/templates/pilot-watch.test.mjs | ?Users?ron | 測試用家目錄路徑，只有常見名字
+HOME-PATH | skills/engineering/setup-workflow/templates/retro-tab-close.test.mjs | ?home?ron | 測試用家目錄路徑，只有常見名字
+HOME-PATH | skills/engineering/setup-workflow/templates/tab-sweep.test.mjs | ?home?ron | 測試用家目錄路徑，只有常見名字
+HOME-PATH | skills/engineering/setup-workflow/templates/test/fixtures/orca/macos/worktree-list.json | ?Users?user | 假的家目錄路徑
+HOME-PATH | skills/engineering/setup-workflow/templates/token-usage.test.mjs | ?home?u | 假的家目錄路徑
+HOME-PATH | tests/claude-hook-language.test.mjs | ?home?user | 假的家目錄路徑
+HOME-PATH | tests/fixtures/main-guard/day-sessions-4a8c831.mjs.txt | ?Users?user | 假的家目錄路徑
+HOME-PATH | tests/fixtures/main-guard/day-sessions-before-4a8c831.mjs.txt | ?Users?user | 假的家目錄路徑
+HOME-PATH | tests/helpers/fixtures/orca/macos/worktree-list.json | ?Users?user | 假的家目錄路徑
+HOME-PATH | tests/pilot-adapter-stage.test.mjs | ?home?ron | 測試用家目錄路徑，只有常見名字
+HOME-PATH | tests/setup-workflow-health.test.mjs | ?home?ron | 測試用家目錄路徑，只有常見名字
+HOME-PATH | tests/setup-workflow-health.test.mjs | ?home?someone | 假的家目錄路徑
+
+KEY-PRIVATE | skills/engineering/setup-workflow/templates/check-secrets.test.mjs | -----BEGIN?PRIVATE?KEY----- | 測試 secret 檢查用的假金鑰標頭，沒有金鑰內容
+
+LOCAL-HOST | skills/engineering/setup-workflow/templates/issue-pool.test.mjs | other-host?local | 測試用的假主機名稱
+LOCAL-HOST | skills/engineering/setup-workflow/templates/test/fixtures/github/issues.json | example-mac?local | 測試用的假主機名稱
+LOCAL-HOST | skills/engineering/setup-workflow/templates/test/fixtures/gitlab/notes.json | mac?local | 測試用的假主機名稱
+
+UNCHECKED | docs/workflow/diagrams/01-tooling.html | * | 內嵌的 woff2 字型，已逐一確認檔頭
+UNCHECKED | docs/workflow/diagrams/01-tooling.png | * | 流程圖截圖，已逐張看過，沒有個資與附加資訊
+UNCHECKED | docs/workflow/diagrams/02-issue-labels.html | * | 內嵌的 woff2 字型，已逐一確認檔頭
+UNCHECKED | docs/workflow/diagrams/02-issue-labels.png | * | 流程圖截圖，已逐張看過，沒有個資與附加資訊
+UNCHECKED | docs/workflow/diagrams/02-main-flow.html | * | 內嵌的 woff2 字型，已逐一確認檔頭
+UNCHECKED | docs/workflow/diagrams/02-main-flow.png | * | 流程圖截圖，已逐張看過，沒有個資與附加資訊
+UNCHECKED | docs/workflow/diagrams/04-worktree.html | * | 內嵌的 woff2 字型，已逐一確認檔頭
+UNCHECKED | docs/workflow/diagrams/04-worktree.png | * | 流程圖截圖，已逐張看過，沒有個資與附加資訊
+UNCHECKED | docs/workflow/diagrams/05-pilot-loop.html | * | 內嵌的 woff2 字型，已逐一確認檔頭
+UNCHECKED | docs/workflow/diagrams/05-pilot-loop.png | * | 流程圖截圖，已逐張看過，沒有個資與附加資訊
+UNCHECKED | docs/workflow/diagrams/07-retro-loop.html | * | 內嵌的 woff2 字型，已逐一確認檔頭
+UNCHECKED | docs/workflow/diagrams/07-retro-loop.png | * | 流程圖截圖，已逐張看過，沒有個資與附加資訊

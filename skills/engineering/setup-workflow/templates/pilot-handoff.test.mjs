@@ -82,7 +82,7 @@ else if (b === 'list') {
   const calls = fs.readFileSync(${JSON.stringify(log)}, 'utf8');
   const opened = ${!createError && !orphanLate} && (/^terminal create /m.test(calls) || (calls.match(/^terminal list --worktree /gm) || []).length > 1);
   const here = [['term_current', 'issue-pilot coordinator'], ['term_peer', 'ron-skills-peer'], ['term_twin1', 'twin'], ['term_twin2', 'twin'],
-    ...(opened ? [['term_pilot', 'issue-pilot coordinator'], ['term_other', 'ron@Ron-NB: ~/code/ron-skills']] : [])];
+    ...(opened ? [['term_pilot', 'issue-pilot coordinator'], ['term_other', 'dev@other-box: ~/code/ron-skills']] : [])];
   const all = [...here.map(([handle, title]) => ({ handle, title, worktreePath: ${JSON.stringify(repo)} })), { handle: 'term_far', title: 'ron-skills-peer', worktreePath: '/elsewhere/repo' }];
   const scope = process.argv.includes('--worktree') ? arg('--worktree').replace(/^path:/, '') : null;
   const terminals = all.filter(terminal => !scope || terminal.worktreePath === scope);

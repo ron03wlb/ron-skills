@@ -1,0 +1,16 @@
+name: Privacy
+
+# 個資檢查：檔案、這次新增的提交與分支名稱。規則在被呼叫的 workflow；允許清單是 .privacy-check-allow。
+# job 名稱 privacy 是 main 必要檢查 `privacy / check` 的一部分，改名會讓保護規則等不到它。
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  privacy:
+    uses: ron03wlb/agent-skills/.github/workflows/privacy-check.yml@7028d4fc79460bda818f06d8e16547e9f2c8846b
+    secrets:
+      PRIVACY_CHECK_WORDS: ${{ secrets.PRIVACY_CHECK_WORDS }}
