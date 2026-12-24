@@ -42,6 +42,7 @@ L1 必接的只有 zsh 這一個 hook（語言、分頁狀態 hook 看 repo 的�
 | 紅燈測試（`tdd`） | 流程內 | 第一個產品改動之前，先有一個會失敗的測試，失敗的指令與 exit code 記進 checkpoint | 測試斷言的是對的行為；只證明「改之前它會紅」 |
 | 行為不變的重構先綠 | 流程內 | 重構前 baseline 套件（ron-skills：`bin/check` 在 base 上）是綠的 | baseline 沒涵蓋的行為；需要時補 characterization test |
 | focused 測試 | 流程內 | 本單動到的測試檔（ron-skills：`node --test tests/<name>.test.mjs`） | 其他模組、沒跑到的測試 |
+| `no-desktop.sh`：測試碰不到使用者的桌面 | 本地強制 | 檢查入口把測試包成 `bash scripts/no-desktop.sh -- <測試指令>`；macOS 以 `sandbox-exec` 擋 `open`、`osascript`、`launchctl` 等，絕對路徑也擋，保護起不來就 exit 70、不執行（#1048） | 只擋桌面程式，不擋網路與檔案；其他系統只靠 `PATH` 上的假程式，擋不到絕對路徑；臨時腳本要自己包 |
 
 ## 4. candidate 前
 
