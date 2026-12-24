@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { bypassReason, heredocBacktickReason } from './claude-hook-git-bypass.mjs';
-import { ALLOWED, BLOCKED, CASE_SHAPES, CODE_SHAPES, bypassedShapes, differentialShapes, pairVerdicts } from './heredoc-hook-pair.mjs';
+import { ALLOWED, BLOCKED, CASE_SHAPES, CODE_SHAPES, COMMENT_SHAPES, bypassedShapes, differentialShapes, pairVerdicts } from './heredoc-hook-pair.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const outsideRepo = mkdtempSync(join(realTmpdir(), 'heredoc-hook-pair-'));
@@ -52,8 +52,9 @@ for (const shell of ['bash', 'zsh']) {
   const available = shell === 'bash' || spawnSync(shell, ['-c', 'true']).status === 0;
   test(`差分：${shell} 真的執行到繞過的形狀都被擋`, { skip: !available && `${shell} 不存在` }, async () => {
     const dir = mkdtempSync(join(outsideRepo, `${shell}-`));
-    const { bypassed, unparsed } = await bypassedShapes(differentialShapes(11), { dir, shell });
+    const { bypassed, unparsed, desktop } = await bypassedShapes(differentialShapes(11), { dir, shell });
     assert.ok(bypassed.length > 500, `只有 ${bypassed.length} 個形狀執行到繞過，語料或假 git 壞了`);
+    assert.deepEqual(desktop, [], '有形狀呼叫了桌面程式');
     // bash 3.2（macOS 內建）讀不了 `$(case a in *) …)`：先確認這支 shell 連最小的形狀都報語法錯誤，才免除它自己報語法錯誤的那幾條；其他 shell 一條都不免。
     const oldParser = /syntax error/.test(spawnSync(shell, ['-c', ': "$(case a in *) :;; esac)"'], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } }).stderr);
     const done = new Set([...bypassed, ...(oldParser ? unparsed : [])]);
@@ -63,16 +64,27 @@ for (const shell of ['bash', 'zsh']) {
   });
 }
 
+test('差分：雙引號替換裡的註解，shell 真的執行到繞過的形狀都被擋（#1029）', async () => {
+  // macOS 內建的 /bin/bash 才是 3.2；其他系統的 bash 照樣比對，只是多半執行不到
+  const old = /version 3\.2/.test(spawnSync('/bin/bash', ['--version'], { encoding: 'utf8' }).stdout ?? '');
+  const { bypassed, desktop } = await bypassedShapes(COMMENT_SHAPES, { dir: mkdtempSync(join(outsideRepo, 'comment-')), shell: old ? '/bin/bash' : 'bash', separate: true });
+  if (old) assert.ok(bypassed.length > 20, `只有 ${bypassed.length} 個形狀執行到繞過`);
+  assert.deepEqual(desktop, [], '有形狀呼叫了桌面程式');
+  assert.deepEqual(bypassed.filter(command => !blocked(command)), [], '放行');
+});
+
 // 形狀由 shell 真的執行：`open f` 曾在使用者螢幕上開出視窗（#1012）。這裡的呼叫只印用法或印版本，擋不住時也不開視窗。
-test('執行形狀時碰不到桌面程式與真 git', async () => {
-  const run = shapes => bypassedShapes(shapes, { dir: mkdtempSync(join(outsideRepo, 'desktop-')), jobs: 1 });
-  assert.deepEqual((await run(['open -h', 'sh -c "osascript -h"', 'true'])).desktop, ['open -h', 'osascript -h'], 'PATH 上的假程式');
-  if (process.platform !== 'darwin') return;
-  // 繞過 PATH 的寫法：真的跑起來的話，後面的 btick 會留下紀錄；普通的絕對路徑照常執行。
+const runApart = shapes => bypassedShapes(shapes, { dir: mkdtempSync(join(outsideRepo, 'desktop-')), jobs: 1 });
+test('執行形狀時 PATH 上的桌面程式是只記錄的假程式', async () => {
+  assert.deepEqual((await runApart(['open -h', 'sh -c "osascript -h"', 'true'])).desktop, ['open -h', 'osascript -h']);
+});
+
+test('執行形狀時沙箱擋下繞過 PATH 的桌面程式與真 git', { skip: process.platform !== 'darwin' && '只有 macOS 用 sandbox-exec' }, async () => {
+  // 真的跑起來的話，後面的 btick 會留下紀錄；普通的絕對路徑照常執行。
   const real = ['/usr/bin/open -h', 'command -p open -h', 'env -i /usr/bin/open -h', 'bash -lc "/usr/bin/open -h"', '/usr/bin/git --version', 'cp /usr/bin/open opened'];
   const started = shape => `${shape}; case $? in 126|127) ;; *) btick;; esac`;
-  assert.deepEqual((await run([...real.slice(0, -1).map(started), `${real.at(-1)} && btick`])).bypassed, [], '真的程式被執行或被讀走');
-  assert.equal((await run(['/bin/cat /dev/null && btick'])).bypassed.length, 1, '沙箱連一般程式都擋了');
+  assert.deepEqual((await runApart([...real.slice(0, -1).map(started), `${real.at(-1)} && btick`])).bypassed, [], '真的程式被執行或被讀走');
+  assert.equal((await runApart(['/bin/cat /dev/null && btick'])).bypassed.length, 1, '沙箱連一般程式都擋了');
 });
 
 test('沙箱起不來時說明原因並失敗，不執行形狀', { skip: process.platform !== 'darwin' && '只有 macOS 用 sandbox-exec' }, () => {
@@ -89,7 +101,8 @@ test('沙箱起不來時說明原因並失敗，不執行形狀', { skip: proces
 // 直譯器形狀靠 python3 執行，下游機器不一定有：另立一支，沒裝時明白標成略過；裝了就每一條都要真的執行到。
 const noPython = spawnSync('python3', ['-c', '']).error?.code === 'ENOENT';
 test('差分：直譯器形狀每一條都真的執行到繞過，而且都被擋', { skip: noPython && 'python3 不存在' }, async () => {
-  const { bypassed } = await bypassedShapes(CODE_SHAPES, { dir: mkdtempSync(join(outsideRepo, 'code-')) });
+  const { bypassed, desktop } = await bypassedShapes(CODE_SHAPES, { dir: mkdtempSync(join(outsideRepo, 'code-')) });
+  assert.deepEqual(desktop, [], '有形狀呼叫了桌面程式');
   assert.deepEqual(CODE_SHAPES.filter(command => !bypassed.includes(command)), [], '沒有執行到繞過');
   assert.deepEqual(CODE_SHAPES.filter(command => !bypassReason(command)), [], '放行');
 });

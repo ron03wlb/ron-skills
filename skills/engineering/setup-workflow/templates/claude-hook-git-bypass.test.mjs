@@ -1903,6 +1903,99 @@ test('#1012 嚴格讀法對 100 KB 的指令是線性的', () => {
   }
 });
 
+// #1029：本文寫進檔案或變數後，交給另一個會執行它的程式，或搬到別的名稱再執行。這裡只比對判定，不執行：`open` 會在使用者桌面開視窗。
+const written = (file, rest) => `cat > ${file} <<'E'\n${PUSH}\nE\n${rest}`;
+const stored = rest => `x=$(cat <<'E'\n${PUSH}\nE\n); ${rest}`;
+const HANDED_OVER = {
+  // Issue 表列的幾類
+  'open 剛寫的 .command': written('f.command', 'open f.command'),
+  '先 chmod +x 再 open': written('f.command', 'chmod +x f.command; open f.command'),
+  'open -a Terminal': written('f', 'open -a Terminal f'),
+  'cp 覆蓋既有執行檔': written('f', 'cp f ./tool; ./tool'),
+  'zsh 的 noglob $=x': stored('noglob $=x'),
+  // 同一個原因的其他寫法
+  'open 的絕對路徑': written('f.command', '/usr/bin/open f.command'),
+  'open 經變數指定檔名': written('f.command', 'g=f.command; open "$g"'),
+  'open 經萬用字元指定檔名': written('f.command', 'open *.command'),
+  'open 改寫過的 app': written('X.app/Contents/MacOS/X', 'open X.app'),
+  'tee 寫檔再 open': `tee f.command <<'E'\n${PUSH}\nE\nopen f.command`,
+  'mv 到指令名稱': written('f', 'mv f ./tool; ./tool'),
+  'dd 到指令名稱': written('f', 'dd if=f of=./tool; ./tool'),
+  'ln 到指令名稱': written('f', 'ln -sf f tool; ./tool'),
+  'sort -o 到指令名稱': written('f', 'sort -o tool f; ./tool'),
+  '大括號展開成指令名稱': written('f', 'cp {f,tool}; ./tool'),
+  '目的地在變數裡': written('f', 'T=./tool; cp f "$T"; ./tool'),
+  'launchctl load': written('f.plist', 'launchctl load f.plist'),
+  '寫好 plist 再以標籤啟動': written('f.plist', 'launchctl kickstart gui/501/f'),
+  'osascript 執行檔案': written('f.scpt', 'osascript f.scpt'),
+  'osascript 執行變數': stored('osascript -e "do shell script \\"$x\\""'),
+  'crontab 讀檔': written('f', 'crontab f'),
+  'crontab 讀 stdin': written('f', 'crontab < f'),
+  'at -f': written('f', 'at -f f now'),
+  'awk 執行檔案內容': written('f', "awk '{system($0)}' f"),
+  'awk 寫到指令名稱': written('f', "awk '{print > \"tool\"}' f; ./tool"),
+  '直譯器自帶的程式碼執行檔案': written('f', `node -e "require('child_process').execFileSync('./f')"`),
+  // 來源或寫入目標看不出是哪個檔，目的地的檔名有特殊字元
+  '來源在變數裡': written('f', 'S=f; cp "$S" ./tool; ./tool'),
+  '來源是萬用字元': written('f', 'cp f* ./tool; ./tool'),
+  '來源是迴圈變數': written('f', 'for s in f; do cp $s ./tool; done; ./tool'),
+  '寫入目標在變數裡': `S=f; ${written('"$S"', 'cp f ./tool; ./tool')}`,
+  '目的地含空白': written('f', 'cp f "./my tool"; "./my tool"'),
+  '目的地的目錄含空白': written('f', 'cp f "/tmp/My App/tool"; "/tmp/My App/tool"'),
+  '目的地含冒號': written('f', 'cp f ./a:b; ./a:b'),
+  '目的地在變數裡，再經別的程式執行': written('f', 'T=./tool; cp f "$T"; time -p ./tool'),
+  // 搬走之後再經別的程式執行
+  '搬走後 arch 執行': written('f', 'cp f ./tool; arch -arm64 ./tool'),
+  '搬走後 time -p 執行': written('f', 'cp f ./tool; time -p ./tool'),
+  '搬走後 noglob 執行': written('f', 'cp f ./tool; noglob ./tool'),
+  '搬走後 uv run 執行': written('f', 'cp f ./tool; uv run --no-project ./tool'),
+  '搬走後，重導寫在指令前': written('f', 'cp f ./tool; </dev/null ./tool'),
+  '重導寫在指令前': written('f', '</dev/null ./f'),
+  '搬到萬用字元指的檔': written('f', 'cp f ./to*; ./tool'),
+  '迴圈裡先執行後搬': written('f', 'for i in 1 2; do ./tool; cp f ./tool; done'),
+  'uv run 執行變數': stored('uv run --no-project $x'),
+  'git 的子指令在變數裡': stored('git $x'),
+  'arch 執行檔案': written('f', 'arch -arm64 ./f'),
+  'time -p 執行檔案': written('f', 'time -p ./f'),
+  '本文在變數裡，字以 .md 結尾': stored('noglob $=x.md'),
+  '說明文件搬到指令名稱': written('f.md', 'cp f.md ./tool; ./tool'),
+  '說明文件也不能 open': written('f.txt', 'open f.txt'),
+  'nocorrect $=x': stored('nocorrect $=x'),
+  '- $=x': stored('- $=x'),
+  // bash 3.2 不認雙引號 `$(…)` 裡的註解：裡面的 `)` 提早收尾，下一個 `"` 結束字串，之後的本文成了指令
+  'bash 3.2：here-doc 前的註解含 )': `echo "$(true # a)\ncat <<'E'\n"\n${PUSH}\n: "\nE\n)"`,
+  'bash 3.2：here-doc 同一行的註解含 )': `echo "$(cat <<'E' # a)\n"\n${PUSH}\n: "\nE\n)"`,
+  'bash 3.2：註解含 )，本文是替換': `echo "$(cat <<'E' # a) "\n$(${PUSH})\nE\n)"`,
+};
+for (const [label, command] of Object.entries(HANDED_OVER)) {
+  test(`#1029 本文交給會執行它的程式就擋：${label}`, () => {
+    assert.ok(bypassReason(command), JSON.stringify(command));
+    assert.equal(hook(JSON.stringify({ tool_input: { command } })).status, 2);
+  });
+}
+
+test('#1029 寫檔之後只讀、只搬、或不碰那個檔的指令照舊放行', () => {
+  for (const command of [
+    written('note.md', 'cp note.md docs/note.md; wc -l docs/note.md; rm note.md'),
+    written('note.md', 'mv note.md docs/; git add docs/note.md; git commit -q -F docs/note.md'),
+    written('note.md', 'gh issue comment 1 --body-file note.md 2>&1 | tail -1'),
+    written('$S/note.md', 'tools/issue-create.py --title x --body-file $S/note.md'),
+    written('$S/p.py', 'uv run python $S/p.py; python3 $S/p.py'),
+    // 引數裡的字剛好是指令名稱
+    written('note.md', 'gh issue create --title "git hook 擋了 git push" --body-file note.md; git status'),
+    written('note.md', 'git add note.md; git commit -m "docs: explain git push"; git push'),
+    written('note.md', 'grep -rn git docs note.md; git -C $D status; which gh; gh pr view 1'),
+    written('note.md', 'cp note.md skills/git/; git add skills/git'),
+    written('note.md', "sed -i '' 's,npm,git,' note.md; git status"),
+    written('note.md', "sed -n '$p' note.md; tools/issue-create.py --body-file note.md"),
+    written('note.md', 'node scripts/check.mjs 2>/dev/null; ls -l note.md'),
+    `git commit -m "$(cat <<'E'\nfix: 拒絕 ${PUSH}\nE\n)"; git log --oneline -1`,
+    `x="$(true # 說明\ncat <<'E'\n${PUSH}\nE\n)"; echo "$x"`,
+    // 不含繞過字樣
+    `cat > f.command <<'E'\ngit push\nE\nopen f.command`, 'open f.txt',
+  ]) assert.equal(bypassReason(command), null, command);
+});
+
 // #1034（investing#987 第五次比對，H）：會執行引數文字的指令，引數由幾段引號與裸字接成一個字時，整個字都要檢查。每條各自一個測試。
 const JOINED = {
   'eval，空引號、裸字與引號': `eval ""git" push --no-verify $($'\\'')"`,

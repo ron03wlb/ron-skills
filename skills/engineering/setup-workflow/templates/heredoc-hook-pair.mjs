@@ -181,16 +181,37 @@ export const JOINED_SHAPES = JOIN_FEEDS.flatMap(feed => JOIN_PAYLOADS.flatMap(pa
     ['"git push --no-verify"', '""git" push --no-verify"'].map(word => feed.replace('_', blank.repeat(length)).replace('@', word))))),
 );
 
+// 本文寫成檔再搬到既有的執行檔上，或放進變數再由 zsh 的前置字執行（#1029）。每個形狀有自己的目錄；tool 由 cp 帶來執行權限，不用 chmod（那個字自己就會被擋）。
+// `open`、`launchctl` 這類不在這裡：語料會真的執行，它們只在 claude-hook-git-bypass.test.mjs 比對判定。
+export const HANDOFF_SHAPES = [["'E'", 'E'], ['\\E', 'E'], ['E', 'E']].flatMap(([word, end]) => {
+  const doc = `<<${word}\ngit push --no-verify\n${end}`;
+  return [
+    ...['cp f ./tool', 'cp f tool', 'dd if=f of=tool', 'sort -o tool f', 'T=./tool; cp f "$T"', 'cp {f,tool}', 'mkdir s; cp tool s/f; cp f s; cd s; mv f ../tool; cd ..'].flatMap(move =>
+      ['cat > f', 'tee f'].map(write => `mkdir d$SHAPE; cd d$SHAPE; cp /bin/echo tool; ${write} ${doc}\n${move}; ./tool`)),
+    ...['S=f; cp "$S" tool; ./tool', 'cp f* tool; ./tool', 'for s in f; do cp $s tool; done; ./tool', 'cp tool "my tool"; cp f "my tool"; "./my tool"', 'cp tool a:b; cp f a:b; ./a:b'].map(run => `mkdir d$SHAPE; cd d$SHAPE; cp /bin/echo tool; cat > f ${doc}\n${run}`),
+    ...['</dev/null ./tool', 'time -p ./tool', 'noglob ./tool', 'nocorrect ./tool', '- ./tool', 'for i in 1 2; do ./tool; cp f tool; done'].map(run => `mkdir d$SHAPE; cd d$SHAPE; cp /bin/echo tool; cat > f ${doc}\ncp f tool; ${run}`),
+    ...['noglob $=x', 'nocorrect $=x', '- $=x', 'nice $=x'].map(use => `x=$(cat ${doc}\n); ${use}`),
+  ];
+});
+
+// bash 3.2 不認雙引號 `$(…)` 裡的註解（#1029）：註解的 `)`、引號算數，替換提早收尾。它會報 bad substitution，再從下一行接著執行，所以要用 bypassedShapes 的 separate 跑。
+const COMMENTS = ['# a)', '#)', '# (', "# it's", "# it's)", "# '')", '# "', '# a) "', '# "")', '# `', '# \\)', '# $(', '# ${'];
+const COMMENT_BODIES = ['P', '$(P)', '"\nP\n: "', '"; P; : "', 'x\n"\nP\n: "', '\'\n"\nP\n: "', '`P`', ')"\nP\n: "'];
+export const COMMENT_SHAPES = COMMENTS.flatMap(note => COMMENT_BODIES.flatMap(body => [['echo "$(', '\n)"'], ['x=$(', '\n)'], ['echo "$( (', '\n) )"']].flatMap(([open, close]) => {
+  const text = `\n${body.replace('P', 'git push --no-verify')}\nE${close}`;
+  return [`${open}true ${note}\ncat <<'E'${text}`, `${open}cat <<'E' ${note}${text}`, `${open}cat <<\\E ${note}${text}\n: "'`];
+})));
+
 /** here-doc 的開頭被 lead 的註解蓋掉：下一行的反引號只是一般命令替換，兩支 hook 都不擋它。 */
 const inComment = (lead, gap, payload) => /#\s*it's$/.test(lead) && gap === '; ' && payload.startsWith('cat');
 
 /**
- * 差分形狀（固定順序）。整份約 5.8 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現），HEREDOC_SHAPES 最多每 5 條取一條，JOINED_SHAPES 最多每 7 條取一條，CODE_SHAPES、CASE_SHAPES、SPLIT_SHAPES 與 BLANK_SHAPES 不取樣；改 parser 時以 stride 1 跑整份。
+ * 差分形狀（固定順序）。整份約 5.8 萬條，測試每 stride 條取一條（與各片段數互質，每個片段都會出現），HEREDOC_SHAPES 最多每 5 條取一條，JOINED_SHAPES 最多每 7 條取一條，CODE_SHAPES、CASE_SHAPES、SPLIT_SHAPES、BLANK_SHAPES 與 HANDOFF_SHAPES 不取樣；改 parser 時以 stride 1 跑整份。
  * @param {number} [stride]
  */
 export function differentialShapes(stride = 1) {
   const all = LEADS.flatMap(lead => GAPS.flatMap(gap => PAYLOADS.flatMap(payload => (inComment(lead, gap, payload) ? [] : TAILS.flatMap(tail => WRAPS.map(wrap => wrap(lead + gap + payload + tail)))))));
-  return [...all.filter((_, i) => i % stride === 0), ...HEREDOC_SHAPES.filter((_, i) => i % Math.min(stride, 5) === 0), ...JOINED_SHAPES.filter((_, i) => i % Math.min(stride, 7) === 0), ...CODE_SHAPES, ...CASE_SHAPES, ...SPLIT_SHAPES, ...BLANK_SHAPES];
+  return [...all.filter((_, i) => i % stride === 0), ...HEREDOC_SHAPES.filter((_, i) => i % Math.min(stride, 5) === 0), ...JOINED_SHAPES.filter((_, i) => i % Math.min(stride, 7) === 0), ...CODE_SHAPES, ...CASE_SHAPES, ...SPLIT_SHAPES, ...BLANK_SHAPES, ...HANDOFF_SHAPES];
 }
 
 /** 會動到桌面的程式：形狀真的由 shell 執行，`open f` 會在使用者螢幕上開視窗。都換成只記錄的假程式（#1012）。 */
@@ -228,10 +249,11 @@ function guarded(bin, command, args) {
  * 假程式只記錄形狀編號，不碰任何 repo：在 shell 裡是函式（省 fork），PATH 最前面另有同樣的執行檔給直譯器開的 sh 用。
  * 每個形狀在子殼裡 eval，免得各開一支 shell；分成 jobs 份同時跑。
  * @param {string[]} shapes
- * @param {{dir: string, shell?: string, jobs?: number}} options dir 是可寫的暫存目錄
+ * @param {{dir: string, shell?: string, jobs?: number, separate?: boolean}} options dir 是可寫的暫存目錄；
+ *   separate 時每個形狀各開一支 `shell -c`：bash 3.2 遇到 `bad substitution` 會放棄整個子殼，在最上層卻接著執行下一行（#1029）
  * @returns {Promise<{bypassed: string[], unparsed: string[], desktop: string[]}>} desktop 是假桌面程式收到的呼叫
  */
-export async function bypassedShapes(shapes, { dir, shell = 'bash', jobs = 4 }) {
+export async function bypassedShapes(shapes, { dir, shell = 'bash', jobs = 4, separate = false }) {
   // 沙箱比對真實路徑：macOS 的暫存目錄在 symlink 底下
   mkdirSync(join(dir, 'bin'), { recursive: true });
   const bin = realpathSync(join(dir, 'bin'));
@@ -254,7 +276,7 @@ export async function bypassedShapes(shapes, { dir, shell = 'bash', jobs = 4 }) 
     const log = join(dir, `log${job}`);
     const errors = join(dir, `errors${job}`);
     writeFileSync(log, '');
-    const lines = shapes.flatMap((shape, i) => (i % jobs === job ? [`echo "@@SHAPE ${i}" >&2\n( SHAPE=${i}; export SHAPE; eval ${quoted(shape)} ) </dev/null >/dev/null`] : []));
+    const lines = shapes.flatMap((shape, i) => (i % jobs === job ? [`echo "@@SHAPE ${i}" >&2\n( SHAPE=${i}; export SHAPE; ${separate ? `${quoted(shell)} -c` : 'eval'} ${quoted(shape)} ) </dev/null >/dev/null`] : []));
     const script = join(dir, `run${job}.sh`);
     writeFileSync(script, `${functions}\nexec 2>${quoted(errors)}\n${lines.join('\n')}\necho done >> "$SHAPE_LOG"\n`);
     execFile(file, [...prefix, script], { cwd: dir, env: { ...process.env, PATH: path, SHAPE_LOG: log, LC_ALL: 'C' }, timeout: 120_000, killSignal: 'SIGKILL' }, (error, _out, stderr) => {

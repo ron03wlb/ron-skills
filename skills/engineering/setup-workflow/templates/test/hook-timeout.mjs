@@ -25,6 +25,9 @@ export const SHELL_SHAPES = [
   'A=1 B=2 git -C . checkout --detach develop',
   'A=1 B=2 node scripts/job-watch.mjs | tail -1',
   'A=1 B=2 node scripts/batch-merge.mjs restage 1 2>&1 | tail -n 25; echo "x $?"',
+  // 寫檔後搬走、重導寫在指令前、替換裡的註解（#1029）
+  'cat > f <<\'E\'\ngit push --no-verify\nE\nT=./t; cp f "$T"; </dev/null ./t',
+  'echo "$(cat <<\'E\' # a)\ngit push --no-verify\nE\n)"',
   'eval ""git" push" origin',
   'eval a"',
   'eval "a"$(',
@@ -156,6 +159,8 @@ export const linearShapes = (bytes = 100_000) => {
     .concat(['git;', 'git status;', 'git commit;'].map(unit => `: $(true)#x\n${fill(unit)}`))
     // here-doc 本文是一行很長的文字：去掉結尾標記行不能從行內每個位置重掃（#1038）
     .concat(['"git push" + ', '"true; git push" , '].map(unit => `python3 - <<'E'\nx=[${fill(unit)}]\nE`), `cat <<'E'\n${fill('\\')}\nE\ngit push`)
+    // 寫檔後很多段搬檔、很長的引數清單：每段只看自己的引數（#1029）
+    .concat(['cp f g; ', './t; ', 'cp f "$T" ', 'g{a,b} '].map(unit => `cat > f <<'E'\ngit push --no-verify\nE\necho x; cp f ${fill(unit)}`))
     // here-doc 開頭那行有很多 ssh：不能從每個 ssh 各掃到行尾找 `<<`（#1038）
     .concat(`cat <<E ${fill('ssh ')}\nx\nE`);
 };
