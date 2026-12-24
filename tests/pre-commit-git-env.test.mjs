@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
 
 const hook = new URL('../.githooks/pre-commit', import.meta.url).pathname;
+const identityRule = new URL('../.githooks/noreply-identity.sh', import.meta.url).pathname; // hook 從自己旁邊讀它
 // 本檔自己也會在 pre-commit hook 裡跑：先清掉繼承來的 GIT_*，每個情境再明確帶入要模擬的變數。
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
 
@@ -19,10 +20,13 @@ function scratchRepo(t, prefix) {
 
 // 重現真實歷史：worktree 裡 commit 時 hook 帶著 GIT_DIR、GIT_INDEX_FILE 跑 bin/check，測試裡的 git init 把主 checkout 設成 bare（#20 #25）。
 test('pre-commit 跑 bin/check 前清掉 hook 帶入的 repo 區域 GIT_* 變數', t => {
-  const { repo } = scratchRepo(t, 'pre-commit-env-');
+  const { repo, git } = scratchRepo(t, 'pre-commit-env-');
+  git('config', 'user.name', 'fixture');
+  git('config', 'user.email', 'fixture@users.noreply.github.com');
   mkdirSync(join(repo, '.githooks'));
   mkdirSync(join(repo, 'bin'));
   copyFileSync(hook, join(repo, '.githooks/pre-commit'));
+  copyFileSync(identityRule, join(repo, '.githooks/noreply-identity.sh'));
   writeFileSync(join(repo, 'bin/check'), `#!/usr/bin/env bash\nenv | grep ^GIT_ > "${repo}/seen-env" || true\n`);
   chmodSync(join(repo, 'bin/check'), 0o755);
 

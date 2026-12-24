@@ -1655,6 +1655,20 @@ test('push 連續遇到 commit_refs：重試 2 次後 STOP push，帶 remote: �
   assert.deepEqual(prs(), []);
 });
 
+// retro spay2 7a7eb272#1：hook 的原因行後面還有 git 的 `error: failed to push some refs`，只取末行會看不到為什麼被擋
+test('push 被本機 pre-push hook 擋下：STOP push 帶 hook 的 PUSH_…BLOCKED 行', t => {
+  const { temp, main, origin, body, land, last } = fixture(t);
+  const attempts = rejectPushes(temp, origin, 0, '');
+  const hook = join(main, '.git/hooks/pre-push');
+  mkdirSync(dirname(hook), { recursive: true });
+  writeFileSync(hook, "#!/bin/sh\necho 'PUSH_IDENTITY_BLOCKED refs/heads/feature 1 筆' >&2\necho 做法 >&2\nexit 1\n");
+  chmodSync(hook, 0o755);
+  const result = land(['feature', '--body-file', body]);
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.equal(last(result), 'STOP push PUSH_IDENTITY_BLOCKED refs/heads/feature 1 筆');
+  assert.equal(attempts(), 0);
+});
+
 test('push 被規則拒絕（不是伺服器端暫時失敗）：不重試，STOP push 帶 remote: 內容', t => {
   const { temp, origin, body, land, last } = fixture(t);
   const attempts = rejectPushes(temp, origin, 99, 'error: GH013: Repository rule violations found');

@@ -1,16 +1,78 @@
 #!/usr/bin/env bash
 # 擋直接更新遠端 main（含刪除）：spay2 的 session 曾 `cd ~/code/ron-skills; … git push origin main`，2a17ad5 沒有 PR 就進了 main（#306-1）。
+# 也擋身分不是 GitHub noreply 的新提交（PUSH_IDENTITY_BLOCKED）：以工作身分提交的分支推上公開 repo 後 CI 才變紅，refs/pull 收不回來（retro spay2 7a7eb272#1）。
 # Claude hook 只在 ron-skills 這個 project 的 session 生效，別的 project 的 session 擋不到；git hook 跟著 clone，誰 push 都會跑。
-# scripts/land.mjs 與 scripts/pilot-*.mjs 只 push 分支，合併用 gh pr merge，不會走到這裡。
+# scripts/land.mjs 與 scripts/pilot-*.mjs 只 push 分支，合併用 gh pr merge，不會走到 main 那一條；提交身分照樣檢查。
 # 啟用：bin/sync-skills 會建連結（同 pre-commit，#300）；手動是 ln -s ../../.githooks/pre-push .git/hooks/pre-push
-# 只讀 stdin、不跑任何 git 子程序，所以不必像 pre-commit 那樣 unset git 帶入的區域變數。
 set -euo pipefail
-# stdin 每行：<local ref> <local sha> <remote ref> <remote sha>；刪除時 local ref 是 (delete)、local sha 全 0。
-blocked=0
-while read -r local_ref local_sha remote_ref _; do
-  [[ "$remote_ref" == refs/heads/main ]] || continue
-  if [[ "$local_sha" =~ ^0+$ ]]; then action='刪除'; else action="更新（${local_ref} ${local_sha:0:12}）"; fi
-  echo "PUSH_MAIN_BLOCKED $1 ${remote_ref}：不直接${action}遠端 main。開分支 commit，再用 node scripts/land.mjs <分支> --title … --body-file … 落地（PR、等 CI、gh 合併）。" >&2
-  blocked=1
+# 規則檔在 hook 正本旁邊；.git/hooks/ 裡的是連結，先跟到正本。
+self=${BASH_SOURCE[0]}
+if [[ -L $self ]]; then link=$(readlink "$self"); [[ $link == /* ]] || link=$(dirname "$self")/$link; self=$link; fi
+source "$(dirname "$self")/noreply-identity.sh"
+# 同 pre-commit，清掉 git 帶入的 repo 區域變數；先記下 git dir，worktree 裡或 git --git-dir 執行時才找得回同一個 repo。
+git_dir=$(git rev-parse --absolute-git-dir)
+unset $(git rev-parse --local-env-vars)
+# 看實際會推出去的物件，不看本機的 replace refs。
+repo_git() { git --no-replace-objects --git-dir="$git_dir" "$@" </dev/null; }
+
+# offenders <sha> [<遠端已有的 sha>…]：每行一筆 `<短 sha>(author,committer)`，annotated tag 另查 tagger。讀不到物件時回 1，不當成沒有問題。
+offenders() {
+  local tip=$1 object=$1 type list line sha='' roles email
+  shift
+  type=$(repo_git cat-file -t "$object") || return 1
+  while [[ $type == tag ]]; do
+    list=$(repo_git cat-file tag "$object") || return 1
+    line=$(sed -n '/^$/q; /^tagger /p' <<<"$list")
+    email=${line##*<}
+    if [[ -n $line && " $* " != *" $object "* ]] && ! noreply_email "${email%%>*}"; then echo "${object:0:12}(tagger)"; fi
+    object=$(sed -n '1s/^object //p' <<<"$list")
+    type=$(repo_git cat-file -t "$object") || return 1
+  done
+  [[ $type == commit ]] || return 0
+  list=$(repo_git rev-list --format='%ae%x09%ce' "$tip" --not "$@") || return 1
+  while IFS= read -r line; do
+    if [[ -z $sha ]]; then sha=${line#commit }; continue; fi
+    roles=
+    noreply_email "${line%%$'\t'*}" || roles=author
+    noreply_email "${line#*$'\t'}" || roles+="${roles:+,}committer"
+    [[ -z $roles ]] || echo "${sha:0:12}($roles)"
+    sha=
+  done <<<"$list"
+}
+
+# local_objects <sha>…：只留本機有的；沒 fetch 過的 sha 交給 rev-list 會出錯。
+local_objects() {
+  local sha
+  for sha in "$@"; do if repo_git cat-file -e "$sha" 2>/dev/null; then echo "$sha"; fi; done
+}
+
+# stdin 每行：<local ref> <local sha> <remote ref> <remote sha>；刪除時 local ref 是 (delete)、local sha 全 0；新 ref 的 remote sha 全 0。
+blocked=0 identity_blocked=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [[ "$remote_ref" == refs/heads/main ]]; then
+    if [[ "$local_sha" =~ ^0+$ ]]; then action='刪除'; else action="更新（${local_ref} ${local_sha:0:12}）"; fi
+    echo "PUSH_MAIN_BLOCKED $1 ${remote_ref}：不直接${action}遠端 main。開分支 commit，再用 node scripts/land.mjs <分支> --title … --body-file … 落地（PR、等 CI、gh 合併）。" >&2
+    blocked=1
+  fi
+  [[ ! "$local_sha" =~ ^0+$ ]] || continue
+  # 先查整段歷史（幾千筆不到一秒），平常全是 noreply，不必連線。有不符的才問遠端現有哪些分支與 tag，扣掉已公開的再查一次。
+  # 不用 refs/remotes/<remote>/*：遠端已刪、本機沒 prune 的，和歷史改寫前沒 fetch 的，都還指著帶一般信箱的舊提交，會把它們當成已在遠端而放行。
+  known=$(local_objects "$remote_sha")
+  bad=$(offenders "$local_sha" $known)
+  if [[ -n $bad ]]; then
+    known+=" $(local_objects $(GIT_TERMINAL_PROMPT=0 repo_git ls-remote --heads --tags "$2" | cut -f1 | sort -u))"
+    bad=$(offenders "$local_sha" $known)
+  fi
+  [[ -n $bad ]] || continue
+  count=$(wc -l <<<"$bad" | tr -d ' ')
+  shown=$(sed -n '1,10p' <<<"$bad" | tr '\n' ' ')
+  echo "PUSH_IDENTITY_BLOCKED ${remote_ref} ${count} 筆：${shown% }$( ((count <= 10)) || echo ' …')；信箱不是 GitHub noreply，這是公開 repo，什麼都沒推；重建做法見 .githooks/noreply-identity.sh。" >&2
+  blocked=1 identity_blocked=1
 done
+if ((identity_blocked)); then
+  { echo '用 noreply 身分重建提交後再推：'
+    noreply_identity_help
+    echo "  2. git rebase --keep-base --rebase-merges --exec 'git commit --amend --no-edit --allow-empty --reset-author' origin/main"
+    echo '     （tag 用 git tag -f -a 重建。列出的提交若早已在遠端，先 git fetch 再推。）'; } >&2
+fi
 exit "$blocked"

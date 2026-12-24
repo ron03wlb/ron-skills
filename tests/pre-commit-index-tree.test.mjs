@@ -26,11 +26,11 @@ const DAY_SESSIONS = 'skills/productivity/daily-summary/scripts/day-sessions.mjs
 function fixture(t) {
   const repo = mkdtempSync(join(realTmpdir(), 'pre-commit-index-tree-'));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
-  const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', ...args], { encoding: 'utf8', env });
+  const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=fixture', '-c', 'user.email=fixture@users.noreply.github.com', ...args], { encoding: 'utf8', env });
   const node = (...args) => spawnSync(process.execPath, args, { cwd: repo, encoding: 'utf8', env });
   const write = (path, content) => { mkdirSync(dirname(join(repo, path)), { recursive: true }); writeFileSync(join(repo, path), content); };
   git('init', '-q');
-  for (const path of ['.githooks/pre-commit', 'scripts/build-workflow-site.mjs', 'scripts/check-workflow-sync.mjs']) {
+  for (const path of ['.githooks/pre-commit', '.githooks/noreply-identity.sh', 'scripts/build-workflow-site.mjs', 'scripts/check-workflow-sync.mjs']) {
     mkdirSync(dirname(join(repo, path)), { recursive: true });
     copyFileSync(join(repoRoot, path), join(repo, path));
   }

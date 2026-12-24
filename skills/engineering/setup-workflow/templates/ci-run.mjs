@@ -349,7 +349,7 @@ export async function ciRun(options, { gh, git, now = Date.now, sleep = ms => ne
     if (!found) {
       let push = git(['push', '-q', 'origin', `${sha}:refs/heads/${ref}`]);
       if (push.status !== 0 && PUSH_TRANSIENT.test(push.stderr)) push = git(['push', '-q', 'origin', `${sha}:refs/heads/${ref}`]);
-      if (push.status !== 0) return finish(`CI_UNAVAILABLE ${sha} push ${(push.stderr.trim().split('\n').pop() || `exit ${push.status}`).replace(/\s+/g, '_')}`, CI_UNAVAILABLE_EXIT);
+      if (push.status !== 0) return finish(`CI_UNAVAILABLE ${sha} push ${(/^PUSH_\w*BLOCKED .*/m.exec(push.stderr)?.[0] ?? (push.stderr.trim().split('\n').pop() || `exit ${push.status}`)).replace(/\s+/g, '_')}`, CI_UNAVAILABLE_EXIT);
       if (options.dispatch) {
         // workflow_dispatch 要遠端有這條分支；剛推上去的 ref 指著 <sha>，觸發的 run 就在這個 SHA 上。
         const dispatched = gh(['workflow', 'run', options.workflow, '--ref', ref]);

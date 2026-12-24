@@ -151,9 +151,11 @@ function run(cmd, args, cwd) {
   return result;
 }
 
-/** push 的 STOP 原因：stderr 末行，再帶 `remote:` 行的內容（真正的原因通常在那裡）。 */
+/** push 的 STOP 原因：本機 pre-push hook 印的 `PUSH_…BLOCKED` 行（retro spay2 7a7eb272#1：末行只有 git 的 failed to push）；沒有時 stderr 末行，再帶 `remote:` 行的內容（真正的原因通常在那裡）。 */
 function pushFailure(stderr) {
   const lines = stderr.trim().split('\n');
+  const blocked = lines.find(line => /^PUSH_\w*BLOCKED /.test(line));
+  if (blocked) return blocked;
   const remote = lines.flatMap(line => /^remote:\s*(.*\S)\s*$/.exec(line)?.[1] ?? []);
   return `${lines.pop()}${remote.length ? ` remote: ${remote.join(' ｜ ')}` : ''}`;
 }

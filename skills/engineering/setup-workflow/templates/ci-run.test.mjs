@@ -131,6 +131,9 @@ test('CI 不可用：push 失敗、沒有 run、0 個 step、排隊過久、gh �
   const unavailable = async (opts, args = []) => (await ciRun(parseArgs(args, {}), fakes(opts).deps));
   let r = await unavailable({ push: { status: 1, stdout: '', stderr: 'remote: Permission denied\nfatal: unable to access' } });
   assert.equal(r.code, CI_UNAVAILABLE_EXIT); assert.match(r.line, /^CI_UNAVAILABLE \w+ push fatal:_unable_to_access$/);
+  // retro spay2 7a7eb272#1：本機 pre-push hook 擋下時帶出它的原因行，不是 git 的末行
+  r = await unavailable({ push: { status: 1, stdout: '', stderr: 'PUSH_IDENTITY_BLOCKED refs/heads/ci/x 1 筆\n做法\nerror: failed to push some refs' } });
+  assert.match(r.line, /^CI_UNAVAILABLE \w+ push PUSH_IDENTITY_BLOCKED_refs\/heads\/ci\/x_1_筆$/);
   r = await unavailable({ runs: [[]] }, ['--timeout', '9999']);
   assert.equal(r.line, `CI_UNAVAILABLE ${SHA} no-run`);
   r = await unavailable({ runs: [[run(1)]], views: [view([job('completed', 'failure', [])], { status: 'completed', conclusion: 'failure' })] });

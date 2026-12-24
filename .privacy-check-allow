@@ -25,11 +25,8 @@ EMAIL | tests/bin-check-guards.test.mjs | t?example.com | 測試用的假信箱
 EMAIL | tests/branch-audit.test.mjs | 't?example.com | 測試用的假信箱
 EMAIL | tests/build-workflow-site.test.mjs | a_b?example.com | 測試用的假信箱
 EMAIL | tests/check-git-isolation.test.mjs | t?example.com | 測試用的假信箱
-EMAIL | tests/check-stamp.test.mjs | 't?example.com | 測試用的假信箱
 EMAIL | tests/check-subset.test.mjs | fixture?example.com | 測試用的假信箱
 EMAIL | tests/pilot-probe-templates.test.mjs | t?example.com | 測試用的假信箱
-EMAIL | tests/pre-commit-index-tree.test.mjs | fixture?example.com | 測試用的假信箱
-EMAIL | tests/pre-commit-tree-unchanged.test.mjs | fixture?example.com | 測試用的假信箱
 EMAIL | tests/setup-workflow-ci.test.mjs | 'git?github.com | git remote 網址的固定帳號 git，不是人的信箱
 EMAIL | tests/setup-workflow-detect.test.mjs | 'git?github.com | git remote 網址的固定帳號 git，不是人的信箱
 EMAIL | tests/setup-workflow-health.test.mjs | 'git?github.com | git remote 網址的固定帳號 git，不是人的信箱

@@ -8,7 +8,7 @@ import { realTmpdir } from './helpers/real-tmpdir.mjs';
 const root = new URL('..', import.meta.url).pathname;
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
-  GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com',
+  GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@users.noreply.github.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@users.noreply.github.com',
 };
 // 假 bin/check：和真的一樣開始時取樹、通過時記下、最後一行印 CHECK_PASS，另外數跑了幾次。
 const FAKE_CHECK = `#!/usr/bin/env bash
@@ -31,7 +31,7 @@ function fixture(t) {
   mkdirSync(join(repo, 'bin'));
   mkdirSync(join(repo, '.githooks'));
   for (const name of ['check-stamp.mjs', 'git-env.mjs']) cpSync(join(root, 'scripts', name), join(repo, 'scripts', name));
-  cpSync(join(root, '.githooks/pre-commit'), join(repo, '.githooks/pre-commit'));
+  for (const name of ['pre-commit', 'noreply-identity.sh']) cpSync(join(root, '.githooks', name), join(repo, '.githooks', name));
   writeFileSync(join(repo, 'bin/check'), FAKE_CHECK);
   chmodSync(join(repo, 'bin/check'), 0o755);
   writeFileSync(join(repo, '.gitignore'), '.git-check.log\n');

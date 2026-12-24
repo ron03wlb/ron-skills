@@ -8,9 +8,28 @@
 # heavy-slot 給 ron-skills 的名額是 0（~/.config/orca-heavy-check/repo-slots，CoS item 67：完整檢查改走 GitHub Actions）時，原本要經 slot 的情況
 # （子集大、退回完整、算不出子集）改跑 `bin/check --changed --light`：只跑靜態步驟與 docs-rules 測試，不經 slot、不記 stamp，stderr 印
 # `CHECK_DELEGATED <tests <n>|full>`；完整的部分由 PR 的 required check（checks 跑 bin/check --upstream）補位。小子集照舊直接跑。
+# 檢查之前先看提交身分：author 或 committer 的信箱不是 GitHub noreply 就印 COMMIT_IDENTITY_BLOCKED 並拒絕（規則見 noreply-identity.sh）。
 # CHECK_FULL=1 是使用者明確要本機完整跑：名額 0 時帶 --fallback 照舊排隊（排在 spay2 後面）。
 # 啟用：bin/sync-skills 會建連結（#300）；手動是 ln -s ../../.githooks/pre-commit .git/hooks/pre-commit
 set -euo pipefail
+# 規則檔在 hook 正本旁邊；.git/hooks/ 裡的是 bin/sync-skills 建的連結，先跟到正本。
+self=${BASH_SOURCE[0]}
+if [[ -L $self ]]; then link=$(readlink "$self"); [[ $link == /* ]] || link=$(dirname "$self")/$link; self=$link; fi
+source "$(dirname "$self")/noreply-identity.sh"
+# 身分不是 GitHub noreply 就不 commit（retro spay2 7a7eb272#1）。要在 unset 之前查：git -c、--author、--amend 沿用的 author 都由 git 以環境變數帶進來。
+# 不經 pre-commit 的提交（沒有衝突的 merge、cherry-pick、rebase，或略過 hook）由 pre-push 擋。
+bad=
+for role in author committer; do
+  if [[ $role == author ]]; then ident=$(git var GIT_AUTHOR_IDENT); else ident=$(git var GIT_COMMITTER_IDENT); fi
+  email=${ident##*<}
+  noreply_email "${email%%>*}" || bad+="${bad:+,}$role"
+done
+if [[ -n $bad ]]; then
+  { echo "COMMIT_IDENTITY_BLOCKED ${bad}：信箱不是 GitHub noreply，這是公開 repo，沒有 commit。改用 noreply 身分："
+    noreply_identity_help
+    echo '  2. 重跑 git commit；--amend 沿用舊 author 時加 --reset-author。'; } >&2
+  exit 1
+fi
 cd "$(git rev-parse --show-toplevel)"
 # 要 commit 的樹：要在 unset 之前取，`git commit -a` 的 index 是 GIT_INDEX_FILE 指的暫存檔。
 index_tree=$(git write-tree)

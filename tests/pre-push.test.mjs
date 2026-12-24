@@ -14,7 +14,7 @@ const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) =
 function fixture(t, { withHook }) {
   const tmp = mkdtempSync(join(realTmpdir(), 'pre-push-'));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
-  const git = (cwd, ...args) => spawnSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8', env });
+  const git = (cwd, ...args) => spawnSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...args], { encoding: 'utf8', env });
   const origin = join(tmp, 'origin.git'), seed = join(tmp, 'seed'), clone = join(tmp, 'clone');
   git(tmp, 'init', '-q', '--bare', '-b', 'main', origin);
   git(tmp, 'init', '-q', '-b', 'main', seed);
