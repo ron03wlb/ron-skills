@@ -1037,8 +1037,8 @@ test('claim --integration：DONE 留言的 sha 不在整合分支時印 DONE_NOT
   assert.equal(result.stdout, `DONE_NOT_LANDED 7 ${sha('issue/7-wip')}\nCLAIMED 7\n`);
 });
 
-// #692 第 3 項（#665-1）：#507 先做完的一半 fd34a6c（主旨 `(#507)`）早已在 origin/main，#507 仍開著、本文改寫成新的 Agent Brief，
-// claim 卻印 `LANDED 507 fd34a6c…`、exit 4。實查 #507 沒有認領留言也沒有指派：LANDED 來自整合分支的 `(#507)` 主旨，不是 DONE 留言。
+// #692 第 3 項（#665-1）：#507 先做完的一半 8e481f1（主旨 `(#507)`）早已在 origin/main，#507 仍開著、本文改寫成新的 Agent Brief，
+// claim 卻印 `LANDED 507 8e481f1…`、exit 4。實查 #507 沒有認領留言也沒有指派：LANDED 來自整合分支的 `(#507)` 主旨，不是 DONE 留言。
 /** 整合分支上加一個 committer date 是 hoursAgo 的 commit，並把 origin/main 指到整合分支（已推上 main）；回傳 sha。 */
 function landedOnMain(repo, subject, hours) {
   const at = hoursAgo(hours);

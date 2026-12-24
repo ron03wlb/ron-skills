@@ -10,9 +10,9 @@ import { realTmpdir } from './helpers/real-tmpdir.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../scripts/git-bypass-diff.mjs', import.meta.url));
 /** #1037 的 hook：Issue #1041 兩個突變體的基準。 */
-const AT_1037 = '6154ee47';
+const AT_1037 = '4bfd42a8';
 /** #1035 之前：JOINED 指令還放行。 */
-const BEFORE_1035 = 'bec05fac';
+const BEFORE_1035 = 'dbcf2103';
 const JOINED = `python3 -c 'print("cd .; git push","echo --no-verify")' > x; sh x`;
 
 const root = mkdtempSync(join(realTmpdir(), 'git-bypass-diff-test-'));
@@ -46,7 +46,7 @@ describe('git-bypass-diff', { concurrency: 4 }, () => {
     const own = mkdtempSync(join(root, 'own-'));
     const result = await runIn(own, ...same, '--mode', 'fuzz,aim', '--count', '200');
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.match(result.lines[0], /^BASE 6154ee47 CURRENT 6154ee47 seed=1 jobs=1$/);
+    assert.match(result.lines[0], /^BASE 4bfd42a8 CURRENT 4bfd42a8 seed=1 jobs=1$/);
     assert.match(result.stdout, /^MODE fuzz count=200 denied=\d+ threw=0 diff=0 /m);
     assert.match(result.stdout, /^MODE aim count=200 denied=[1-9]\d* threw=0 diff=0 /m);
     assert.equal(result.lines.at(-1), 'RESULT SAME');

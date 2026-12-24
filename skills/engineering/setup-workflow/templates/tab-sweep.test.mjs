@@ -565,7 +565,7 @@ test('lastDoneAt：取最後一行 done、12 AM／12 PM、晚於 now 當昨天�
 // 存檔畫面本身會判閒置；被畫面擋下時原因被 `not-idle` 蓋掉，看不出是哪個。畫面取自該分頁的真實 tail（節錄）。
 const COLLECTOR_SCREEN = [
   '✻ Churned for 2m 44s · done 12:28 PM',
-  '● 三張 Issue 都已收完並合入 main：commit a2feb61，PR #733。PR 用 Closes 關掉了 #729、#728、#726，三張都留言寫了結果。合入前完整 bin/check 通過，CI 的 4',
+  '● 三張 Issue 都已收完並合入 main：commit ef570b1，PR #733。PR 用 Closes 關掉了 #729、#728、#726，三張都留言寫了結果。合入前完整 bin/check 通過，CI 的 4',
   '  項檢查也都過了。',
   '  - 記錄： 這次收集已寫進 triggers.log（RETRO_LOGGED 1129c 3）。',
   '  報告檔：/home/ron/code/ron-skills/.scratch/retro/reports/2026-11-29-1129c.md',

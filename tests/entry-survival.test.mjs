@@ -32,7 +32,7 @@ function run(dir, ...args) {
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
-// #344：fresh 重做把 PILOT-TEMPLATE.md 整檔取 prior（410f613），蓋掉整合分支（c581b85^）上 #346 的 Brief check。
+// #344：fresh 重做把 PILOT-TEMPLATE.md 整檔取 prior（410f613），蓋掉整合分支（424babb^）上 #346 的 Brief check。
 test('#344 整檔取 prior 的整併報出 Brief check', t => {
   const { dir, base } = repo(t, { [TEMPLATE]: fixture('base-PILOT-TEMPLATE') }, {
     [TEMPLATE]: fixture('lost-PILOT-TEMPLATE'), [ROUND]: fixture('lost-PILOT-ROUND-TEMPLATE'),
@@ -42,7 +42,7 @@ test('#344 整檔取 prior 的整併報出 Brief check', t => {
   assert.match(result.stdout, /^ENTRY_CHANGED skills\/engineering\/issue-run\/PILOT-TEMPLATE\.md Brief check$/m);
 });
 
-test('#344 正確整併（c581b85）不報', t => {
+test('#344 正確整併（424babb）不報', t => {
   const { dir, base } = repo(t, { [TEMPLATE]: fixture('base-PILOT-TEMPLATE') }, {
     [TEMPLATE]: fixture('merged-PILOT-TEMPLATE'), [ROUND]: fixture('merged-PILOT-ROUND-TEMPLATE'),
   });

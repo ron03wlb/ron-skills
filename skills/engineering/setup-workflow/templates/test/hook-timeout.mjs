@@ -1,7 +1,7 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 // hook 測試的子行程一律帶逾時，加上一份 shell 形狀語料跑過每個切字的 export（ron-skills #687-1）：
 // claude-hook-git-bypass 的前綴掃描寫成 `assigns ||= /^\w+=/.test(words[at++])`，第一個 `VAR=` 之後短路、`at++` 不再執行，
-// `LC_ALL=C LANG=C git status` 讓 hook 無窮迴圈；測試的 hook() 沒有 timeout，88 個測試全綠，只有 reviewer 抓到（#548 commit 3dae65e）。
+// `LC_ALL=C LANG=C git status` 讓 hook 無窮迴圈；測試的 hook() 沒有 timeout，88 個測試全綠，只有 reviewer 抓到（#548 commit aa37c4e）。
 // spawnHook：spawnSync 帶 HOOK_TIMEOUT_MS，逾時丟出寫明指令的錯誤（測試失敗而不是掛住，也不是 `null !== 0` 這種看不懂的斷言）。
 // unfinishedExports：每個 export 開一個子行程跑過整份語料，逾時的回報「<export> 卡在 <形狀>」。
 // unfinishedHookRuns：整支 hook 以每個形狀當 Bash 指令跑一次，回報逾時的形狀。

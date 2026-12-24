@@ -624,8 +624,8 @@ test('failedLogLines：每種行首最多 20 行、每行最多 300 字，超過
 
 // runner 未取得（PR #738、#761；run 46896815489 job 143515337120 的真實 annotations）：job 是 cancelled、0 個 step，annotation 是 failure 級。
 const NOT_ACQUIRED = [
-  { path: '.github', blob_href: 'https://github.com/ron03wlb/ron-skills/blob/2f9db62f2a74e0c8083d752bac627b5a3e49b672/.github', start_line: 1, start_column: null, end_line: 1, end_column: null, annotation_level: 'failure', title: '', message: 'The job was not acquired by Runner of type hosted even after multiple attempts', raw_details: '' },
-  { path: '.github', blob_href: 'https://github.com/ron03wlb/ron-skills/blob/2f9db62f2a74e0c8083d752bac627b5a3e49b672/.github', start_line: 1, start_column: null, end_line: 1, end_column: null, annotation_level: 'notice', title: '', message: 'Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.', raw_details: '' },
+  { path: '.github', blob_href: 'https://github.com/ron03wlb/ron-skills/blob/502d40f2eae31fd919661ec37369dac95633329c/.github', start_line: 1, start_column: null, end_line: 1, end_column: null, annotation_level: 'failure', title: '', message: 'The job was not acquired by Runner of type hosted even after multiple attempts', raw_details: '' },
+  { path: '.github', blob_href: 'https://github.com/ron03wlb/ron-skills/blob/502d40f2eae31fd919661ec37369dac95633329c/.github', start_line: 1, start_column: null, end_line: 1, end_column: null, annotation_level: 'notice', title: '', message: 'Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.', raw_details: '' },
 ];
 // 沒有容量說明的 runner 未取得（帳務以外、非 GitHub 容量）：只自動重跑一次。
 const NOT_ACQUIRED_PLAIN = [NOT_ACQUIRED[0]];
@@ -1000,7 +1000,7 @@ test('LAND_RERUN_COMMAND：呼叫端指定的重跑指令取代 land 自己的�
   assert.match(last(result), /^STOP checks-timeout 40 → 重跑同一指令接著等（pending：\S+）：node scripts\/pilot-land\.mjs push --title 'batch 1'$/);
 });
 
-// 真實發生過的錯：Push gate 中途斷掉，重跑時重開 PR 或重複合併（#27 commit 8dcea3d「Push gate 中斷可接回」）。
+// 真實發生過的錯：Push gate 中途斷掉，重跑時重開 PR 或重複合併（#27 commit d347010「Push gate 中斷可接回」）。
 test('合併後收尾中斷，重跑：不重開 PR、不重複合併，只補完收尾', t => {
   const { main, wt, body, sh, land, calls, prs, temp, last } = fixture(t, { orcaFails: true });
 
@@ -1206,7 +1206,7 @@ test('PR 只有戳記檔和 main 衝突：合入 origin/main、restamp、跑檢�
   assert.equal(existsSync(wt), false);
 });
 
-// #297：a33b66a 的 bin/check 跑超過 420 秒被中止，land 印 restamp-checks-failed … exit ETIMEDOUT，而同一個 SHA 獨立跑是綠的；失敗與逾時的處理不同。
+// #297：d0c762d 的 bin/check 跑超過 420 秒被中止，land 印 restamp-checks-failed … exit ETIMEDOUT，而同一個 SHA 獨立跑是綠的；失敗與逾時的處理不同。
 test('restamp 後的檢查逾時：STOP restamp-checks-timeout，不 push、不合併', t => {
   const { wt, origin, body, sh, land, calls, last, pushMain, commitFeature } = fixture(t, { seed: STAMP_SEED });
   commitFeature({ 'src/a.txt': 'a1\n', 'stamp.json': stamp({ 'a.txt': 'a1\n', 'b.txt': 'b0\n' }) });

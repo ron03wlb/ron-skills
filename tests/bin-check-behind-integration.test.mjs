@@ -1,7 +1,7 @@
 // bin/check 失敗而輸出有上游漂移行（OVERLAY_FAILED、NEW、MISSING）時，HEAD 落後本機整合分支、而且整合分支那一側動到 overlays/、matt-skills.txt 或 pstack-skills.txt，
 // 就在結果行之前多印一行 `CHECK_BEHIND_INTEGRATION <整合分支> <落後的 commit 數> <路徑>…`（#890-1）。
-// 來源：#888 的 worker 在 a9ededab（base 是 pilot/integration @ ee29e143）跑 bin/check --upstream，log 只有下面 FIXTURE_LOG 的兩行加 CHECK_FAIL ci；
-// 當時本機 pilot/integration 已到 738eeaf2（重做的 overlays/grilling.patch 與 matt-skills.txt），adapter 卻只寫 STOP，沒有一行指出 base 落後。
+// 來源：#888 的 worker 在 f076c1bb（base 是 pilot/integration @ a63baf50）跑 bin/check --upstream，log 只有下面 FIXTURE_LOG 的兩行加 CHECK_FAIL ci；
+// 當時本機 pilot/integration 已到 397c7ebc（重做的 overlays/grilling.patch 與 matt-skills.txt），adapter 卻只寫 STOP，沒有一行指出 base 落後。
 // fixture：暫存 git repo 放真的 bin/check；scripts/heavy-slot.mjs、scripts/ci-run.mjs、bin/sync-skills 都是替身；git 經 PATH 前面的 shim 記下每次呼叫的參數。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,13 +16,13 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !ke
 const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
 
 const OVERLAY_FAILED = 'OVERLAY_FAILED grilling：/home/runner/work/ron-skills/ron-skills/overlays/grilling.patch 無法套用在目前的 Matt 版本，請重做補丁';
-const CI_FAIL = 'CI_FAIL a9ededab05fb157e74e82fa720c143808ca44dd4 https://github.com/ron03wlb/ron-skills/actions/runs/48280954876 Checks_on_upstream_main';
+const CI_FAIL = 'CI_FAIL f076c1bb4e983b36477241d12d244997bca26e52 https://github.com/ron03wlb/ron-skills/actions/runs/48280954876 Checks_on_upstream_main';
 /** #888 那次 ci-run 的 stdout 全文。 */
 const FIXTURE_LOG = [OVERLAY_FAILED, CI_FAIL].join('\n');
 const CHECK_FAIL_CI = 'CHECK_FAIL ci https://github.com/ron03wlb/ron-skills/actions/runs/48280954876 Checks_on_upstream_main';
 const NEW = 'NEW pstack no-prose（上游新增；在 pstack-skills.txt 加入或以 -no-prose 略過）';
 const MISSING = 'MISSING pstack no-prose（上游已移除或改名，請更新 pstack-skills.txt）';
-/** 整合分支領先的兩個 commit 各改一個檔：738eeaf2 相對 ee29e143 和這裡有關的差異。 */
+/** 整合分支領先的兩個 commit 各改一個檔：397c7ebc 相對 a63baf50 和這裡有關的差異。 */
 const REQ_7 = [{ 'overlays/grilling.patch': 'redone\n' }, { 'matt-skills.txt': 'pin 1fffdf0\n' }];
 
 const FAKE_SLOT = `const args = process.argv.slice(2);

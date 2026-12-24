@@ -69,14 +69,14 @@ test('declare-A 只管 bash 系：zsh 有關聯陣列，其他 shell 規則照�
   assert.deepEqual(violations(scan(repoFixture(t), { 'bin/run': '#!/bin/zsh\nsed -i s/a/b/ f\n' })), ['bin/run:2: sed-i']);
 });
 
-// #899 第 2 項：commit 07c20ecc 的 bin/check 第 199 行，Linux（bash 5.2）與 CI 的 ubuntu job 都過，
+// #899 第 2 項：commit f14817d2 的 bin/check 第 199 行，Linux（bash 5.2）與 CI 的 ubuntu job 都過，
 // 只有 PR #896 的 checks-macos（bash 3.2）漏印 CHECK_FAIL、後面的步驟照跑。
 const SUBSHELL_EXIT_07C20ECC = `[[ $sync_status -eq 0 ]] || { step='bin/sync-skills --check'; (exit "$sync_status"); }`;
-test('subshell-exit：07c20ecc 的那一行違規；註解、字串與 $(exit n) 只是提到，帶理由的例外放行', t => {
+test('subshell-exit：f14817d2 的那一行違規；註解、字串與 $(exit n) 只是提到，帶理由的例外放行', t => {
   const head = '#!/usr/bin/env bash\nset -euo pipefail\n';
   assert.deepEqual(violations(scan(repoFixture(t), { 'bin/check': `${head}${SUBSHELL_EXIT_07C20ECC}\n` })), ['bin/check:3: subshell-exit']);
   passes(scan(repoFixture(t), { 'bin/check': head + [
-    // 修正（f1af177f）之後 bin/check 的註解與寫法。
+    // 修正（2c723095）之後 bin/check 的註解與寫法。
     '# 不靠 ERR trap、直接印結果行再結束：bash 3.2（macOS）對 `|| { …; (exit n); }` 既不觸發 ERR trap 也不照 set -e 結束。',
     `if [[ $sync_status -ne 0 ]]; then step='bin/sync-skills --check'; check_fail "$step"; exit "$sync_status"; fi`,
     'echo ok # 不要寫 (exit 3)',

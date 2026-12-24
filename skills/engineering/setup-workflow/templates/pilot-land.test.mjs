@@ -718,7 +718,7 @@ test('checkpoint 有 postland 行：MERGED 之前對每個 done 成員的每條�
   assert.deepEqual(again.lines, [...tail, result.last]);
 });
 
-// #395（batch 342：stage onto 1eff6e7 之後 origin/main 才前進，Push gate 的 land.mjs 印 STOP behind-main，coordinator 再手動跑
+// #395（batch 342：stage onto d31d973 之後 origin/main 才前進，Push gate 的 land.mjs 印 STOP behind-main，coordinator 再手動跑
 // sync-main → pilot-pr-body → land，多兩次背景等待與三次喚醒）：`push` 一個入口串起 pr-body 與 land，behind-main 時自己 sync-main、重產 body、再 land。
 /**
  * PATH 上的假 gh（輸出從 test/gh-samples.mjs 的真實樣本長出來），讓真的 land.mjs 跑完 push → 開 PR → CI → 合併；

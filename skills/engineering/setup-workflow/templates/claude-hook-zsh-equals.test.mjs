@@ -377,7 +377,7 @@ test('引號、註解、heredoc 裡的 log show 與 git log、/usr/bin/log、sud
   }
 });
 
-// #687-1：切字迴圈不前進時 hook 會卡死（git-bypass 3dae65e）；每個解析指令的 export 與整支 hook 都以 shell 形狀語料跑過，必須在逾時內結束。
+// #687-1：切字迴圈不前進時 hook 會卡死（git-bypass aa37c4e）；每個解析指令的 export 與整支 hook 都以 shell 形狀語料跑過，必須在逾時內結束。
 test('shell 形狀語料：每個解析指令的 export 與整支 hook 都在逾時內結束', async () => {
   const dir = mkdtempSync(join(realTmpdir(), 'zsh-equals-shapes-'));
   try {

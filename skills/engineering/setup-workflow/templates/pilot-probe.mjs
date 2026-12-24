@@ -1015,7 +1015,7 @@ const bodyBlockers = body => [...String(body ?? '').matchAll(/Blocked by:([^\n]*
   .flatMap(([, rest]) => [...rest.matchAll(/([\w.-]+\/[\w.-]+)#(\d+)/g)].map(([, nameWithOwner, m]) => ({ nameWithOwner, number: Number(m) })));
 
 /**
- * 外部 blocker 的修正已隨範本同步（#747，investing#515：外部 blocker 早已關閉、修正 `8172aba` 早已在副本釘住的 `75d98fe` 裡，worker 花約 10 輪才確認無 diff）。
+ * 外部 blocker 的修正已隨範本同步（#747，investing#515：外部 blocker 早已關閉、修正 `5e75b5a` 早已在副本釘住的 `58551cd` 裡，worker 花約 10 輪才確認無 diff）。
  * 對象是 pool() 的 ready 桶與 `batched`（開著的 batch 成員）；blocker 取原生 blockedBy 已關閉的節點與本文 `Blocked by:` 行的 ref（狀態另查），只看副本清單 `source` 那個 repo 的。
  * 修正 commit 是 blocker timeline 最後一個 `closed` 事件之前最後一個 commit 屬於 source repo 的 `referenced` 事件（`closed` 的 commit_id 常是 null）；沒有就不印。
  * 修正動到的檔對得上清單某些副本的 `template`，而每個對得上的副本釘住的 commit 對修正的 compare 是 ahead／identical 才印 `EXTERNAL_FIX_SYNCED <n> <repo>#<m>`；

@@ -10,7 +10,7 @@ import { realTmpdir } from './helpers/real-tmpdir.mjs';
 const script = new URL('../scripts/check-commit-message.mjs', import.meta.url).pathname;
 const hook = new URL('../.githooks/commit-msg', import.meta.url).pathname;
 
-// retro spay2 ff00a288#2：46134ee 的訊息前三行原樣（`git commit -F -` 的 heredoc 第一行後沒空行）。
+// retro spay2 ff00a288#2：009ae86 的訊息前三行原樣（`git commit -F -` 的 heredoc 第一行後沒空行）。
 const MSG_46134EE = [
   'chore: retro 1119b git-bypass 只認被執行程式、pilot Entry 指令',
   '- claude-hook-git-bypass.mjs：node --check／-c、變數與陣列指派、-e 內動態 import 不再當成執行 gate 腳本；--whole-output 改用同一套執行判定；--exit-gate 對 update-issue-body／fix-land／check-contracts 的 --help 接管線放行（retro spay2 db0c0090#2、05f4385f#3）。',
@@ -20,7 +20,7 @@ const MSG_46134EE = [
   '',
 ].join('\n');
 
-test('第二行非空就擋（46134ee）；空行分隔的訊息通過；註解行與 scissors 以下不算', () => {
+test('第二行非空就擋（009ae86）；空行分隔的訊息通過；註解行與 scissors 以下不算', () => {
   assert.deepEqual(checkMessage(MSG_46134EE).errors, ['COMMIT_MSG_SECOND_LINE - claude-hook-git-bypass.mjs：node --check／-c、變數與陣列指派、-e 內動態']);
   assert.deepEqual(checkMessage('chore: retro 1119b 修正\n\n- 內文\n'), { errors: [], advisories: [] });
   assert.deepEqual(checkMessage('chore: 只有主旨\n').errors, []);

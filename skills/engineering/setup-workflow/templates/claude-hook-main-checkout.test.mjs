@@ -361,7 +361,7 @@ test('Bash：CLAUDE_PROJECT_DIR 之外的 repo（clone --shared 的 scratch clon
   assert.equal(bash(`cd ${clone} && git checkout -q --detach HEAD`, main).status, 2, '沒有 CLAUDE_PROJECT_DIR 時照舊：任何主 checkout 都擋');
 });
 
-// #687-1：切字迴圈不前進時 hook 會卡死（git-bypass 3dae65e）；每個解析指令的 export 與整支 hook 都以 shell 形狀語料跑過，必須在逾時內結束。
+// #687-1：切字迴圈不前進時 hook 會卡死（git-bypass aa37c4e）；每個解析指令的 export 與整支 hook 都以 shell 形狀語料跑過，必須在逾時內結束。
 test('shell 形狀語料：bashWriteTargets、bashBranchSwitches 與整支 hook 都在逾時內結束', async () => {
   const { root, main } = fixture();
   try {

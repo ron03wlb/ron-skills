@@ -403,7 +403,7 @@ test('landed：一般 land.mjs 的標題或內文提到 pilot-land.mjs push 時�
 // #815：現任 coordinator 以 `tail -c 1500 …/tasks/<id>.output` 讀背景 `pilot-land.mjs push` 的輸出，最後一行 LANDED 命中 landed，
 // 分頁被換成待 Retro。landed 帶 notCoordinator：專案 `.scratch/pilot/coordinator` 的 pid 是本 session（hook 的祖先程序或 $CLAUDE_PID）時不套；HANDED_OFF 照套。
 const TAIL = 'tail -c 1500 /tmp/claude-1001/x/tasks/bv7h9svk7.output';
-const TAIL_OUTPUT = 'PID_EXITED 1\nLANDED 809 6bf82def431fb8b509730779b3d9b2a3018bc97f\n\n[exited with code 0]';
+const TAIL_OUTPUT = 'PID_EXITED 1\nLANDED 809 c8a6ddac84edb468ecf2c71b67651d5fb55428d5\n\n[exited with code 0]';
 // 測試行程是 hook 子行程的父程序，等同 coordinator 的 Claude 程序；99999999 超過 pid_max，不會是任何祖先。
 const coordinatorFile = (project, pid) => {
   mkdirSync(join(project, '.scratch/pilot'), { recursive: true });
@@ -601,7 +601,7 @@ else fail('unexpected');
   assert.doesNotMatch(readFileSync(log, 'utf8'), /terminal /);
 });
 
-// #687-1：切字迴圈不前進時 hook 會卡死（git-bypass 3dae65e）；解析指令的 renamedTitle 以 shell 形狀語料跑過，必須在逾時內結束。
+// #687-1：切字迴圈不前進時 hook 會卡死（git-bypass aa37c4e）；解析指令的 renamedTitle 以 shell 形狀語料跑過，必須在逾時內結束。
 test('shell 形狀語料：renamedTitle 在逾時內結束', () => {
   assert.deepEqual(unfinishedExports(new URL('./claude-hook-tab-state.mjs', import.meta.url), { renamedTitle: ['term_1'] }), []);
 });

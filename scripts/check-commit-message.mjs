@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// commit 訊息格式檢查：主旨後第二行要是空行（retro spay2 ff00a288#2：46134ee 以 `git commit -F -` 提交時 heredoc 第一行後沒空行，
+// commit 訊息格式檢查：主旨後第二行要是空行（retro spay2 ff00a288#2：009ae86 以 `git commit -F -` 提交時 heredoc 第一行後沒空行，
 // 整段條列成了主旨並已推送；pre-commit 只看工作樹，沒有任何訊息檢查）。規則同 spay2 scripts/check-commit-messages.mjs 的「第二行須為空行」。
 // 用法：node scripts/check-commit-message.mjs <訊息檔>   （.githooks/commit-msg 傳 git 給的 $1；`#` 註解行與 scissors 以下不算）
 //       node scripts/check-commit-message.mjs --rev <commit>   （讀已存在 commit 的 %B，查舊 commit 用）

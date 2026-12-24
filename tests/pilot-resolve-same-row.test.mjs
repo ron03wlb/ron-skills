@@ -8,7 +8,7 @@ import { realTmpdir } from './helpers/real-tmpdir.mjs';
 import { resolveFile, KINDS } from '../scripts/pilot-resolve.mjs';
 
 // 同一個 markdown table row 兩邊都改（PILOT-STORE.md 的 `pilot-land.mjs` 列，sync-main 實際衝突：
-// ours=pilot/integration 64b3535 只在一句加括號說明，theirs=origin/main 在同一格的另一句加括號說明）。
+// ours=pilot/integration 03bf6db 只在一句加括號說明，theirs=origin/main 在同一格的另一句加括號說明）。
 const AT = name => readFileSync(new URL(`fixtures/pilot-resolve-same-row/${name}.md`, import.meta.url), 'utf8');
 
 /** base 提交在 main，ours、theirs 各自改一份，在 ours 上 merge theirs 留下衝突的 index；傳回 tree。 */

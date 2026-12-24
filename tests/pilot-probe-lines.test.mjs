@@ -132,8 +132,8 @@ test('錯誤碼與信號名稱不算輸出行關鍵字（#693、#741、#844）',
   assert.deepEqual([...keywords].sort(), ['BUDGET', 'EXITED', 'STOP']);
 });
 
-// 證明（#556 驗收）：de46b4f 的 pilot-probe.mjs 印 BUDGET，檔頭卻沒寫；這裡把現在正本檔頭的 BUDGET 拿掉重現同一個缺口。
-test('檔頭漏寫一個輸出行（de46b4f 的 BUDGET）時報 BUDGET header', () => {
+// 證明（#556 驗收）：3259b92 的 pilot-probe.mjs 印 BUDGET，檔頭卻沒寫；這裡把現在正本檔頭的 BUDGET 拿掉重現同一個缺口。
+test('檔頭漏寫一個輸出行（3259b92 的 BUDGET）時報 BUDGET header', () => {
   const source = read(PROBE).split('\n').map(line => (line.startsWith('//') ? line.replaceAll('BUDGET', 'B') : line)).join('\n');
   assert.deepEqual(keywordGaps(probeKeywords(source), probeDocs(source)), ['BUDGET header']);
 });

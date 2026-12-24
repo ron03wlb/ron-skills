@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 擋直接更新遠端 main（含刪除）：spay2 的 session 曾 `cd ~/code/ron-skills; … git push origin main`，ca1a40a 沒有 PR 就進了 main（#306-1）。
+# 擋直接更新遠端 main（含刪除）：spay2 的 session 曾 `cd ~/code/ron-skills; … git push origin main`，2a17ad5 沒有 PR 就進了 main（#306-1）。
 # Claude hook 只在 ron-skills 這個 project 的 session 生效，別的 project 的 session 擋不到；git hook 跟著 clone，誰 push 都會跑。
 # scripts/land.mjs 與 scripts/pilot-*.mjs 只 push 分支，合併用 gh pr merge，不會走到這裡。
 # 啟用：bin/sync-skills 會建連結（同 pre-commit，#300）；手動是 ln -s ../../.githooks/pre-push .git/hooks/pre-push

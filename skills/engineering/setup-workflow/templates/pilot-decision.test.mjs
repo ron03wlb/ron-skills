@@ -91,7 +91,7 @@ test('--repair 遇到不是表格列或欄數不對的行：印 MALFORMED <行�
 const SESSION = '35d8912b-9501-4a60-ba43-7d71f2491370';
 const OTHER_SESSION = '0aa5650b-0000-4000-8000-000000000000';
 const PROJECT = '-work-repo';
-const ROW_863 = id => ['--decision', 'Stage batch 857（fresh 重派後）', '--reason', 'WORKER 857 DONE，Probe 不再印 CONFLICT', '--evidence', '27dec39；STAGEABLE 857', '--result', `pilot-land 857 背景 ${id} 待回；合入後 HANDOFF 2/2 到期`];
+const ROW_863 = id => ['--decision', 'Stage batch 857（fresh 重派後）', '--reason', 'WORKER 857 DONE，Probe 不再印 CONFLICT', '--evidence', '7508c72；STAGEABLE 857', '--result', `pilot-land 857 背景 ${id} 待回；合入後 HANDOFF 2/2 到期`];
 const ROW_823 = id => ['--decision', 'triage #818 #819（bug、agent brief）並派出 batch 818', '--reason', 'idle wait WAKE POOL_TRIAGE 818 819；repo 名額 1，#819 等下一個名額', '--evidence', 'issuecomment-7439330623、7439331715；pilot-dispatch DISPATCHED 818 term_ca205725', '--result', `watcher ${id}（pilot-watch --batch 818）；#819 選延長等待一次、不做 PENDING_REGISTER；Stage 前先 sync-main（BEHIND_MAIN 3）`];
 const CORRECTION_863 = ['--decision', '更正上一列的 task id', '--reason', '上一列和啟動放同一則訊息，id 是猜的（#823）', '--evidence', '啟動結果：Background ID bxhmu1g1c', '--result', 'pilot-land 857 背景 task id 是 bxhmu1g1c，不是 bv4w1qx3s'];
 const ROW = result => ['--decision', 'd', '--reason', 'r', '--evidence', 'e', '--result', result];

@@ -2038,7 +2038,7 @@ console.log(JSON.stringify({ ok: true, result: { terminal: { tail } } }));
   return { cli, reads: () => (existsSync(log) ? readFileSync(log, 'utf8') : '') };
 }
 
-const SHA = '13c1347e0137c0c1320c01eb1b33cf7874a218de';
+const SHA = '2f9d0b90dc25634d43757a990ac3cc00f8230610';
 const TAIL = [
   '  Review 舊的一輪（不該抄）',
   '  ⎿ 中間的工具輸出',

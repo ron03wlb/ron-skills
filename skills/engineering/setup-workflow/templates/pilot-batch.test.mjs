@@ -20,7 +20,7 @@ const B = 'b'.repeat(40);
 const HEADER = '| Issue | branch | worktree | handle | started | stuck-after | state | candidate |\n|---|---|---|---|---|---|---|---|\n';
 // 空的 candidate 照 pilot-dispatch 寫成 `| |`。
 const row = (n, state, candidate = '') => `| ${n} | issue/${n}-x | /w/issue-${n} | term_${n} | 2026-10-31T11:29:04+08:00 | 90m | ${state} |${candidate ? ` ${candidate} ` : ' '}|`;
-const batchText = (key, current, rows) => `# batch ${key}\ncurrent: ${current}\nintegration: pilot/integration @ 370114b\n\n${HEADER}${rows.join('\n')}\n`;
+const batchText = (key, current, rows) => `# batch ${key}\ncurrent: ${current}\nintegration: pilot/integration @ 48a566a\n\n${HEADER}${rows.join('\n')}\n`;
 
 /** 只有 `.scratch/pilot/` 與給定 batch checkpoint 的 checkout（ORCA_CLI_COMMAND 預設清空：move 才不讀真的 Orca）；`run` 跑 pilot-batch，`read` 讀 batch 檔（不存在回 null）。 */
 function fixture(t, batches, env = {}) {
@@ -67,7 +67,7 @@ test('move 重跑已做完的搬移：舊 batch 成員全是 moved 卻沒關時�
   assert.equal(run('move', '123-131', '123').stdout, 'MOVED 123-131 123 batch-123\n');
 });
 
-// #94 與 #123 改同一列：#94 已 done（candidate 7246dfe），只能寫成 stop 並清掉 candidate，事實記錄失真（#163）。
+// #94 與 #123 改同一列：#94 已 done（candidate b0055d4），只能寫成 stop 並清掉 candidate，事實記錄失真（#163）。
 test('park：done 成員搬到 batch-<n>，state 記 parked after #<m>、candidate 保留，表格下方記原因', t => {
   const { run, read } = fixture(t, { '88-94': batchText('88-94', 'dispatched 2026-10-31T13:57:05+08:00', [row(88, 'done', A), row(94, 'done', B)]) });
   const result = run('park', '88-94', '94', '--after', '123', '--reason', '與 #123 改 PILOT-STORE.md 同一列');

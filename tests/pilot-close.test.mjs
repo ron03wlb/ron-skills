@@ -64,7 +64,7 @@ function fixture(t, { pushed = false, unmerged = false, body = '', siblings = { 
   mkdirSync(join(repo, '.scratch/pilot'), { recursive: true });
   writeFileSync(join(repo, `.scratch/pilot/batch-${key}.md`), `# batch ${key}
 current: pushed ${mergeSha.slice(0, 7)}
-integration: pilot/integration @ 5d2e5d4
+integration: pilot/integration @ 629bfa9
 
 | Issue | branch | worktree | handle | started | stuck-after | state | candidate |
 |---|---|---|---|---|---|---|---|

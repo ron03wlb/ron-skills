@@ -812,7 +812,7 @@ test('staged 的 batch 最後一行 regression 不是 staged SHA 的 exit 0：�
   const { batch, probe, pilot } = fixture(t);
   const staged = 'd4a2f71' + '0'.repeat(33);
   const earlier = '0b8077b' + '0'.repeat(33);
-  const onto = '4c080c6' + '0'.repeat(33);
+  const onto = 'bb1f9d6' + '0'.repeat(33);
   const regress = (key, rows) => writeFileSync(join(pilot, `batch-${key}.md`), readFileSync(join(pilot, `batch-${key}.md`), 'utf8') + rows.map(row => `${row}\n`).join(''));
   batch('94', `staged ${staged} onto ${onto}`, [{ n: 94, state: 'done', candidate: 'abc1234' }]);
   regress('94', [`regression: ${earlier} exit 1`, `regression: ${staged} exit 1`]);
@@ -842,7 +842,7 @@ test('staged、沒有 regression 行、land 還活著：印 REGRESSING，land �
   const { batch, probe, pilot, temp } = fixture(t);
   const staged = 'd4a2f71' + '0'.repeat(33);
   const earlier = '0b8077b' + '0'.repeat(33);
-  const onto = '4c080c6' + '0'.repeat(33);
+  const onto = 'bb1f9d6' + '0'.repeat(33);
   // 活著的 land：命令列帶 pilot-land 的 node 行程；不是 land 的活行程：同一支 node 但命令列沒有 pilot-land。
   const sleeper = name => {
     const file = join(temp, name);
@@ -921,7 +921,7 @@ test('staged、沒有 regression 行、regressing 標記的 land 已死、reg lo
 test('staged、沒有 regression 行、標記判斷不出 land，但 reg-<key>.log 還在寫：印 REGRESSING；log 舊了照舊 RESTAGE none', t => {
   const { batch, probe, pilot } = fixture(t);
   const staged = 'd4a2f71' + '0'.repeat(33);
-  const onto = '4c080c6' + '0'.repeat(33);
+  const onto = 'bb1f9d6' + '0'.repeat(33);
   const append = (key, rows) => writeFileSync(join(pilot, `batch-${key}.md`), readFileSync(join(pilot, `batch-${key}.md`), 'utf8') + rows.map(row => `${row}\n`).join(''));
   const old = new Date(Date.now() - 3600_000);
   for (const key of ['81', '82', '83', '84']) batch(key, `staged ${staged} onto ${onto}`, [{ n: Number(key), state: 'done', candidate: 'abc1234' }]);
@@ -1740,17 +1740,17 @@ test('--status 從存檔與 git 重產 status.md，只列開著的 gate 與沒�
 test('--status 的 batch 行附最後一次 regression 的結果', t => {
   const { batch, pilot, probe } = fixture(t);
   const staged = 'd4a2f71' + '0'.repeat(33);
-  batch('94', `staged ${staged} onto 4c080c6`, [{ n: 94, state: 'done', candidate: 'abc1234' }]);
+  batch('94', `staged ${staged} onto bb1f9d6`, [{ n: 94, state: 'done', candidate: 'abc1234' }]);
   writeFileSync(join(pilot, 'batch-94.md'), readFileSync(join(pilot, 'batch-94.md'), 'utf8') + `regression: 0b8077b exit 1\nregression: ${staged} exit 1\n`);
-  batch('95', `staged ${staged} onto 4c080c6`, [{ n: 95, state: 'done', candidate: 'abc1234' }]);
+  batch('95', `staged ${staged} onto bb1f9d6`, [{ n: 95, state: 'done', candidate: 'abc1234' }]);
   batch('96', `merged ${staged}`, [{ n: 96, state: 'done', candidate: 'abc1234' }]);
   writeFileSync(join(pilot, 'batch-96.md'), readFileSync(join(pilot, 'batch-96.md'), 'utf8') + `regression: ${staged} bin/check\n`);
   batch('97', 'dispatched 2026-10-31T11:32:03+08:00', [{ n: 97, state: 'done', candidate: 'abc1234' }]);
   const result = probe({ args: ['--status'] });
   assert.equal(result.status, 0, result.stderr);
   const status = readFileSync(join(pilot, 'status.md'), 'utf8');
-  assert.match(status, new RegExp(`^- batch 94：staged ${staged} onto 4c080c6，regression d4a2f71 exit 1$`, 'm'));
-  assert.match(status, new RegExp(`^- batch 95：staged ${staged} onto 4c080c6，regression none$`, 'm'));
+  assert.match(status, new RegExp(`^- batch 94：staged ${staged} onto bb1f9d6，regression d4a2f71 exit 1$`, 'm'));
+  assert.match(status, new RegExp(`^- batch 95：staged ${staged} onto bb1f9d6，regression none$`, 'm'));
   assert.match(status, new RegExp(`^- batch 96：merged ${staged}，regression d4a2f71 exit none$`, 'm'));
   assert.match(status, /^- batch 97：dispatched 2026-10-31T11:32:03\+08:00$/m);
 });
@@ -2666,7 +2666,7 @@ test('applyResults：checkpoint 被活著的 pid 鎖住到逾時，傳回 CHECKP
   const dir = mkdtempSync(join(realTmpdir(), 'pilot-probe-lock-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'batch-7.md');
-  const text = '# batch 7\ncurrent: dispatched 2026-11-21T10:00:00+08:00\nintegration: pilot/integration @ 370114b\n\n'
+  const text = '# batch 7\ncurrent: dispatched 2026-11-21T10:00:00+08:00\nintegration: pilot/integration @ 48a566a\n\n'
     + '| Issue | branch | worktree | handle | started | stuck-after | state | candidate |\n|---|---|---|---|---|---|---|---|\n'
     + '| 7 | issue/7-x | /w/issue-7 | term_7 | 2026-11-21T10:00:00+08:00 | 90m | running | |\n';
   writeFileSync(file, text);
@@ -2681,7 +2681,7 @@ test('applyResults：checkpoint 被活著的 pid 鎖住到逾時，傳回 CHECKP
 
 // #590：pilot-dispatch --unit 派出的請求 unit 寫在 batch-req-<n>.md，唯一的成員列 Issue 欄是 `-`（pilot-land／pilot-close 的請求分支列）。
 // Probe 以前只認號碼列，unit 對它不存在；現在以 batch 標題的 req-<n> 當成員號碼，WORKER、--apply、STAGEABLE 照常接手。
-const REQUEST_BATCH = '# batch req-12\ncurrent: dispatched 2026-11-26T10:00:00+08:00\nintegration: pilot/integration @ 370114b\n\n'
+const REQUEST_BATCH = '# batch req-12\ncurrent: dispatched 2026-11-26T10:00:00+08:00\nintegration: pilot/integration @ 48a566a\n\n'
   + '| Issue | branch | worktree | handle | started | stuck-after | state | candidate |\n|---|---|---|---|---|---|---|---|\n'
   + '| - | retro/fix-ci | /w/req-12 | term_u | 2026-11-26T10:00:00+08:00 | 90m | running | |\n';
 
@@ -3640,7 +3640,7 @@ test('batch 一列 stop、一列 done：probe 印 MOVE 不印 STAGEABLE；pilot-
 
 // #747：外部 blocker（副本來源 repo 的 Issue）已關閉、修正 commit 已是副本釘住 commit 的祖先時印 EXTERNAL_FIX_SYNCED。
 // fake gh 回放 GitHub REST 回應（--jq 之後的輸出），不連網；api 以路徑為鍵，沒有的路徑當成 HTTP 404。
-const FIX = '8172aba0a3517729ea807ab91727b9d3d46f9f6e';
+const FIX = '5e75b5a629b2fa30cc62940e816e26ff446a6069';
 const PIN = '75d98fe0000000000000000000000000000000aa';
 // 等價於 investing#515 被 templates#421 擋住：範本來源 repo 換成假名。
 const SOURCE = 'acme/templates';

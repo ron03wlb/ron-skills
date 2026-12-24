@@ -490,7 +490,7 @@ test('同一個條目兩邊都改：不是允許的解法，STOP conflict', t =>
   assert.equal(git(f.stageTree, 'status', '--porcelain'), '');
 });
 
-// #162：PILOT-STORE.md canonical scripts 表格的真實衝突（base a15d600、#123 996b0f8、整合分支 60fb3fb、#94 9a36665），只取 `## Canonical scripts` 這段。
+// #162：PILOT-STORE.md canonical scripts 表格的真實衝突（base a15d600、#123 fb22aba、整合分支 5f18628、#94 39e3a21），只取 `## Canonical scripts` 這段。
 const STORE = 'skills/engineering/issue-pilot/PILOT-STORE.md';
 const STORE_AT = name => readFileSync(new URL(`fixtures/pilot-land-rows/${name}.md`, import.meta.url), 'utf8');
 
@@ -583,7 +583,7 @@ test('表格一邊改了欄數：不逐列合併，STOP conflict', t => {
   assert.equal(f.land().last, 'STOP conflict 2 table.md=member 1:other');
 });
 
-// #175：scripts/pilot-close.mjs 檔頭的真實衝突（base c07e2d7、#131 3b437bb 改第 10 行、#143 9d9e117 在第 10 行後插入兩行）。
+// #175：scripts/pilot-close.mjs 檔頭的真實衝突（base fada742、#131 eb1f2e6 改第 10 行、#143 96a9338 在第 10 行後插入兩行）。
 const CLOSE = 'scripts/pilot-close.mjs';
 const CLOSE_AT = name => readFileSync(new URL(`fixtures/pilot-land-adjacent/${name}.txt`, import.meta.url), 'utf8');
 
@@ -661,7 +661,7 @@ test('改動那一邊能滑動（刪掉重複行之一）：位置有歧義，ST
   assert.equal(f.land().last, 'STOP conflict 2 x.txt=member 1:other');
 });
 
-// review（57be567 P2-1）：插入那一邊含有被改的 base 行的另一份副本時，base 行對齊哪一份都說得通（拆成兩段插入），
+// review（9eaca4c P2-1）：插入那一邊含有被改的 base 行的另一份副本時，base 行對齊哪一份都說得通（拆成兩段插入），
 // `L2 X L Y` 與 `L X L2 Y` 都合理；整塊平移的檢查看不到這種對齊。
 test('插入的行裡有被改的 base 行（拆成兩段插入也對得上）：對齊有歧義，STOP conflict', t => {
   const f = fixture(t, {
@@ -674,7 +674,7 @@ test('插入的行裡有被改的 base 行（拆成兩段插入也對得上）�
   assert.equal(f.land().last, 'STOP conflict 2 x.txt=member 1:other');
 });
 
-// review（57be567 P2-2）：改動換上的行和另一邊插入的行相同，兩邊都套用會讓同一行出現兩次。
+// review（9eaca4c P2-2）：改動換上的行和另一邊插入的行相同，兩邊都套用會讓同一行出現兩次。
 test('改動換上的行和插入的行相同：合起來會重複，STOP conflict', t => {
   const f = fixture(t, {
     base: { 'x.json': '{\n  "version": "1.2.0",\n  "z": 1\n}\n' },
@@ -697,7 +697,7 @@ test('改動換上的條目和插入的條目同名：合起來有兩個同名�
   assert.equal(f.land().last, 'STOP conflict 2 x.md=member 1:entry A');
 });
 
-// review（452e06d）：一邊刪掉的行正是另一邊插入時接著的那一行，兩邊都套用會留下沒有標題的段落（modify/delete 衝突）。
+// review（c2c5d77）：一邊刪掉的行正是另一邊插入時接著的那一行，兩邊都套用會留下沒有標題的段落（modify/delete 衝突）。
 test('一邊刪掉 base 行、另一邊在那行後面插入：刪除不算改動，STOP conflict', t => {
   const f = fixture(t, {
     base: { 'x.md': 'x\n## 標題\ny\n' },
@@ -709,7 +709,7 @@ test('一邊刪掉 base 行、另一邊在那行後面插入：刪除不算改�
   assert.equal(f.land().last, 'STOP conflict 2 x.md=member 1:other');
 });
 
-// review（452e06d）：兩邊動到同一個 `- **<名稱>.**` 條目是同一條目衝突，照 Stage 條目走 Fresh redispatch，不由 adjacent 合掉。
+// review（c2c5d77）：兩邊動到同一個 `- **<名稱>.**` 條目是同一條目衝突，照 Stage 條目走 Fresh redispatch，不由 adjacent 合掉。
 test('一邊改條目的開頭行、另一邊在同一條目裡插入：同一條目衝突，STOP conflict', t => {
   const f = fixture(t, {
     base: { 'x.md': '- **A.** 規則一。\n\n- **B.** b\n' },
@@ -734,7 +734,7 @@ test('一邊改條目 A、另一邊在條目 A 後面插入新條目 C：不同�
   assert.equal(git(f.repo, 'show', `${f.tip()}:x.md`) + '\n', 'intro\n- **A.** 規則二。\n- **C.** c\n- **B.** b\n');
 });
 
-// review 2（f4fdf22）：改動的刪除與新增部分能各自滑動（被刪或換上的行等於旁邊沒動的行），兩種最短 diff 合出不同順序。
+// review 2（2cab081）：改動的刪除與新增部分能各自滑動（被刪或換上的行等於旁邊沒動的行），兩種最短 diff 合出不同順序。
 for (const [name, base, ours, theirs] of [
   ['被刪的行和旁邊的行相同', 'P\nQ\nc\nc\nR\nS\n', 'P\nQ\nX\nc\nR\nS\n', 'P\nQ\nc\nY\nc\nR\nS\n'],
   ['換上的行和旁邊的行相同', 'P\nQ\nA\nB\nR\nS\n', 'P\nQ\nB\nB\nR\nS\n', 'P\nQ\nA\nY\nB\nR\nS\n'],
@@ -752,7 +752,7 @@ for (const [name, base, ours, theirs] of [
   });
 }
 
-// review 2（f4fdf22）：插在條目 X 的標頭和內文之間的新條目把 X 切成兩半，另一邊改的 X 內文會接到新條目底下。
+// review 2（2cab081）：插在條目 X 的標頭和內文之間的新條目把 X 切成兩半，另一邊改的 X 內文會接到新條目底下。
 test('插入的新條目切開另一邊正在改的條目：同一條目衝突，STOP conflict', t => {
   const f = fixture(t, {
     base: { 'x.md': '- **X.** head\n  body old\n' },

@@ -1,4 +1,4 @@
-// .githooks/pre-push 擋直接更新遠端 main（#306-1）：spay2 的 session 曾 `cd ~/code/ron-skills; … git push origin main`，ca1a40a 沒有 PR 就進了 main。
+// .githooks/pre-push 擋直接更新遠端 main（#306-1）：spay2 的 session 曾 `cd ~/code/ron-skills; … git push origin main`，2a17ad5 沒有 PR 就進了 main。
 // Claude hook 只在 ron-skills 這個 project 生效，別的 project 的 session 擋不到，所以用 git hook。fixture：本地 bare repo 當 origin，不碰 GitHub。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -33,7 +33,7 @@ function fixture(t, { withHook }) {
 
 const remoteHead = (git, origin, branch) => git(origin, 'rev-parse', '-q', '--verify', `refs/heads/${branch}`).stdout.trim();
 
-test('沒有 hook 時，在 clone 裡 commit 後 git push origin main 會成功（重現 ca1a40a）', t => {
+test('沒有 hook 時，在 clone 裡 commit 後 git push origin main 會成功（重現 2a17ad5）', t => {
   const { origin, clone, git, commit } = fixture(t, { withHook: false });
   commit('direct');
   const push = git(clone, 'push', 'origin', 'main');

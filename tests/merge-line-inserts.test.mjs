@@ -9,8 +9,8 @@ import { realTmpdir } from './helpers/real-tmpdir.mjs';
 import { mergeText } from '../scripts/merge-line-inserts.mjs';
 
 // fixture 是真實衝突裁到衝突區塊的三方各列與當時手工合併的結果（#557）：
-//   408-pilot-store       git cherry-pick 108161c（#408）到 d7bd159：PILOT-STORE.md 的 pilot-hold、pilot-probe 兩列，期望 2db5e1d
-//   556-<檔>              base 425387e、ours 0974271、theirs 423648d（#556）：pilot-round.md、PILOT-STORE.md、PILOT-ROUND-TEMPLATE.md 各一列，期望 eb879be
+//   408-pilot-store       git cherry-pick 108161c（#408）到 5c3df7e：PILOT-STORE.md 的 pilot-hold、pilot-probe 兩列，期望 2db5e1d
+//   556-<檔>              base b11043d、ours 0974271、theirs 423648d（#556）：pilot-round.md、PILOT-STORE.md、PILOT-ROUND-TEMPLATE.md 各一列，期望 6618555
 const FIXTURE = (name, part) => readFileSync(new URL(`fixtures/merge-line-inserts/${name}/${part}.txt`, import.meta.url), 'utf8');
 
 for (const name of ['408-pilot-store', '556-pilot-round', '556-PILOT-STORE', '556-PILOT-ROUND-TEMPLATE']) {
@@ -108,10 +108,10 @@ const show = (ref, path) => {
   return result.status === 0 ? result.stdout : undefined;
 };
 for (const [base, ours, theirs, expect, path] of [
-  ['108161c^', 'd7bd159', '108161c', '2db5e1d', 'skills/engineering/issue-pilot/PILOT-STORE.md'],
-  ['425387e', '0974271', '423648d', 'eb879be', 'docs/agents/pilot-round.md'],
-  ['425387e', '0974271', '423648d', 'eb879be', 'skills/engineering/issue-pilot/PILOT-STORE.md'],
-  ['425387e', '0974271', '423648d', 'eb879be', 'skills/engineering/issue-run/PILOT-ROUND-TEMPLATE.md'],
+  ['108161c^', '5c3df7e', '108161c', '2db5e1d', 'skills/engineering/issue-pilot/PILOT-STORE.md'],
+  ['b11043d', '0974271', '423648d', '6618555', 'docs/agents/pilot-round.md'],
+  ['b11043d', '0974271', '423648d', '6618555', 'skills/engineering/issue-pilot/PILOT-STORE.md'],
+  ['b11043d', '0974271', '423648d', '6618555', 'skills/engineering/issue-run/PILOT-ROUND-TEMPLATE.md'],
 ]) {
   test(`整檔：${path}（base ${base}、ours ${ours}、theirs ${theirs}）合出 ${expect} 的版本`, t => {
     const texts = [base, ours, theirs, expect].map(ref => show(ref, path));

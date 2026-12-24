@@ -7,7 +7,7 @@ import { env, git, write } from './helpers/git-fixture.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
 
 const script = new URL('../scripts/port-entries.mjs', import.meta.url).pathname;
-// #344 的真實情形：c581b85^ 的 pilot.md（base），c581b85 把 **Probe.**、**Stage.** 搬到 pilot-round.md、pilot.md 留同名指標條目。
+// #344 的真實情形：424babb^ 的 pilot.md（base），424babb 把 **Probe.**、**Stage.** 搬到 pilot-round.md、pilot.md 留同名指標條目。
 const fixture = name => readFileSync(new URL(`fixtures/port-entries-344/${name}.md.txt`, import.meta.url), 'utf8');
 const PILOT = 'docs/agents/pilot.md';
 const ROUND = 'docs/agents/pilot-round.md';

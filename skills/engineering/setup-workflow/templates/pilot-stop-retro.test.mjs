@@ -49,7 +49,7 @@ function fixture(t, { issues = [], ghFails = false, state = 'stop', tuiStuck = f
   mkdirSync(join(checkout, '.scratch/pilot'), { recursive: true });
   writeFileSync(join(checkout, 'docs/agents/issue-tracker.md'), tracker);
   const row = `| 515 | issue/515-x | ${worktree} | term_515 | 2026-12-01T10:00:00+08:00 | 90m | ${state} | |`;
-  writeFileSync(join(checkout, '.scratch/pilot/batch-515.md'), `# batch 515\ncurrent: dispatched 2026-12-01T10:00:00+08:00\nintegration: pilot/integration @ 370114b\n\n${HEADER}${row}\n`);
+  writeFileSync(join(checkout, '.scratch/pilot/batch-515.md'), `# batch 515\ncurrent: dispatched 2026-12-01T10:00:00+08:00\nintegration: pilot/integration @ 48a566a\n\n${HEADER}${row}\n`);
   const config = join(temp, 'claude');
   const bin = join(temp, 'bin');
   mkdirSync(bin);

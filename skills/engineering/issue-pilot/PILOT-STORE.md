@@ -128,13 +128,13 @@ Regenerated from the store and git at each drain, never edited by hand (`pilot-p
 
 ```
 - batch 77-124：dispatched 2026-10-31T11:32:03+08:00
-  - #77 done d2121d1
+  - #77 done a06fca6
   - #124 stop
 - gate G2 #12 要不要拆？（開了 1h35m）
 - request 2026-10-30T17:26:01+08:00   hold 到 #27 合入   source ad
-- origin/main 370114b
-- main 370114b
-- pilot/integration 370114b
+- origin/main 48a566a
+- main 48a566a
+- pilot/integration 48a566a
 ```
 
 - One bullet per batch whose `current:` is not `closed`, with its `current:` value (`(沒有 current:)` when the line is missing) followed by its last `regression:` line as `，regression <sha, 7 characters> exit <code|none>` (`，regression none` for a `staged` batch without one; nothing for other batches without one), and one sub-bullet per member, `moved` ones included: `#<n> <state>` and its candidate, a SHA shortened to 7 characters and any other text as written; `- 沒有開著的 batch` when there is none.
@@ -173,7 +173,7 @@ The batch checkpoint, one per batch. `<key>` is the members' Issue numbers in as
 ```
 # batch 53-55
 current: dispatched 2026-10-30T21:12:24+08:00
-integration: pilot/integration @ 202f8ec
+integration: pilot/integration @ 71e66dc
 
 | Issue | branch | worktree | handle | started | stuck-after | state | candidate |
 |---|---|---|---|---|---|---|---|

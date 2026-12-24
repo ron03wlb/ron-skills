@@ -6,7 +6,7 @@ consumer repo 的 setup-workflow 範本副本落後正本時沒有任何提示�
 
 ## 證據
 
-- investing retro-collect 1206a：本 repo `scripts/claude-hook-zsh-equals.mjs` 還建議 `(N)` glob 限定詞，但正本 189a8d8（2026-12-01，ron-skills#742）早已改成 `nobareglobqual`、連 `(N)` 一起擋；`adapter-line.mjs` 副本因此少了 `--head`（investing#836 的 `ADAPTER_LINE_NOT_FOUND --head`）。兩份落後 5 天。
+- investing retro-collect 1206a：本 repo `scripts/claude-hook-zsh-equals.mjs` 還建議 `(N)` glob 限定詞，但正本 eeec6c4（2026-12-01，ron-skills#742）早已改成 `nobareglobqual`、連 `(N)` 一起擋；`adapter-line.mjs` 副本因此少了 `--head`（investing#836 的 `ADAPTER_LINE_NOT_FOUND --head`）。兩份落後 5 天。
 - 本次（investing retro-collect 1207a，2026-12-07，ron-skills HEAD＝origin/main）`node skills/engineering/setup-workflow/scripts/copy-templates.mjs <investing worktree> --dry-run --no-tests pilot-probe.mjs pilot-land.mjs` 對 investing develop 872eb83a 印 `UPDATE`：`scripts/ci-run.mjs`、`scripts/land.mjs`、`scripts/orca-session-send.mjs`、`scripts/pilot-land.mjs`、`scripts/pilot-probe.mjs`、`scripts/worktree-overlap.mjs`。
 - 同類紀錄：investing#803（tab-state 副本落後，改名成功仍報 MISMATCH）、#697、#810（事後一批補同步）。
 
@@ -16,7 +16,7 @@ coordinator 的 probe（`templates/pilot-probe.mjs`）或 consumer 的每日排�
 
 ## 驗收
 
-- 以 investing develop 872eb83a 對 ron-skills 949c8db 為 fixture（上面六份 UPDATE），新行印 `TEMPLATES_BEHIND 6 …`；全部 SAME 時不印。
+- 以 investing develop 872eb83a 對 ron-skills f24ae27 為 fixture（上面六份 UPDATE），新行印 `TEMPLATES_BEHIND 6 …`；全部 SAME 時不印。
 - 檢查不連網時（沒有 ron-skills checkout 或 fetch 失敗）印一行可辨識的略過原因，不讓 probe 失敗。
 - 與 ron-skills#844 共用 `templates/pilot-probe.mjs`，排在它之後。
 

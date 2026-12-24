@@ -1,7 +1,7 @@
 // scripts/check-adapter-script-paths.mjs 以真實錯誤當 fixture（#854）：fixtures/adapter-script-paths/ 是兩條修正前的 adapter 條目原文（各一行），
 // 都把 skills/engineering/setup-workflow/scripts/copy-templates.mjs 寫成裸檔名，session 照著跑 `node scripts/copy-templates.mjs` 得到 MODULE_NOT_FOUND：
 //   pilot-conflict-fresh-redispatch-before-854.md：9cdc19e 的 docs/agents/pilot-conflict.md **Fresh redispatch.**（coordinator 7f4f727d）
-//   pilot-retro-collect-before-843.md：cd2334e（retro 1208a 的 6aca1c6 修正前）的 docs/agents/pilot-retro-collect.md **Retro collect.**（retro-collect 1206a、1206b）
+//   pilot-retro-collect-before-843.md：c1c3841（retro 1208a 的 5938337 修正前）的 docs/agents/pilot-retro-collect.md **Retro collect.**（retro-collect 1206a、1206b）
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

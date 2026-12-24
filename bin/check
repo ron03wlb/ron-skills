@@ -82,7 +82,7 @@ proc_tree() {
     END { n = split(root, q, " "); for (i = 1; i <= n; i++) { if (q[i] != self) print q[i]; m = split(kids[q[i]], c, " "); for (j = 1; j <= m; j++) q[++n] = c[j] } }'
 }
 # $1 是這次失敗的輸出：有上游漂移行、HEAD 落後整合分支、那一側動到 overlays/、matt-skills.txt 或 pstack-skills.txt 時印 CHECK_BEHIND_INTEGRATION（見檔頭，#890：
-# #888 的 worker 的 base 是 pilot/integration @ ee29e143，CI 回 OVERLAY_FAILED grilling 時重做的補丁 11 分鐘前就在本機整合分支，沒有一行指出 base 落後）。
+# #888 的 worker 的 base 是 pilot/integration @ a63baf50，CI 回 OVERLAY_FAILED grilling 時重做的補丁 11 分鐘前就在本機整合分支，沒有一行指出 base 落後）。
 # 只在失敗時呼叫，沒有漂移行就不碰 git；任何一步查不到（沒有那條分支、沒有共同祖先）都當成不印，git 的錯誤訊息不外漏。呼叫端加 `|| true`。
 behind_integration() {
   local branch=${CHECK_INTEGRATION_BRANCH:-pilot/integration} behind= paths=
@@ -277,7 +277,7 @@ node scripts/check-adapter-script-paths.mjs
 fi
 # 只讀文件與清單的規則不到兩秒，在整條測試之前先跑：副本與 sha256（#267：第四次踩到）、pilot.md 大小、docs/agents 的裸 gh 寫入與 allow 規則清單（#274：改 adapter 文字等一分鐘才報，
 # 本機只跑 check-coordinator-permissions.mjs 看不到 allow 清單那條，開了 PR #280 才在 CI 失敗）、PILOT-TEMPLATE 本文預算（#567：在 setup-workflow-stations.test.mjs，原本要等整條 tests 才報）、
-# pilot 腳本輸出行與 PILOT-STORE.md 契約（#757：heavy-slot 名額 0 時 --changed 把測試全交給 PR，#747 新增 Probe 行漏寫進 PILOT-STORE.md 與 pilot-round.md，到 CI 才報）、adapter 條目摘要長度（#938：adapter-entry-summaries.test.mjs 起 adapter-line.mjs 子行程所以不會自動併入，CHECK_DELEGATED 下只在 CI 跑，Probe 摘要超過 1 KB 晚一輪 CI 才發現，527d4bb6）。通過時不印（整組測試裡會再跑一次），失敗時印 node 的 failing tests 段。
+# pilot 腳本輸出行與 PILOT-STORE.md 契約（#757：heavy-slot 名額 0 時 --changed 把測試全交給 PR，#747 新增 Probe 行漏寫進 PILOT-STORE.md 與 pilot-round.md，到 CI 才報）、adapter 條目摘要長度（#938：adapter-entry-summaries.test.mjs 起 adapter-line.mjs 子行程所以不會自動併入，CHECK_DELEGATED 下只在 CI 跑，Probe 摘要超過 1 KB 晚一輪 CI 才發現，5e1889c2）。通過時不印（整組測試裡會再跑一次），失敗時印 node 的 failing tests 段。
 step=docs-rules
 if want docs-rules; then
 docs_rules=(tests/template-copies.test.mjs tests/pilot-split.test.mjs tests/setup-workflow-stations.test.mjs tests/gh-tracker.test.mjs tests/check-coordinator-permissions.test.mjs tests/pilot-probe-adapter-entries.test.mjs tests/pilot-push-gate-scripts.test.mjs tests/pilot-project-flags.test.mjs tests/pilot-store-usage.test.mjs tests/pilot-probe-lines.test.mjs tests/pilot-store-contract.test.mjs tests/adapter-entry-summaries.test.mjs)

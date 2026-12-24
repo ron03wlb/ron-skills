@@ -1735,7 +1735,7 @@ test('hook：8fe6c812#1 原指令拒絕並印出改法，加引號版放行', ()
   assert.equal(hook(JSON.stringify({ tool_input: { command: quoted } }), ARGS).status, 0);
 });
 
-// #687-1：3dae65e 的前綴掃描在兩個以上 `VAR=` 時不前進，hook 無窮迴圈，沒有逾時的測試照樣全綠。
+// #687-1：aa37c4e 的前綴掃描在兩個以上 `VAR=` 時不前進，hook 無窮迴圈，沒有逾時的測試照樣全綠。
 // 每個切字的 export 與整支 hook 都以 shell 形狀語料跑過，必須在 HOOK_TIMEOUT_MS 內結束。
 test('shell 形狀語料：每個切字的 export 都在逾時內結束', () => {
   const failures = unfinishedExports(new URL('./claude-hook-git-bypass.mjs', import.meta.url), {

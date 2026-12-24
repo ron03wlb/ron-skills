@@ -301,7 +301,7 @@ test('#281：開頭的 `// copy-templates: requires <檔名>...` 宣告一定要
   assert.match(missing.stderr, /正本不存在：templates\/missing\.mjs/);
 });
 
-// retro spay2 ff00a288#1：92bb39d^ 的 claude-hook-git-bypass.test.mjs 第 665（註解）、667、672（fixture 字串）行含字面動態 import，recopy exit 2 印 batch-watch。
+// retro spay2 ff00a288#1：c38e493^ 的 claude-hook-git-bypass.test.mjs 第 665（註解）、667、672（fixture 字串）行含字面動態 import，recopy exit 2 印 batch-watch。
 test('動態 import 只認程式碼：註解行與字串裡的 import(\'./…\') 不算相依；正本不存在時附引用檔:行', t => {
   const { source, target, copier } = fixture(t);
   const templates = join(source, 'skills/engineering/setup-workflow/templates');

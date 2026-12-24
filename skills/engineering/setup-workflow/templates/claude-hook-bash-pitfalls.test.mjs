@@ -215,7 +215,7 @@ test('非 Bash 工具、輸入不合法、沒有 command 時 exit 0 不輸出', 
   }
 });
 
-// #687-1：切字迴圈不前進時 hook 會卡死（git-bypass 3dae65e）；每個解析指令的 export 與整支 hook 都以 shell 形狀語料跑過，必須在逾時內結束。
+// #687-1：切字迴圈不前進時 hook 會卡死（git-bypass aa37c4e）；每個解析指令的 export 與整支 hook 都以 shell 形狀語料跑過，必須在逾時內結束。
 test('shell 形狀語料：每個解析指令的 export 與整支 hook 都在逾時內結束', async () => {
   const dir = mkdtempSync(join(realTmpdir(), 'bash-pitfalls-shapes-'));
   try {
