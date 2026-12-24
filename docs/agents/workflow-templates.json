@@ -180,6 +180,11 @@
       "commit": "2fc8c7699d24e52656a872cf44dc764bda84ecb6",
       "sha256": "fcbbb2d205388b3af54092522e34dc95de78034ecb16eee7f4dd817e0ed4521c"
     },
+    "scripts/no-desktop.sh": {
+      "template": "skills/engineering/setup-workflow/templates/no-desktop.sh",
+      "commit": "12e6129deafa681a10396e827266a631ece8791b",
+      "sha256": "6bcaec0779059183009e6646a844d490c90e94b75fa03417d9843cb22bd848ff"
+    },
     "scripts/orca-session-send.mjs": {
       "template": "skills/engineering/setup-workflow/templates/orca-session-send.mjs",
       "commit": "9eff3d823520c9ec2c5525c5551f1eacc95f393c",

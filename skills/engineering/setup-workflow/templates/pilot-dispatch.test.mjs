@@ -6,6 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { FAST, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
+import { noDesktop } from './test/no-desktop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { copyScripts } from './test/script-deps.mjs';
 
@@ -1957,7 +1958,7 @@ test('--fresh 不帶 --note：草稿附沿用 prior 的 patch 指令，排除 pr
   // 沒改的副本（scripts/other.mjs）不列；正本照套。
   assert.doesNotMatch(draft, /:!scripts\/other\.mjs|:!templates\//);
   assert.match(draft, /## 怎麼整併\n+$/);
-  const applied = spawnSync('sh', ['-c', patch.replace('git diff ', 'git diff --name-only ').replace(' | git apply -3', '')], { cwd: fx.repo, encoding: 'utf8', env });
+  const applied = spawnSync(...noDesktop('sh', ['-c', patch.replace('git diff ', 'git diff --name-only ').replace(' | git apply -3', '')]), { cwd: fx.repo, encoding: 'utf8', env });
   assert.equal(applied.status, 0, applied.stderr);
   assert.deepEqual(applied.stdout.trim().split('\n'), ['plain.txt', 'templates/tool.mjs']);
 });

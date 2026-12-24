@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { noDesktop } from '../skills/engineering/setup-workflow/templates/test/no-desktop.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
 
 // bin/check 最後一行把各組測試的 `ℹ tests <n>` 用 + 串成 `CHECK_PASS tests <a>+<b>+…`，pilot 的 Regression 照抄進 regression: 行。
@@ -24,7 +25,7 @@ echo 'usage: paste [-s] [-d delimiters] file ...' >&2; exit 1
 `);
   chmodSync(join(bin, 'paste'), 0o755);
   const PATH = bsd ? `${bin}:${process.env.PATH}` : process.env.PATH;
-  return spawnSync('bash', ['-c', line], { encoding: 'utf8', env: { ...process.env, PATH, tmp } });
+  return spawnSync(...noDesktop('bash', ['-c', line]), { encoding: 'utf8', env: { ...process.env, PATH, tmp } });
 }
 
 test('bin/check 有 CHECK_PASS 那一行', () => {
@@ -50,7 +51,7 @@ function checkFail(t, log, { step = '', command = 'node scripts/check-links.mjs'
   const tmp = mkdtempSync(join(realTmpdir(), 'check-fail-'));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
   if (log !== undefined) writeFileSync(join(tmp, 'tests.log'), log);
-  return spawnSync('bash', ['-c', `${failFn}step=${JSON.stringify(step)}; check_fail ${JSON.stringify(command)}`], { encoding: 'utf8', env: { ...process.env, tmp } });
+  return spawnSync(...noDesktop('bash', ['-c', `${failFn}step=${JSON.stringify(step)}; check_fail ${JSON.stringify(command)}`]), { encoding: 'utf8', env: { ...process.env, tmp } });
 }
 
 test('bin/check 以 ERR trap 呼叫 check_fail', () => {

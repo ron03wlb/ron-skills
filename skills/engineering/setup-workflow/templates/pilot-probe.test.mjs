@@ -9,6 +9,7 @@ import { basename, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { FAST, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
+import { noDesktop } from './test/no-desktop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { copyScripts } from './test/script-deps.mjs';
 import { ALWAYS_LINES, applyResults, changedUnits, externalFixLines, parseBatch, resultMatch, savedResult, stageLines, stateResult, workerState } from './pilot-probe.mjs';
@@ -379,7 +380,7 @@ test('handle 失效：checkout 路徑含空格時，箭頭後的指令引用後�
   const spaced = join(repo, '..', "main check'out");
   renameSync(repo, spaced);
   const line = lines(probe({ checkout: spaced })).find(line => line.startsWith('WORKER 946 '));
-  const printed = spawnSync('sh', ['-c', `printf '%s\\n' ${line.split('→ ')[1]}`], { encoding: 'utf8' }).stdout.split('\n');
+  const printed = spawnSync(...noDesktop('sh', ['-c', `printf '%s\\n' ${line.split('→ ')[1]}`]), { encoding: 'utf8' }).stdout.split('\n');
   assert.deepEqual(printed.slice(0, 6), ['node', 'scripts/pilot-batch.mjs', spaced, 'gone', '946', '946']);
 });
 
@@ -1609,7 +1610,7 @@ test('Pilot 段宣告 Adapter ref 為遠端 ref 時，ADAPTER_AHEAD 比那個 re
   const line = aheadLine(repo, 'docs/agents/pilot-rules.md', 'Stage', 'origin/develop', 'origin develop');
   assert.deepEqual(lines(result).filter(l => l.startsWith('ADAPTER_AHEAD')), [line]);
   // ` ｜ ` 之後的指令可以直接跑，存下的是 origin/develop 那份。
-  const run = spawnSync('sh', ['-c', line.split(' ｜ ')[1]], { encoding: 'utf8', env });
+  const run = spawnSync(...noDesktop('sh', ['-c', line.split(' ｜ ')[1]]), { encoding: 'utf8', env });
   assert.equal(run.status, 0, run.stderr);
   assert.equal(readFileSync(join(repo, '.scratch/pilot/adapter/pilot-rules.md'), 'utf8'), rules('v2'));
   // fetch 失敗：印 FETCH_FAILED adapter-ref，照上次 fetch 的 ref 比（review-only 輪 P3）。
