@@ -30,7 +30,7 @@ Cross-repo work started here (upstream upgrades, `/retro-collect`, comparing div
 
 - spay2（consumer，GitLab）：`~/code/spay2`。不在就從 `http://192.168.200.202/spay/spay2.git` clone；改之前先讀它的 adapter。
 - investing（consumer）：只在 macOS，`~/Documents/Workspace/personal-wiki/investing`。remote 待使用者補；改之前先讀它的 adapter。
-- personal-life（consumer，Obsidian vault）：只在 WSL，`/mnt/c/Users/ron.chang/personal-wiki/personal-life`。不在就從 `https://github.com/ron03wlb/personal-life.git` clone；改之前先讀它的 adapter。
+- personal-life（consumer，Obsidian vault）：只在 WSL，你的 Windows 使用者資料夾底下的 `personal-wiki/personal-life`。不在就從 `https://github.com/ron03wlb/personal-life.git` clone；改之前先讀它的 adapter。
 - pstack（上游，唯讀）：`~/code/pstack`。不在就從 `backnotprop/pstack` clone；改之前先讀它的 adapter。
 - Matt skills fork（上游，唯讀，fork 自 `mattpocock/skills`）：`~/code/skills`。不在就從 `ron03wlb/skills` clone；改之前先讀它的 adapter。
 

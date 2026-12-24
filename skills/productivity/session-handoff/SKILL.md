@@ -96,7 +96,7 @@ On pickup: read the snapshot, re-check each item/worker/thread is still live (it
 
 ## Context hook
 
-`scripts/context-handoff-hook.mjs` is the single source; each bot's `.claude/settings.json` Stop hook points at it through the synced skill (on Windows: `node "C:/Users/ron.chang/.claude/skills/session-handoff/scripts/context-handoff-hook.mjs"`). Other Stop hooks stay as their own entries. The bot home is `$CLAUDE_PROJECT_DIR` (else the hook input's `cwd`); per-session state is under `<home>/.scratch/context-handoff/`.
+`scripts/context-handoff-hook.mjs` is the single source; each bot's `.claude/settings.json` Stop hook points at it through the synced skill (on Windows: `node "<your Windows user folder>/.claude/skills/session-handoff/scripts/context-handoff-hook.mjs"`, with that folder written out in full). Other Stop hooks stay as their own entries. The bot home is `$CLAUDE_PROJECT_DIR` (else the hook input's `cwd`); per-session state is under `<home>/.scratch/context-handoff/`.
 
 - **Mode**: `"mode"` in the same `<home>/.claude/context-handoff.json`, `"ask"` or `"auto"`; absent means `"ask"`, and any other value warns and falls back to `"ask"`. `ask` only tells the bot to remind the owner (the reason names neither this skill nor `new-chat`); `auto` tells it to run this skill and `orca bot new-chat` itself.
 - **Threshold, first match wins**: env `CONTEXT_HANDOFF_THRESHOLD` > `<home>/.claude/context-handoff.json` `{ "threshold": 200000 }` (each bot pins 200000) > computed from this bot's own transcripts > 200000.
