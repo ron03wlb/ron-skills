@@ -165,6 +165,8 @@ test('pre-commit：bin/check 失敗時把 stdout 的 CHECK_FAIL 印到 stderr；
   const repo = join(scratch(t), 'repo');
   mkdirSync(join(repo, 'bin'), { recursive: true });
   spawnSync('git', ['init', '-q', repo], { env });
+  // hook 會看提交身分（.githooks/noreply-identity.sh）
+  for (const [key, value] of [['user.name', 'fixture'], ['user.email', 'fixture@users.noreply.github.com']]) spawnSync('git', ['-C', repo, 'config', key, value], { env });
   const hook = join(root, '.githooks/pre-commit');
   const fake = script => writeFileSync(join(repo, 'bin/check'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
   fake('echo noise; echo CHECK_FAIL step; exit 1');

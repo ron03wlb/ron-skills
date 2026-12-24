@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
 
 const hook = new URL('../.githooks/pre-commit', import.meta.url).pathname;
+const identityRule = new URL('../.githooks/noreply-identity.sh', import.meta.url).pathname; // hook 從自己旁邊讀它
 // 本檔自己也會在 pre-commit hook 裡跑：清掉繼承來的 GIT_* 與會改變分支的 CHECK_*。
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_') && !key.startsWith('CHECK_')));
 
@@ -17,6 +18,7 @@ function fixture(t, { plan, slotExit = 0 }) {
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   for (const dir of ['.githooks', 'bin', 'scripts']) mkdirSync(join(repo, dir));
   copyFileSync(hook, join(repo, '.githooks/pre-commit'));
+  copyFileSync(identityRule, join(repo, '.githooks/noreply-identity.sh'));
   writeFileSync(join(repo, 'bin/check'), `#!/usr/bin/env bash\necho "$*" >> "${repo}/check-calls"\necho "CHECK_SUBSET steps base tests 1"\necho "CHECK_PASS_SUBSET tests 3"\n`);
   chmodSync(join(repo, 'bin/check'), 0o755);
   if (plan !== undefined) writeFileSync(join(repo, 'scripts/check-subset.mjs'), plan === 'error' ? 'process.exit(1);\n' : `console.log(${JSON.stringify(plan)});\n`);
@@ -32,6 +34,7 @@ const command = args.slice(args.indexOf('--') + 1);
 process.exit(spawnSync(command[0], command.slice(1), { stdio: 'inherit' }).status);
 `);
   spawnSync('git', ['-C', repo, 'init', '-q'], { env });
+  for (const [key, value] of [['user.name', 'fixture'], ['user.email', 'fixture@users.noreply.github.com']]) spawnSync('git', ['-C', repo, 'config', key, value], { env });
   const run = (extra = {}) => spawnSync(join(repo, '.githooks/pre-commit'), { cwd: repo, encoding: 'utf8', env: { ...env, ...extra } });
   const read = name => existsSync(join(repo, name)) ? readFileSync(join(repo, name), 'utf8') : '';
   return { run, slotCalls: () => read('slot-calls'), checkCalls: () => read('check-calls') };

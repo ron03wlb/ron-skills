@@ -11,6 +11,7 @@ import { spawnSync } from 'node:child_process';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
 
 const hook = new URL('../.githooks/pre-commit', import.meta.url).pathname;
+const identityRule = new URL('../.githooks/noreply-identity.sh', import.meta.url).pathname; // hook 從自己旁邊讀它
 // 本檔自己也會在 pre-commit hook 裡跑：清掉繼承來的 GIT_* 與會改變分支的 CHECK_*。
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_') && !key.startsWith('CHECK_')));
 
@@ -19,6 +20,7 @@ function fixture(t, { head = true } = {}) {
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   for (const dir of ['.githooks', 'bin', 'scripts']) mkdirSync(join(repo, dir));
   copyFileSync(hook, join(repo, '.githooks/pre-commit'));
+  copyFileSync(identityRule, join(repo, '.githooks/noreply-identity.sh'));
   writeFileSync(join(repo, 'bin/check'), `#!/usr/bin/env bash\necho "$*" >> "${repo}/check-calls"\necho "CHECK_FAIL tests"\nexit 1\n`);
   chmodSync(join(repo, 'bin/check'), 0o755);
   writeFileSync(join(repo, 'scripts/heavy-slot.mjs'), `
@@ -30,7 +32,7 @@ console.error('SLOT_TIMEOUT ron-skills:pre-commit 1799s holders=spay2:check-cont
 process.exit(75);
 `);
   writeFileSync(join(repo, 'a.txt'), 'one\n');
-  const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', ...args], { encoding: 'utf8', env });
+  const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=fixture', '-c', 'user.email=fixture@users.noreply.github.com', ...args], { encoding: 'utf8', env });
   git('init', '-q');
   git('config', 'core.hooksPath', '.githooks');
   git('add', '-A');
