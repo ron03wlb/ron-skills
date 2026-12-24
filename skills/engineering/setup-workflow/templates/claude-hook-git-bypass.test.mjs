@@ -1172,6 +1172,86 @@ test('exitGateRewrite：頂層 gate 接過濾改寫成寫 log、保留 exit code
   ]) assert.equal(exitGateRewrite(command, command.includes('followups') ? 'followups.mjs' : command.includes('batch') ? 'batch-land.mjs' : 'land.mjs', '/pad'), null, command);
 });
 
+// 真實指令：retro spay2 78c47587#1（jsonl 934）。前面加一個字就放行，gate 失敗顯示成成功。
+const PREFIXES = ['time', 'command', 'nice', 'env X=1', 'timeout 60', 'time -p', '/usr/bin/time -f %e -o /tmp/t', 'command -p', 'nice -n 5', 'nice -5', 'nice --adjustment=5', '/usr/bin/env -i -u Y A=1 B="c d"',
+  'env "X=a b"', 'timeout -k 5 -s KILL 10m', 'timeout --foreground "$T"', 'X=1 time', 'time env X=1 nice timeout 60', '! time'];
+test('執行後面指令的前綴不影響 --exit-gate、--long-wait、--whole-output、--background-only', () => {
+  const status = (command, args) => hook(JSON.stringify({ tool_input: { command } }), args).status;
+  for (const prefix of PREFIXES) {
+    const gate = `${prefix} bash scripts/check-contracts.sh --static 2>&1 | tail -6`;
+    assert.deepEqual(exitGateReason(gate, ['check-contracts.sh']), { script: 'check-contracts.sh', filter: 'tail' }, gate);
+    assert.equal(backgroundJobReason(`${prefix} node scripts/job-watch.mjs --pilot &`, LONG_WAIT), 'job-watch.mjs', prefix);
+    assert.equal(chainedLongWaitReason(`git status; ${prefix} node scripts/job-watch.mjs --pilot`, LONG_WAIT), 'job-watch.mjs', prefix);
+    assert.equal(probeFilterReason(`${prefix} node scripts/job-status.mjs --probe | grep x`, WHOLE_OUTPUT), 'grep', prefix);
+    assert.equal(foregroundReason(`${prefix} node scripts/batch-land.mjs x`, ['batch-land.mjs']), 'batch-land.mjs', prefix);
+    assert.equal(chainedHandoff(`git status; ${prefix} node scripts/pilot-handoff.mjs --reason r`), true, prefix);
+  }
+  for (const prefix of PREFIXES.slice(0, 5)) {
+    assert.equal(status(`${prefix} bash scripts/check-contracts.sh --static 2>&1 | tail -6`, ['--exit-gate', 'check-contracts.sh']), 2, prefix);
+    assert.equal(status(`${prefix} node scripts/job-watch.mjs --pilot &`, ARGS), 2, prefix);
+    assert.equal(status(`${prefix} node scripts/job-status.mjs --probe | grep x`, ARGS), 2, prefix);
+    assert.equal(status(`${prefix} node scripts/batch-land.mjs x`, ['--background-only', 'batch-land.mjs']), 2, prefix);
+  }
+  assert.ok(exitGateReason('time { bash scripts/check-contracts.sh; } | tail -6', ['check-contracts.sh']), '群組前的 time');
+  // near-miss：前綴執行的不是 gate、只查路徑、只在字串裡、唯讀形式。
+  for (const command of ['time ls | tail', 'echo "time bash scripts/check-contracts.sh | tail"', "grep -n 'timeout 60 bash scripts/check-contracts.sh | tail' f", 'command -v check-contracts.sh | head -1',
+    'command -V scripts/check-contracts.sh | head -1', 'time cat scripts/check-contracts.sh | head', 'env | grep check-contracts.sh', 'timeout 60 git log -- scripts/check-contracts.sh | head',
+    'time node --check scripts/check-contracts.sh | head', 'nice -n 5 bash scripts/check-contracts.sh --help | head', 'time bash scripts/check-contracts.sh > /tmp/l 2>&1; tail /tmp/l',
+  ]) assert.equal(exitGateReason(command, ['check-contracts.sh']), null, command);
+});
+
+test('exitGateRewrite：有前綴時改寫照樣可用，重送保留 gate 的 exit code', () => {
+  assert.equal(exitGateRewrite('time bash scripts/check-contracts.sh --static 2>&1 | tail -6\ngit status', 'check-contracts.sh', '/pad'),
+    '{ time bash scripts/check-contracts.sh --static > /pad/check-contracts.log 2>&1; rc=$?; tail -6 < /pad/check-contracts.log; (exit $rc); }\ngit status');
+  // `time` 後面是複合指令的開頭：不是獨立的一段，不改寫。
+  for (const command of ['time if bash scripts/check-contracts.sh | tail; then echo x; fi', 'time { bash scripts/check-contracts.sh; } | tail'])
+    assert.equal(exitGateRewrite(command, 'check-contracts.sh', '/pad'), null, command);
+  const dir = fakeRepo(3);
+  try {
+    for (const prefix of ['time', 'command', 'nice', 'env X=1', ...(spawnSync('timeout', ['1', 'true']).status === 0 ? ['timeout 60'] : [])]) for (const pipe of ['| tail', '| cat | tail']) {
+      const rewrite = exitGateRewrite(`${prefix} node scripts/batch-merge.mjs a 2>&1 ${pipe}`, 'batch-merge.mjs', dir, { SHELL: '/bin/bash' });
+      const resent = bash(rewrite, dir);
+      assert.equal(resent.status, 3, rewrite);
+      assert.match(resent.stdout, /line 1/, rewrite);
+      assert.equal(exitGateReason(rewrite, ['batch-merge.mjs']), null, rewrite);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('前綴的選項重複很多次時不會指數回溯', () => {
+  for (const unit of ['env -u ', 'env A=1 ', 'time -f ', 'timeout -k ', 'nice -n ', 'env "" ', 'command -p ', 'timeout 5 ']) {
+    const result = hookCpu(script, `${unit.repeat(2000)}x`, { cwd: outsideRepo });
+    assert.equal(result.status, 0, unit);
+    assert.ok(result.cpu < 3000, `${unit} 用了 ${result.cpu} ms`);
+  }
+});
+
+// 真實指令：retro spay2 78c47587#3（jsonl 1067，刪去無關的行）：`^{commit}` 之後任何一段加了引號的 `-n` 都算進 `commit -n`，
+// 同一呼叫又有證明不了的 `… | python3 -c`，整個被拒。
+const REV_HEREDOC = String.raw`cd /w; python3 - <<'E'
+f='scripts/pilot-status.mjs';t=open(f,encoding='utf-8').read()
+a="execFileSync('git', ['rev-parse', '--verify', '-q', ${'`${sha}^{commit}`'}], { cwd }).trim();"
+assert t.count(a)==1
+open(f,'w',encoding='utf-8').write(t)
+E
+`;
+const REV_TAIL = String.raw`grep -n '^function spawnSync\|const spawnSync' scripts/pilot-status.mjs
+sed -n 144p docs/a.md | python3 -c "
+import sys;t=sys.stdin.read();i=t.index('CI_FAILED_TEST');print(t[i-200:i+400])"`;
+test('bypassReason：`^{commit}` 是修訂語法，不和別行的 -n 湊成 commit -n；真的繞過照擋', () => {
+  for (const command of [REV_HEREDOC + REV_TAIL, "git rev-parse --verify 'HEAD^{commit}' -n", 'git rev-parse HEAD^{commit} -n']) assert.equal(bypassReason(command), null, command);
+  for (const command of [
+    `${REV_HEREDOC}bash <<'E'\ngit commit -n -m x\nE`,
+    // 變數組出的（舊碼在同一情境也擋）
+    `${REV_HEREDOC}G='git commit'; $G -n -m x`, `${REV_HEREDOC}A='git commit -n'; $A -m x`, `${REV_HEREDOC}C=commit; bash <<X\ngit $C '-n' -m x\nX`,
+    `${REV_HEREDOC}git push --no-verify`,
+    `${REV_HEREDOC}git -c core.hooksPath=/dev/null commit -m x`,
+    `${REV_HEREDOC.replace('assert', "x='git commit'\nassert")}${REV_TAIL}`,
+    'git rev-parse HEAD^{commit} && git commit -n -m x', 'git commit -m "x^{commit}" -n', 'git commit HEAD^{commit} -n',
+    `git -C 'x^{commit}' commit -n`, `cat <<'E' | bash\ngit rev-parse x^{commit}\ngit commit -n\nE`,
+  ]) assert.notEqual(bypassReason(command), null, command);
+});
+
 test('pipeStatusReason：`| tail …; echo … $?` 改成 ${PIPESTATUS[0]}，near-miss 不攔', () => {
   assert.deepEqual(pipeStatusReason('node docs/spay4/tools/validate-site.mjs 2>&1 | tail -2; echo "site $?"', { SHELL: '/bin/bash' }),
     { filter: 'tail', rewrite: 'node docs/spay4/tools/validate-site.mjs 2>&1 | tail -2; echo "site ${PIPESTATUS[0]}"' });
