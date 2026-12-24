@@ -42,6 +42,7 @@ Default: `implement-spec`'s integration branch and per-ticket worktrees; checkpo
 The commands per kind of change, and how to attribute a failure.
 Default: typecheck and the touched test files while building; the full suite once on the run's branch; attribute by rerunning on the base.
 When the check entry can run past 90 seconds, say how to run it so it is not moved to the background (in Claude Code, Bash `timeout: 600000`); any duration written here is measured, not estimated.
+Anything that really executes shell commands, a throwaway review or repro script included, runs as `bash scripts/no-desktop.sh -- <command>` when the repo has that setup-workflow template (copy it before running such a script when it does not), so a stray `open` cannot open a window on the user's screen; exit 70 (`NO_DESKTOP_FAILED`) means nothing ran: fix the cause, never rerun it unprotected.
 Also name the baseline suites a behavior-preserving refactor runs green before its first change, and the history command for reopened or regressed Issues (tracker, git, transcripts).
 
 ## Review

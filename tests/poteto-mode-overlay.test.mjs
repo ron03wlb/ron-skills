@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSyn
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { applyOverlay, upstreamDir } from './helpers/apply-overlay.mjs';
+import { noDesktop } from '../skills/engineering/setup-workflow/templates/test/no-desktop.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
 
 const root = new URL('..', import.meta.url).pathname;
@@ -50,7 +51,7 @@ test('poteto-mode overlay 的 Linked set 指令在任何 checkout 位置都找�
   const skills = mkdtempSync(join(realTmpdir(), 'poteto-linked-'));
   t.after(() => rmSync(skills, { recursive: true, force: true }));
   symlinkSync(join(root, 'skills/engineering/issue-run'), join(skills, 'issue-run'));
-  const run = spawnSync('sh', ['-c', `printf '%s' "${command.replaceAll('~/.claude/skills', skills)}"`], { encoding: 'utf8' });
+  const run = spawnSync(...noDesktop('sh', ['-c', `printf '%s' "${command.replaceAll('~/.claude/skills', skills)}"`]), { encoding: 'utf8' });
   assert.equal(run.status, 0, run.stderr);
   assert.ok(existsSync(run.stdout), `指令解出的 ${run.stdout} 不存在`);
   assert.equal(realpathSync(run.stdout), realpathSync(join(root, 'pstack-skills.txt')));

@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { noDesktop } from '../skills/engineering/setup-workflow/templates/test/no-desktop.mjs';
 
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 const pilot = read('docs/agents/pilot-after-merge.md');
@@ -16,7 +17,7 @@ const command = probeEntry.split('`').find(span => span.startsWith("awk -v n='- 
 /** 照 Probe 條目的指令從 `text` 抽出名稱為 `name` 的條目（去掉結尾空白）。 */
 function extract(text, name) {
   assert.ok(command, 'pilot-exceptions.md 的 Probe lines 條目沒有 `awk -v n=\'- **<名稱>.**\' … <存檔>` 的抽條目指令');
-  const result = spawnSync('sh', ['-c', command.replaceAll('<名稱>', name)], { input: text, encoding: 'utf8' });
+  const result = spawnSync(...noDesktop('sh', ['-c', command.replaceAll('<名稱>', name)]), { input: text, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trimEnd();
 }
