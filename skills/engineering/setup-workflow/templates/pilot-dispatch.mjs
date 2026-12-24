@@ -124,7 +124,7 @@
 //       node scripts/pilot-dispatch.mjs req-<n> --unit <brief 檔> --branch retro/<x> [--allow-overlap] [--capacity] [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]|--no-capacity] [--integration <分支>] [--stuck-after <分鐘>m]
 //   --integration worktree 的 base 與表頭的整合分支，預設 pilot/integration；--stuck-after 成員行的 stuck-after，預設 90m；--repo-cap 預設 4（見上）。
 // stdout：--claim 時 claim 轉印的行（見上）、容量行（CAPACITY_ENV_MISSING PILOT_MACHINE_WORKER_CAP default 4 → …、CAPACITY ok repo …、CAPACITY ok …，或 STOP capacity repo …、STOP capacity … 接 RELEASED <n>）、Orca 不能用時唯一的成員外 STOP orca-unavailable <第一行>（見上）、最後的 REPORTED <repo> …（見上）；
-//   stderr 另有 WARN release …、WARN capacity-report …、WARN orca-register …、WARN stamp-files …。每個成員一行 DISPATCHED <n> <terminal handle> 或 STOP <n> <原因>（not-claimed、claim-check（讀不到留言）、running、overlap、overlap-check、worktree-branch、create、unbare、terminal、claude-not-started、checkpoint、branch-taken（這三個只有 --unit）、tui-timeout、send、orca、timeout、signal；--unit 的 <n> 是 `req-<n>`），Env sync 失敗是 `STOP sync <n> exit <code>`（見上）；
+//   stderr 另有 WARN release …、WARN capacity-report …、WARN orca-register …、WARN stamp-files …。每個成員一行 DISPATCHED <n> <terminal handle> 或 STOP <n> <原因>（not-claimed、claim-check（讀不到留言，或機器代號的設定檔有問題）、running、overlap、overlap-check、worktree-branch、create、unbare、terminal、claude-not-started、checkpoint、branch-taken（這三個只有 --unit）、tui-timeout、send、orca、timeout、signal；--unit 的 <n> 是 `req-<n>`），Env sync 失敗是 `STOP sync <n> exit <code>`（見上）；
 //   Bare guard 還原主 checkout 時另有一行 UNBARE <主 checkout>。成員行同時寫進 <主 checkout>/.scratch/pilot/batch-<key>.md，
 //   state 只寫 running 或 stop（pilot-probe.mjs 只認 PILOT-STORE.md 的 running／done／stop；running、overlap 的 STOP 不改寫那一列；
 //   send 的 STOP 記 running：worker 可能其實已在跑，交給 Probe 判定，#354），STOP 原因只在 stdout。
@@ -439,7 +439,10 @@ function issueCheck(n, withBlockers) {
   if (viewed.status !== 0) return { stop: `claim-check ${detail || `exit ${viewed.status ?? viewed.error?.code}`}` };
   let issue;
   try { issue = JSON.parse(viewed.stdout); } catch { return { stop: 'claim-check gh issue view 的輸出不是 JSON' }; }
-  if (!claimedBy(issue.comments, defaultSession())) return { stop: 'not-claimed' };
+  let mine;
+  // 機器代號的設定檔有問題時 claimedBy 丟錯（#1051）：無從判斷是不是自己的，不派。
+  try { mine = claimedBy(issue.comments, defaultSession()); } catch (error) { return { stop: `claim-check ${error.message}` }; }
+  if (!mine) return { stop: 'not-claimed' };
   const project = url => String(url ?? '').replace(/\/\d+$/, '');
   const blockers = (issue.blockedBy?.nodes ?? [])
     .filter(({ number, state, url }) => Number.isInteger(number) && state === 'OPEN' && issue.url && project(url) === project(issue.url))

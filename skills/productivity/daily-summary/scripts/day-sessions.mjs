@@ -19,7 +19,13 @@ const NOISE = [
 ];
 const CODEX_CONTEXT = /^(<environment_context>|<user_instructions>|<permissions|# AGENTS\.md)/;
 
-export function parseArgs(argv) {
+// WSL 上 Windows 各使用者的 Claude Code 紀錄；沒有這個資料夾（macOS、Linux）時是空的，讀不到的略過。
+export function windowsClaudeRoots(users = '/mnt/c/Users') {
+  const listIfReadable = (dir) => { try { return readdirSync(dir); } catch { return null; } };
+  return (listIfReadable(users) ?? []).map((name) => join(users, name, '.claude/projects')).filter(listIfReadable).sort();
+}
+
+export function parseArgs(argv, windowsUsers) {
   const opts = { date: null, tzOffset: 8, claudeRoots: [], codexRoot: join(homedir(), '.codex/sessions'), maxPrompts: 6 };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -32,7 +38,7 @@ export function parseArgs(argv) {
   }
   if (!opts.date) throw new Error('usage: day-sessions.mjs <YYYY-MM-DD>');
   if (!opts.claudeRoots.length) {
-    opts.claudeRoots = [join(homedir(), '.claude/projects'), '/mnt/c/Users/user/.claude/projects'];
+    opts.claudeRoots = [join(homedir(), '.claude/projects'), ...windowsClaudeRoots(windowsUsers)];
   }
   return opts;
 }

@@ -786,6 +786,17 @@ test('沒有認領留言、或認領只是引用在別的文字裡：STOP not-cl
   assert.doesNotMatch(calls(), /^worktree create /m);
 });
 
+test('機器代號的設定檔壞掉：STOP claim-check 並說明，不派工（#1051）', t => {
+  const home = mkdtempSync(join(realTmpdir(), 'dispatch-home-'));
+  mkdirSync(join(home, '.config/issue-pool'), { recursive: true });
+  writeFileSync(join(home, '.config/issue-pool/machine-id'), 'broken\n');
+  const { dispatch, calls } = fixture(t, { claims: { 133: [MINE] } });
+  const result = dispatch(['133', '133:a'], { HOME: home, ISSUE_POOL_HOSTNAME: '' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.match(result.stdout, /^STOP 133 claim-check .*~\/\.config\/issue-pool\/machine-id.* row=stop$/m);
+  assert.doesNotMatch(calls(), /^worktree create /m);
+});
+
 // claim 以前任 coordinator 的 session 接手（`CLAIMED <n> takeover <session>`）時，留言寫的是前任的 session，照樣算這個 session 的。
 test('認領是 claim 接手的本機前任 coordinator：照常派出', t => {
   const { repo, dispatch } = fixture(t, { claims: { 133: [`認領：${HOST}／old-coord`] } });

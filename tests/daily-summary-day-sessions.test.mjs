@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { homedir } from 'node:os';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
+import { parseArgs, windowsClaudeRoots } from '../skills/productivity/daily-summary/scripts/day-sessions.mjs';
 
 const script = new URL('../skills/productivity/daily-summary/scripts/day-sessions.mjs', import.meta.url).pathname;
 
@@ -94,4 +96,24 @@ test('透過 symlink 執行仍會印出結果（~/.claude/skills 是 symlink）'
   const r = spawnSync('node', [link, '2026-10-29', '--claude-root', empty, '--codex-root', empty], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, '\n');
+});
+
+test('預設也讀 Windows 各使用者資料夾裡存在的 .claude/projects：依名稱排序，沒有或讀不到的略過（#1051）', (t) => {
+  const users = mkdtempSync(join(realTmpdir(), 'day-sessions-users-'));
+  const locked = join(users, 'user-c', '.claude/projects');
+  t.after(() => { chmodSync(locked, 0o755); rmSync(users, { recursive: true, force: true }); });
+  for (const name of ['user-b', 'user-a', 'user-c']) mkdirSync(join(users, name, '.claude/projects'), { recursive: true });
+  mkdirSync(join(users, 'Public'));
+  writeFileSync(join(users, 'desktop.ini'), '');
+  chmodSync(locked, 0o000);
+  // root 讀得到 0o000 的目錄。
+  const readable = process.getuid?.() === 0 ? ['user-a', 'user-b', 'user-c'] : ['user-a', 'user-b'];
+  assert.deepEqual(windowsClaudeRoots(users), readable.map((name) => join(users, name, '.claude/projects')));
+});
+
+test('沒有 Windows 使用者資料夾時只讀家目錄；帶 --claude-root 時只讀指定的', () => {
+  const missing = join(realTmpdir(), 'day-sessions-no-such-dir');
+  assert.deepEqual(windowsClaudeRoots(missing), []);
+  assert.deepEqual(parseArgs(['2026-10-29'], missing).claudeRoots, [join(homedir(), '.claude/projects')]);
+  assert.deepEqual(parseArgs(['2026-10-29', '--claude-root', '/x', '--claude-root', '/a']).claudeRoots, ['/x', '/a']);
 });
