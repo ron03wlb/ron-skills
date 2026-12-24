@@ -8,7 +8,7 @@
 
 ## 2. 散佈到 5 個 bot（spay / skills / personal-wiki / ogp / Chief of Staff）
 **查定結果（2026-11-20，已實查，不需 owner 判斷）**：5 個 Orca bot 都是 Windows 上的 Claude Code，撿的是 **Windows 全域 `%USERPROFILE%\.claude\skills`**，不是 per-bot linked-skills。
-- 證據 1：本 bot 可用的 skill 清單與 Windows `~/.claude/skills` 的連結逐項吻合（`close-issue`、`execute-issue`、`grilling`、`learn-professional-topics`…，連到 `C:\Workspace\open_source\skills`，即 ron03wlb/skills 的 Windows clone）。
+- 證據 1：本 bot 可用的 skill 清單與 Windows `~/.claude/skills` 的連結逐項吻合（`close-issue`、`execute-issue`、`grilling`、`learn-professional-topics`…，連到 `C:\Workspace\open_source\skills`，即舊 fork 的 Windows clone）。
 - 證據 2：5 個 bot 的 `bot-linked-skills/<botId>/` 全是空的，`orca bot list` 每個都是「Linked: nothing」；這是 per-bot 的選配機制，目前沒在用。
 - 證據 3：ron-skills 的 `bin/sync-skills` 只寫 **WSL** 的 `~/.claude/skills`（`issue-run`、`explain`、`daily-summary` 在那裡），所以 Orca bot 看不到它們。
 - `orca skills share` 是把 skill 發佈成分享連結，不是本機安裝路徑；不採用。

@@ -39,7 +39,7 @@ Windows（WSL）與 macOS 共用這份寫法（macOS 2026-12-06 依此註冊，`
 
 `--check` 也對 `~/.claude/skills`、`~/.agents/skills` 裡連結來源所在的 repo 比 `HEAD..@{upstream}`：只用上次 fetch 的結果、不連網，落後時在 stderr 印 `SKILLS_BEHIND <repo> <落後 commit 數>`（只提示，不影響 exit；沒有 upstream 或不落後的 repo 不印）。看到就到那個 repo `git pull --ff-only` 再跑 `bin/sync-skills`。本 repo 不預設在 session 開頭提示；想要的人自行在 `~/.claude/settings.json` 掛 `SessionStart` hook 跑 `bin/sync-skills --check`（#380）。
 
-升級 Matt：`~/code/skills` 是 fork（ron03wlb/skills），不會自動跟上 mattpocock 上游，先 `gh repo sync ron03wlb/skills` 再 `git -C ~/code/skills pull --ff-only`；`--check` 通過並試跑後，更新 `matt-skills.txt` 的 `# pin:`，再跑 `bin/sync-skills`。升級 pstack：`git -C ~/code/pstack pull`，`--check` 通過並試跑後，更新 `pstack-skills.txt` 的 `# pin:`。出現 `OVERLAY_FAILED` 代表上游改到補丁位置，連結保持舊版，重做該補丁後再同步。本機 `~/code/skills`／`~/code/pstack` 的 HEAD 不是 pin、又沒設 `MATT_SKILLS`／`PSTACK_SKILLS` 時，`bin/sync-skills` 自動改用主 checkout 的 `.scratch/upstream-pin/<matt|pstack>-<pin12>` pin 版快取（印 `UPSTREAM_PIN_CACHE`），worker 的 `bin/check`、pre-commit 與合入後的同步不必先手動同步 fork；抓不到 pin 時印 `UPSTREAM_PIN_UNAVAILABLE` 與 fetch 修法，這時的 `OVERLAY_FAILED` 是上游沒跟上，不是補丁壞了（#785）。
+升級 Matt：`git -C ~/code/skills pull --ff-only https://github.com/mattpocock/skills main`；`--check` 通過並試跑後，更新 `matt-skills.txt` 的 `# pin:`，再跑 `bin/sync-skills`。升級 pstack：`git -C ~/code/pstack pull`，`--check` 通過並試跑後，更新 `pstack-skills.txt` 的 `# pin:`。出現 `OVERLAY_FAILED` 代表上游改到補丁位置，連結保持舊版，重做該補丁後再同步。本機 `~/code/skills`／`~/code/pstack` 的 HEAD 不是 pin、又沒設 `MATT_SKILLS`／`PSTACK_SKILLS` 時，`bin/sync-skills` 自動改用主 checkout 的 `.scratch/upstream-pin/<matt|pstack>-<pin12>` pin 版快取（印 `UPSTREAM_PIN_CACHE`），worker 的 `bin/check`、pre-commit 與合入後的同步不必先手動同步上游；抓不到 pin 時印 `UPSTREAM_PIN_UNAVAILABLE` 與 fetch 修法，這時的 `OVERLAY_FAILED` 是上游沒跟上，不是補丁壞了（#785）。
 
 - `matt-skills.txt`：要連結的 Matt skill 清單（相對 `skills/`）；`-<path>` 表示刻意不連結。`--check` 列出的 `NEW` 行，二選一加入清單。
 - `pstack-skills.txt`：pstack 白名單，同樣格式；`# pin:` 記錄驗證過的上游 SHA，HEAD 不同時只警告。不連結的理由只有三種：與 Matt 或本 repo 的流程重疊（`tdd`、`teach`、`reflect`／`recall`／`correct` 已併入 `retro` 與 `issue-run`、`swarm` 由專案的分區掃描涵蓋）、與 repo 規範衝突（`no-comments` 的刪註解策略、`technical-writing` 的英文句式規則），或 Cursor 專屬。pstack 的方法沒有一個需要兩家以上模型，Claude 即可，Codex 只做 code review；`arena` 以 overlay 接本機 worktree 與 Claude judge，`poteto-mode` 的 Eval playbook 經由它執行。`create-formal-verification-skill`／`maintain-formal-verification-skill` 用於金流與並發屬性的形式驗證（TLA+ 等），`statechart` 是前者讀 TLA+ 結果的依賴，一併連結。
@@ -121,7 +121,7 @@ pilot 已達標，2026-10-21 起是唯一編排：`deliver-batch`、`deliver-spe
 
 `/senior-interview-loop`：一次練一題資深後端面試題。先閉卷作答，再照 `learn-professional-topics` 的方法追問並評分；收尾經人確認後，原始作答寫成 Growth 的一份 private 練習筆記（Practice Attempt Note），另在「生活總控」寫一筆 `kind: "practice"` 總覽記錄，掌握度只寫入 Growth 的 validation ledger；不寫 Heptabase。路徑、ID 和門檻都讀 Growth repo 的 `docs/agents/senior-interview-loop.md`；在 Growth checkout 內執行，或設定 `GROWTH_ROOT`。
 
-`learn-professional-topics` 從舊 fork（`ron03wlb/skills` 的 `skills/personal/`）移入，現以本 repo 為正式版本。
+`learn-professional-topics` 從舊 fork 的 `skills/personal/` 移入，現以本 repo 為正式版本。
 
 ## daily-summary
 
