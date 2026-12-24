@@ -7,7 +7,7 @@ noreply_email() { [[ $1 == ?*@users.noreply.github.com || $1 == noreply@github.c
 # 印出取得 noreply 身分的做法；只寫指令，不印出任何姓名或信箱。只設這個 shell 的環境變數，不改 git 設定。
 noreply_identity_help() {
   cat <<'HELP'
-  1. 身分取自 git log -1 origin/main，在同一個 shell 設好（指令前綴的 git -c user.email、--author 會各蓋掉一部分，不要混用）：
+  1. 先 git fetch origin main（沒 fetch 過的 origin/main 可能是歷史改寫前的提交）。身分取自 git log -1 origin/main，在同一個 shell 設好（指令前綴的 git -c user.email、--author 會各蓋掉一部分，不要混用）：
      export GIT_AUTHOR_NAME="$(git log -1 --format=%an origin/main)" GIT_AUTHOR_EMAIL="$(git log -1 --format=%ae origin/main)"
      export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 HELP

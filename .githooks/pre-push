@@ -66,7 +66,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   [[ -n $bad ]] || continue
   count=$(wc -l <<<"$bad" | tr -d ' ')
   shown=$(sed -n '1,10p' <<<"$bad" | tr '\n' ' ')
-  echo "PUSH_IDENTITY_BLOCKED ${remote_ref} ${count} 筆：${shown% }$( ((count <= 10)) || echo ' …')；信箱不是 GitHub noreply，這是公開 repo，什麼都沒推。" >&2
+  echo "PUSH_IDENTITY_BLOCKED ${remote_ref} ${count} 筆：${shown% }$( ((count <= 10)) || echo ' …')；信箱不是 GitHub noreply，這是公開 repo，什麼都沒推；重建做法見 .githooks/noreply-identity.sh。" >&2
   blocked=1 identity_blocked=1
 done
 if ((identity_blocked)); then
