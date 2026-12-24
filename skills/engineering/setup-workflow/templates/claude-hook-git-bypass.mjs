@@ -1705,12 +1705,12 @@ const runsWait = script => runs(script);
 
 /**
  * 執行後面那條指令、結束碼照傳的前綴與它的選項（retro spay2 78c47587#1：`time bash scripts/check-contracts.sh --static 2>&1 | tail -6` 被放行）。可帶路徑。
- * `env` 後的 `X=1` 由 runs 的指派處理，這裡只收加引號而被遮成 `""` 的。`command -v x.mjs` 只查路徑，不算執行，所以 command 只收 `-p`。
+ * `env` 後的 `X=1` 由 runs 的指派處理，這裡只收加引號而被遮成 `""` 的。`command -v x.mjs` 只查路徑，不算執行，所以 command 只收 `-p` 與 `--`。
  * 每個選項只有一種讀法（要接值的不會又當成不接值的），重複多次也不會指數回溯。
  */
 const VALUE = String.raw`[^\s;&|()]+`;
 const options = withValue => String.raw`(?:\s+(?:-(?:${withValue})\s+${VALUE}|-(?!(?:${withValue})\s)[^\s;&|()]*))*`;
-const WRAPPER = String.raw`(?:[\w./-]*\/)?(?:time${options('[fo]|-format|-output')}|command(?:\s+-p)*|nice${options('n|-adjustment')}`
+const WRAPPER = String.raw`(?:[\w./-]*\/)?(?:time${options('[fo]|-format|-output')}|command(?:\s+(?:-p|--))*|nice${options('n|-adjustment')}`
   + String.raw`|env${options('[uC]|-unset|-chdir')}(?:\s+"")*|timeout${options('[ks]|-kill-after|-signal')}\s+(?!-)${VALUE})`;
 
 /**
@@ -1757,6 +1757,8 @@ function pipedCompounds(view) {
   const found = [];
   const open = [];
   let atCommand = true;
+  // 前一個字是指令開頭的 `time`：它的選項 `-p`、`--` 之後還是指令開頭（`time -p { gate; } | tail`，retro spay2 1224d review）。
+  let timed = false;
   // end 之後第一個 `|` 與第一個 `;`、換行的位置：end 只往前，過了才從 end 起重找，整段合計各掃一遍。
   let pipe = 0;
   let stop = 0;
@@ -1775,6 +1777,8 @@ function pipedCompounds(view) {
   };
   for (const { 0: token, index } of view.matchAll(/\n|[;&|()]|[^\s;&|()]+/g)) {
     const end = index + token.length;
+    if (timed && (token === '-p' || token === '--')) continue;
+    timed = atCommand && token === 'time';
     if (token === '(') {
       open.push({ closer: ')', bodyStart: end, substitution: /[$<>]/.test(view[index - 1] ?? '') });
       atCommand = true;
@@ -1871,7 +1875,7 @@ function topLevel(command) {
 }
 
 // 複合指令的開頭或結尾：段落從這些字開始時不改寫（`for …; do gate | tail; done` 的內文不是獨立的一段）。
-const COMPOUND_WORD = /^(?:time(?:\s+-p)?\s+)*(?:for|select|while|until|if|case|do|then|else|elif|done|fi|esac|function|\{|\}|!)(?![\w-])/;
+const COMPOUND_WORD = /^(?:time(?:\s+(?:-p|--))*\s+)*(?:for|select|while|until|if|case|do|then|else|elif|done|fi|esac|function|\{|\}|!)(?![\w-])/;
 const FILTER_STAGE = /^\|&?\s*(?:\S*\/)?(?:e?grep|rg|head|tail|cut)\b/;
 // 管線第一支指令的結束碼：bash 是 `${PIPESTATUS[0]}`，zsh 是 `${pipestatus[1]}`（bash 的寫法在 zsh 展開成空字串，ron-skills #238、#301）。
 const firstStatus = (env = process.env) => (/(?:^|\/)zsh$/.test(env.SHELL ?? '') ? '${pipestatus[1]}' : '${PIPESTATUS[0]}');

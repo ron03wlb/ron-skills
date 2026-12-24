@@ -1173,7 +1173,7 @@ test('exitGateRewrite：頂層 gate 接過濾改寫成寫 log、保留 exit code
 });
 
 // 真實指令：retro spay2 78c47587#1（jsonl 934）。前面加一個字就放行，gate 失敗顯示成成功。
-const PREFIXES = ['time', 'command', 'nice', 'env X=1', 'timeout 60', 'time -p', '/usr/bin/time -f %e -o /tmp/t', 'command -p', 'nice -n 5', 'nice -5', 'nice --adjustment=5', '/usr/bin/env -i -u Y A=1 B="c d"',
+const PREFIXES = ['time', 'command', 'nice', 'env X=1', 'timeout 60', 'time -p', '/usr/bin/time -f %e -o /tmp/t', 'command -p', 'command --', 'command -p --', 'nice -n 5', 'nice -5', 'nice --adjustment=5', '/usr/bin/env -i -u Y A=1 B="c d"',
   'env "X=a b"', 'timeout -k 5 -s KILL 10m', 'timeout --foreground "$T"', 'X=1 time', 'time env X=1 nice timeout 60', '! time'];
 test('執行後面指令的前綴不影響 --exit-gate、--long-wait、--whole-output、--background-only', () => {
   const status = (command, args) => hook(JSON.stringify({ tool_input: { command } }), args).status;
@@ -1192,10 +1192,15 @@ test('執行後面指令的前綴不影響 --exit-gate、--long-wait、--whole-o
     assert.equal(status(`${prefix} node scripts/job-status.mjs --probe | grep x`, ARGS), 2, prefix);
     assert.equal(status(`${prefix} node scripts/batch-land.mjs x`, ['--background-only', 'batch-land.mjs']), 2, prefix);
   }
-  assert.ok(exitGateReason('time { bash scripts/check-contracts.sh; } | tail -6', ['check-contracts.sh']), '群組前的 time');
+  // `time`（可帶 `-p`、`--`）後面接複合指令或 `bash -c`。
+  const run = 'bash scripts/check-contracts.sh';
+  for (const time of ['time', 'time -p', 'time --', 'time -p --', '! time -p', 'time -p !']) for (const body of [`{ ${run}; }`, `( ${run} )`, `for i in a; do ${run}; done`,
+    `if true; then ${run}; fi`, `while true; do ${run}; done`]) assert.ok(exitGateReason(`${time} ${body} | tail -6`, ['check-contracts.sh']), `${time} ${body}`);
+  for (const prefix of PREFIXES) assert.ok(exitGateReason(`${prefix} bash -c '${run} | tail'`, ['check-contracts.sh']), `${prefix} bash -c`);
   // near-miss：前綴執行的不是 gate、只查路徑、只在字串裡、唯讀形式。
   for (const command of ['time ls | tail', 'echo "time bash scripts/check-contracts.sh | tail"', "grep -n 'timeout 60 bash scripts/check-contracts.sh | tail' f", 'command -v check-contracts.sh | head -1',
-    'command -V scripts/check-contracts.sh | head -1', 'time cat scripts/check-contracts.sh | head', 'env | grep check-contracts.sh', 'timeout 60 git log -- scripts/check-contracts.sh | head',
+    'command -V scripts/check-contracts.sh | head -1', 'command -v -- check-contracts.sh | head -1', 'command -pv check-contracts.sh | head -1',
+    'time -p { ls; } | tail', 'time -p ls; bash scripts/check-contracts.sh; ls | tail', 'echo -p { bash scripts/check-contracts.sh; } | tail', 'time cat scripts/check-contracts.sh | head', 'env | grep check-contracts.sh', 'timeout 60 git log -- scripts/check-contracts.sh | head',
     'time node --check scripts/check-contracts.sh | head', 'nice -n 5 bash scripts/check-contracts.sh --help | head', 'time bash scripts/check-contracts.sh > /tmp/l 2>&1; tail /tmp/l',
   ]) assert.equal(exitGateReason(command, ['check-contracts.sh']), null, command);
 });
@@ -1204,7 +1209,8 @@ test('exitGateRewrite：有前綴時改寫照樣可用，重送保留 gate 的 e
   assert.equal(exitGateRewrite('time bash scripts/check-contracts.sh --static 2>&1 | tail -6\ngit status', 'check-contracts.sh', '/pad'),
     '{ time bash scripts/check-contracts.sh --static > /pad/check-contracts.log 2>&1; rc=$?; tail -6 < /pad/check-contracts.log; (exit $rc); }\ngit status');
   // `time` 後面是複合指令的開頭：不是獨立的一段，不改寫。
-  for (const command of ['time if bash scripts/check-contracts.sh | tail; then echo x; fi', 'time { bash scripts/check-contracts.sh; } | tail'])
+  for (const command of ['time if bash scripts/check-contracts.sh | tail; then echo x; fi', 'time { bash scripts/check-contracts.sh; } | tail',
+    'time -p { bash scripts/check-contracts.sh | tail; }', 'time -- if bash scripts/check-contracts.sh | tail; then echo x; fi'])
     assert.equal(exitGateRewrite(command, 'check-contracts.sh', '/pad'), null, command);
   const dir = fakeRepo(3);
   try {
@@ -1218,11 +1224,18 @@ test('exitGateRewrite：有前綴時改寫照樣可用，重送保留 gate 的 e
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+// 上限只在啟動慢於 80 ms 時按比例放寬，最多量三次（同 #1037 的寫法）。
 test('前綴的選項重複很多次時不會指數回溯', () => {
-  for (const unit of ['env -u ', 'env A=1 ', 'time -f ', 'timeout -k ', 'nice -n ', 'env "" ', 'command -p ', 'timeout 5 ']) {
-    const result = hookCpu(script, `${unit.repeat(2000)}x`, { cwd: outsideRepo });
-    assert.equal(result.status, 0, unit);
-    assert.ok(result.cpu < 3000, `${unit} 用了 ${result.cpu} ms`);
+  for (const unit of ['env -u ', 'env A=1 ', 'time -f ', 'timeout -k ', 'nice -n ', 'env "" ', 'command -p ', 'command -- ', 'time -p ', 'timeout 5 ']) {
+    const problems = [];
+    for (let run = 0; run < 3 && problems.length === run; run++) {
+      const startup = hookCpu(script, '', { cwd: outsideRepo }).cpu;
+      const { cpu, status, stderr } = hookCpu(script, `${unit.repeat(2000)}x`, { cwd: outsideRepo });
+      assert.equal(status, 0, `${unit} ${stderr}`);
+      const budget = 3000 * Math.max(1, startup / 80);
+      if (cpu >= budget) problems.push(`${cpu} ms，上限 ${budget} ms`);
+    }
+    assert.ok(problems.length < 3, `${unit} ${problems.join('；')}`);
   }
 });
 
