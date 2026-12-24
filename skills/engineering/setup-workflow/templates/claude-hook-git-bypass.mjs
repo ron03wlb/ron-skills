@@ -9,6 +9,7 @@
 // 拒絕訊息要說明改成單獨一個 Bash 呼叫執行：只拿掉管線仍會與其他指令串在同一呼叫而再被拒或逾時（retro spay2 5014f17f#1、91b73b4b#1）。
 // 另攔長跑 gate（`--exit-gate` 指定）以管線接 grep／head／tail／cut：Bash 回報的 exit code 是管線最後一支的，gate 失敗也通知 exit 0
 // （retro spay2 b949589b#1：`check-contracts.sh | tail -15` 與 `fix-land.mjs … | tail -12` 都假綠，靠讀輸出才發現）。同一指令有 pipefail 時 exit code 正確，不攔；同一支 script 只印資料的形式（EXIT_GATE_READ_ONLY）不攔。
+//   前面加 `time`、`command`、`nice`、`env X=1`、`timeout 60` 照樣算執行（retro spay2 78c47587#1），`--long-wait`、`--whole-output`、`--background-only` 相同（見 WRAPPER）。
 //   拒絕訊息直接印出可重送的整行改寫（exitGateRewrite，spay2 #1171、retro 7f7996ad#3：同一 session 被拒 4 次、每次手打 log 路徑）：
 //   頂層那段改成 `<gate…> > <log> 2>&1; rc=$?; <過濾…> < <log>`，log 放 session scratchpad（scratchpadDir），有串接時包成 `{ …; (exit $rc); }`；
 //   頂層找不到時（迴圈、`$(…)`、`bash -c`、here-doc、註解）維持泛用改法訊息。
@@ -992,8 +993,13 @@ const configuresHooksPath = part => {
 /** 每一行，接上下一行開頭的字：旗標前的空白可以就是換行。 */
 const lines = part => part.split('\n').map((line, i, all) => (i + 1 < all.length ? `${line}\n${/^\S*/.exec(all[i + 1])[0]}` : line));
 const skipsVerify = part => lines(part).some(line => /\s--no-verify\b/.test(after(line, GIT_WORD)));
+/**
+ * `commit` 這個 subcommand。`<rev>^{commit}` 是修訂語法，git 不會把它當 subcommand，不算（retro spay2 78c47587#3：
+ * python here-doc 裡的 `'git', …, `${sha}^{commit}`` 和後面另一條 `grep -n '…'` 湊成 `commit -n`）；`^{` 與 `}` 緊貼兩側才算修訂語法。
+ */
+const COMMIT_WORD = /(?!(?<=\^\{)commit\})\bcommit(?![-\w])/;
 const commitsWithDashN = part => lines(part).some(line => {
-  const flags = after(after(line, GIT_WORD), /\bcommit(?![-\w])/).matchAll(/\s-([a-zA-Z]+)(?=[\s()<>]|$)/g);
+  const flags = after(after(line, GIT_WORD), COMMIT_WORD).matchAll(/\s-([a-zA-Z]+)(?=[\s()<>]|$)/g);
   return [...flags].some(([, letters]) => letters.includes('n'));
 });
 // 每條繞過一定含有的字樣（第四欄）：整份文字沒有就不切段，段落沒有就不比對（#1037）。
@@ -1109,7 +1115,7 @@ function rawBypass(command) {
     if (!started) continue;
     const hooks = segment.search(/\score\.hookspath[ \t]+[^\s<>]/i);
     if (hooks >= 0 && /\bconfig\b/.test(segment.slice(0, hooks))) return true;
-    const at = segment.search(/\bcommit(?![-\w])/);
+    const at = segment.search(COMMIT_WORD);
     const own = !/["']/.test(part) && OWN_DASH_N.test(segment);
     if ((commit || at >= 0) && !own && DASH_N.test(commit ? segment : segment.slice(at))) return true;
     commit ||= at >= 0;
@@ -1698,13 +1704,24 @@ const NODE_OPTION = String.raw`(?!(?:-c|--check|-h|--help|-v|--version)(?![^\s;&
 const runsWait = script => runs(script);
 
 /**
+ * 執行後面那條指令、結束碼照傳的前綴與它的選項（retro spay2 78c47587#1：`time bash scripts/check-contracts.sh --static 2>&1 | tail -6` 被放行）。可帶路徑。
+ * `env` 後的 `X=1` 由 runs 的指派處理，這裡只收加引號而被遮成 `""` 的。`command -v x.mjs` 只查路徑，不算執行，所以 command 只收 `-p` 與 `--`。
+ * 每個選項只有一種讀法（要接值的不會又當成不接值的），重複多次也不會指數回溯。
+ */
+const VALUE = String.raw`[^\s;&|()]+`;
+const options = withValue => String.raw`(?:\s+(?:-(?:${withValue})\s+${VALUE}|-(?!(?:${withValue})\s)[^\s;&|()]*))*`;
+const WRAPPER = String.raw`(?:[\w./-]*\/)?(?:time${options('[fo]|-format|-output')}|command(?:\s+(?:-p|--))*|nice${options('n|-adjustment')}`
+  + String.raw`|env${options('[uC]|-unset|-chdir')}(?:\s+"")*|timeout${options('[ks]|-kill-after|-signal')}\s+(?!-)${VALUE})`;
+
+/**
  * 「這一段指令在執行 script」的 regex 片段：段落開頭，可接 shell 關鍵字（`do`、`then`、`{` 等，retro spay2 6d21b9cc#3：for 迴圈內的管線原本看不到）、
  * 環境變數與 node／bash／sh，可帶路徑。`(?<!\\)`：沒加引號的 `grep a\|x.mjs f` 裡，`\|` 也不是分隔。
+ * 執行後面指令的前綴（WRAPPER：`time`、`command`、`nice`、`env`、`timeout`）略過，四個旗標共用（retro spay2 78c47587#1）。
  * 不執行 script 的 node 旗標（NODE_OPTION）、變數指派的值（路徑前綴不含 `=`）與陣列指派（`X=(…`）不算（retro spay2 db0c0090#2）。
  * 路徑前綴不含未跳脫的 `(`、`)`（沒加引號的路徑裡它們是 shell 語法；`\(`、`\)` 照算，#955 review 第 1 輪）：
  * 含的話每個 `(` 起點都往後吃到結尾再回溯，巢狀 `$((` 是 n²（#955）。
  */
-const runs = script => String.raw`(?:^|(?<!\\)[;&|\n(])\s*(?:(?:do|then|else|elif|if|while|until|\{|!)\s+)*(?:\w+=(?!\()\S*\s+)*(?:node(?:\s+${NODE_OPTION})*(?:\s+[^\s;&|"'<>-][^\s;&|"'<>]*\.test\.m?js)*\s+|(?:bash|sh)\s+)?(?:(?:\\[()]|[^\s;&|"'=()])*\/)?${escape(script)}(?![\w.-])`;
+const runs = script => String.raw`(?:^|(?<!\\)[;&|\n(])\s*(?:(?:do|then|else|elif|if|while|until|\{|!|\w+=(?!\()\S*|${WRAPPER})\s+)*(?:node(?:\s+${NODE_OPTION})*(?:\s+[^\s;&|"'<>-][^\s;&|"'<>]*\.test\.m?js)*\s+|(?:bash|sh)\s+)?(?:(?:\\[()]|[^\s;&|"'=()])*\/)?${escape(script)}(?![\w.-])`;
 
 // 只印資料、不是 gate 的形式：script 之後的參數符合就不算 exit gate（retro spay2 4a22bbe7#3：`followups.mjs list | cut`、`issue-create.mjs --template | head`
 // 被拒，理由是「gate 失敗也顯示成功」，但它們不是 gate，整段多指令 Bash 卻要重送）。寫死在這裡而不是新增旗標：hook 的參數在 settings.json，只有使用者能改。
@@ -1725,7 +1742,7 @@ const EXIT_GATE_READ_ONLY = {
 
 const COMPOUND_CLOSERS = new Map([['for', 'done'], ['select', 'done'], ['while', 'done'], ['until', 'done'], ['if', 'fi'], ['case', 'esac'], ['{', '}']]);
 // 後面還是指令開頭的關鍵字。
-const KEEPS_COMMAND = new Set(['do', 'then', 'else', 'elif', '!']);
+const KEEPS_COMMAND = new Set(['do', 'then', 'else', 'elif', '!', 'time']);
 // 管線之前的文字，同 exitGateReason：不跨 `;`、`&`、換行與 `||`，`2>&1` 等重導向不算，可經過 tee 等其他管線。
 const UNTIL_FILTER = String.raw`(?:[^;&|\n]|(?<=[<>])&|(?!${FILTER})\|(?!\|))*`;
 const PIPED_TO_FILTER = new RegExp(`^${UNTIL_FILTER}?(?<filter>${FILTER})`);
@@ -1740,6 +1757,8 @@ function pipedCompounds(view) {
   const found = [];
   const open = [];
   let atCommand = true;
+  // 前一個字是指令開頭的 `time`：它的選項 `-p`、`--` 之後還是指令開頭（`time -p { gate; } | tail`，retro spay2 1224d review）。
+  let timed = false;
   // end 之後第一個 `|` 與第一個 `;`、換行的位置：end 只往前，過了才從 end 起重找，整段合計各掃一遍。
   let pipe = 0;
   let stop = 0;
@@ -1758,6 +1777,8 @@ function pipedCompounds(view) {
   };
   for (const { 0: token, index } of view.matchAll(/\n|[;&|()]|[^\s;&|()]+/g)) {
     const end = index + token.length;
+    if (timed && (token === '-p' || token === '--')) continue;
+    timed = atCommand && token === 'time';
     if (token === '(') {
       open.push({ closer: ')', bodyStart: end, substitution: /[$<>]/.test(view[index - 1] ?? '') });
       atCommand = true;
@@ -1854,7 +1875,7 @@ function topLevel(command) {
 }
 
 // 複合指令的開頭或結尾：段落從這些字開始時不改寫（`for …; do gate | tail; done` 的內文不是獨立的一段）。
-const COMPOUND_WORD = /^(?:for|select|while|until|if|case|do|then|else|elif|done|fi|esac|function|\{|\}|!)(?![\w-])/;
+const COMPOUND_WORD = /^(?:time(?:\s+(?:-p|--))*\s+)*(?:for|select|while|until|if|case|do|then|else|elif|done|fi|esac|function|\{|\}|!)(?![\w-])/;
 const FILTER_STAGE = /^\|&?\s*(?:\S*\/)?(?:e?grep|rg|head|tail|cut)\b/;
 // 管線第一支指令的結束碼：bash 是 `${PIPESTATUS[0]}`，zsh 是 `${pipestatus[1]}`（bash 的寫法在 zsh 展開成空字串，ron-skills #238、#301）。
 const firstStatus = (env = process.env) => (/(?:^|\/)zsh$/.test(env.SHELL ?? '') ? '${pipestatus[1]}' : '${PIPESTATUS[0]}');
