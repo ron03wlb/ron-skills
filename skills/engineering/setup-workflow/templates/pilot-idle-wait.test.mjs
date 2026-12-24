@@ -2,7 +2,7 @@
 import './test/isolate-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { availableParallelism } from 'node:os';
@@ -19,6 +19,7 @@ const git = (cwd, ...args) => {
 // 暫存的主 checkout（有 pilot/integration 分支）＋ 一份 scripts/：pilot-idle-wait.mjs 的副本與假 pilot-probe.mjs。
 // 假 probe 第 i 次被呼叫時印 rounds[i]（超過就印最後一個）的 lines，並先做它的 act：
 //   gates → 改寫 .scratch/pilot/gates.md；commit → 在整合分支加一個 commit；fail → stderr 印一行並 exit 3。
+// files（相對主 checkout 的路徑 → 內容）在該輪寫入。被 import 時（帶 --capacity，#1030）不跑假 probe，只轉出正本的 countRunning、maintainSessions。
 // 每次呼叫的參數記進 probe.log（空白相接的一行）與 probe.log.jsonl（JSON 陣列，保留每個參數的邊界，#871）。
 function fixture(t, rounds) {
   const temp = mkdtempSync(join(realTmpdir(), 'pilot-idle-wait-'));
@@ -35,8 +36,14 @@ function fixture(t, rounds) {
   copyFileSync(new URL('./pilot-capacity.mjs', import.meta.url).pathname, join(scripts, 'pilot-capacity.mjs'));
   const log = join(temp, 'probe.log');
   writeFileSync(join(scripts, 'pilot-probe.mjs'), `
-import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+const main = import.meta.url === pathToFileURL(process.argv[1]).href;
+const real = main ? undefined : await import(${JSON.stringify(new URL('./pilot-probe.mjs', import.meta.url).href)});
+export const countRunning = (...args) => real.countRunning(...args);
+export const maintainSessions = (...args) => real.maintainSessions(...args);
+if (main) {
 const rounds = ${JSON.stringify(rounds)};
 const counter = ${JSON.stringify(join(temp, 'count'))};
 const i = existsSync(counter) ? Number(readFileSync(counter, 'utf8')) : 0;
@@ -49,10 +56,13 @@ if (round.act === 'gates' || round.act === 'gates-hang') writeFileSync(checkout 
 if (round.act === 'commit') spawnSync('git', ['-C', checkout, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', '-m', 'x', '-p', 'pilot/integration', 'pilot/integration^{tree}'], { encoding: 'utf8' }).stdout.trim()
   .replace(/.+/, sha => spawnSync('git', ['-C', checkout, 'update-ref', 'refs/heads/pilot/integration', sha]));
 if (round.ledger !== undefined) writeFileSync(process.env.PILOT_WORKERS_LEDGER, round.ledger);
+if (round.act === 'ledger-dir') { rmSync(process.env.PILOT_WORKERS_LEDGER, { recursive: true, force: true }); mkdirSync(process.env.PILOT_WORKERS_LEDGER); }
+for (const [name, content] of Object.entries(round.files ?? {})) writeFileSync(checkout + '/' + name, content);
 if (round.act === 'unstreak') rmSync(checkout + '/.scratch/pilot/idle-wait.json', { force: true });
 if (round.act === 'hang' || round.act === 'gates-hang') await new Promise(resolve => setTimeout(resolve, 60_000));
 if (round.act === 'fail') { process.stderr.write('gh: API rate limit\\n'); process.exit(3); }
 process.stdout.write(round.lines.map(line => line + '\\n').join(''));
+}
 `);
   // env 值給 undefined ＝ 從繼承的環境移除該變數（#912：測試不能吃到父程序真實的 PILOT_LOAD_MAX／PILOT_LOAD_NOW）。
   const run = (args = [], env = {}) => {
@@ -506,4 +516,177 @@ test('WAKE load 把退避連續次數歸零：之後一直高負載的逾時回�
   assert.equal(run(args, high).stdout, 'IDLE_TIMEOUT 0.2\n');
   assert.equal(run(args, { ...noLoadEnv, PILOT_LOAD_NOW: '1' }).stdout, 'WAKE load 1 30\n');
   assert.equal(run(args, high).stdout, 'IDLE_TIMEOUT 0.1\n');
+});
+
+// #1030：帶和 probe、dispatch 相同的 repo 上限旗標時，本 repo 名額（開著的 batch 的在跑成員＋清單內 kind 的 session 列）從滿變有空也要喚醒。
+const sessions = (...list) => list.map(([repo, kind, handle, at = stamp]) => `session\t${repo}\t${kind}\t${handle}\t${at}\n`).join('');
+const OLD = new Date(Date.now() - 3 * 60 * 60_000).toISOString();
+const repoFlags = ['--capacity', 'ron', '--repo-cap', '1', '--repo-cap-sessions', 'fix,retro'];
+const batchFile = (...states) => `# batch 7
+current: dispatched
+integration: pilot/integration @ 1234567
+
+| Issue | branch | worktree | handle | started | stuck-after | state | candidate |
+|---|---|---|---|---|---|---|---|
+${states.map((state, i) => `| ${i + 7} | issue/${i + 7}-x | /w/issue-${i + 7} | term_${i + 7} | ${stamp} | 90m | ${state} | |`).join('\n')}
+`;
+const BATCH = '.scratch/pilot/batch-7.md';
+
+/** 假 orca：terminal read 一律回指定的 status。 */
+function fakeOrca(checkout, status) {
+  const cli = join(checkout, '..', `orca-${status}`);
+  writeFileSync(cli, `#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ ok: true, result: { terminal: { status: '${status}', tail: [] } } }));\n`);
+  chmodSync(cli, 0o755);
+  return cli;
+}
+
+function repo(t, rounds, { cap = '5', flags = repoFlags, args = ['--max-wait', '5'], orca, env = {} } = {}) {
+  const f = fixture(t, rounds);
+  const ledger = join(f.checkout, '..', 'ledger.tsv');
+  // 不能讀到這台機器真的 Orca 與帳本。
+  const merged = { PILOT_WORKERS_LEDGER: ledger, PILOT_MACHINE_WORKER_CAP: cap, ORCA_CLI_COMMAND: orca && fakeOrca(f.checkout, orca), ...env };
+  return { ...f, ledger, result: f.run([...flags, ...args], merged) };
+}
+const quietArgs = ['--max-wait', '0.3'];
+const assertIdle = result => {
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^IDLE_TIMEOUT /);
+};
+
+test('repo 名額被 session 列占滿、之後那一列消失（全機未滿）：WAKE repo-cap 0/1（#1030）', t => {
+  const { result, argvs } = repo(t, [
+    { lines: pending, ledger: sessions(['ron', 'retro', 'term_x']) },
+    { lines: pending, ledger: '' },
+  ]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'WAKE repo-cap 0/1\n');
+  // 旗標不交給 probe（probe 帶 --capacity 會寫帳本）。
+  assert.ok(argvs().every(argv => !argv.some(arg => /^--(capacity|repo-cap)/.test(arg))));
+});
+
+test('候選是被 repo 上限擋住的 retro（probe 印 RETRO_WAIT repo-cap 而非 RETRO_DUE）：名額空出也喚醒，其他原因的 RETRO_WAIT 不算（#1030）', t => {
+  const rounds = line => [{ lines: [line], ledger: sessions(['ron', 'fix', 'term_x']) }, { lines: [line], ledger: '' }];
+  const { result } = repo(t, rounds('RETRO_WAIT repo-cap 2/1 6 oldest=9.0h'));
+  assert.equal(result.stdout, 'WAKE repo-cap 0/1\n', result.stderr);
+  assertIdle(repo(t, rounds('RETRO_WAIT paused 6 oldest=9.0h'), { args: quietArgs }).result);
+});
+
+test('不帶 repo 旗標：同一個情境仍不喚醒（行為不變，#1030）', t => {
+  const { result } = repo(t, [{ lines: pending, ledger: sessions(['ron', 'retro', 'term_x']) }, { lines: pending, ledger: '' }], { flags: [], args: quietArgs });
+  assertIdle(result);
+});
+
+test('repo 名額被在跑成員占滿、成員列變 done：WAKE repo-cap（#1030）', t => {
+  const { result } = repo(t, [
+    { lines: pending, ledger: '', files: { [BATCH]: batchFile('running') } },
+    { lines: pending, files: { [BATCH]: batchFile('done') } },
+  ]);
+  assert.equal(result.stdout, 'WAKE repo-cap 0/1\n', result.stderr);
+});
+
+test('成員與清單內 session 列合計：上限 2 從 2 降到 1 喚醒（#1030）', t => {
+  const { result } = repo(t, [
+    { lines: pending, ledger: sessions(['ron', 'fix', 'term_x']), files: { [BATCH]: batchFile('running') } },
+    { lines: pending, ledger: '' },
+  ], { flags: ['--capacity', 'ron', '--repo-cap', '2', '--repo-cap-sessions', 'fix,retro'] });
+  assert.equal(result.stdout, 'WAKE repo-cap 1/2\n', result.stderr);
+});
+
+test('repo 仍滿只是組成變了、不在清單的 kind、別的 repo、沒有候選行、本來沒滿：都不喚醒（#1030）', t => {
+  const full = sessions(['ron', 'fix', 'term_x']);
+  for (const [rounds, options] of [
+    [[{ lines: pending, ledger: full }, { lines: pending, ledger: sessions(['ron', 'retro', 'term_y']) }], {}],
+    [[{ lines: pending, ledger: full }, { lines: pending, ledger: '' }], { flags: ['--capacity', 'ron', '--repo-cap', '1', '--repo-cap-sessions', 'retro'] }],
+    [[{ lines: pending, ledger: full }, { lines: pending, ledger: '' }], { flags: ['--capacity', 'ron', '--repo-cap', '1'] }],
+    [[{ lines: pending, ledger: sessions(['other', 'fix', 'term_x']) }, { lines: pending, ledger: '' }], {}],
+    [[{ lines: ['POOL_EMPTY'], ledger: full }, { lines: ['POOL_EMPTY'], ledger: '' }], {}],
+    [[{ lines: pending, ledger: '' }, { lines: pending, ledger: '' }], {}],
+    // 基準的 session 列已超過 2 小時（沒有 Orca 可確認）：本來就沒滿。
+    [[{ lines: pending, ledger: sessions(['ron', 'fix', 'term_x', OLD]) }, { lines: pending, ledger: '' }], {}],
+  ]) assertIdle(repo(t, rounds, { ...options, args: quietArgs }).result);
+});
+
+test('全機與 repo 都滿時只空出一邊不喚醒；兩邊都空出才印兩行（#1030）', t => {
+  const mine = ['ron', 'fix', 'term_x'];
+  const other = ['other', 'fix', 'term_o'];
+  const both = { lines: pending, ledger: sessions(mine, other) };
+  // 只有 repo 空出，全機仍 2/2 → 派不出去。
+  assertIdle(repo(t, [both, { lines: pending, ledger: sessions(other, ['third', 'fix', 'term_t']) }], { cap: '2', args: quietArgs }).result);
+  // 只有全機空出，repo 仍 1/1。
+  assertIdle(repo(t, [both, { lines: pending, ledger: sessions(mine) }], { cap: '2', args: quietArgs }).result);
+  const freed = repo(t, [both, { lines: pending, ledger: sessions(mine) }, { lines: pending, ledger: '' }], { cap: '2' }).result;
+  assert.equal(freed.stdout, 'WAKE capacity 0/2\nWAKE repo-cap 0/1\n', freed.stderr);
+});
+
+test('帶 repo 旗標而 repo 仍滿：全機名額空出不喚醒（#1030）', t => {
+  const { result } = repo(t, [
+    { lines: pending, ledger: sessions(['ron', 'fix', 'term_x'], ['other', 'fix', 'term_o']) },
+    { lines: pending, ledger: sessions(['ron', 'fix', 'term_x']) },
+  ], { cap: '2', args: quietArgs });
+  assertIdle(result);
+});
+
+test('帳本讀不到：不做名額喚醒、照常逾時（#1030）', t => {
+  const { result } = repo(t, [{ lines: pending, ledger: sessions(['ron', 'fix', 'term_x']) }, { lines: pending, act: 'ledger-dir' }], { args: quietArgs });
+  assertIdle(result);
+});
+
+test('session 分頁已 exited：同 probe 的算法不算它（帳本列還在也喚醒），帳本一個字不改（#1030）', t => {
+  const ledger = sessions(['ron', 'retro', 'term_x']);
+  const f = fixture(t, [{ lines: pending }, { lines: pending }]);
+  const file = join(f.checkout, '..', 'ledger.tsv');
+  writeFileSync(file, ledger);
+  // 假 orca：第一次讀 running，之後 exited。
+  const cli = join(f.checkout, '..', 'orca');
+  const mark = join(f.checkout, '..', 'orca-read');
+  writeFileSync(cli, `#!/usr/bin/env node
+const fs = require('node:fs');
+const status = fs.existsSync(${JSON.stringify(mark)}) ? 'exited' : 'running';
+fs.writeFileSync(${JSON.stringify(mark)}, '');
+process.stdout.write(JSON.stringify({ ok: true, result: { terminal: { status, tail: [] } } }));
+`);
+  chmodSync(cli, 0o755);
+  const result = f.run([...repoFlags, '--max-wait', '5'], { PILOT_WORKERS_LEDGER: file, PILOT_MACHINE_WORKER_CAP: '5', ORCA_CLI_COMMAND: cli });
+  assert.equal(result.stdout, 'WAKE repo-cap 0/1\n', result.stderr);
+  assert.equal(readFileSync(file, 'utf8'), ledger);
+});
+
+test('超過 2 小時沒刷新但分頁還在跑的 session 列仍算滿（等待中沒有 probe 幫它刷新），不寫帳本（#1030）', t => {
+  const ledger = sessions(['ron', 'retro', 'term_x']);
+  const { result, ledger: file } = repo(t, [
+    { lines: pending, ledger },
+    { lines: pending, ledger: sessions(['ron', 'retro', 'term_x', OLD]) },
+  ], { orca: 'running', args: quietArgs });
+  assertIdle(result);
+  assert.equal(readFileSync(file, 'utf8'), sessions(['ron', 'retro', 'term_x', OLD]));
+});
+
+test('--wait-load：repo 名額空出照樣喚醒（#1030）', t => {
+  const { result } = repo(t, [
+    { lines: pending, ledger: sessions(['ron', 'retro', 'term_x']) },
+    { lines: pending, ledger: '' },
+  ], { args: ['--wait-load', '--load-max', '30', '--max-wait', '10', '--interval', '0.3'], env: { ...noLoadEnv, PILOT_LOAD_NOW: '99' } });
+  assert.equal(result.stdout, 'WAKE repo-cap 0/1\n', result.stderr);
+});
+
+test('repo 旗標的用法錯誤和 probe 一致：exit 2、不跑 probe（#1030）', t => {
+  const { run, calls } = fixture(t, [idle]);
+  for (const [args, env] of [
+    [['--repo-cap', '1'], {}],
+    [['--capacity', 'ron', '--repo-cap', '0'], {}],
+    [['--capacity', 'ron', '--repo-cap', 'x'], {}],
+    [['--capacity', 'ron', '--repo-cap'], {}],
+    [['--capacity', ''], {}],
+    [['--capacity', 'session'], {}],
+    [['--capacity', 'ron', '--repo-cap-sessions', 'fix'], {}],
+    [['--capacity', 'ron', '--repo-cap', '1', '--repo-cap-sessions', 'fix,bot'], {}],
+    [['--capacity', 'ron', '--repo-cap', '1', '--repo-cap', '2'], {}],
+    [['--capacity', 'ron'], { PILOT_MACHINE_WORKER_CAP: 'abc' }],
+  ]) {
+    const result = run(args, env);
+    assert.equal(result.status, 2, `${JSON.stringify(args)} ${result.stdout}`);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /\[--capacity <repo> \[--repo-cap <n>/);
+  }
+  assert.throws(calls, { code: 'ENOENT' });
 });
