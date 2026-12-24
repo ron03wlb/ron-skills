@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { gateLoop, killGroup } from './test/gate-loop.mjs';
+import { noDesktop } from './test/no-desktop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { repoSlots, repoSlotsFile, slotDelegatedLine, SLOT_DELEGATED_EXIT, ageMs, effectivePriority, holdersField, labelPriority, parseArgs, percentile, queuePlan, repoOf, resumeKey, resumeMs, repoPriority, repoPriorityFile, slotCommand, slotCount, slotDir, slotTimeoutLine, starveMs, statsLines, reclaimStaleLock, withResumeLock, SLOT_TIMEOUT_EXIT } from './heavy-slot.mjs';
 
@@ -30,7 +31,7 @@ function fixture(t, slots = 2, extraEnv = {}) {
   t.after(() => children.forEach(child => killGroup(child)));
   /** 背景跑 run：傳回 { child, done（{ code, stderr }）, stderr() }。 */
   const start = (label, command, extra = []) => {
-    const child = spawn(process.execPath, [script, 'run', '--label', label, '--interval', '0.1', ...extra, '--', 'sh', '-c', command], { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    const child = spawn(...noDesktop(process.execPath, [script, 'run', '--label', label, '--interval', '0.1', ...extra, '--', 'sh', '-c', command]), { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     children.push(child);
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
@@ -624,7 +625,7 @@ test('HEAVY_CHECK_RESUME_S=0 的一次 run 不消耗仍有效的 resume 紀錄�
   assert.equal((await start('t:a', command, ['--timeout', '0.3']).done).code, SLOT_TIMEOUT_EXIT);
   const [file] = resumeFiles(env);
   const before = readFileSync(join(env.HEAVY_CHECK_DIR, file), 'utf8');
-  const disabled = spawn(process.execPath, [script, 'run', '--label', 't:a', '--interval', '0.1', '--timeout', '0.3', '--', 'sh', '-c', command], { env: { ...env, HEAVY_CHECK_RESUME_S: '0' }, stdio: ['ignore', 'ignore', 'pipe'] });
+  const disabled = spawn(...noDesktop(process.execPath, [script, 'run', '--label', 't:a', '--interval', '0.1', '--timeout', '0.3', '--', 'sh', '-c', command]), { env: { ...env, HEAVY_CHECK_RESUME_S: '0' }, stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
   disabled.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
   assert.equal(await new Promise(resolve => disabled.on('close', resolve)), SLOT_TIMEOUT_EXIT);

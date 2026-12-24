@@ -94,7 +94,7 @@ test('沙箱起不來時說明原因並失敗，不執行形狀', { skip: proces
   const code = `const { bypassedShapes } = await import(${JSON.stringify(new URL('./heredoc-hook-pair.mjs', import.meta.url).href)});
     await bypassedShapes(['echo ran > ran'], { dir: ${JSON.stringify(dir)} }).then(() => console.log('跑完'), error => console.log(error.message));`;
   const { stdout, stderr } = spawnSync('/usr/bin/sandbox-exec', ['-p', outer, process.execPath, '--input-type=module', '-e', code], { encoding: 'utf8' });
-  assert.match(stdout, /^sandbox-exec 起不來，沒有執行任何形狀：.*Operation not permitted.*改到沙箱外執行/s, stderr);
+  assert.match(stdout, /^沒有執行任何形狀：NO_DESKTOP_FAILED sandbox-exec 起不來.*Operation not permitted.*改到外面執行/s, stderr);
   assert.equal(existsSync(join(dir, 'ran')), false, '形狀被執行了');
 });
 

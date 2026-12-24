@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AMBIGUOUS_QUOTE, UNCERTAIN_SHAPE, UNPROVEN_HEREDOC, BUILTIN_BACKGROUND_ONLY, backgroundJobReason, bypassReason, chainedHandoff, chainedLongWaitReason, chainedNote, detachReason, exitGateReason, exitGateRewrite, foregroundReason, pipeStatusReason, heredocBacktickReason, probeFilterReason, scratchpadDir, segmentTracker, selfMatchLoopReason, symlinkedSedReason, wideGrepReason, slowGitGrepReason, writesFile } from './claude-hook-git-bypass.mjs';
+import { noDesktop } from './test/no-desktop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const script = fileURLToPath(new URL('./claude-hook-git-bypass.mjs', import.meta.url));
@@ -1134,7 +1135,7 @@ function fakeRepo(code) {
   for (const file of ['scripts/batch-merge.mjs', 'scripts/followups.mjs', 'docs/spay4/tools/validate-site.mjs']) writeFileSync(join(dir, file), body);
   return dir;
 }
-const bash = (command, cwd) => spawnSync('bash', ['-c', command], { cwd, encoding: 'utf8' });
+const bash = (command, cwd) => spawnSync(...noDesktop('bash', ['-c', command]), { cwd, encoding: 'utf8' });
 
 test('scratchpadDir：由 session_id 與 transcript_path 推得 scratchpad，不存在時退回系統暫存目錄', () => {
   const root = mkdtempSync(join(realTmpdir(), 'git-bypass-pad-'));

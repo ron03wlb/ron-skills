@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { mergeSample, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
 import { GH_SAMPLES } from './test/gh-samples.mjs';
 import { gateLoop, killGroup } from './test/gate-loop.mjs';
+import { noDesktop } from './test/no-desktop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { gateIssues, workerAlive, workerStart } from './lib/pilot-store.mjs';
 import { needsMacos } from './pilot-land.mjs';
@@ -113,8 +114,8 @@ test('Regression 經 heavy-slot 執行；等 slot 逾時印 STOP load slot-timeo
   const f = fixture(t, { members: [{ n: 67, files: { 'a.txt': 'a\n' } }], extraEnv: slotEnv });
   // 另一個 repo 的重型檢查佔住唯一的 slot，直到 gate 檔出現。
   const gate = join(slots, 'release');
-  const other = spawn(process.execPath, [fileURLToPath(new URL('./heavy-slot.mjs', import.meta.url)), 'run', '--label', 'other:check', '--',
-    'sh', '-c', gateLoop(gate, slots)], { env: { ...env, ...slotEnv }, stdio: 'ignore', detached: true });
+  const other = spawn(...noDesktop(process.execPath, [fileURLToPath(new URL('./heavy-slot.mjs', import.meta.url)), 'run', '--label', 'other:check', '--',
+    'sh', '-c', gateLoop(gate, slots)]), { env: { ...env, ...slotEnv }, stdio: 'ignore', detached: true });
   t.after(() => killGroup(other));
   const closed = new Promise(resolve => other.on('close', resolve));
   for (let i = 0; i < 200 && !(existsSync(join(slots, 'slot-1.lock')) && readFileSync(join(slots, 'slot-1.lock'), 'utf8').includes('other:check')); i++) await sleep(25);

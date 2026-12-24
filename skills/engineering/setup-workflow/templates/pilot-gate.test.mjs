@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openRows } from './pilot-probe.mjs';
+import { noDesktop } from './test/no-desktop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./pilot-gate.mjs', import.meta.url));
@@ -204,7 +205,7 @@ for (const shell of SHELLS) {
     const dir = checkout(t);
     withScript(t, dir, 'step 查 PR 狀態\nst="$(sh -c \'echo 未就緒; exit 1\')"\nstep 留言\necho 不該執行\n');
     const path = join(dir, '.scratch/pilot/gates/G4.sh');
-    const result = spawnSync(shell, [path], { encoding: 'utf8', cwd: realTmpdir() });
+    const result = spawnSync(...noDesktop(shell, [path]), { encoding: 'utf8', cwd: realTmpdir() });
     assert.notEqual(result.status, 0);
     assert.match(result.stdout, /▶ 查 PR 狀態/);
     assert.doesNotMatch(result.stdout, /留言|不該執行/);
@@ -219,7 +220,7 @@ for (const shell of SHELLS) {
   test(`open --script（${shell}）：查詢步驟帶 \`|| true\` 時照樣往下跑，自行判斷輸出`, t => {
     const dir = checkout(t);
     withScript(t, dir, 'step 查 PR 狀態\nst="$(sh -c \'echo 未就緒; exit 1\')" || true\nstep 判斷\necho "狀態：$st"\n');
-    const result = spawnSync(shell, [join(dir, '.scratch/pilot/gates/G4.sh')], { encoding: 'utf8' });
+    const result = spawnSync(...noDesktop(shell, [join(dir, '.scratch/pilot/gates/G4.sh')]), { encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /▶ 判斷\n狀態：未就緒\n/);
   });
@@ -228,10 +229,10 @@ for (const shell of SHELLS) {
     const dir = checkout(t);
     withScript(t, dir, 'step 記一筆\necho once >> ran.txt\n');
     const path = join(dir, '.scratch/pilot/gates/G4.sh');
-    const first = spawnSync(shell, [path], { encoding: 'utf8', cwd: realTmpdir() });
+    const first = spawnSync(...noDesktop(shell, [path]), { encoding: 'utf8', cwd: realTmpdir() });
     assert.equal(first.status, 0, first.stderr);
     assert.match(first.stdout, /GATE_SCRIPT_DONE G4\n$/);
-    const second = spawnSync(shell, [path], { encoding: 'utf8', cwd: realTmpdir() });
+    const second = spawnSync(...noDesktop(shell, [path]), { encoding: 'utf8', cwd: realTmpdir() });
     assert.equal(second.status, 0, second.stderr);
     assert.match(second.stdout, /^GATE_SCRIPT_DONE G4 .*已執行完成/);
     assert.equal(readFileSync(join(dir, 'ran.txt'), 'utf8'), 'once\n');
@@ -240,7 +241,7 @@ for (const shell of SHELLS) {
   test(`open --script（${shell}）：步驟本體定義的函式裡失敗也印停止行，只印一次`, t => {
     const dir = checkout(t);
     withScript(t, dir, 'merge_pr() {\n  gh_status="$(sh -c \'exit 2\')"\n}\nstep 合入\nmerge_pr\necho 不該執行\n');
-    const result = spawnSync(shell, [join(dir, '.scratch/pilot/gates/G4.sh')], { encoding: 'utf8' });
+    const result = spawnSync(...noDesktop(shell, [join(dir, '.scratch/pilot/gates/G4.sh')]), { encoding: 'utf8' });
     assert.notEqual(result.status, 0);
     assert.doesNotMatch(result.stdout, /不該執行/);
     assert.equal(result.stderr.match(/停止：第 \d+ 行失敗（步驟：合入）/g)?.length, 1, result.stderr);
@@ -252,9 +253,9 @@ for (const shell of SHELLS) {
     t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
     withScript(t, dir, `step 換目錄\ncd '${elsewhere}'\necho did >> ran.txt\n`);
     const path = join(dir, '.scratch/pilot/gates/G4.sh');
-    const first = spawnSync(shell, [path], { encoding: 'utf8' });
+    const first = spawnSync(...noDesktop(shell, [path]), { encoding: 'utf8' });
     assert.equal(first.status, 0, first.stderr);
-    assert.match(spawnSync(shell, [path], { encoding: 'utf8' }).stdout, /^GATE_SCRIPT_DONE G4 /);
+    assert.match(spawnSync(...noDesktop(shell, [path]), { encoding: 'utf8' }).stdout, /^GATE_SCRIPT_DONE G4 /);
     assert.equal(readFileSync(join(elsewhere, 'ran.txt'), 'utf8'), 'did\n');
   });
 
@@ -262,9 +263,9 @@ for (const shell of SHELLS) {
     const dir = checkout(t);
     withScript(t, dir, 'step 檢查\n[ -e ok ] || exit 3\nstep 完成\necho done >> ran.txt\n');
     const path = join(dir, '.scratch/pilot/gates/G4.sh');
-    assert.equal(spawnSync(shell, [path], { encoding: 'utf8' }).status, 3);
+    assert.equal(spawnSync(...noDesktop(shell, [path]), { encoding: 'utf8' }).status, 3);
     writeFileSync(join(dir, 'ok'), '');
-    const again = spawnSync(shell, [path], { encoding: 'utf8' });
+    const again = spawnSync(...noDesktop(shell, [path]), { encoding: 'utf8' });
     assert.equal(again.status, 0, again.stderr);
     assert.equal(readFileSync(join(dir, 'ran.txt'), 'utf8'), 'done\n');
   });
@@ -275,7 +276,7 @@ test('open --script：同一路徑留著舊的完成標記（gates.md 重新編�
   mkdirSync(join(dir, '.scratch/pilot/gates'), { recursive: true });
   writeFileSync(join(dir, '.scratch/pilot/gates/G1.done'), '2026-01-01T00:00:00+0800\n');
   withScript(t, dir, 'step 新的\necho new >> ran.txt\n');
-  const result = spawnSync('bash', [join(dir, '.scratch/pilot/gates/G1.sh')], { encoding: 'utf8' });
+  const result = spawnSync(...noDesktop('bash', [join(dir, '.scratch/pilot/gates/G1.sh')]), { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(readFileSync(join(dir, 'ran.txt'), 'utf8'), 'new\n');
 });

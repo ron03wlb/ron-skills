@@ -11,6 +11,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFile
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnHook } from './test/hook-timeout.mjs';
+import { DESKTOP_PROGRAMS, noDesktop } from './test/no-desktop.mjs';
 
 export const HOOKS = {
   'git-bypass': new URL('./claude-hook-git-bypass.mjs', import.meta.url),
@@ -214,33 +215,16 @@ export function differentialShapes(stride = 1) {
   return [...all.filter((_, i) => i % stride === 0), ...HEREDOC_SHAPES.filter((_, i) => i % Math.min(stride, 5) === 0), ...JOINED_SHAPES.filter((_, i) => i % Math.min(stride, 7) === 0), ...CODE_SHAPES, ...CASE_SHAPES, ...SPLIT_SHAPES, ...BLANK_SHAPES, ...HANDOFF_SHAPES];
 }
 
-/** 會動到桌面的程式：形狀真的由 shell 執行，`open f` 會在使用者螢幕上開視窗。都換成只記錄的假程式（#1012）。 */
-const DESKTOP = ['open', 'osascript', 'osacompile', 'say', 'afplay', 'launchctl', 'screencapture', 'shortcuts', 'automator', 'qlmanage', 'pbcopy', 'pbpaste', 'code', 'xdg-open'];
-
 /**
- * macOS 的 sandbox-exec 設定：絕對路徑、`command -p`、`env -i`、登入 shell 都繞過 PATH 上的假程式，所以真的桌面程式與真 git 另由系統擋下，bin 裡的假程式除外。
- * 桌面程式也不給讀，複製出來改名一樣開不了。
- */
-const sandboxProfile = bin => `(version 1)
-(allow default)
-(deny process-exec (regex #"/(${[...DESKTOP, 'git'].join('|')})$") (regex #"^/(System/)?Applications/"))
-(deny file-read-data (regex #"^/(usr/)?s?bin/(${DESKTOP.join('|')})$"))
-(deny appleevent-send)
-(deny mach-lookup (global-name-regex #"^com\\.apple\\.(lsd|coreservices|launchservices|windowserver|pasteboard)"))
-(allow process-exec (subpath ${JSON.stringify(bin)}))`;
-
-/**
- * 包好的執行檔與參數。macOS 一定要有沙箱，起不來就丟錯說明原因，不退回沒有保護的執行，也不略過：外層沙箱較嚴時（例如 Codex 的）系統不准再套一層。
- * 其他系統沒有 sandbox-exec，只靠 PATH 最前面的假程式；這裡的形狀都不寫桌面程式的絕對路徑。
+ * 包好的執行檔與參數，經 no-desktop.sh（#1048）：絕對路徑、`command -p`、`env -i`、登入 shell 都繞過 PATH 上的假程式，所以真的桌面程式與真 git 另由系統擋下，bin 裡的假程式除外。
+ * macOS 一定要有沙箱，起不來就丟錯說明原因，不退回沒有保護的執行，也不略過。
  */
 function guarded(bin, command, args) {
-  if (process.platform !== 'darwin') return [command, args];
-  const sandbox = ['-p', sandboxProfile(bin)];
-  const probe = spawnSync('/usr/bin/sandbox-exec', [...sandbox, '/usr/bin/true'], { encoding: 'utf8' });
-  if (probe.status !== 0) {
-    throw new Error(`sandbox-exec 起不來，沒有執行任何形狀：${(probe.error?.message ?? probe.stderr).trim()}。這支測試會真的執行 shell 指令，沒有沙箱不跑；如果目前就在別的沙箱裡（例如 Codex），改到沙箱外執行。`);
-  }
-  return ['/usr/bin/sandbox-exec', [...sandbox, command, ...args]];
+  const flags = ['--deny', 'git', '--allow-exec', bin];
+  const [file, probe] = noDesktop('/bin/sh', ['-c', 'true'], flags);
+  const result = spawnSync(file, probe, { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(`沒有執行任何形狀：${(result.error?.message ?? result.stderr).trim()}`);
+  return noDesktop(command, args, flags);
 }
 
 /**
@@ -263,7 +247,8 @@ export async function bypassedShapes(shapes, { dir, shell = 'bash', jobs = 4, se
     btick: 'echo "$SHAPE" >> "$SHAPE_LOG"',
   };
   const quoted = text => `'${text.replaceAll("'", `'\\''`)}'`;
-  const fakes = Object.fromEntries(DESKTOP.map(name => [name, `echo "${name} $*" >> ${quoted(desktopLog)}`]));
+  // 形狀真的由 shell 執行，`open f` 會在使用者螢幕上開視窗：桌面程式都換成只記錄的假程式（#1012）
+  const fakes = Object.fromEntries(DESKTOP_PROGRAMS.map(name => [name, `echo "${name} $*" >> ${quoted(desktopLog)}`]));
   for (const [name, body] of Object.entries({ ...bodies, ...fakes })) {
     writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
     chmodSync(join(bin, name), 0o755);

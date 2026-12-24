@@ -199,6 +199,10 @@ fi
 # HOME 不動，--upstream 的 clone 照常用使用者的設定。
 printf '[user]\n\tuseConfigOnly = true\n' > "$tmp/gitconfig"
 isolated=(env GIT_CONFIG_GLOBAL="$tmp/gitconfig" GIT_CONFIG_NOSYSTEM=1)
+# 測試真的會執行 shell 指令，`open f` 曾在使用者螢幕上開出視窗：每組測試都包在碰不到桌面的保護裡，保護起不來就失敗（#1048）。
+# --allow-nested：heredoc-hook-pair 與 no-desktop 的測試自己會起沙箱。測試 bin/check 的 fixture repo 沒有這個檔，直接跑。
+no_desktop=skills/engineering/setup-workflow/templates/no-desktop.sh
+[[ ! -f $no_desktop ]] || isolated+=(bash "$no_desktop" --allow-nested -- env)
 # #840：macOS CI 卡在某個測試 6 小時沒有輸出，log 看不出是哪一個。每組 node 測試都帶單一測試逾時（遠大於最慢的正常測試，約十幾秒），
 # 卡住的測試以 ✖ 與名稱失敗、CHECK_FAIL 帶出它；node-test-guarded 單獨重跑時也照帶。
 test_timeout=(--test-timeout="${NODE_TEST_TIMEOUT_MS:-300000}")

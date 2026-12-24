@@ -8,6 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { noDesktop } from './test/no-desktop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./pilot-register.mjs', import.meta.url));
@@ -394,7 +395,7 @@ test('副本有摘要的條目：ADAPTER_FILE 行接 ` ｜ <指令>`，照原樣
   const { line, plain } = summaryRepo(t);
   assert.ok(line.startsWith(`${plain} ｜ `), line);
   assert.doesNotMatch(line, /Watch/);
-  const ran = spawnSync('sh', ['-c', line.slice(`${plain} ｜ `.length)], { encoding: 'utf8', cwd: '/' });
+  const ran = spawnSync(...noDesktop('sh', ['-c', line.slice(`${plain} ｜ `.length)]), { encoding: 'utf8', cwd: '/' });
   assert.equal(ran.status, 0, ran.stderr);
   assert.equal(ran.stdout.split('\n').slice(0, -2).join('\n'), [
     '== .scratch/pilot/adapter/pilot.md:3', '- **Probe.** 摘要：新摘要。',
@@ -491,7 +492,7 @@ test('stage worktree 路徑含空格或 ` scripts/`：整段當路徑並加引�
     const { dir, stagePath } = staleRepo(t, { stageName });
     const lines = useLines(run(dir, ARGS).stdout);
     assert.deepEqual(lines, [`PROBE_USE node '${join(stagePath, 'scripts/pilot-probe.mjs').replaceAll("'", `'\\''`)}'`]);
-    const ran = spawnSync('sh', ['-c', lines[0].replace('PROBE_USE ', '')], { encoding: 'utf8' });
+    const ran = spawnSync(...noDesktop('sh', ['-c', lines[0].replace('PROBE_USE ', '')]), { encoding: 'utf8' });
     assert.equal(ran.status, 0, ran.stderr);
   }
 });

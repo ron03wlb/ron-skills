@@ -7,6 +7,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { noDesktop } from '../skills/engineering/setup-workflow/templates/test/no-desktop.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
 import { gateLoop, killGroup } from '../skills/engineering/setup-workflow/templates/test/gate-loop.mjs';
 
@@ -41,7 +42,7 @@ async function holder(t, limitS, { expectLooping = true } = {}) {
   const env = { ...process.env, HEAVY_CHECK_DIR: join(dir, 'locks'), HEAVY_CHECK_SLOTS: '1', HEAVY_CHECK_REPO_SLOTS: '' };
   delete env.HEAVY_SLOT_HELD;
   const script = join(templates, 'heavy-slot.mjs');
-  const child = spawn(process.execPath, [script, 'run', '--label', 'gate-loop:hold', '--', 'sh', '-c', `echo $$ > ${dir}/sh.pid; ${gateLoop(gate, dir, limitS)}`],
+  const child = spawn(...noDesktop(process.execPath, [script, 'run', '--label', 'gate-loop:hold', '--', 'sh', '-c', `echo $$ > ${dir}/sh.pid; ${gateLoop(gate, dir, limitS)}`]),
     { env, stdio: 'ignore', detached: true });
   t.after(() => { killGroup(child); rmSync(dir, { recursive: true, force: true }); });
   const closed = new Promise(resolve => child.on('close', resolve));
@@ -103,6 +104,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { gateLoop, killGroup } from ${JSON.stringify(helper)};
+import { noDesktop } from ${JSON.stringify(new URL('../skills/engineering/setup-workflow/templates/test/no-desktop.mjs', import.meta.url).href)};
 
 test(${JSON.stringify(ending)}, async t => {
   const slots = mkdtempSync(join(${JSON.stringify(dir)}, 'land-slots-'));
@@ -110,8 +112,8 @@ test(${JSON.stringify(ending)}, async t => {
   const env = { ...process.env, HEAVY_CHECK_DIR: slots, HEAVY_CHECK_SLOTS: '1', HEAVY_CHECK_REPO_SLOTS: '' };
   delete env.HEAVY_SLOT_HELD;
   const gate = join(slots, 'release');
-  const other = spawn(process.execPath, [${JSON.stringify(join(templates, 'heavy-slot.mjs'))}, 'run', '--label', 'other:check', '--',
-    'sh', '-c', 'echo $$ > ' + ${JSON.stringify(pidFile)} + '; ' + gateLoop(gate, slots)], { env, stdio: 'ignore', detached: true });
+  const other = spawn(...noDesktop(process.execPath, [${JSON.stringify(join(templates, 'heavy-slot.mjs'))}, 'run', '--label', 'other:check', '--',
+    'sh', '-c', 'echo $$ > ' + ${JSON.stringify(pidFile)} + '; ' + gateLoop(gate, slots)]), { env, stdio: 'ignore', detached: true });
   t.after(() => killGroup(other));
   for (let i = 0; i < 200 && !(existsSync(${JSON.stringify(pidFile)}) && /^\\d+\\n$/.test(readFileSync(${JSON.stringify(pidFile)}, 'utf8'))); i++) await sleep(25);
   ${ending === 'fail' ? "assert.fail('斷言失敗：release 沒寫');" : 'await new Promise(() => {});'}

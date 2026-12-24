@@ -4,6 +4,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'n
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { env } from './helpers/git-fixture.mjs';
+import { noDesktop } from '../skills/engineering/setup-workflow/templates/test/no-desktop.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
 import { pilotDocs, pilotEntry } from './helpers/pilot-docs.mjs';
 
@@ -249,7 +250,7 @@ test('Stage：藏在 stage 合併後面、改名、整合 PR 快轉之後或本�
   assert.match(stage, /`Merge pull request #… from …\/pilot\/integration` 以外的行[^。]*開 gate/, 'main 那一邊只認整合 PR 合併');
   const run = (template, repo, values) => {
     const text = Object.entries(values).reduce((acc, [key, value]) => acc.replaceAll(key, value), template.replaceAll('<主 checkout>', repo));
-    return spawnSync('bash', ['-c', text], { encoding: 'utf8', env });
+    return spawnSync(...noDesktop('bash', ['-c', text]), { encoding: 'utf8', env });
   };
   const lines = result => {
     assert.equal(result.status, 0, result.stderr);

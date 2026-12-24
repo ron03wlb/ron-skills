@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { noDesktop } from './test/no-desktop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const script = new URL('./adapter-line.mjs', import.meta.url).pathname;
@@ -194,7 +195,7 @@ for (const [name, wanted, line, head] of [
     const prefix = wanted === actual ? '' : `ADAPTER_LINE_PREFIX ${wanted} → ${actual}\n`;
     assert.equal(body, `${prefix}== docs/agents/pilot.md:${line}\n${head}\n`);
     assert.match(command ?? '', / --full /);
-    const full = spawnSync('sh', ['-c', command], { encoding: 'utf8' });
+    const full = spawnSync(...noDesktop('sh', ['-c', command]), { encoding: 'utf8' });
     assert.equal(full.status, 0, full.stderr);
     assert.equal(full.stdout, `== docs/agents/pilot.md:${line}\n${SUMMARIZED[actual]}\n`);
   });
@@ -205,7 +206,7 @@ test('提示只列被摘要的條目、一次輸出只有一行；--root 含空�
   const { command, body } = split(run(root, 'Zh', 'Plain', 'En', 'Zh').stdout);
   assert.ok(body.includes('- **Plain.** 第一句。第二句。\n'));
   assert.doesNotMatch(command, /Plain/);
-  const full = spawnSync('sh', ['-c', command], { encoding: 'utf8' });
+  const full = spawnSync(...noDesktop('sh', ['-c', command]), { encoding: 'utf8' });
   assert.equal(full.status, 0, full.stderr);
   assert.equal(full.stdout, `== docs/agents/pilot.md:1\n${SUMMARIZED.Zh}\n== docs/agents/pilot.md:4\n${SUMMARIZED.En}\n`);
   assert.equal(run(root, 'Plain').stdout, '== docs/agents/pilot.md:10\n- **Plain.** 第一句。第二句。\n');
@@ -272,7 +273,7 @@ test('有效的副本取代 checkout 那份：標頭是副本路徑與行號，�
   saveCopy(root, COPY_TEXT);
   const { command, body } = split(run(root, 'Zh').stdout);
   assert.equal(body, `== ${COPY}:3\n- **Zh.** 摘要：副本摘要。\n`);
-  assert.equal(spawnSync('sh', ['-c', command], { encoding: 'utf8' }).stdout, `== ${COPY}:3\n- **Zh.** 摘要：副本摘要。副本本文 \`COPY_LINE\`。\n`);
+  assert.equal(spawnSync(...noDesktop('sh', ['-c', command]), { encoding: 'utf8' }).stdout, `== ${COPY}:3\n- **Zh.** 摘要：副本摘要。副本本文 \`COPY_LINE\`。\n`);
   assert.equal(run(root, '--head', 'Zh').stdout, body);
   assert.equal(run(root, 'COPY_LINE').stdout, `== ${COPY}:3 Zh\n副本本文 \`COPY_LINE\`。\n`);
 });
