@@ -33,7 +33,7 @@ Cross-repo work started here (upstream upgrades, `/retro-collect`, comparing div
 - language-learning（consumer）：macOS 這台在 `~/Documents/Workspace/language-learning`。不在就從 `https://github.com/ron03wlb/language-learning.git` clone；改之前先讀它的 adapter。
 - personal-life（consumer，Obsidian vault）：只在 WSL，你的 Windows 使用者資料夾底下的 `personal-wiki/personal-life`。不在就從 `https://github.com/ron03wlb/personal-life.git` clone；改之前先讀它的 adapter。
 - pstack（上游，唯讀）：`~/code/pstack`。不在就從 `backnotprop/pstack` clone；改之前先讀它的 adapter。
-- Matt skills fork（上游，唯讀，fork 自 `mattpocock/skills`）：`~/code/skills`。不在就從 `ron03wlb/skills` clone；改之前先讀它的 adapter。
+- Matt skills（上游，唯讀）：`~/code/skills`。不在就從 `mattpocock/skills` clone；改之前先讀它的 adapter。
 
 ### Language
 

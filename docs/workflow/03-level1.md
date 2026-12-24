@@ -21,7 +21,7 @@ L1 的目標：在一個還沒有 adapter 的 repo 裡，把第一張 Issue 用 
 
 ```bash
 git clone https://github.com/ron03wlb/ron-skills ~/code/ron-skills   # 公開 repo，直接 clone
-git clone https://github.com/ron03wlb/skills ~/code/skills           # Matt Pocock skills 的 fork（上游 mattpocock/skills）
+git clone https://github.com/mattpocock/skills ~/code/skills         # Matt Pocock skills（上游）
 git clone https://github.com/backnotprop/pstack ~/code/pstack
 ~/code/ron-skills/bin/sync-skills --check   # overlay 能套用、沒有 OVERLAY_FAILED
 ~/code/ron-skills/bin/sync-skills           # 連結到 ~/.claude/skills/

@@ -47,7 +47,7 @@ controller 與 worker 是同一個 `/issue-run` skill 的兩種模式：沒有 c
 
 | 層 | 來源 | 放什麼 | 誰改 |
 | --- | --- | --- | --- |
-| **Matt Pocock skills** | 上游 [mattpocock/skills](https://github.com/mattpocock/skills)；本機 clone 的是 fork [ron03wlb/skills](https://github.com/ron03wlb/skills)，只追上游 | 工程方法：`tdd`、`code-review`、`implement`、`implement-spec`、`triage`、`retro`、`grilling`、`to-spec`… | 不改；只同步上游 |
+| **Matt Pocock skills** | 上游 [mattpocock/skills](https://github.com/mattpocock/skills)；本機直接 clone 上游 | 工程方法：`tdd`、`code-review`、`implement`、`implement-spec`、`triage`、`retro`、`grilling`、`to-spec`… | 不改；只同步上游 |
 | **pstack** | 上游 [backnotprop/pstack](https://github.com/backnotprop/pstack) | 編排原則：`poteto-mode` 的 Autopilot playbook、`principle-*`、`arena` | 不改；只同步上游 |
 | **ron-skills（個人層）** | [ron03wlb/ron-skills](https://github.com/ron03wlb/ron-skills)，本 repo | 交付編排：`issue-run`、`issue-pilot`、`issue-queue`、`retro-collect`、`setup-workflow`、`session-handoff`；對上兩層的 overlay；`setup-workflow` 複製給各專案的 script 正本 | 自己 |
 | **專案 adapter** | 各 repo 的 `docs/agents/issue-run.md` | 這個 repo 的 tracker、檢查、candidate、交付指令 | 各專案 |
