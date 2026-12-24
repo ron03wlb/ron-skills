@@ -153,7 +153,11 @@ export const linearShapes = (bytes = 100_000) => {
     .concat(['sh ', 'python '].map(unit => `${fill(unit)}-e x`))
     // 沒有 runner 與有 runner 的長清單：每個旗標後的字都要判定會不會執行（#1034）
     .concat(['-e a ', '-c a ', '-e "a" '].map(unit => `x ${fill(unit)}`), `node ${fill('-e a ')}`)
-    .concat(['git;', 'git status;', 'git commit;'].map(unit => `: $(true)#x\n${fill(unit)}`));
+    .concat(['git;', 'git status;', 'git commit;'].map(unit => `: $(true)#x\n${fill(unit)}`))
+    // here-doc 本文是一行很長的文字：去掉結尾標記行不能從行內每個位置重掃（#1038）
+    .concat(['"git push" + ', '"true; git push" , '].map(unit => `python3 - <<'E'\nx=[${fill(unit)}]\nE`), `cat <<'E'\n${fill('\\')}\nE\ngit push`)
+    // here-doc 開頭那行有很多 ssh：不能從每個 ssh 各掃到行尾找 `<<`（#1038）
+    .concat(`cat <<E ${fill('ssh ')}\nx\nE`);
 };
 
 /**
