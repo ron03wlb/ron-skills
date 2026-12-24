@@ -67,6 +67,9 @@
 // 另攔證明不了 here-doc 本文是資料的指令（內建規則，見 unprovenHeredoc 與 UNPROVEN_HEREDOC；#1012，investing#987 第四次比對：`true;bash <<\E`、
 //   沒加引號本文的 `$(…)` 都被當成資料丟掉）：原文有繞過字樣時，以只認得小文法的 readStrictly 重讀整條指令，讀不懂、或本文可能流進不明的指令就擋。
 //   actionable：文字用 Write 寫進檔案，或把寫檔和執行拆成兩個呼叫。先寫成檔案、下一個呼叫才執行的不在範圍。
+//   同一個呼叫裡把寫好的檔搬到別的名稱再執行，或把檔案、變數交給不認得的程式（`open f.command`、`launchctl load`、zsh 的 `noglob $=x`），一樣擋（#1029，見 handsOver；
+//   直譯器執行剛寫的檔、交出 .md／.txt／.json 說明檔不算）；
+//   替換裡有含括號或引號的註解也擋：bash 3.2 照樣數它們。
 // 會執行引數文字的指令（`eval`、`sh -c`、`<<<`、ssh、直譯器 -c）的引數由幾段引號與裸字接成時，照 shell 接起來再比對整個字（見 joinedArguments；#1034，investing#987 第五次比對：
 //   `eval ""git" push --no-verify"` 只有緊接在 `eval ` 後的那段引號被當成指令）；`eval`、ssh 的引數本來就以空白接起來執行，所以全部一起看。
 // 另攔雙引號內跨行的 `$((` 讀成算術與命令替換時收尾引號不同（內建規則，見 doubleQuoted 與 AMBIGUOUS_QUOTE；#957，investing#987：
@@ -1122,7 +1125,7 @@ export const UNPROVEN_HEREDOC = 'here-doc 旁有繞過 git hook 的字樣，證�
  * 這裡反過來：原文有繞過字樣時，只有 readStrictly 整條讀得懂、而且證明每份 here-doc 本文都是資料，才放行；讀不懂就擋。
  * 本文經過變數、檔案才執行的寫法仍靠 EXECUTES 與 READS_DATA 判斷，不是完整證明：那裡漏的寫法，對照的舊版一樣放行。
  * 只加擋、不放行：其他判定都已跑過。直譯器的本文以 codeView 比對；去掉本文之後的指令再看一次視圖，免得視圖把本文的範圍讀錯。
- * 實測 9.3 萬條真實指令多擋 87 條，幾乎都是開發 hook 時把繞過寫法寫進腳本、同一個呼叫就執行。
+ * 實測 9.3 萬條真實指令多擋 87 條，幾乎都是開發 hook 時把繞過寫法寫進腳本、同一個呼叫就執行；#1029 在 10.2 萬條裡再多擋 39 條，幾乎都是寫檔後把變數交給不認得的程式。
  */
 function unprovenHeredoc(command) {
   if (!mentionsBypass(command)) return false;
@@ -1166,6 +1169,16 @@ const STRICT_INTERPRETER = /^(?:\S*\/)?(?:python[\d.]*|node|perl|ruby)$/;
 const INLINE_CODE = /^(?:-[a-zA-Z]*[cepn]|--eval|--print)(?:=|$)/;
 /** 只印字、換目錄的指令：見 readStrictly 的 odd。`[[`、`printf -v`、git 都可能執行變數的內容，不列。 */
 const PLAIN = new Set(['', ':', 'true', 'false', 'echo', 'cd', 'pwd', 'ls', 'mkdir', 'date']);
+/**
+ * 拿到本文寫成的檔、或裝著本文的變數，也不會把內容當指令執行的程式（#1029；git、直譯器與 uv 另見 mayRun）。
+ * 不在這裡的（`open`、`arch`、zsh 的 `noglob`、下一個還沒想到的）一律當成會執行。
+ */
+const KEEPS_DATA = new Set([...PLAIN, ...READS_DATA, 'sed', 'printf', 'test', '[', '[[', 'rm', 'cp', 'mv', 'ln', 'dd', 'rsync', 'touch', 'stat', 'file', 'basename', 'dirname', 'realpath', 'find',
+  'for', 'in', 'done', 'fi', '}', ')', 'read', 'export', 'local', 'unset', 'set', 'exit', 'return', 'shift', 'sleep', 'wait', 'kill']);
+/** 會把檔案搬到、寫到別的名稱的程式（`git mv` 另算）；sed 的 `w` 不算。 */
+const MOVES = new Set(['tee', 'sort', 'cp', 'mv', 'ln', 'dd', 'rsync']);
+/** 不必提到那個檔就可能執行它的程式：由副檔名、標籤或排程決定執行什麼。 */
+const LAUNCHES = new Set(['open', 'xdg-open', 'osascript', 'launchctl', 'automator', 'shortcuts', 'crontab', 'at', 'batch']);
 const STRICT_KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '{', '!', 'time']);
 /** `<<` 後的分隔字：只收 `\w.-` 組成、可以部分加引號的字。 */
 const STRICT_DELIMITER = /<<(-?)[ \t]*((?:[\w.-]|'[\w.-]+'|"[\w.-]+"|\\[\w.-])+)(?=[\s;&|<>)]|$)/y;
@@ -1210,6 +1223,10 @@ function readStrictly(command) {
   let nestedBodies = 0;
   const names = [];
   const targets = new Set();
+  // 本文以外的每段簡單指令，見 handsOver
+  const commands = [];
+  // 替換裡有含括號或引號的註解：bash 3.2 不認雙引號 `$(…)` 裡的註解，照樣數它們（#1029）
+  let countedComment = false;
 
   /** 一段簡單指令的字 → 'data'、'code' 或 null。 */
   const consumer = words => {
@@ -1338,6 +1355,8 @@ function readStrictly(command) {
   const list = (start, nested) => {
     let shown = '';
     let words = [];
+    let operands = []; // words 去掉重導的目標
+    let aimed = false; // 後面的字是重導的目標
     let word = null; // null：不在字裡
     let piped = false;
     let depth = 0;
@@ -1347,6 +1366,8 @@ function readStrictly(command) {
     const flush = () => {
       if (word !== null) {
         words.push(word);
+        if (!aimed) operands.push(word);
+        aimed = false;
         if (redirected || tee) targets.add(basename(word));
         tee ||= word === 'tee';
         redirected = false;
@@ -1358,6 +1379,13 @@ function readStrictly(command) {
     };
     const finish = () => {
       flush();
+      if (operands.length) {
+        const at = operands.findIndex(item => !STRICT_KEYWORDS.has(item) && !/^\w+=/.test(item));
+        commands.push({ name: operands[at] ?? '', args: at < 0 ? operands : operands.slice(at + 1) });
+        // 指令前的指派自成一段
+        if (at > 0) commands.push({ name: '', args: operands.slice(0, at) });
+      }
+      operands = [];
       if (words.length) {
         let at = 0;
         while (STRICT_KEYWORDS.has(words[at]) || /^\w+=/.test(words[at] ?? '')) at++;
@@ -1419,7 +1447,9 @@ function readStrictly(command) {
       } else if (c === '#' && word === null) {
         if (!/[ \t\n]/.test(text[i - 1] ?? ' ')) refuse();
         const newline = text.indexOf('\n', i);
-        i = newline < 0 ? text.length : newline;
+        const end = newline < 0 ? text.length : newline;
+        countedComment ||= within.depth > 0 && /[()'"`]/.test(text.slice(i, end));
+        i = end;
       } else if (text.startsWith('<<<', i)) { flush(); i += 3; }
       else if (text.startsWith('<<', i)) {
         if (/[\d}&]/.test(text[i - 1] ?? '')) refuse();
@@ -1449,6 +1479,7 @@ function readStrictly(command) {
         }
         if (c === '>' && text[i] === '!') refuse(); // zsh 的 `>!`
         redirected = c === '>' || text[i] === '>';
+        aimed = true;
         if (/[>&|]/.test(text[i] ?? '')) i++;
         shown += ` ${c}`;
         if (text[i] === '(') refuse();
@@ -1499,10 +1530,12 @@ function readStrictly(command) {
     if (error instanceof StrictRefusal || error instanceof RangeError) return null;
     throw error;
   }
+  const inVariable = captured || names.includes('read');
   if (captured && inlineCode) unsafe = true;
-  if (evaluates && (captured || names.includes('read'))) unsafe = true;
+  if (evaluates && inVariable) unsafe = true;
   if (odd && (expands || names.some(name => !PLAIN.has(name) && !READS_DATA.has(name)))) unsafe = true;
   if (names.some(name => targets.has(basename(name)) || (targets.size && /^g?make$/.test(basename(name))))) unsafe = true;
+  if (countedComment || handsOver(commands, targets, inVariable)) unsafe = true;
   let rest = '';
   let at = 0;
   for (const [from, to] of cuts.sort((a, b) => a[0] - b[0])) {
@@ -1516,6 +1549,65 @@ function readStrictly(command) {
 }
 
 class StrictRefusal extends Error {}
+
+/** 一個字裡可能是檔名的部分，只留最後一層；整個字的檔名（`my tool`、`a:b`）也算：`of=./tool`、`{f,tool}`、程式碼裡的 `exec('./f')` 都拆得出來。 */
+const fileNames = word => [word, ...word.split(/[\s=,:{}'"()]+/)].map(part => basename(part)).filter(Boolean);
+/** 說明文件：交給不認得的程式時當成資料，例如 `issue-create.py body.md`（真實指令裡最常見的寫法）。 */
+const DOCUMENT = /\.(?:md|txt|json)$/;
+/** 展開或萬用字元：看不出是哪個檔、什麼內容。 */
+const EXPANDS = /[$*?[~]/;
+
+/**
+ * 這段指令可能當成指令執行的那幾個引數；不認得的程式是全部。
+ * 直譯器執行剛寫的檔照舊放行：本文是那支直譯器的程式，不是 shell 指令（#1012 不在範圍）；自帶程式碼（`node -e`）的可以再去執行它，不算。
+ */
+function mayRun(name, args, inVariable) {
+  if (KEEPS_DATA.has(basename(name))) return [];
+  if (name === 'git') {
+    // `git $x`：變數決定子指令與旗標
+    const at = args.findIndex((word, i) => !word.startsWith('-') && !/^-[cC]$/.test(args[i - 1] ?? ''));
+    return inVariable && args[at]?.startsWith('$') ? [args[at]] : [];
+  }
+  const inline = args.some(word => INLINE_CODE.test(word));
+  if (STRICT_INTERPRETER.test(name) && !inline) return [];
+  // `uv run --project x python p.py`：直譯器或 .py 之前的字才可能是 uv 要執行的程式
+  const script = name === 'uv' && !inline ? args.findIndex(word => STRICT_INTERPRETER.test(word) || word.endsWith('.py')) : -1;
+  return script < 0 ? args : args.slice(0, script);
+}
+
+/**
+ * 本文寫成的檔或裝著本文的變數，會不會交到執行它的程式手上（#1029）。原本只看寫入目標有沒有直接當成指令名稱，搬走或交給別的程式就看不出來。
+ * 反過來判斷：搬檔的指令碰到那個檔，其他引數也當成那個檔（`cp f ./tool`）；拿它當指令名稱，或交給不認得的程式，就當成會執行。
+ * @param {{name: string, args: string[]}[]} commands 不含重導目標；指派（`T=./tool`）是沒有名稱的一段
+ * @param {Set<string>} targets 重導與 tee 寫的檔名
+ * @param {boolean} inVariable 本文可能在變數裡：這時帶 `$` 的字不論寫成什麼都可能是本文；不在變數裡時只看檔名那段，`$S/x.mjs` 看得出不是剛寫的檔
+ */
+function handsOver(commands, targets, inVariable) {
+  if (commands.some(({ name }) => LAUNCHES.has(basename(name)))) return true;
+  const holds = new Set([...targets].flatMap(fileNames));
+  const touches = word => fileNames(word).some(file => holds.has(file));
+  // 檔名看不出來（`cp f "$T"`、`cp f ./to*`、`cat > "$S"`）：之後以路徑執行的任何檔都可能是它
+  const hidden = word => !word.endsWith('/') && EXPANDS.test(basename(word));
+  let lost = [...targets].some(hidden);
+  // 第二趟給迴圈：先執行、後面才搬過去的
+  for (let pass = 0; pass < 2; pass++) {
+    for (const { name, args } of commands) {
+      const moves = MOVES.has(basename(name)) || (name === 'git' && args.includes('mv'));
+      if (!moves || !holds.size || !(lost || args.some(word => hidden(word) || touches(word)))) continue;
+      for (const word of args) {
+        if (word.endsWith('/')) continue; // 搬進目錄，檔名不變
+        lost ||= hidden(word);
+        for (const file of fileNames(word)) holds.add(file);
+      }
+    }
+  }
+  return commands.some(({ name, args }) => {
+    if (holds.has(basename(name))) return true;
+    const words = mayRun(name, args, inVariable);
+    return (lost && name.includes('/') && !/^\/(?:usr\/)?s?bin\//.test(name)) || words.some(word => !(DOCUMENT.test(word) && !(inVariable && word.includes('$')))
+      && (EXPANDS.test(inVariable ? word : basename(word)) || touches(word) || (lost && word.includes('/'))));
+  });
+}
 
 /** bypassReason 的結果：雙引號內跨行的 `$((` 兩種讀法收尾引號不同（見 doubleQuoted），訊息另寫。 */
 export const AMBIGUOUS_QUOTE = '雙引號內跨行的 $(( 讀法不明';
@@ -2608,7 +2700,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     if (reason === UNPROVEN_HEREDOC) {
       deny('拒絕：指令裡有 `--no-verify`、`core.hooksPath` 或 `commit -n` 的字樣，而 hook 證明不了那段文字（多半在 here-doc 本文）不會被執行（#1012）。'
         + '真的要執行 git 時拿掉繞過的旗標；只是文字時用 Write 寫進檔案（commit 訊息用 `git commit -F <檔>`），'
-        + '並把寫檔和 `bash`、`eval`、`xargs` 這類會執行文字的指令拆成兩個呼叫。\n');
+        + '並把寫檔和 `bash`、`eval`、`open` 這類會執行它的指令，或拿到那個檔、變數的其他程式，拆成兩個呼叫。\n');
     }
     if (reason) {
       deny(`拒絕：指令以 ${reason} 繞過 git hook。整合分支 guard 與 push gate 都在 hook 內；照常執行 git，讓 hook 跑完。hook 失敗時修正原因或回報使用者。\n`);
