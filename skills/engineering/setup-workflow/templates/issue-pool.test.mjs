@@ -1,10 +1,10 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { execFile, spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { needsHeadingOf } from './issue-pool.mjs';
 import { mergeSample } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
@@ -17,7 +17,7 @@ const fixture = name => JSON.parse(readFileSync(new URL(`./test/fixtures/github/
 const SAMPLE = fixture('issues');
 const NODE = SAMPLE.data.repository.issues.nodes[0];
 const VIEW = fixture('issue-view');
-// 認領留言的機器名：子行程一律帶 ISSUE_POOL_HOSTNAME=HOST，不讀 os.hostname()（主機名在測試期間變動會整組失敗，#818）。
+// 認領留言的機器名：子行程一律帶 ISSUE_POOL_HOSTNAME=HOST，不讀家目錄的機器代號，也不讀 os.hostname()（主機名在測試期間變動會整組失敗，#818）。
 const HOST = 'test-box';
 const hoursAgo = hours => new Date(Date.now() - hours * 3600_000).toISOString();
 
@@ -851,8 +851,8 @@ test('claim：本機認領者的 transcript 超過 1 小時沒寫入時，STOP �
   assert.deepEqual(writes(calls()), []);
 });
 
-// investing#481 第 3 項：主機名沒有注入點，測試只能靠 other-host.local 避開本機判斷。ISSUE_POOL_HOSTNAME 取代 os.hostname()。
-test('ISSUE_POOL_HOSTNAME：認領留言、本機認領者判斷都用它取代主機名', () => {
+// investing#481 第 3 項：主機名沒有注入點，測試只能靠 other-host.local 避開本機判斷。ISSUE_POOL_HOSTNAME 取代機器代號（#1051 之前是 os.hostname()）。
+test('ISSUE_POOL_HOSTNAME：認領留言、本機認領者判斷都用它取代機器代號', () => {
   const env = { ISSUE_POOL_HOSTNAME: 'box-a' };
   const mine = '認領：box-a／sess-1';
   const claimed = fakeGh({ env, views: [view(), view({ assignees: ['ron'], comments: [['ron', mine]] })] });
@@ -867,6 +867,115 @@ test('ISSUE_POOL_HOSTNAME：認領留言、本機認領者判斷都用它取代�
     assert.equal(stopped.status, 4);
     assert.equal(stopped.stdout.startsWith('STALE_CLAIM '), stale, `${host}: ${stopped.stdout}`);
   }
+});
+
+// #1051：認領留言用機器代號，不寫主機名稱。以 --import 的 preload 換掉 os.hostname()，測試不依賴這台的主機名稱（#818），也驗得到它有沒有被寫出去。
+const LEGACY = 'legacy-host.example';
+const MACHINE_FILE = '.config/issue-pool/machine-id';
+
+/** 一台電腦：自己的家目錄（放機器代號）與主機名稱 LEGACY；env 給 fakeGh 或 spawn，不帶 ISSUE_POOL_HOSTNAME。 */
+function computer({ id } = {}) {
+  const home = mkdtempSync(join(realTmpdir(), 'issue-pool-home-'));
+  const preload = join(home, 'hostname.mjs');
+  writeFileSync(preload, `import os from 'node:os';\nimport { syncBuiltinESMExports } from 'node:module';\nos.hostname = () => ${JSON.stringify(LEGACY)};\nsyncBuiltinESMExports();\n`);
+  const file = join(home, MACHINE_FILE);
+  if (id !== undefined) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, id);
+  }
+  const env = { HOME: home, ISSUE_POOL_HOSTNAME: '', NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` };
+  const machine = () => spawnSync('node', [SCRIPT, 'machine'], { cwd: home, encoding: 'utf8', env: { ...process.env, ...env } });
+  return { home, file, env, machine };
+}
+
+test('machine：第一次產生 m- 加 8 碼十六進位並存檔，不含主機名稱；之後從哪個目錄執行都是同一個，兩台不同', () => {
+  const one = computer();
+  const first = one.machine();
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stdout, /^m-[0-9a-f]{8}\n$/);
+  assert.equal(readFileSync(one.file, 'utf8'), first.stdout);
+  assert.equal(first.stdout.includes(LEGACY), false);
+  assert.equal(one.machine().stdout, first.stdout);
+  assert.equal(fakeGh({ env: one.env }).run('machine').stdout, first.stdout);
+  // 同一個主機名稱、同一個帳號，換一個家目錄就是另一個代號：代號不是推算來的。
+  assert.notEqual(computer().machine().stdout, first.stdout);
+});
+
+test('machine：多個程序同時第一次產生時只有一個代號，不留暫存檔', async () => {
+  const { home, file, env } = computer();
+  const outputs = await Promise.all(Array.from({ length: 12 }, () => new Promise((resolve, reject) => {
+    execFile('node', [SCRIPT, 'machine'], { cwd: home, env: { ...process.env, ...env } }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
+  })));
+  assert.deepEqual([...new Set(outputs)], [readFileSync(file, 'utf8')]);
+  assert.deepEqual(readdirSync(dirname(file)), ['machine-id']);
+});
+
+test('機器代號的設定檔壞掉、讀不到或寫不進去時停下並說明，不呼叫 gh、不印主機名稱、不改設定檔', () => {
+  const broken = [
+    ['內容不是 m-', computer({ id: 'not-an-id\n' })],
+    ['內容不是 m-', computer({ id: '' })],
+    ['讀不到', (() => { const box = computer(); mkdirSync(box.file, { recursive: true }); return box; })()],
+    ['讀不到', (() => { const box = computer(); writeFileSync(join(box.home, '.config'), ''); return box; })()],
+    // root 不受權限限制，寫得進去。
+    ...(process.getuid?.() === 0 ? [] : [['寫不進去', (() => { const box = computer(); mkdirSync(dirname(box.file), { recursive: true }); chmodSync(dirname(box.file), 0o555); return box; })()]]),
+  ];
+  for (const [name, { home, env, machine }] of broken) {
+    const { run, calls } = fakeGh({ env, views: [view()] });
+    for (const result of [machine(), run('claim', '7', '--session', 'sess-1')]) {
+      assert.equal(result.status, 1, `${name}: ${result.stdout}${result.stderr}`);
+      assert.equal(result.stdout, '', name);
+      assert.match(result.stderr, new RegExp(`~/\\.config/issue-pool/machine-id 的?${name}`));
+      assert.equal(result.stderr.includes(LEGACY) || result.stderr.includes(home), false, `${name}: ${result.stderr}`);
+    }
+    assert.deepEqual(calls(), [], name);
+  }
+  assert.equal(readFileSync(broken[0][1].file, 'utf8'), 'not-an-id\n');
+});
+
+test('claim：留言寫機器代號，不寫主機名稱；兩台代號不同時互相擋得住', () => {
+  const [a, b] = [computer({ id: 'm-aaaaaaaa\n' }), computer({ id: 'm-bbbbbbbb\n' })];
+  for (const [mine, me, theirs] of [['m-aaaaaaaa', a, 'm-bbbbbbbb'], ['m-bbbbbbbb', b, 'm-aaaaaaaa']]) {
+    const claimed = fakeGh({ env: me.env, views: [view(), view({ assignees: ['dev'], comments: [['dev', `認領：${mine}／sess-1`]] })] });
+    const result = claimed.run('claim', '7', '--session', 'sess-1');
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(writes(claimed.calls())[0], ['issue', 'comment', '7', '--repo', 'acme/app', '--body', `認領：${mine}／sess-1`]);
+    // 對方認領的單：session 同名、本機有同名的閒置 transcript 也不算這台的。
+    const blocked = fakeGh({ env: me.env, transcripts: { 'sess-1': [3, INTERRUPTED] }, views: [view({ assignees: ['dev'], comments: [['dev', `認領：${theirs}／sess-1`]] })] });
+    const stopped = blocked.run('claim', '7', '--session', 'sess-1', '--take-stale');
+    assert.equal(stopped.status, 4);
+    assert.equal(stopped.stdout, `STOP 7 claimed ${theirs}／sess-1\n`);
+    assert.deepEqual(writes(blocked.calls()), []);
+  }
+});
+
+test('舊認領留言寫的是這台的主機名稱：同一個 session 認得、別的 session 當成本機，輸出改印代號', () => {
+  const { env } = computer({ id: 'm-aaaaaaaa\n' });
+  const old = session => view({ assignees: ['dev'], comments: [['dev', `認領：${LEGACY}／${session}`]] });
+  const again = fakeGh({ env, views: [old('sess-1')] });
+  const renewed = again.run('claim', '7', '--session', 'sess-1');
+  assert.equal(renewed.status, 0, renewed.stderr);
+  assert.equal(renewed.stdout, 'CLAIMED 7\n');
+  assert.deepEqual(writes(again.calls()).map(args => args.at(-2)), ['--remove-assignee', '--add-assignee']);
+  const idle = fakeGh({ env, transcripts: { [DEAD]: [3, INTERRUPTED] }, views: [old(DEAD)] }).run('claim', '7', '--session', 'sess-1');
+  assert.equal(idle.status, 4);
+  assert.match(idle.stdout, new RegExp(`^STALE_CLAIM 7 m-aaaaaaaa／${DEAD} \\S+\nSTOP 7 claimed m-aaaaaaaa／${DEAD}\n$`));
+  // 主機名稱不同的舊留言是別台的。
+  const other = fakeGh({ env, transcripts: { [DEAD]: [3, INTERRUPTED] }, views: [view({ assignees: ['dev'], comments: [['dev', `認領：other-box／${DEAD}`]] })] }).run('claim', '7', '--session', 'sess-1');
+  assert.equal(other.stdout, `STOP 7 claimed other-box／${DEAD}\n`);
+});
+
+test('接手前任 coordinator 的舊認領（主機名稱）時，新留的認領寫機器代號', () => {
+  const { env } = computer({ id: 'm-aaaaaaaa\n' });
+  const theirs = `認領：${LEGACY}／old-coord`;
+  const { run, calls } = fakeGh({ env, sessions: SESSIONS, views: [
+    view({ assignees: ['dev'], comments: [['dev', theirs]] }),
+    view({ assignees: ['dev'], comments: [['dev', theirs], ['dev', '認領：m-aaaaaaaa／old-coord']] }),
+  ] });
+  const result = run('claim', '7', '--session', 'sess-1');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'CLAIMED 7 takeover old-coord\n');
+  assert.equal(writes(calls())[0].at(-1), '認領：m-aaaaaaaa／old-coord');
+  assert.equal(JSON.stringify(calls()).includes(LEGACY), false);
 });
 
 test('claim --take-stale：本機認領者已無活動時改以這個 session 認領，印 CLAIMED <n> stale <session>', () => {

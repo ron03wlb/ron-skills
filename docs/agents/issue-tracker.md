@@ -28,7 +28,7 @@ Reads infer the repo from `git remote -v`; `gh` does this automatically when run
 3. 引用的 session 不在本機、也不是從只在這台跑的 repo 來的，是另一台的單，不碰。
 4. 判斷不出來就不做，在回報或單上寫明。
 
-另外，單上已有 `認領：<機器>／<session>` 留言、`<機器>` 不是這台（`hostname`）時，表示另一台已在做，也跳過。單內開頭的 `Orca: term_…` 不能用來判斷：Orca 不保存已關閉分頁的 handle，查不到不代表是另一台開的。
+另外，單上已有 `認領：<機器>／<session>` 留言、`<機器>` 不是這台的機器代號（`node scripts/issue-pool.mjs machine` 印出，形如 `m-` 加 8 碼十六進位；舊留言寫的是主機名稱，等於這台的也算這台）時，表示另一台已在做，也跳過。單內開頭的 `Orca: term_…` 不能用來判斷：Orca 不保存已關閉分頁的 handle，查不到不代表是另一台開的。
 
 ## Pull requests as a triage surface
 
