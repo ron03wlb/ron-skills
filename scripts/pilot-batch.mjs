@@ -10,10 +10,14 @@
 //       node scripts/pilot-batch.mjs <checkout> close-nochange <key> <n>
 //       node scripts/pilot-batch.mjs <checkout> hold <key> <n> --reason <原因>
 //       node scripts/pilot-batch.mjs <checkout> unhold <key> <n>
+//       node scripts/pilot-batch.mjs <checkout> keep-open <key> <n> --reason <原因>
+//       node scripts/pilot-batch.mjs <checkout> allow-close <key> <n>
+//       node scripts/pilot-batch.mjs <checkout> join <key> <n> --into <目標 key>
 //       node scripts/pilot-batch.mjs <checkout> rehandle <key> <n> [<handle>]（需要 ORCA_CLI_COMMAND）
 //       node scripts/pilot-batch.mjs <checkout> gone <key> <n>（需要 ORCA_CLI_COMMAND）
 //   move   把 batch-<key> 的成員 #n 搬到 batch-<n>.md：表頭（標題換成 `# batch <n>`、current:、integration:）與成員行照抄，
-//          `--state stop` 時新行的 state 寫 stop、candidate 清空；舊行的 state 改成 `moved batch-<n>`，其他格不動。成員最後一行 `resumed:`（見 resume）與它的每一行 `postland:`（#502）也抄到新檔；`held:` 行（見 hold）在新列是 stop 時抄過去，舊檔的移除。
+//          `--state stop` 時新行的 state 寫 stop、candidate 清空；舊行的 state 改成 `moved batch-<n>`，其他格不動。成員最後一行 `resumed:`（見 resume）與它的每一行 `postland:`（#502）也抄到新檔；`held:` 行（見 hold）在新列是 stop、done 時抄過去，`keep-open:` 行也抄，舊檔的移除。
+//          batch-<n>.md 裡這個成員的列是 `moved batch-<key>`（當初由 join 併過來）時放回那一列；那個 batch 若已 `closed moved` 就改回 dispatched。
 //          沒帶 --state、成員是 running、有 ORCA_CLI_COMMAND 時（#437：watcher 已印 DONE、Probe 還沒寫回就搬，新列仍是 running，pilot-land 只會 STOP member running），
 //          拿鎖前先讀該列 handle 的畫面最後一個結果行（pilot-probe 的 resultMatch；就是 resumed 記下的那一行時不算）：`DONE <n> <sha>` 的 sha 是成員分支（branch 欄）在 checkout 的 HEAD 時
 //          新行寫 done＋完整 SHA，不是 HEAD 或分支不存在時 `STOP <n> unapplied-result <結果行>`、不動檔（先查清楚或跑 pilot-probe.mjs --apply）；`STOP <n> <cause>` 寫 stop、candidate 不動。
@@ -42,7 +46,14 @@
 //          鎖內確認這一次把成員從 stop 改成 moved nochange 時，在 CLOSED_NOCHANGE 之前多印它的一行（`STOP_RETRO <n> <session id> → <指令>` 或 `STOP_RETRO_SKIP <n> <原因>`）；結案失敗、並行或重跑（成員已不是 stop）時不印。
 //          偵測拋錯時印 `STOP_RETRO_SKIP <n> error <訊息>`；結果行與 exit code 都和沒有偵測時相同。
 //   hold   記下 stop 成員停住的原因（#765：暫緩、資料等，blocker 全關也不能重派）：表格下方寫（已有時覆寫）一行 `held: #<n> <time> <原因>`，Probe 對它不印 UNBLOCKED。
-//   unhold 刪掉那一行；沒有時不寫檔、照印同一行。成員被 move、accept、resume（與 pilot-dispatch 重派）、close-nochange 離開 stop 時那一行也隨之移除。
+//          也收 done 成員（#1059：要先改過、等人決定順序，或 Regression 沒過而擱置，這個候選現在不能整合）：Probe 印 `HELD <n> <原因>`，不印 STAGEABLE、RESTAGE、CONFLICT，pilot-land 印 `STOP held <n> <原因>`。
+//          gate 的答案是「可以，但先改某處」時，先 hold 再 `pilot-gate.mjs … resolve`，中間不會印一次 STAGEABLE。
+//   unhold 刪掉那一行；沒有時不寫檔、照印同一行。成員被 accept、resume（與 pilot-dispatch 重派）、park、close-nochange 或 move 成別的 state 時那一行也隨之移除：新的候選不受舊原因影響。
+//   keep-open  合入後 Issue 先不關（#1053：還有合併後才能做的驗收）：寫一行 `keep-open: #<n> <time> <原因>`，成員要是 running、stop 或 done。pilot-pr-body 對它寫 `Refs #<n>`，
+//          pilot-close 照做留證據與清理、只不關單，印 KEPT_OPEN；之後 Probe 印 `IN_MAIN_OPEN <key> <n…>`，不印 IN_MAIN。
+//   allow-close 驗收完：刪掉那一行（與 pilot-close 的 `kept-open:` 行），Probe 再印 IN_MAIN，照常跑 Close 關單；沒有時不寫檔、照印同一行。
+//   join   把 done 成員併進另一個 batch（#1070：N 張已完成的單各跑一次完整 Regression；兩張互相要對方的修正才過得了時也用它）：candidate、handle 照抄，舊列寫 `moved batch-<目標 key>`。
+//          兩個 batch 都要是 dispatched，或 staged 而最後的 Regression 沒過或還沒跑（exit 75）；<key> 就是 <n> 時要先把別的成員併走，才搬得回來；整合分支要相同；成員分支和目標的 done 成員試合併有衝突時不搬。整批沒過時 `move <目標 key> <n>` 拆回去單獨跑。
 //   rehandle 分頁還在、handle 換掉的成員（#994：重開機後 Orca 換掉全部 handle）：成員要是 running、stop 或 done，該列的 handle 已失效（terminal_handle_stale），
 //          worktree 裡剛好一個分頁是 agent session（pilot-probe 的 locateAgent；空 shell 不算），給了 <handle> 時還要就是它。只改 handle 格、state 不動，
 //          表格下方寫一行 `rehandled: #<n> <time> <舊 handle> -> <新 handle>`：這一行的新 handle 等於列上的 handle 時，resume 也收 running 的成員（session 重開後多半停著等輸入），送達後刪掉它。
@@ -52,14 +63,15 @@
 //          <checkout 目錄名> 那一列，接著就能派工，不必再跑 Probe。帳本寫不進去時 stderr 印 `WARN capacity-report <原因>`、exit 1（列已改好）：修好後重跑同一行，它不再改列、只補帳本。
 //   搬完舊 batch 的成員全是 moved 時，把 `current:` 寫成 `closed moved`（重跑已做完的 move 也補寫，pilot-dispatch --fresh 共用同一個函式，#205；close-nochange 同）。
 // stdout：`MOVED <key> <n> batch-<n>`，舊 batch 因此關閉時行尾加 ` closed`，照畫面結果行寫了新列時前面多一行 `APPLIED <n> done <完整 sha>` 或 `APPLIED <n> stop`；park 就地改時印 `PARKED_MEMBER <n> after #<m>`（改寫已 parked 的成員時加 ` (was #<k>)`）；`UNPARKED <n>`；
-//   `RESUMED <key> <n>`；`ACCEPTED <key> <n> <完整 sha>`（done 成員換 candidate 時加 ` (was <舊 sha>)`）；`CLOSED_NOCHANGE <key> <n>`（batch 因此關閉時行尾加 ` closed`）；`HELD_MEMBER <n> <原因>`；`UNHELD <n>`；
+//   `RESUMED <key> <n>`；`ACCEPTED <key> <n> <完整 sha>`（done 成員換 candidate 時加 ` (was <舊 sha>)`）；`CLOSED_NOCHANGE <key> <n>`（batch 因此關閉時行尾加 ` closed`）；`HELD_MEMBER <n> <原因>`；`UNHELD <n>`（batch 是 staged 時行尾加 ` → 照 Stage 重跑 <key>`：Regression 已通過的那批 Probe 不印行）；`KEEP_OPEN <n> <原因>`；`ALLOW_CLOSE <n>`；`JOINED <key> <n> batch-<目標 key>`（舊 batch 因此關閉時行尾加 ` closed`）；
 //   `REHANDLED <key> <n> <舊 handle> -> <新 handle>`、`GONE <key> <n>`，兩者之後各接一行 `REPORTED <repo> <running> <合計>/<上限>`。
 //   重跑已做完的 move／park 照樣印同一行（中斷在寫新檔與改舊行之間時只補完舊行，目標檔已有這個成員就不重寫）。
 //   重跑以目標檔已有這個成員為準，不核對那一列的 state（probe --apply 可能已改過它）：中斷後要換成另一個子命令或 --state 時，先看目標檔。
-//   STOP（檔案不動）：`STOP <key> missing`（沒有 batch-<key>.md）、`STOP <n> rows <列數>`（成員列不是剛好一列）、`STOP <n> same-batch`（move 的 <key> 就是 <n>）、
-//   `STOP <n> members <數目>`（就地 park 的 batch 還有別的成員）、`STOP <n> state <state>`（park 的成員不是 done（就地 park 也收 parked）、unpark 的不是 parked、move／park 的成員已移到別處）、`STOP <n> target batch-<n>.md`（目標檔已存在卻沒有這個成員）、
-//   `STOP <n> unapplied-result <結果行>`（move 見上）、`STOP <n> state missing`（resume／accept／close-nochange／hold／unhold 的成員不在 batch 裡）、hold 的成員不是 stop、resume／close-nochange 的不是 stop／done 或 accept 的不是 running／stop／done 時 `STOP <n> state <state>`（accept 的 done 成員見上）、
-//   `STOP <n> orca <錯誤碼>`／`STOP <n> send <handle>`／`STOP <n> tui-timeout <handle>`（resume 讀不到畫面或沒送達；tui-timeout 的就緒由 Orca 的 tui-idle 判斷，本 repo 不重判，#593）、`STOP <n> sha <分支 HEAD|missing>`（accept 的 SHA 不是分支 HEAD、分支不存在）、`STOP <n> delivered <原因>`（resume 送達 note 後鎖內重檢失敗，例如 `delivered state running`：note 已送到，不要重跑）。
+//   STOP（檔案不動）：`STOP <key> missing`（沒有 batch-<key>.md）、`STOP <n> rows <列數>`（成員列不是剛好一列）、`STOP <n> same-batch`（move 的 <key> 就是 <n>、join 的兩個 batch 相同）、
+//   `STOP <n> members <數目>`（就地 park、join 的 batch-<n> 還有別的成員）、`STOP <n> state <state>`（park 的成員不是 done（就地 park 也收 parked）、unpark 的不是 parked、move／park 的成員已移到別處）、`STOP <n> target batch-<n>.md`（目標檔已存在卻沒有這個成員，或成員已搬走、那個檔還有別的成員或已合入）、
+//   `STOP <n> unapplied-result <結果行>`（move 見上）、`STOP <n> state missing`（resume／accept／close-nochange／hold／unhold／keep-open／allow-close 的成員不在 batch 裡）、hold 的成員不是 stop／done、join 的不是 done、keep-open 的不是 running／stop／done、resume／close-nochange 的不是 stop／done 或 accept 的不是 running／stop／done 時 `STOP <n> state <state>`（accept 的 done 成員見上）、
+//   `STOP <key> current <current: 的第一個字>`（join 的來源或目標不能再 stage；keep-open 的 batch 已 closed）、`STOP <key> landing pid=<pid>`（pilot-land 正在處理它；keep-open 是正在 push，PR body 已寫好 Closes）、`STOP <key> integration <分支>`（join 兩邊的整合分支不同）、`STOP <n> conflict <m> <檔…>`（join 和目標成員 #m 有衝突）、
+//   `STOP <n> orca <錯誤碼>`／`STOP <n> send <handle>`／`STOP <n> tui-timeout <handle>`（resume 讀不到畫面或沒送達；tui-timeout 的就緒由 Orca 的 tui-idle 判斷，本 repo 不重判，#593）、`STOP <n> sha <分支 HEAD|missing>`（accept 的 SHA 不是分支 HEAD，accept、join 的分支不存在）、`STOP <n> delivered <原因>`（resume 送達 note 後鎖內重檢失敗，例如 `delivered state running`：note 已送到，不要重跑）。
 //   rehandle、gone 另有 `STOP <n> handle-live <handle>`（該列的 handle 還有效）、`STOP <n> handle missing`（該列沒有 handle：--unit 正在派）、`STOP <n> worktree <present|gone|unknown> <路徑>`、
 //   `STOP <n> <no-agent|many-agents|unreadable-tab> [<handle>=<kind>...]`、`STOP <n> list <錯誤>`、`STOP <n> agent <handle>`（唯一的 agent 分頁不是給的 <handle>）、
 //   `STOP <n> changed`（讀分頁期間該列已被改寫；resume 等 Orca 期間列被改寫而 state 沒變時同，note 已送出時是 `STOP <n> delivered changed`）、`STOP <n> orca <錯誤>`、`STOP <n> unapplied-result <結果行>`（running 成員已有存下的結果，先跑 pilot-probe.mjs --apply）。
@@ -69,7 +81,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { closeIfAllMoved, dropHeld, exitIfLocked, heldLine, isField, now, requestBatchKey, storeDir, tableCells, usage, withCheckpointLock, writeCheckpoint } from './lib/pilot-store.mjs';
+import { closeIfAllMoved, dropHeld, dropKeepOpen, exitIfLocked, heldLine, isField, keepOpenLine, KEPT_OPEN, landAlive, landingHolder, now, requestBatchKey, storeDir, tableCells, usage, withCheckpointLock, writeCheckpoint } from './lib/pilot-store.mjs';
+import { mergeConflicts } from './lib/merge-tree.mjs';
 import { orca, orcaResult, sendToSession } from './orca-session-send.mjs';
 import { ledgerPath, report } from './pilot-capacity.mjs';
 import { HANDLE_STALE, agentScreen, countRunning, locateAgent, parseBatch, resultMatch, resultText, savedResult, screenLines, scrollbackMatch, worktreePresence } from './pilot-probe.mjs';
@@ -77,6 +90,7 @@ import { HANDLE_STALE, agentScreen, countRunning, locateAgent, parseBatch, resul
 const USAGE = '用法：node scripts/pilot-batch.mjs <checkout> move <key> <n> [--state stop] | <checkout> park <key> <n> --after <m> [--fresh] --reason <原因> | <checkout> unpark <n>'
   + ' | <checkout> resume <key> <n> --note <text> | <checkout> accept <key> <n> <sha> | <checkout> close-nochange <key> <n>'
   + ' | <checkout> hold <key> <n> --reason <原因> | <checkout> unhold <key> <n>'
+  + ' | <checkout> keep-open <key> <n> --reason <原因> | <checkout> allow-close <key> <n> | <checkout> join <key> <n> --into <目標 key>'
   + ' | <checkout> rehandle <key> <n> [<handle>] | <checkout> gone <key> <n>';
 /** rehandle、gone 在鎖內每次讀 Orca 的上限：最多讀兩次，要低於別人等 checkpoint 鎖的 10 秒。 */
 const ORCA_MS = Number(process.env.PILOT_BATCH_ORCA_MS || 4000);
@@ -160,7 +174,13 @@ function move(pilot, key, n, { state, candidate, note, requireDone, result, chec
   const moved = `moved batch-${n}`;
   const memberState = stateOf(source.lines[i]);
   // 目標檔已有這個成員：之前的 move 寫好了新檔（之後 probe --apply 可能改過它），這次只補舊行，不重寫目標檔。
-  const copied = existsSync(target) && load(target).rows(n).length === 1;
+  const there = existsSync(target) ? load(target) : undefined;
+  const at = there?.rows(n) ?? [];
+  // 目標檔的那一列是 `moved batch-<key>`：成員當初從那裡 join 過來（#1070），這次是搬回去，把列放回原位。
+  const back = at.length === 1 && stateOf(there.lines[at[0]]) === `moved batch-${key}` && !isMoved(source.lines[i]);
+  // 只收全員搬走而關掉的檔：放進已合入的 batch，PR body 會寫 Closes、Close 會關單，程式碼卻沒有落地。
+  if (back && !there.lines.some(line => CLOSED_MOVED.test(line))) throw new Stop(`${n} target batch-${n}.md`);
+  const copied = at.length === 1 && !back;
   // 重跑已做完的搬移時也補關舊 batch：#205 之前 --fresh 搬走全部成員卻沒寫 `closed moved` 的舊 batch，對任一成員重跑就關掉。
   if (memberState === moved && copied) {
     const closed = closeIfAllMoved(source.lines);
@@ -168,7 +188,7 @@ function move(pilot, key, n, { state, candidate, note, requireDone, result, chec
     return `MOVED ${key} ${n} batch-${n}${closed ? ' closed' : ''}`;
   }
   if (isMoved(source.lines[i])) throw new Stop(`${n} state ${memberState}`);
-  if (existsSync(target) && !copied) throw new Stop(`${n} target batch-${n}.md`);
+  if (there && !copied && !back) throw new Stop(`${n} target batch-${n}.md`);
   let applied = '';
   if (!copied) {
     if (requireDone && memberState !== 'done') throw new Stop(`${n} state ${memberState}`);
@@ -186,20 +206,93 @@ function move(pilot, key, n, { state, candidate, note, requireDone, result, chec
         applied = `APPLIED ${n} stop\n`;
       }
     }
-    // resume 記下的那一行跟著成員走（#356）：搬走的 running 成員在新檔也要忽略畫面上的舊結果行。
-    const resumed = source.lines.filter(line => line.startsWith(`resumed: #${n} `)).slice(-1);
-    // 換過 handle 的那一行（#994）也是：搬走之後 resume 才認得。
-    const rehandles = source.lines.filter(line => line.startsWith(`rehandled: #${n} `)).slice(-1);
-    // POSTLAND 指令（#502）也跟著成員走：park 之後落地的 batch 才印得出 POSTLAND_PENDING。
-    const postland = source.lines.filter(line => line.startsWith(`postland: #${n} `));
-    // 停住原因（#765）跟著 stop 成員走；新列不是 stop 時丟掉。
-    const held = stateOf(member) === 'stop' ? source.lines.filter(line => heldLine(n).test(line)) : [];
-    writeCheckpoint(target, `${[...header, member, ...resumed, ...rehandles, ...postland, ...held, ...(note ? [note] : [])].join('\n')}\n`);
+    const lines = [...carriedLines(source, n, member), ...(note ? [note] : [])];
+    writeCheckpoint(target, back ? placeRow(there, n, member, lines) : `${[...header, member, ...lines].join('\n')}\n`);
   }
+  const closed = retireRow(file, source, i, n, moved);
+  return `${applied}MOVED ${key} ${n} batch-${n}${closed ? ' closed' : ''}`;
+}
+
+/** 成員 #n 已搬到別的檔：舊列（第 i 行）的 state 寫 `moved …`、拿掉它的 held 與 keep-open 行再寫回；batch 因此關閉時傳回 true。 */
+function retireRow(file, source, i, n, moved) {
   source.lines[i] = setCells(source.lines[i], moved);
   const closed = closeIfAllMoved(source.lines);
-  writeCheckpoint(file, dropHeld(source.lines.join('\n'), n));
-  return `${applied}MOVED ${key} ${n} batch-${n}${closed ? ' closed' : ''}`;
+  writeCheckpoint(file, dropKeepOpen(dropHeld(source.lines.join('\n'), n), n));
+  return closed;
+}
+
+const CLOSED_MOVED = /^current:\s*closed moved$/;
+
+/**
+ * 跟著成員 #n 搬到新檔的行：最後一行 `resumed:`（#356，搬走的 running 成員在新檔也要忽略畫面上的舊結果行）與 `rehandled:`（#994，搬走之後 resume 才認得）、
+ * 每一行 `postland:`（#502，之後落地的 batch 才印得出 POSTLAND_PENDING）、`keep-open:`（#1053），以及新列 `member` 是 stop、done 時的 `held:`（#765、#1059）。
+ */
+function carriedLines(source, n, member) {
+  const starts = name => source.lines.filter(line => line.startsWith(`${name}: #${n} `));
+  return [...starts('resumed').slice(-1), ...starts('rehandled').slice(-1), ...starts('postland'), ...starts('keep-open'), ...(['stop', 'done'].includes(stateOf(member)) ? starts('held') : [])];
+}
+
+/** `batch`（load 的結果）放進成員 #n 的列：有它的 moved 列就換掉，沒有就接在最後一個成員列後面；它原本的附註行（carriedLines 那幾種與 `parked:`）換成 `extra`。`closed moved` 的 batch 改回 dispatched。傳回整份內文。 */
+function placeRow(batch, n, member, extra) {
+  const lines = batch.lines.filter(line => !new RegExp(`^(resumed|rehandled|postland|keep-open|held|parked): #${n} `).test(line));
+  const at = lines.findIndex(line => isMember(line) && tableCells(line)[0] === n);
+  if (at >= 0) lines[at] = member;
+  else lines.splice(lines.findLastIndex(line => isMember(line)) + 1, 0, member);
+  const current = lines.findIndex(line => CLOSED_MOVED.test(line));
+  if (current >= 0) lines[current] = `current: dispatched ${now()}`;
+  return `${lines.join('\n').replace(/\n*$/, '\n')}${extra.map(line => `${line}\n`).join('')}`;
+}
+
+/** join 兩邊的 batch 都要還能 stage：current 是 dispatched，或 staged 而最後的 Regression 沒過或還沒跑（exit 75）；pilot-land 正在處理其中一批時也不收。 */
+function requireOpen(checkout, key, batch) {
+  const text = batch.lines.join('\n');
+  const { current, regression, regressionExit } = parseBatch(text);
+  const staged = current.match(/^staged ([0-9a-f]{7,40})\b/)?.[1];
+  const failed = staged && regressionExit !== undefined && regressionExit !== '0' && (regression.startsWith(staged) || staged.startsWith(regression));
+  if (!/^dispatched\b/.test(current) && !failed) throw new Stop(`${key} current ${current.split(' ')[0] || 'none'}`);
+  const holder = landingHolder(resolve(checkout));
+  if (holder?.key === key && (!holder.pid || landAlive(holder.pid))) throw new Stop(`${key} landing pid=${holder.pid}`);
+}
+
+/**
+ * join（#1070）：done 成員 #n 併進另一個還沒整合的 batch，一次 Regression 驗兩張；candidate、handle 不變。
+ * 先試合併：和目標 batch 任一個 done 成員有衝突就不搬。整批 Regression 沒過時 `move <目標> <n>` 把它放回原本的檔。
+ */
+function joinBatch(checkout, pilot, key, n, into) {
+  const file = join(pilot, `batch-${key}.md`);
+  const target = join(pilot, `batch-${into}.md`);
+  if (!existsSync(file)) throw new Stop(`${key} missing`);
+  if (!existsSync(target)) throw new Stop(`${into} missing`);
+  const source = load(file);
+  const dest = load(target);
+  const i = onlyRow(source, n);
+  const line = source.lines[i];
+  const at = dest.rows(n);
+  const moved = `moved batch-${into}`;
+  const copied = at.length === 1 && !isMoved(dest.lines[at[0]]);
+  const joined = `JOINED ${key} ${n} batch-${into}`;
+  if (stateOf(line) === moved && copied) return joined;
+  if (stateOf(line) !== 'done') throw new Stop(`${n} state ${stateOf(line)}`);
+  if (!copied) {
+    if (at.length > 1) throw new Stop(`${n} rows ${at.length}`);
+    requireOpen(checkout, key, source);
+    requireOpen(checkout, into, dest);
+    const branchOf = batch => batch.lines.join('\n').match(/^integration:[ \t]*(\S+)/m)?.[1];
+    // `batch-<n>.md` 還有別的成員時不搬 #n：它之後可能帶著那些成員合入，整批沒過時 #n 就搬不回去。先把別的成員併過去。
+    const others = source.lines.filter(row => isMember(row) && !isMoved(row)).length;
+    if (key === n && others > 1) throw new Stop(`${n} members ${others}`);
+    if (branchOf(source) !== branchOf(dest)) throw new Stop(`${into} integration ${branchOf(dest) ?? 'none'}`);
+    const tip = rev(checkout, `refs/heads/${tableCells(line)[1]}^{commit}`);
+    if (!tip) throw new Stop(`${n} sha missing`);
+    for (const row of dest.lines.filter(row => isMember(row) && stateOf(row) === 'done')) {
+      const other = rev(checkout, `refs/heads/${tableCells(row)[1]}^{commit}`);
+      const files = other ? mergeConflicts(checkout, tip, other) : [];
+      if (files?.length) throw new Stop(`${n} conflict ${tableCells(row)[0]} ${files.join(' ')}`);
+    }
+    writeCheckpoint(target, placeRow(dest, n, line, carriedLines(source, n, line)));
+  }
+  const closed = retireRow(file, source, i, n, moved);
+  return `${joined}${closed ? ' closed' : ''}`;
 }
 
 /** park 的 <key> 就是 <n>：就地把 done 改成 parked、加上原因行；已 parked 的改寫 state 與最後一行 `parked:`（#469）。 */
@@ -223,7 +316,7 @@ function parkInPlace(pilot, n, after, parked, note) {
   }
   if (state !== 'done') throw new Stop(`${n} state ${state}`);
   batch.lines[i] = setCells(batch.lines[i], parked);
-  const text = batch.lines.join('\n').replace(/\n*$/, '\n');
+  const text = dropHeld(batch.lines.join('\n'), n).replace(/\n*$/, '\n');
   writeCheckpoint(file, `${text}${note}\n`);
   return `PARKED_MEMBER ${n} after #${after}`;
 }
@@ -396,9 +489,9 @@ async function stopRetroRecheck(line, file, n, checkoutArg) {
   }
 }
 
-/** hold（#765）：stop 成員的停住原因寫成表格下方唯一一行 held（已有時換掉）。 */
+/** hold（#765；done 成員 #1059）：stop、done 成員的停住原因寫成表格下方唯一一行 held（已有時換掉）。 */
 function hold(file, key, n, reason) {
-  const { batch } = memberRow(file, key, n, ['stop']);
+  const { batch } = memberRow(file, key, n, ['stop', 'done']);
   writeCheckpoint(file, `${dropHeld(batch.lines.join('\n'), n).replace(/\n*$/, '\n')}held: #${n} ${now()} ${reason}\n`);
   return `HELD_MEMBER ${n} ${reason}`;
 }
@@ -411,7 +504,29 @@ function unhold(file, key, n) {
   const before = batch.lines.join('\n');
   const after = dropHeld(before, n);
   if (after !== before) writeCheckpoint(file, after);
-  return `UNHELD ${n}`;
+  return `UNHELD ${n}${/^current:\s*staged\b/m.test(after) ? ` → 照 Stage 重跑 ${key}` : ''}`;
+}
+
+/** keep-open（#1053）：合入後 Issue 先不關的原因寫成表格下方唯一一行 keep-open（已有時換掉）；已 closed 的 batch 不收。 */
+function keepOpen(checkout, file, key, n, reason) {
+  const { batch } = memberRow(file, key, n, ['running', 'stop', 'done']);
+  const text = batch.lines.join('\n');
+  if (/^current:\s*closed\b/m.test(text)) throw new Stop(`${key} current closed`);
+  // push 進行中：PR body 已經寫好 Closes，這時才加來不及
+  const holder = landingHolder(resolve(checkout));
+  if (holder?.command === 'push' && landAlive(holder.pid)) throw new Stop(`${key} landing pid=${holder.pid}`);
+  writeCheckpoint(file, `${dropKeepOpen(text, n).replace(/\n*$/, '\n')}keep-open: #${n} ${now()} ${reason}\n`);
+  return `KEEP_OPEN ${n} ${reason}`;
+}
+
+/** allow-close：刪掉 keep-open 行，連同 pilot-close 寫的 kept-open 行（Probe 才會再印 IN_MAIN、叫 Close 重跑）；沒有時不寫檔。 */
+function allowClose(file, key, n) {
+  if (!existsSync(file)) throw new Stop(`${key} missing`);
+  const batch = load(file);
+  if (!batch.rows(n).length) throw new Stop(`${n} state missing`);
+  const before = batch.lines.join('\n');
+  if (keepOpenLine(n).test(before)) writeCheckpoint(file, dropKeepOpen(before, n).replace(KEPT_OPEN, ''));
+  return `ALLOW_CLOSE ${n}`;
 }
 
 /** 在 checkpoint 鎖內同步讀一次 handle 的畫面，最多 ORCA_MS：`{ terminal }` 或 `{ error }`（同 orca() 的錯誤碼或訊息）。 */
@@ -583,14 +698,25 @@ if (command === 'move') {
   const line = await stopRetroLine(files[0], n, checkout);
   if (line) before = () => stopRetroRecheck(line, files[0], n, checkout);
   run = () => closeNochange(files[0], key, n);
-} else if (command === 'hold') {
+} else if (command === 'join') {
+  const [key, n, ...more] = rest;
+  const { into } = flags(more, ['into']);
+  if (!isKey(key) || !isNumber(n) || !isKey(into)) usage(USAGE);
+  files = [join(pilot, `batch-${key}.md`), join(pilot, `batch-${into}.md`)];
+  run = () => { if (key === into) throw new Stop(`${n} same-batch`); return joinBatch(checkout, pilot, key, n, into); };
+} else if (command === 'allow-close') {
+  const [key, n, ...more] = rest;
+  if (!isKey(key) || !isNumber(n) || more.length) usage(USAGE);
+  files = [join(pilot, `batch-${key}.md`)];
+  run = () => allowClose(files[0], key, n);
+} else if (command === 'hold' || command === 'keep-open') {
   const [key, n, ...more] = rest;
   const { reason } = flags(more, ['reason']);
   if (!isKey(key) || !isNumber(n)) usage(USAGE);
   // 讀取端的 held 正則以 m 旗標認行首，CR、U+2028、U+2029 也算換行：放行會寫出另一個成員的 held 行。
   if (!isField(reason) || /[|\r\u2028\u2029]/.test(reason)) usage(USAGE, '--reason 要是一行，不能空白、含三個連續空白或 |');
   files = [join(pilot, `batch-${key}.md`)];
-  run = () => hold(files[0], key, n, reason);
+  run = () => (command === 'hold' ? hold(files[0], key, n, reason) : keepOpen(checkout, files[0], key, n, reason));
 } else if (command === 'unhold') {
   const [key, n, ...more] = rest;
   if (!isKey(key) || !isNumber(n) || more.length) usage(USAGE);

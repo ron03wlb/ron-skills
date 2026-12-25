@@ -174,3 +174,27 @@ test('stage worktree 的副本自己跑時不再轉交（不會無限遞迴）',
   // 主 checkout 的入口轉過去，結果相同。
   assert.equal(entry(main, 'pilot-pr-body.mjs', main).stdout, 'STOP no-merged-batch\n');
 });
+
+// #1053：有合併後驗收的 Issue 寫 Refs；已在 origin/main、Probe 還沒寫回的上一批不再列，否則下一個 PR 會提早關掉它。
+test('keep-open 的成員寫 Refs；merged 的 SHA 已在 origin/<主分支> 的 batch 不列', t => {
+  const dir = checkout(t);
+  const git = (...args) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  git('init', '-q', '-b', 'trunk');
+  git('commit', '-q', '--allow-empty', '-m', 'landed');
+  const landed = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/trunk', landed);
+  git('commit', '-q', '--allow-empty', '-m', 'next');
+  const next = git('rev-parse', 'HEAD');
+  batch(dir, '48', `merged ${landed}`, [row(48, 'issue/48-x', 'done', landed)], [`${landed} exit 0`]);
+  batch(dir, '86-87', `merged ${next}`, [row(86, 'issue/86-x', 'done', next), row(87, 'issue/87-x', 'done', next)], [`${next} exit 0`]);
+  const file = join(dir, '.scratch/pilot/batch-86-87.md');
+  writeFileSync(file, `${readFileSync(file, 'utf8')}keep-open: #87 2026-12-24T00:00:00+08:00 等 main 的 CI\n`);
+  const result = run(dir, '--main', 'trunk');
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout, /(?:#|batch )48/);
+  assert.match(result.stdout, /\n\nCloses #86\nRefs #87\n\n/);
+  assert.doesNotMatch(result.stdout, /Closes #87/);
+  // 沒有 origin/main 這個 ref：判斷不了就照舊列
+  assert.match(run(dir).stdout, /Closes #48/);
+  assert.equal(run(dir, '--main').status, 2);
+});

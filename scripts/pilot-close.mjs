@@ -40,12 +40,14 @@
 //   done 成員的 branch 不是 `issue/<n>-<slug>`（請求分支成員是 `retro/<x>`）時，在任何寫入之前只印 STOP branch-malformed <n> <JSON 字串的 branch>）。Bare guard 還原主 checkout 時另有一行 UNBARE <主 checkout>。
 //   全部成員做完，整合分支只落後 origin/<主分支> 而快轉了就印 `SYNCED <sha> ff`（<sha> 是 origin/<主分支> 的完整 SHA；沒快轉不印），
 //   再把 checkpoint 的 `current:` 寫成 `closed`，最後一行 `CLOSED <key>`。
-// exit：0 CLOSED；4 STOP；3 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，#345）；2 用法錯誤（含沒有 --repo）或沒有 ORCA_CLI_COMMAND。
+//   有 `keep-open:` 行的成員（pilot-batch keep-open，#1053：合入後還有驗收要做）close 步驟印 `KEEP <n> close`、不關單也不做 parent，其他步驟照做；這時 `current:` 不改、
+//   寫一行 `kept-open: <time>`，最後一行是 `KEPT_OPEN <key> <n…>`（Probe 之後印 IN_MAIN_OPEN）。驗收完跑 `pilot-batch.mjs <checkout> allow-close <key> <n>`，再跑同一行 Close 就關單、印 CLOSED。
+// exit：0 CLOSED、KEPT_OPEN；4 STOP；3 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，#345）；2 用法錯誤（含沒有 --repo）或沒有 ORCA_CLI_COMMAND。
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { exitIfLocked, landAlive, landingHolder, updateCheckpoint } from './lib/pilot-store.mjs';
+import { exitIfLocked, keepOpenLine, KEPT_OPEN, landAlive, landingHolder, now, updateCheckpoint } from './lib/pilot-store.mjs';
 import { protectedReason, readDeclaredPaths, vanishingFiles } from './lib/protected-paths.mjs';
 
 const USAGE = '用法：node scripts/pilot-close.mjs <batch key> <pr> <merge sha> --repo [<host>/]<owner>/<repo> [--main <分支>] [--protect-path <路徑>]...（需要 ORCA_CLI_COMMAND）';
@@ -217,17 +219,17 @@ function tracker(step, command, n, ...rest) {
  * 一個成員的 Close 各步驟，每一步先把 `at.step` 設成自己的名字，再傳回 'DONE' 或 'SKIP'；失敗丟錯。
  * 呼叫端用 `at.step` 印 DONE／SKIP 行，也替不是 Stop 的錯誤標出 STOP 的步驟。
  */
-function* closeMember({ cli, main, key, pr, sha, regression }, { n, branch, handle }, at) {
-  if (n !== '-') yield* closeIssue({ main, key, pr, sha, regression }, n, at);
+function* closeMember({ cli, main, key, pr, sha, regression }, { n, branch, handle, keepOpen }, at) {
+  if (n !== '-') yield* closeIssue({ main, key, pr, sha, regression }, n, at, keepOpen);
   yield* cleanUp({ cli, main }, { n, branch, handle }, at);
-  if (n !== '-') {
+  if (n !== '-' && !keepOpen) {
     at.step = 'parent';
     yield closeParent(n);
   }
 }
 
 /** Issue 成員的 evidence → counterpart → close。 */
-function* closeIssue({ main, key, pr, sha, regression }, n, at) {
+function* closeIssue({ main, key, pr, sha, regression }, n, at, keepOpen) {
   at.step = 'evidence';
   const issue = issueView('evidence', n, ghRepo(), 'state,body,comments');
 
@@ -242,7 +244,8 @@ function* closeIssue({ main, key, pr, sha, regression }, n, at) {
   yield counterpart({ main, sha, n }, issue.body);
 
   at.step = 'close';
-  if (issue.state === 'CLOSED') yield 'SKIP';
+  if (keepOpen) yield 'KEEP';
+  else if (issue.state === 'CLOSED') yield 'SKIP';
   else {
     tracker('close', 'close', n);
     yield 'DONE';
@@ -407,7 +410,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (!existsSync(checkpoint)) throw new Stop('checkpoint', `缺 ${checkpoint}`);
     const text = readFileSync(checkpoint, 'utf8');
     if (!/^current: /m.test(text)) throw new Stop('checkpoint', `${checkpoint} 沒有 current: 行`);
-    const members = doneMembers(text);
+    const members = doneMembers(text).map(member => ({ ...member, keepOpen: keepOpenLine(member.n).test(text) }));
     if (!members.length) throw new Stop('checkpoint', `${checkpoint} 沒有 done 成員`);
     // 空的或手寫錯的 branch 會讓 remote 步驟拿它跑 ls-remote（空 pattern 列出全部 heads，exit 0）再 push --delete（#120），
     // 所以在 Bare guard、main 與任何成員的寫入之前，先確認每個 done 成員的 branch 都是 issue/<這一列的 n>-<slug>。
@@ -430,8 +433,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     Object.assign(at, { n: key, step: 'checkpoint' });
     const synced = syncIntegration(main, text.match(/^integration:[ \t]*(\S+) @ /m)?.[1] ?? 'pilot/integration');
     if (synced) console.log(`SYNCED ${synced} ff`);
-    updateCheckpoint(checkpoint, text => text.replace(/^current: .*$/m, 'current: closed'));
-    console.log(`CLOSED ${key}`);
+    // 結尾看鎖內重讀的內容（#1053）：這次保留的成員都還標著才記 kept-open；期間被 allow-close 的留給下一次 Close，不能照開頭讀的寫 closed。
+    const kept = members.filter(({ keepOpen }) => keepOpen).map(({ n }) => n);
+    updateCheckpoint(checkpoint, text => {
+      if (!kept.length) return text.replace(/^current: .*$/m, 'current: closed');
+      return kept.every(n => keepOpenLine(n).test(text)) ? `${text.replace(KEPT_OPEN, '').replace(/\n*$/, '\n')}kept-open: ${now()}\n` : undefined;
+    });
+    console.log(kept.length ? `KEPT_OPEN ${key} ${kept.join(' ')}` : `CLOSED ${key}`);
   } catch (error) {
     exitIfLocked(error);
     console.log(`STOP ${at.n} ${error instanceof Stop ? error.step : at.step} ${error.message.split('\n')[0]}`);

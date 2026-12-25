@@ -33,6 +33,8 @@
 // 失敗（exit 非 0 或 ok 不是 true）就只印 `STOP orca-unavailable <訊息第一個非空行>`、exit 4：什麼都不建、不寫 checkpoint，認領也保留（下一輪原樣重跑）。
 // 登記（#394）：worktree 確認建好之後、`terminal create` 之前，輪詢 `worktree list --json` 直到列出這個路徑（WSL 上 Orca 回 `\\wsl.localhost\<distro>\…` 的 UNC 路徑，
 // 反斜線換成斜線後比尾段），最多 PILOT_DISPATCH_REGISTER_MS（預設 60000）、間隔 PILOT_DISPATCH_REGISTER_POLL_MS（預設 2000）；到上限沒列出時 stderr 印 `WARN orca-register <路徑>`，仍照樣 `terminal create`。
+// Env sync 宣告了就由它安裝相依：建 worktree 時帶 `--setup skip`，不讓 Orca 的 setup script 同時在裡面裝（#1055：npm install 與 npm ci 撞在一起，
+// 派工照樣 exit 0、worker 在壞掉的 node_modules 裡開工）；沒宣告時照 Orca 自己的 setup 設定。
 // Env sync（#363）：主 checkout 的 adapter（docs/agents/issue-run.md）的 `## Pilot` 段或它連到的檔（同 pilot-probe.mjs 的 pilotFiles）有一行 `Env sync: `<指令>``
 // （或 Pilot 條目格式的 `- **Env sync.** `<指令>``；前面可以有 `- ` 或 `* `，指令是該行第一個反引號裡的字）時，worktree 確認建好之後、關舊分頁與 `terminal create` 之前，以 `sh -c` 在 worktree 裡跑它，
 // 重派既有 worktree 也跑（同步指令應該可以重跑）；指令的 stdout、stderr 轉到 dispatch 的 stderr。exit 非 0 印 `STOP sync <n> exit <code>`，不開分頁、成員記 stop；
@@ -653,7 +655,7 @@ async function dispatchMember(cli, main, checkpoint, integration, { n, branch, b
     const taken = worktreeNamed(main, name);
     if (taken) return { stop: `worktree-branch ${taken.path} ${taken.branch ?? '(detached)'}` };
     try {
-      created = await spawnText('node', [WORKTREE_CREATE, '--name', name, '--base-branch', integration, '--branch', branch, ...(brief ? [] : ['--issue', n])],
+      created = await spawnText('node', [WORKTREE_CREATE, '--name', name, '--base-branch', integration, '--branch', branch, ...(brief ? [] : ['--issue', n]), ...(envSync ? ['--setup', 'skip'] : [])],
         { cwd: main, env: { ...process.env, ORCA_BIN: cli }, signal });
     } catch (error) {
       created = error.message;

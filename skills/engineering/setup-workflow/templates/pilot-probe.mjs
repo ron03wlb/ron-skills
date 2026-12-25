@@ -143,9 +143,11 @@
 //          STAGEABLE 之後緊接 CONFLICT <key> <n> <m|integration> <檔…>（#376：done 成員的本機分支兩兩、再各自對整合分支（沒有時主分支）的 tip
 //          以 lib/merge-tree.mjs 試合併，有衝突的每一對一行，號碼小的在前、檔依路徑排序；是 git 合併真的會衝突的檔，pilot-land 的解法
 //          （restamp、--resolver）解不掉的就會 STOP conflict 在這些檔；
-//          本機沒有分支的成員、git 低於 2.38 或判斷不了的一對不印）；
+//          本機沒有分支的成員、git 低於 2.38 或判斷不了的一對不印）；帶 --apply 時，這個 batch 的 CONFLICT 行和同一個 coordinator 上一輪相同就合成一行
+//          CONFLICT_UNCHANGED <key> <行數>（#1059，見 unchangedLines；要看全部就不帶 --apply 再跑一次）；
 //          done 的成員被 gates.md 開著的 gate 以 `- hold：#<n>` hold 住（pilot-gate open --hold）時，每個先印 HELD <n> <gate id>（依成員列順序），
 //          這時不印 STAGEABLE（pilot-land 會 STOP held）；MOVE 照印、排在 HELD 之後（PARKED 沒有 done 成員，不會有 HELD）；gate resolved 後恢復（#367）；
+//          done 的成員有 pilot-batch hold 寫的 `held:` 行時同樣處理，印 HELD <n> <原因>（#1059），staged 的 batch 則以它取代 RESTAGE（Regression 已通過的也印）；pilot-batch unhold、resume、accept 之後恢復；
 //          不是 done 的成員裡有 batch key 那張時（pilot-batch move 會 STOP same-batch，#357）改印 MOVE <key> <done 的成員…>；
 //          dispatched 的 batch 裡 done 的成員（這一輪剛讀到 DONE 的也算，其他成員還在跑也印）的 issue-run checkpoint（`--worker-state` 的路徑）有 `[confirm]` ruling、
 //          gates.md 卻沒有 gate 指向 #n（開著或已 resolved 都算）時印 CONFIRM_OPEN <n> <筆數>，依成員列順序、在這個 batch 的 HELD／STAGEABLE／MOVE 之前
@@ -164,8 +166,10 @@
 //          regression 行、`reg-<key>.log` 在 REG_LOG_ACTIVE_MS（10 分鐘）內還有寫入時也印 REGRESSING（#563：investing 670、637、672 回歸中印 RESTAGE … none）；
 //          這個 staged SHA 還沒有 regression 行、`regressing:` 標記是同一個 SHA，但那個 pid 已不是 pilot-land、而且已不存在（這時不看 reg log 新不新）或 reg log 沒在寫，同時 reg log 沒有失敗行
 //          （行首 `CHECK_FAIL`、`CI_FAIL`；沒有 log 也算）時改印 RESTAGE <key> regression-killed（#844：land 被 session 收尾殺掉，不是 Regression 沒過）；
+//          最後一行 regression 是這個 staged SHA 的 exit 75 時是負載關卡，改印 RESTAGE <key> slot-timeout（等檢查名額逾時）或 RESTAGE <key> ci-pending（CI 還沒跑完）：重跑同一行（#1053）；
 //          沒關的 batch 裡 `parked after #<m>` 的成員，在 #m 以 done 留在 `closed` 的 batch 之後印 UNPARK <n>（state 是 `parked after #<m> fresh` 時印 UNPARK_FRESH <n>，#482）；
 //          current 是 merged／pushed 的 batch 在 git fetch 後比 origin/<主分支>，印 IN_MAIN <key>｜NOT_IN_MAIN <key>（no-sha：checkpoint 沒有 SHA）｜FETCH_FAILED <錯誤>；
+//          已在 origin/<主分支>、pilot-close 已做完清理、還有 `keep-open:` 成員的 batch 改印 IN_MAIN_OPEN <key> <n…>（#1053：Issue 等合入後的驗收，不要關；驗收完跑 pilot-batch allow-close 就恢復 IN_MAIN）；
 //          還沒進 origin/<主分支> 的 merged batch 改印 RESUME_PUSH <key>（整合分支的 tip 等於最後一次 regression SHA，且那一行是 exit 0），
 //          但主 checkout 的 `.scratch/pilot/landing.pid` 是 `command=push`、它的 pid 還是 pilot-land（landAlive）時改印
 //          PUSHING <key> pid=<pid> out=<輸出檔>（#693：前任背景跑的 push 還在等 CI；等它用 `pilot-watch.mjs --pid <pid> --out <輸出檔>`；
@@ -180,7 +184,8 @@
 //   重疊：OVERLAP <n> <m|integration> <檔案數> files [**<條目>.**…]（開著的 batch 裡 running、done 的成員分支已 commit 的內容，相對於與整合分支的 merge-base：
 //          兩個成員改到同一個檔，或整合分支自成員的 merge-base 以來也改了它改的檔；`.md` 檔的改動都在 `- **<名稱>.**` 條目裡時細到條目，
 //          相接的行與同一處的插入也算，git 合併時會衝突；同一對只印一行，後面列重疊的條目名稱，#176：條目不帶檔名、不同檔的同名條目只列一次，
-//          名稱可能有空格，以 `**`…`.**` 切分；數量固定寫 files，1 也是）
+//          名稱可能有空格，以 `**`…`.**` 切分；數量固定寫 files，1 也是）；
+//          帶 --apply 時，兩行以上的 OVERLAP 和同一個 coordinator 上一輪完全相同就合成一行 OVERLAP_UNCHANGED <行數>（#1059）
 //   預算：BUDGET <檔案> <合計> <上限> <成員…>（#398：整合分支（沒有時主分支）上 scripts/adapter-size-budget.json 列的檔，整合分支的大小加上
 //          同一批成員已 commit 的增量超過上限時印，列出讓它變大的成員；沒有預算表不印，表不是 { 路徑: 正整數 } 時 exit 1）
 //   落後主分支：BEHIND_MAIN <落後數> <origin/主分支 SHA>（整合分支沒有包含 origin/<主分支>，例如 retro 直接合進主分支之後；
@@ -212,7 +217,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { changedUnits } from './lib/changed-units.mjs';
 import { mergeConflicts } from './lib/merge-tree.mjs';
 import { hasRefs, templateRefs } from './lib/template-refs.mjs';
-import { batchMembers, CheckpointLocked, checkpointCandidate, gateIssues, gateLines, gateSections, heldIssues, heldLine, isResolvedSection, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, pidAlive, readWorkerCheckpoint, regressingMark, requestBatchKey, tableCells, unaskedConfirms, updateCheckpoint, workerCheckpointPath, WORKER_STATE } from './lib/pilot-store.mjs';
+import { batchMembers, CheckpointLocked, checkpointCandidate, gateIssues, gateLines, gateSections, heldIssues, heldLine, heldReason, isResolvedSection, keepOpenLine, KEPT_OPEN, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, pidAlive, readWorkerCheckpoint, regressingMark, requestBatchKey, tableCells, unaskedConfirms, updateCheckpoint, workerCheckpointPath, WORKER_STATE } from './lib/pilot-store.mjs';
 import { SPINNER, orca } from './orca-session-send.mjs';
 import { PENDING, check as capacityCheck, closeSession, envMissingLines, ledgerPath, machineCap, readLedger, repoSessions, report, sessionKinds, sessionRows, touchSessions, validRepo } from './pilot-capacity.mjs';
 import { POOL_FIELDS, blockerOpenScope, landedOn, mainPause, pool, prerequisiteOf } from './issue-pool.mjs';
@@ -1115,8 +1120,13 @@ export function parseBatch(text) {
     }
   }
   // pilot-batch hold 記下的停住原因（#765）：有這一行的 stop 成員不印 UNBLOCKED。
-  for (const member of members) if (heldLine(member.n).test(text)) member.held = true;
-  return { current, members, regression, regressionExit, sha, regressing: regressingMark(text) };
+  // done 成員的 heldReason（#1059）與 keepOpen（#1053）同樣取自表格下方的行；keptOpen 是 pilot-close 已做完保留成員的其他步驟。
+  for (const member of members) {
+    if (heldLine(member.n).test(text)) Object.assign(member, { held: true, heldReason: heldReason(text, member.n) });
+    if (keepOpenLine(member.n).test(text)) member.keepOpen = true;
+  }
+  const loadStop = regressionExit === '75' ? (/^regression: \S+ exit 75 CI_PENDING\b/.test([...text.matchAll(/^regression: .*$/gm)].at(-1)[0]) ? 'ci-pending' : 'slot-timeout') : undefined;
+  return { current, members, regression, regressionExit, sha, regressing: regressingMark(text), loadStop, keptOpen: KEPT_OPEN.test(text) };
 }
 
 /** Claude Code 輸入框下方的提示列（`✻ …`、`❯ …`、`⏵⏵ …`）：使用者打字或提示文字可能長得像結果行，不算。 */
@@ -1631,12 +1641,12 @@ const stateNow = (m, results) => (m.state === 'running' && results.find(r => r.n
  * 還有 running 時不印；每個成員都 done 印 STAGEABLE；有 done 也有其他狀態（stop、parked）印 MOVE <key> <其他成員…>，先移走它們才 stage；
  * 其他成員裡有 batch key 那張時改列 done 的成員（pilot-batch 不能把 key 移出自己的 batch，#357）；
  * 沒有 done 印 PARKED <key> <n…>（pilot-land 對它只會 STOP member）。
- * `held`（heldIssues 的結果，#367）裡的 done 成員各先印 `HELD <n> <gate id>`，有 HELD 時不印 STAGEABLE；MOVE 照印（PARKED 沒有 done 成員，不會有 HELD）。
+ * `held`（heldIssues 的結果，#367）裡的 done 成員各先印 `HELD <n> <gate id>`，有 `held:` 行的（pilot-batch hold，#1059）印 `HELD <n> <原因>`，有 HELD 時不印 STAGEABLE；MOVE 照印（PARKED 沒有 done 成員，不會有 HELD）。
  */
 export function stageLines(key, active, results, held = new Map()) {
-  const states = active.map(m => ({ n: m.n, state: stateNow(m, results) }));
+  const states = active.map(m => ({ n: m.n, state: stateNow(m, results), why: held.get(m.n) ?? m.heldReason }));
   if (!states.length || states.some(m => m.state === 'running')) return [];
-  const heldLines = states.filter(m => m.state === 'done' && held.has(m.n)).map(m => `HELD ${m.n} ${held.get(m.n)}`);
+  const heldLines = states.filter(m => m.state === 'done' && m.why).map(m => `HELD ${m.n} ${m.why}`);
   const others = states.filter(m => m.state !== 'done').map(m => m.n);
   if (!others.length) return heldLines.length ? heldLines : [`STAGEABLE ${key}`];
   if (others.length === states.length) return [`PARKED ${key} ${others.join(' ')}`];
@@ -1703,8 +1713,10 @@ export function regLogActive(pilot, key, now = Date.now()) {
  * Regression 還在跑，改印 `REGRESSING <key> <staged sha>`（coordinator 等，不重 stage）。
  * `killedLandSha` 是已不在的 pilot-land 留的標記 SHA、reg log 又沒有失敗行（#844）：同樣沒有 regression 行、標記是同一個 SHA 時
  * land 是被中斷（session 收尾殺掉）而不是 Regression 沒過，改印 `RESTAGE <key> regression-killed`。
+ * `loadStop`（parseBatch）是負載關卡：exit 75 是 Regression 還沒跑，不是沒過，改印 `RESTAGE <key> slot-timeout`（等檢查名額逾時）或
+ * `RESTAGE <key> ci-pending`（CI 在時限內沒跑完）：重跑同一行就好（#1053：印 regression-failed 75 時 coordinator 每次都去查哪裡沒過）。
  */
-export function restageLines(key, current, regression, regressionExit, liveLandSha, killedLandSha) {
+export function restageLines(key, current, regression, regressionExit, liveLandSha, killedLandSha, loadStop) {
   const staged = current.match(/^staged ([0-9a-f]{7,40})\b/)?.[1];
   if (!staged) return [];
   const sameAsStaged = sha => sha && (sha.startsWith(staged) || staged.startsWith(sha));
@@ -1712,6 +1724,7 @@ export function restageLines(key, current, regression, regressionExit, liveLandS
   if (same && regressionExit === '0') return [];
   if (!same && sameAsStaged(liveLandSha)) return [`REGRESSING ${key} ${staged}`];
   if (!same && sameAsStaged(killedLandSha)) return [`RESTAGE ${key} regression-killed`];
+  if (same && loadStop) return [`RESTAGE ${key} ${loadStop}`];
   return [`RESTAGE ${key} regression-failed ${(same && regressionExit) || 'none'}`];
 }
 
@@ -1729,12 +1742,12 @@ export function regLogFailed(pilot, key) {
 }
 
 /**
- * 沒關的 batch 裡 `parked after #<m>` 的成員：#m 以 done 留在已經 `closed`（合入並收尾）的 batch 時印 UNPARK <n>（#163）。
+ * 沒關的 batch 裡 `parked after #<m>` 的成員：#m 以 done 留在已經 `closed`（合入並收尾；只差 keep-open 成員沒關單的也算，#1053）的 batch 時印 UNPARK <n>（#163）。
  * #m 被移走的舊 batch（`closed moved`）裡那一列是 moved、batch 關了卻沒合入的那一列是 stop，都不算。
  * `pilot-batch.mjs park --fresh` 記成 `parked after #<m> fresh` 的成員改印 UNPARK_FRESH <n>：它要 fresh 重派，unpark 再 stage 會撞同一個整合衝突（#482）。
  */
 export function unparkLines(batches) {
-  const closedMembers = new Set(batches.filter(b => /^closed\b/.test(b.current))
+  const closedMembers = new Set(batches.filter(b => /^closed\b/.test(b.current) || b.keptOpen)
     .flatMap(b => b.members.filter(m => m.state === 'done').map(m => m.n)));
   return batches.filter(b => !/^closed\b/.test(b.current)).flatMap(b => b.members)
     .filter(m => closedMembers.has(m.state.match(/^parked after #(\d+)\b/)?.[1]))
@@ -1911,6 +1924,34 @@ export function conflictLines(checkout, key, active, options = {}) {
   });
   if (onto) for (const m of members) out.push(...line(m.n, 'integration', mergeConflicts(checkout, m.tip, onto)));
   return out;
+}
+
+/**
+ * OVERLAP、CONFLICT 行和同一個 coordinator 上一次 `--apply` 的 Probe 相同時合成一行（#1059：一次 9.4 KB 的輸出裡 92% 是這兩種、每輪都沒變）：
+ * `OVERLAP_UNCHANGED <行數>`、`CONFLICT_UNCHANGED <key> <行數>`。上次的內容（sha256）記在 `.scratch/pilot/probe-seen.json`，
+ * 以 coordinator 檔的內文認 session：換了 coordinator 就全印。沒有 `--apply` 或沒有登記 coordinator 時一律全印（要看全部就不帶 `--apply` 再跑一次）。
+ */
+function unchangedLines(pilot, apply) {
+  const session = apply ? readStore(pilot, 'coordinator').trim() : '';
+  if (!/^pid \d+/.test(session)) return { overlaps: lines => lines, conflicts: (key, lines) => lines, save() {} };
+  const file = join(pilot, 'probe-seen.json');
+  let last = {};
+  try { last = JSON.parse(readFileSync(file, 'utf8')) ?? {}; } catch { /* 沒有或壞掉：全印 */ }
+  const before = last.session === session ? last : {};
+  const next = { session, conflicts: {} };
+  const digest = lines => createHash('sha256').update(lines.join('\n')).digest('hex');
+  return {
+    overlaps(lines) {
+      next.overlaps = digest(lines);
+      return lines.length > 1 && before.overlaps === next.overlaps ? [`OVERLAP_UNCHANGED ${lines.length}`] : lines;
+    },
+    // 候選換了、衝突的檔沒變也要重印：解法可能已經不同
+    conflicts(key, lines, candidates) {
+      next.conflicts[key] = digest([...lines, ...candidates]);
+      return lines.length && before.conflicts?.[key] === next.conflicts[key] ? [`CONFLICT_UNCHANGED ${key} ${lines.length}`] : lines;
+    },
+    save() { writeFileSync(file, `${JSON.stringify(next)}\n`); },
+  };
 }
 
 /** 經過的時間：`<h>h<m>m` 或 `<m>m`；時間解析不了時 `?`。 */
@@ -2130,6 +2171,7 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
   // session 列（#622）在數成員之前維護：它要等 Orca，放在數完與寫帳本之間會拉長兩者的間隔（Wait then act）。
   if (capacity) await maintainSessions(ctx, capacity, undefined, undefined, { collectIn: retroCollectIn ?? checkout });
   const landing = [];
+  const unchanged = unchangedLines(pilot, apply);
   const batches = [];
   // 這一輪讀到不佔機器的成員（turnId），與印出的非結果 WORKER 行：最後重讀一次列才數、才定稿（#994）。
   const idle = new Set();
@@ -2138,8 +2180,8 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
   let orcaDown = false;
   for (const file of batchFiles(pilot)) {
     const key = batchKey(file);
-    const { current, members, regression, regressionExit, sha, regressing } = parseBatch(readFileSync(join(pilot, file), 'utf8'));
-    batches.push({ key, current, members });
+    const { current, members, regression, regressionExit, sha, regressing, loadStop, keptOpen } = parseBatch(readFileSync(join(pilot, file), 'utf8'));
+    batches.push({ key, current, members, keptOpen });
     const active = members.filter(m => !/^moved\b/.test(m.state));
     const results = [];
     // 已 closed 的 batch 沒有在跑的 worker：殘留的 running 列不讀 terminal、不算容量（#295：batch-53-55 的兩列印 STUCK orca terminal_handle_stale，帳本記 2）。
@@ -2175,7 +2217,7 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
       if (busy && landAlive(busy.pid)) out.push(...stage.filter(line => line !== `STAGEABLE ${key}`), `STAGE_WAIT ${key} ${busy.command} pid=${busy.pid} out=${busy.out}`);
       else {
         out.push(...stage);
-        if (stageable) out.push(...conflictLines(checkout, key, active, { integration, main }));
+        if (stageable) out.push(...unchanged.conflicts(key, conflictLines(checkout, key, active, { integration, main }), active.map(m => m.candidate)));
       }
     }
     if (!/^closed\b/.test(current)) out.push(...unblockedLines(key, active, results, tracker.issues, gates));
@@ -2189,11 +2231,14 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
       : undefined;
     // #844：標記的 land 已不在（pid 已不存在，或 reg log 也不再寫），reg log 又沒有失敗行：land 被中斷（session 收尾殺掉），不是 Regression 沒過。
     const killedLandSha = /^staged\b/.test(current) && regressing && !liveLandSha && !regLogFailed(pilot, key) ? regressing.sha : undefined;
-    out.push(...restageLines(key, current, regression, regressionExit, liveLandSha, killedLandSha));
-    if (/^(merged|pushed)\b/.test(current)) landing.push({ key, sha, regression, regressionExit, merged: /^merged\b/.test(current) });
+    const restage = restageLines(key, current, regression, regressionExit, liveLandSha, killedLandSha, loadStop);
+    // #1059：stage 之後才擱置的 done 成員：重跑 pilot-land 只會 STOP held，改印 HELD（Regression 已通過、本來不印行的也印）；還在跑的 REGRESSING 照印。
+    const shelved = /^staged\b/.test(current) && !restage.some(line => line.startsWith('REGRESSING ')) ? active.filter(m => m.state === 'done' && m.heldReason) : [];
+    out.push(...(shelved.length ? shelved.map(m => `HELD ${m.n} ${m.heldReason}`) : restage));
+    if (/^(merged|pushed)\b/.test(current)) landing.push({ key, sha, regression, regressionExit, merged: /^merged\b/.test(current), open: keptOpen ? active.filter(m => m.keepOpen).map(m => m.n) : [] });
   }
   out.push(...unparkLines(batches));
-  out.push(...overlapLines(checkout, batches, { integration, main }));
+  out.push(...unchanged.overlaps(overlapLines(checkout, batches, { integration, main })));
   out.push(...budgetLines(checkout, batches, { integration, main }));
   if (landing.length) {
     const fetch = git(checkout, 'fetch', '-q', 'origin');
@@ -2210,10 +2255,10 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
       const pushing = holder?.command === 'push' && landAlive(holder.pid) ? holder : undefined;
       const expected = line => /^(RESUME_PUSH \S+|NOT_IN_MAIN \S+( tip \S+)?)$/.test(line);
       const unpushed = (key, line) => (parking || (pause && expected(line)) ? pending.push(key) : out.push(line));
-      for (const { key, sha, regression, regressionExit, merged } of landing) {
+      for (const { key, sha, regression, regressionExit, merged, open } of landing) {
         if (!sha) unpushed(key, `NOT_IN_MAIN ${key} no-sha`);
         else if (git(checkout, 'merge-base', '--is-ancestor', sha, `origin/${main}`).status === 0) {
-          out.push(`IN_MAIN ${key}`);
+          out.push(open.length ? `IN_MAIN_OPEN ${key} ${open.join(' ')}` : `IN_MAIN ${key}`);
           if (apply && merged) out.push(...applyPushed(join(pilot, `batch-${key}.md`), key));
         } else unpushed(key, merged ? mergedNotInMain(checkout, integration, key, regression, regressionExit, pushing) : `NOT_IN_MAIN ${key}`);
       }
@@ -2258,6 +2303,8 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
     mkdirSync(pilot, { recursive: true });
     writeFileSync(join(pilot, 'status.md'), statusReport(checkout, { integration, main }));
   }
+  // 最後才存：中途丟錯時這一輪什麼都沒印，不能記成看過了。
+  unchanged.save();
   // 暫停中（#724）：Pick、Dispatch 不做、Handoff 不觸發，那些行整輪不印；checkoutState 已印 PAUSED。
   return pauseHold(checkout) ? out.filter(line => !PAUSED_OMITS.test(line)) : out;
 }

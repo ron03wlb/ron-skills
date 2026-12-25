@@ -2220,3 +2220,13 @@ test('舊版 gh 不認得 blockedBy：只讀留言照常派出，認領檢查不
   assert.deepEqual(lines(result), ['DISPATCHED 46 term_46']);
   assert.match(ghCalls(), /^issue view 46 --json comments$/m);
 });
+
+// #1055：Orca 的 setup script（npm install）和 Env sync（npm ci）同時裝同一個 worktree，派工 exit 0、worker 在壞掉的 node_modules 裡開工。
+test('有 Env sync 時 worktree create 帶 --setup skip，沒有時不帶', t => {
+  for (const [adapter, expected] of [[{ 'issue-run.md': '## Pilot\n\nEnv sync: `true`\n' }, true], [{ 'issue-run.md': '## Pilot\n' }, false]]) {
+    const fx = fixture(t, { adapter });
+    const result = fx.dispatch(['46', '46:pilot-dispatch']);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(/ --setup skip( |$)/.test(fx.calls().split('\n').find(line => line.startsWith('worktree create '))), expected);
+  }
+});

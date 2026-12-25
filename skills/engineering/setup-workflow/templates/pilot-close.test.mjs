@@ -440,3 +440,27 @@ test('checkpoint 的 integration: 行不是現有的本機分支（選項、路�
     assert.equal(git(f.repo, 'rev-parse', 'pilot/integration'), git(f.repo, 'rev-parse', `${f.sha}^2`), name);
   }
 });
+
+// #1053：合併後還有驗收的 Issue 不關，清理照做；Probe 不再叫人 Close，allow-close 之後重跑同一行才關。
+test('keep-open 的成員：留證據、清理、不關單，KEPT_OPEN；Probe 印 IN_MAIN_OPEN；拿掉標記後重跑就 CLOSED', t => {
+  const f = fixture(t, { header: 'keep-open: #12 2026-12-24T00:00:00+08:00 等 main 的 CI\n' });
+  if (f.probe) assert.match(f.probe().stdout, /^IN_MAIN 12$/m);
+  const kept = f.close('--repo', 'acme/app');
+  assert.equal(kept.status, 0, kept.stdout + kept.stderr);
+  assert.deepEqual(lines(kept), ['DONE 12 main', 'DONE 12 evidence', 'SKIP 12 counterpart', 'KEEP 12 close', 'SKIP 12 terminal', 'SKIP 12 worktree', 'DONE 12 branch', 'DONE 12 remote', 'KEPT_OPEN 12 12']);
+  assert.equal(f.issue().state, 'OPEN');
+  assert.ok(!f.calls().some(line => line.startsWith('gh issue close')), f.calls().join('\n'));
+  assert.match(f.checkpoint(), /^current: pushed /m);
+  assert.match(f.checkpoint(), /^kept-open: \S+$/m);
+  if (f.probe) {
+    const out = f.probe().stdout;
+    assert.match(out, /^IN_MAIN_OPEN 12 12$/m);
+    assert.doesNotMatch(out, /^IN_MAIN 12$/m);
+  }
+  assert.equal(lines(f.close('--repo', 'acme/app')).at(-1), 'KEPT_OPEN 12 12');
+  assert.equal(f.checkpoint().match(/^kept-open: /gm).length, 1);
+  writeFileSync(join(f.repo, '.scratch/pilot/batch-12.md'), f.checkpoint().replace(/^(keep|kept)-open: .*\n/gm, ''));
+  assert.equal(lines(f.close('--repo', 'acme/app')).at(-1), 'CLOSED 12');
+  assert.equal(f.issue().state, 'CLOSED');
+  assert.match(f.checkpoint(), /^current: closed$/m);
+});

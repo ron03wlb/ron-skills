@@ -12,7 +12,7 @@ import { FAST, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
 import { noDesktop } from './test/no-desktop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { copyScripts } from './test/script-deps.mjs';
-import { ALWAYS_LINES, applyResults, changedUnits, externalFixLines, parseBatch, resultMatch, savedResult, stageLines, stateResult, workerState } from './pilot-probe.mjs';
+import { ALWAYS_LINES, applyResults, changedUnits, externalFixLines, parseBatch, restageLines, resultMatch, savedResult, stageLines, stateResult, workerState, unparkLines } from './pilot-probe.mjs';
 
 const script = new URL('./pilot-probe.mjs', import.meta.url).pathname;
 // pre-commit hook 匯出的 GIT_DIR 等會讓暫存 repo 的 git 指令寫到本 repo。
@@ -3710,4 +3710,67 @@ test('externalFixLines：gh 失敗印 EXTERNAL_FIX_UNKNOWN，其他 Issue 照查
   assert.deepEqual(externalFixLines([consumerIssue()], 'acme/app', { manifest: undefined, gh: fakeGh(world, calls) }), []);
   assert.deepEqual(externalFixLines([consumerIssue([{ number: 421, state: 'CLOSED', repository: { nameWithOwner: 'acme/lib' } }])], 'acme/app', { manifest: externalManifest, gh: fakeGh(world, calls) }), []);
   assert.deepEqual(calls, []);
+});
+
+// #1059：擱置的 done 成員不印 STAGEABLE／CONFLICT，staged 沒過的那批不印 RESTAGE；拿掉 held 行就恢復。
+test('done 成員有 held 行：印 HELD <n> <原因>，不印 STAGEABLE、CONFLICT、RESTAGE', t => {
+  const { batch, probe, pilot } = fixture(t);
+  batch('7', 'dispatched 2026-10-31T00:00:00+08:00', [{ n: 7, state: 'done', candidate: SHA }]);
+  batch('8', `staged ${SHA} onto ${SHA}`, [{ n: 8, state: 'done', candidate: SHA }]);
+  writeFileSync(join(pilot, 'batch-8.md'), `${readFileSync(join(pilot, 'batch-8.md'), 'utf8')}regression: ${SHA} exit 4\n`);
+  const only = () => lines(probe()).filter(line => /^(HELD|STAGEABLE|RESTAGE|CONFLICT)/.test(line));
+  assert.deepEqual(only(), ['STAGEABLE 7', 'RESTAGE 8 regression-failed 4']);
+  const texts = [7, 8].map(n => [join(pilot, `batch-${n}.md`), n]).map(([file, n]) => [file, n, readFileSync(file, 'utf8')]);
+  for (const [file, n, text] of texts) writeFileSync(file, `${text}held: #${n} 2026-12-24T00:00:00+08:00 先改 #${n}\n`);
+  assert.deepEqual(only(), ['HELD 7 先改 #7', 'HELD 8 先改 #8']);
+  // Regression 跑的時候才擱置、後來通過：不印的話沒有任何一行提醒它停在這裡
+  writeFileSync(texts[1][0], readFileSync(texts[1][0], 'utf8').replace('exit 4', 'exit 0'));
+  assert.deepEqual(only(), ['HELD 7 先改 #7', 'HELD 8 先改 #8']);
+});
+
+test('unparkLines：只差 keep-open 成員沒關單的 batch（kept-open）也解開等它的成員（#1053）', () => {
+  const landed = { key: '7', current: `pushed ${SHA}`, members: [{ n: '7', state: 'done' }] };
+  const waiting = { key: '9', current: 'dispatched x', members: [{ n: '9', state: 'parked after #7' }] };
+  assert.deepEqual(unparkLines([landed, waiting]), []);
+  assert.deepEqual(unparkLines([{ ...landed, keptOpen: true }, waiting]), ['UNPARK 9']);
+});
+
+// #1053：等名額逾時印 regression-failed 75，看起來像檢查沒過。
+test('restageLines：exit 75 是負載關卡，印 slot-timeout 或 ci-pending；別的 exit 照舊', () => {
+  const text = line => `current: staged ${SHA} onto ${SHA}\nregression: ${SHA} exit ${line}\n`;
+  const restage = line => { const { current, regression, regressionExit, loadStop } = parseBatch(text(line)); return restageLines('7', current, regression, regressionExit, undefined, undefined, loadStop); };
+  assert.deepEqual(restage('75'), ['RESTAGE 7 slot-timeout']);
+  assert.deepEqual(restage('75 CI_PENDING https://x/1'), ['RESTAGE 7 ci-pending']);
+  assert.deepEqual(restage('1'), ['RESTAGE 7 regression-failed 1']);
+  assert.deepEqual(restage('0'), []);
+});
+
+// #1059：117 行 OVERLAP、11 行 CONFLICT 佔一次輸出的 92%，每輪都沒變。
+test('--apply 的 OVERLAP、CONFLICT 和同一個 coordinator 上一輪相同時合成一行；有變、換 coordinator、不帶 --apply 時全印', t => {
+  const { repo, git, batch, probe, pilot } = rulesFixture(t);
+  for (const n of [8, 9, 10]) memberBranch(repo, git, n, 'pilot/integration', { 'tool.mjs': `#${n}\n` });
+  batch('8-9-10', 'dispatched 2026-10-31T00:00:00+08:00', [8, 9, 10].map(n => ({ n, state: 'done', candidate: SHA })));
+  const only = (...args) => lines(probe({ args })).filter(line => /^(OVERLAP|CONFLICT)/.test(line));
+  const full = only();
+  assert.equal(full.filter(line => line.startsWith('OVERLAP ')).length, 3, full.join('\n'));
+  assert.equal(full.filter(line => line.startsWith('CONFLICT ')).length, 3);
+  assert.deepEqual(only('--apply'), full, '沒有登記 coordinator');
+  writeFileSync(join(pilot, 'coordinator'), 'pid 123   loop dynamic   since 2026-12-24T00:00:00+08:00   name a\n');
+  assert.deepEqual(only('--apply'), full);
+  assert.deepEqual(only('--apply'), ['CONFLICT_UNCHANGED 8-9-10 3', 'OVERLAP_UNCHANGED 3']);
+  assert.deepEqual(only(), full);
+  // 候選換了、衝突的檔沒變也重印；中途丟錯的那一輪什麼都沒印，不算看過
+  const file = join(pilot, 'batch-8-9-10.md');
+  writeFileSync(file, readFileSync(file, 'utf8').replace(SHA, 'b'.repeat(40)));
+  mkdirSync(join(pilot, 'status.md'));
+  assert.notEqual(probe({ args: ['--apply', '--status'] }).status, 0);
+  rmSync(join(pilot, 'status.md'), { recursive: true });
+  assert.deepEqual(only('--apply'), [...full.filter(line => line.startsWith('CONFLICT ')), 'OVERLAP_UNCHANGED 3']);
+  memberBranch(repo, git, 11, 'pilot/integration', { 'tool.mjs': '#11\n' });
+  batch('11', 'dispatched 2026-10-31T00:00:00+08:00', [{ n: 11, state: 'running' }]);
+  const changed = only('--apply');
+  assert.equal(changed.filter(line => line.startsWith('OVERLAP ')).length, 6, changed.join('\n'));
+  assert.ok(changed.includes('CONFLICT_UNCHANGED 8-9-10 3'));
+  writeFileSync(join(pilot, 'coordinator'), 'pid 456   loop dynamic   since 2026-12-25T00:00:00+08:00   name b\n');
+  assert.equal(only('--apply').filter(line => /_UNCHANGED/.test(line)).length, 0);
 });
