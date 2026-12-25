@@ -8,7 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { mergeSample } from './test/fake-orca.mjs';
 import { GH_SAMPLES } from './test/gh-samples.mjs';
-import { checksTimeoutReason, checksVerdict, failedLogLines, firstSentence, runsOnEveryPr, pickMergedPr, pickPr, rollupBucket, rollupChecks } from './land.mjs';
+import { checkResultLine, checksTimeoutReason, checksVerdict, failedLogLines, firstSentence, runsOnEveryPr, pickMergedPr, pickPr, rollupBucket, rollupChecks } from './land.mjs';
 import { gateLoop, killGroup } from './test/gate-loop.mjs';
 import { noDesktop } from './test/no-desktop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
@@ -262,6 +262,13 @@ console.log(JSON.stringify({ ok: true, result: {} }));
   };
   return { temp, main, wt, origin, body, sh, land, calls, prs, comments, remoteHas, last, pushMain, commitFeature };
 }
+
+test('checkResultLine：光一個 CHECK_PASS、後面還有警告時也取它（#1061）；近似的行不算，取最後一行', () => {
+  assert.equal(checkResultLine('ok\nCHECK_PASS\nwarning: slow\n'), 'CHECK_PASS');
+  assert.equal(checkResultLine('CHECK_PASS tests 7+2+1\nwarning\n'), 'CHECK_PASS tests 7+2+1');
+  for (const near of ['CHECK_PASSED', 'CHECK_PASS_FAST ok', 'got CHECK_PASS', '  CHECK_PASS']) assert.equal(checkResultLine(`${near}\nlast\n`), 'last', near);
+  assert.equal(checkResultLine(''), '');
+});
 
 test('手動分支：push、開 PR、等 CI 登記並通過、合併、收尾、main 跟上', t => {
   const { main, wt, body, sh, land, calls, prs, remoteHas, last } = fixture(t, { checks: ['none', PENDING, PASS] });

@@ -121,6 +121,38 @@ test('全大寫的結果行名稱找不到條目時，只印各條目裡提及�
   assert.equal(run(root, 'Unblocked').status, 1, '不是全大寫就不找提及');
 });
 
+// #1067：查一個結果行要的只是「它做什麼」，把每個提到它的長句都印出來會留在 coordinator 的 context 裡。
+test('結果行查詢只印說明它的句子，別行說明裡提到它的不印、末行寫另有幾句與 --full 指令（#1067）', t => {
+  const root = fixture(t);
+  writeFileSync(join(root, 'docs/agents/pilot-round.md'), [
+    '# 輪次', '',
+    `- **Probe.** 摘要：照行處理：\`STAGEABLE\` 做 Stage，\`IN_MAIN\` 時${'很長的說明'.repeat(200)}。`,
+    '- **Probe lines.** 已合入的 batch：`IN_MAIN` 做 Close（`merged` 已改成 `pushed`；不用手改）；`RESUME_PUSH`、`NOT_IN_MAIN <key>` 重跑 Push gate；原因見下；`PARKED` 見 `IN_MAIN`。',
+    '', '## Close', '', 'gate 還開著就跳過 `IN_MAIN`。', '',
+  ].join('\n'));
+  const result = run(root, 'IN_MAIN');
+  assert.equal(result.status, 0, result.stderr);
+  const lines = result.stdout.trimEnd().split('\n');
+  assert.deepEqual(lines.slice(0, -1), ['== docs/agents/pilot-round.md:4 Probe lines', '`IN_MAIN` 做 Close（`merged` 已改成 `pushed`；不用手改）；']);
+  assert.match(lines.at(-1), /^ADAPTER_LINE_MORE 3 ｜ node .*adapter-line\.mjs --root .* --full IN_MAIN$/);
+  const full = run(root, '--full', 'IN_MAIN').stdout;
+  assert.match(full, /很長的說明/);
+  assert.match(full, /gate 還開著就跳過/);
+  assert.doesNotMatch(full, /ADAPTER_LINE_MORE/);
+  // `WORKER <n> STUCK` 的第一個字不是行名也算說明；「`MERGED` 之前」說的是別的行
+  writeFileSync(join(root, 'docs/agents/pilot.md'), '- **States.** `WORKER <n> SLOPPY …`（結束了）回報人；看 `x`：`SLOPPY` 之前印的 `EARLY <n>` 要先跑。\n');
+  assert.equal(run(root, 'SLOPPY').stdout.split('\n')[1], '`WORKER <n> SLOPPY …`（結束了）回報人；看 `x`：`SLOPPY` 之前印的 `EARLY <n>` 要先跑。');
+  writeFileSync(join(root, 'docs/agents/pilot.md'), '- **States.** 印 `SLOPPY` 接 Push gate。`SLOPPY` 之前印的 `EARLY <n>` 要先跑。\n');
+  assert.match(run(root, 'SLOPPY').stdout, /印 `SLOPPY` 接 Push gate/);
+  writeFileSync(join(root, 'docs/agents/pilot.md'), '- **States.** `SLOPPY a`：甲。其他照舊，`WORKER <n> SLOPPY` 回報人，`x` 不管。\n');
+  assert.equal(run(root, 'SLOPPY').stdout, '== docs/agents/pilot.md:1 States\n`SLOPPY a`：甲。\n`WORKER <n> SLOPPY` 回報人，`x` 不管。\n');
+  // 並列的行名算說明；下一步的 `；` 不切
+  assert.equal(run(root, 'NOT_IN_MAIN').stdout, '== docs/agents/pilot-round.md:4 Probe lines\n`RESUME_PUSH`、`NOT_IN_MAIN <key>` 重跑 Push gate；原因見下；\n');
+  // 只被別行提到的名稱：沒有說明可印，照舊印提到它的句子
+  writeFileSync(join(root, 'docs/agents/pilot-round.md'), '- **Probe lines.** `PARKED <key>` 要先看 `ONLY_MENTIONED`。\n');
+  assert.equal(run(root, 'ONLY_MENTIONED').stdout, '== docs/agents/pilot-round.md:1 Probe lines\n- **Probe lines.** `PARKED <key>` 要先看 `ONLY_MENTIONED`。\n');
+});
+
 test('--head 只印條目開頭一句：有摘要句的條目只印摘要，不印其餘本文與縮排子行', t => {
   const root = fixture(t);
   const result = run(root, '--head', 'Summary');
@@ -232,12 +264,12 @@ test('--full 與 --head、--list 併用是用法錯誤 exit 2', t => {
   }
 });
 
-test('結果行只出現在有摘要條目的本文時仍查得到，有沒有 --full 輸出相同、不印提示行', t => {
+test('結果行只出現在有摘要條目的本文時仍查得到，從行名印起（--full 印整句）、不印提示行', t => {
   const root = summarized(t);
-  for (const args of [['HIDDEN_LINE'], ['--full', 'HIDDEN_LINE']]) {
+  for (const [args, text] of [[['HIDDEN_LINE'], ''], [['--full', 'HIDDEN_LINE'], '本文：']]) {
     const result = run(root, ...args);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout, '== docs/agents/pilot.md:8 Lines\n本文：`HIDDEN_LINE <n>` 時重跑。\n');
+    assert.equal(result.stdout, `== docs/agents/pilot.md:8 Lines\n${text}\`HIDDEN_LINE <n>\` 時重跑。\n`);
   }
 });
 

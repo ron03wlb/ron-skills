@@ -81,6 +81,27 @@ test('CLI：沒有命中印 CLEAR 並 exit 0；--json 輸出 hits 陣列；路�
   assert.deepEqual(json.hits.map(hit => hit.kind), ['COMMITTED']);
 });
 
+// #1069：工作分支從還沒併回主分支的整合分支開出時，起點已含的分支與整合分支本身都印 COMMITTED、exit 3，真正的重疊混在裡面。
+test('CLI：HEAD 已含的分支不列；它之後又改了同一個檔才列', t => {
+  const root = mkdtempSync(join(realTmpdir(), 'concurrent-edits-stack-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const main = join(root, 'main');
+  git(root, 'init', '-q', '-b', 'main', main);
+  commit(main, 'a.md', 'base');
+  const tree = (name, branch, from) => { git(main, 'worktree', 'add', '-q', '-b', branch, join(root, name), from); return join(root, name); };
+  const first = tree('w1', 'issue/1-first', 'main');
+  commit(first, 'a.md', 'one');
+  tree('int', 'integration', 'issue/1-first');
+  const second = tree('w2', 'issue/2-second', 'integration');
+  const clear = run(second, 'a.md');
+  assert.equal(clear.stdout, 'CLEAR\n', clear.stderr);
+  assert.equal(clear.status, 0);
+  commit(first, 'a.md', 'one more');
+  const again = run(second, 'a.md');
+  assert.equal(again.status, 3);
+  assert.match(again.stdout, /^COMMITTED \S*\/w1 a\.md issue\/1-first [^\n]*\n$/);
+});
+
 test('CLI：沒有檔案參數 exit 2', t => {
   const { mine } = fixture(t);
   assert.equal(run(mine).status, 2);

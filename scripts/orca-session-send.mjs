@@ -9,8 +9,10 @@
 // session 仍在忙時 tui-idle 不成立，兩輪逾時即 STOP tui-timeout，不把 prompt 排進忙碌中的 turn。
 // 就緒只看 Orca 的 tui-idle，本 repo 不重判畫面（#593：#395 的分頁是空 `❯`、footer `← 1 agent`，仍連續 tui-timeout；重複時的下一步見 adapter 的 Resume）。
 // `--queue` 給忙碌中的 session 補送（例如 Dispatch 之後補範圍，#133）：不等 tui-idle，直接送出排到下一輪；
-// 忙碌畫面本來就有 `esc to interrupt`，也可能留著開頭相同的上一則提醒（還會捲出畫面），所以不看畫面，只看 composer：
+// 忙碌畫面本來就有 `esc to interrupt`，也可能留著開頭相同的上一則提醒（還會捲出畫面），所以判斷有沒有送出先看 composer，不看畫面：
 // 先只打字、等 `draft` 出現 prompt，再只補 Enter、等 `draft` 清空；整段文字最多送一次，只有 Enter 會重送。
+// 印 STOP send 之前再讀一次畫面（#1067：訊息已排進佇列，畫面有全文與 `Queued · ctrl+enter to send now`、輸入框是空的，仍印 STOP send，照著重送 worker 會收到兩份）：
+// 送出前畫面沒有這段文字，現在有整段、後面標著 Queued、輸入框是空的，就印 QUEUED。
 // 送出前 composer 不是空的（例如上一次 STOP 留下的舊提醒）就 STOP draft-not-empty，不把舊草稿當成這一則送出；
 // `draft` 欄位在 composer 為空時真實輸出就不帶（`orca terminal read --help`：may be absent；實測 Claude TUI 輸入框空著時沒有這個欄位，
 // 工作中、跑 pre-commit 的 worker 也一樣），所以缺省或 null 一律視為空字串，不另 STOP（曾因此對 pre-commit 中的 worker 三次 STOP draft-unavailable，#643）；
@@ -186,9 +188,21 @@ export async function sendPrompt(ctx, handle, text, { guard } = {}) {
   return false;
 }
 
+/** 去掉空白比對：TUI 依寬度折行、縮排。 */
+const squash = text => text.replace(/\s+/g, '');
+
+/** 畫面上整段 text 排在佇列裡（後面標 `Queued ·`，中間沒有別的 `❯`），而且最後的輸入框是空的。 */
+export function queuedOnScreen(tail, text) {
+  const input = tail.findLastIndex(line => /^\s*(?:│\s*)?❯/.test(line));
+  if (input < 0 || !/^\s*(?:│\s*)?❯[\s│]*$/.test(tail[input])) return false;
+  const above = squash(tail.slice(0, input).join('\n'));
+  const at = above.lastIndexOf(squash(text));
+  return at >= 0 && /^[^❯]*Queued·/.test(above.slice(at + squash(text).length));
+}
+
 /**
  * 把 prompt 排進忙碌中 session 的下一輪：`draft` 是空的才只打字，讀到 `draft` 含 prompt 開頭才補 Enter，`draft` 清空才算排進佇列；
- * Enter 依 SEND_DELAYS 重送，整段文字只送一次。
+ * Enter 依 SEND_DELAYS 重送，整段文字只送一次。確認不到時看畫面（queuedOnScreen），已在佇列就算排進。
  * @returns {Promise<string | null>} 排進佇列回 null，否則回 STOP 原因：`draft-not-empty` 或 `send`。
  */
 export async function queuePrompt(ctx, handle, text) {
@@ -197,6 +211,7 @@ export async function queuePrompt(ctx, handle, text) {
     const draft = (await orca(ctx, 'terminal', 'read', '--terminal', handle)).terminal?.draft;
     return typeof draft === 'string' ? draft : '';
   };
+  const readTail = async () => (await orca(ctx, 'terminal', 'read', '--terminal', handle, '--screen')).terminal?.tail ?? [];
   const poll = async done => {
     for (let i = 0; i < CONFIRM_POLLS; i++) {
       await sleep(CONFIRM_MS, undefined, { signal: ctx.signal });
@@ -207,14 +222,18 @@ export async function queuePrompt(ctx, handle, text) {
   };
   const draft = await readDraft();
   if (draft.trim()) return 'draft-not-empty';
+  // 之前就排著同一段文字時，畫面分不出是哪一次送的：不拿畫面當證據。
+  const already = squash((await readTail()).join('\n')).includes(squash(text));
+  const stopUnlessQueued = async () => (!already && queuedOnScreen(await readTail(), text) ? null : 'send');
   if (!(await orca(ctx, 'terminal', 'send', '--terminal', handle, '--text', text)).send?.accepted) return 'send';
   const typed = await poll(draft => draft.includes(promptHead(text)));
-  if (typed) return typed;
+  if (typed) return stopUnlessQueued();
   for (const delay of SEND_DELAYS) {
     if (delay) await sleep(delay, undefined, { signal: ctx.signal });
     if (!(await orca(ctx, 'terminal', 'send', '--terminal', handle, '--enter')).send?.accepted) return 'send';
     const queued = await poll(draft => !draft.trim());
     if (queued !== 'send') return queued;
+    if (!await stopUnlessQueued()) return null; // 已在佇列就不再補 Enter
   }
   return 'send';
 }

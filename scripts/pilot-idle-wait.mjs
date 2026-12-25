@@ -6,7 +6,7 @@
 // 有變化才結束、喚醒 coordinator，不再排 ScheduleWakeup（issue-pilot SKILL 的 Report and sleep）。
 // 每 interval 秒讀一次：同目錄 pilot-probe.mjs 的輸出（不帶 --apply、--status，只讀）、`<主 checkout>/.scratch/pilot/gates.md` 的內容、
 // 整合分支的 HEAD。第一輪是基準，之後任一項變了就印這一輪的全部變化並結束：
-//   probe 只算基準沒有的行（比對前去掉隨時間變動的數字：oldest=、RUNNING／stuck-after 分鐘、SLOT_HELD／SLOT_WAIT 秒、HANDOFF_CONTEXT tokens，#673；SLOW 連同分鐘與來源當成 RUNNING，基準是 RUNNING、SLOT_* 的成員變成 SLOW 不算，#1001；少了行不算（#802 例外：候選行被全機上限擋住時，帳本名額空出算，見 WAKE capacity）：gate 被回答、請求處理完會反映在 gates.md 或下一個新行）；gate 檔比整份內容（人回答 gate 不一定改 probe 輸出）。
+//   probe 只算基準沒有的行（比對前去掉隨時間變動的數字：oldest=、RUNNING／stuck-after 分鐘、SLOT_HELD／SLOT_WAIT 秒、HANDOFF_CONTEXT tokens，#673；SLOW 連同分鐘與來源當成 RUNNING，基準是 RUNNING、SLOT_* 的成員變成 SLOW 不算，#1001；OVERLAP 行一律不算，#1057：檔數隨 worker 的 commit 增加、沒有可做的事，下一輪 Probe 與 Dispatch、Stage 自己會查；每種行算不算列在 LINE_WAKES；少了行不算（#802 例外：候選行被全機上限擋住時，帳本名額空出算，見 WAKE capacity）：gate 被回答、請求處理完會反映在 gates.md 或下一個新行）；gate 檔比整份內容（人回答 gate 不一定改 probe 輸出）。
 //
 // 用法：node scripts/pilot-idle-wait.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--worker-state <路徑>] [--interval <秒>] [--max-wait <秒>] [--wait-load [--load-max <n>]] [--capacity <repo> [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]]]
 //   --integration、--main 原樣交給 probe，--integration 也是要讀 HEAD 的分支（預設 pilot/integration）；
@@ -235,6 +235,29 @@ export const stable = line => line
   .replace(/^(SLOT_(?:HELD|WAIT)) \d+/, '$1 *')
   .replace(/^(HANDOFF_CONTEXT) \d+\//, '$1 */');
 
+/**
+ * pilot-probe 每一種輸出行的第一個字 → 新出現時要不要喚醒。沒列的照樣喚醒，但 probe 多印一種而這裡沒列時 ron-skills 的 tests/pilot-probe-lines.test.mjs 會紅：
+ * 新增資訊行的人要當場決定（#1057；#673、#975、#1001 都是事後才補遮罩）。
+ */
+export const LINE_WAKES = {
+  OVERLAP: false,
+  // `WORKER <n>` 後面的狀態字；單獨成行的只有 STOP（用法錯誤）。
+  DONE: true, PROMPT: true, RUNNING: true, SLOW: true, STOP: true, STUCK: true, WAITING: true,
+  ADAPTER_AHEAD: true, ADAPTER_AHEAD_SEEN: true, APPLY_MISS: true, BEHIND_MAIN: true, BLOCKER_OPEN_SCOPE: true, BUDGET: true, CAPACITY_FULL: true,
+  CHECKPOINT_LOCKED: true, CONFIRM_OPEN: true, CONFLICT: true, COUNTERPART_BARE: true, DEPS_PROSE: true, DEPS_PROSE_FAILED: true, DIRTY: true,
+  EXTERNAL_FIX_SYNCED: true, EXTERNAL_FIX_UNKNOWN: true, FETCH_FAILED: true, GATE_DEADLINE: true, HANDOFF_CONTEXT: true, HANDOFF_COUNT: true,
+  HANDOFF_DUE: true, HELD: true, HOLD: true, HOOK_BEHIND: true, HUMAN_LANDED: true, HUMAN_NO_GATE: true, IN_MAIN: true, MAIN_PAUSED: true, MOVE: true,
+  NOT_IN_MAIN: true, NOT_MAIN: true, ORCA_UNAVAILABLE: true, OVER_CAP: true, PARENT_APPLY_FAILED: true, PARENT_LABEL: true, PARENT_REOPEN: true,
+  PARKED: true, PAUSED: true, POOL_EMPTY: true, POOL_FAILED: true, POOL_READY: true, POOL_TRIAGE: true, PUSHING: true, PUSH_PARKED: true,
+  REGRESSING: true, REPO_CAP_FULL: true, REQUEST: true, RESTAGE: true, RESUME_PUSH: true, SCOPE_CHANGED: true, SCRIPT_AHEAD: true,
+  SETTINGS_INVALID: true, SLOT_HELD: true, SLOT_WAIT: true, STAGEABLE: true, STAGE_WAIT: true, TEMPLATES_BEHIND: true, TEMPLATES_SKIPPED: true,
+  UNBLOCKED: true, UNPARK: true, UNPARK_FRESH: true, WORKER: true,
+  // Probe 轉印別的腳本產生的行
+  CAPACITY_ENV_MISSING: true, GATE: true, GATE_MALFORMED: true, GATE_RESOLVED: true, MEMORY_AUDIT_DUE: true, RETRO_ASKING: true, RETRO_DUE: true,
+  RETRO_FAILED: true, RETRO_IDLE: true, RETRO_OFF: true, RETRO_RESUME: true, RETRO_RUNNING: true, RETRO_WAIT: true,
+};
+const wakes = line => LINE_WAKES[line.split(' ', 1)[0]] !== false;
+
 /** 有名額就能派的行；本 repo 滿時到期的 retro 印成 RETRO_WAIT repo-cap 而不是 RETRO_DUE（#1032），也算（#1030）。 */
 const CANDIDATE = /^(?:RETRO_DUE|RETRO_WAIT repo-cap|POOL_READY|POOL_TRIAGE)\b/;
 
@@ -250,7 +273,7 @@ export function wakeLines(base, now) {
     const worker = line.match(/^(WORKER \S+) SLOW /)?.[1];
     return worker !== undefined && (seen.has(`${worker} SLOT_HELD *`) || seen.has(`${worker} SLOT_WAIT *`));
   };
-  const out = now.probe.filter(line => !seen.has(stable(line)) && !slotted(line)).map(line => `WAKE probe ${line}`);
+  const out = now.probe.filter(line => wakes(line) && !seen.has(stable(line)) && !slotted(line)).map(line => `WAKE probe ${line}`);
   // #802、#1030：基準有待辦候選又被名額上限擋著（全機或本 repo），之後兩邊都有空位（total < cap）才喚醒，印基準時滿的那幾邊；仍滿、只是組成變了不算。
   if (base.capacity && now.capacity && base.probe.some(line => CANDIDATE.test(line)) && blocked(base.capacity) && !blocked(now.capacity)) {
     if (full(base.capacity)) out.push(`WAKE capacity ${now.capacity.total}/${now.capacity.cap}`);

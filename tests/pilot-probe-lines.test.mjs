@@ -137,3 +137,19 @@ test('檔頭漏寫一個輸出行（3259b92 的 BUDGET）時報 BUDGET header', 
   const source = read(PROBE).split('\n').map(line => (line.startsWith('//') ? line.replaceAll('BUDGET', 'B') : line)).join('\n');
   assert.deepEqual(keywordGaps(probeKeywords(source), probeDocs(source)), ['BUDGET header']);
 });
+
+// #1057：probe 多印一種行時，新增的人要在 pilot-idle-wait 的 LINE_WAKES 決定它要不要喚醒等待，不再等資訊行反覆叫醒 coordinator 才補。
+test('pilot-probe 的每一種輸出行都在 pilot-idle-wait 的 LINE_WAKES 裡，表裡也沒有多的；只有 OVERLAP 不喚醒', async () => {
+  const { LINE_WAKES } = await import('../skills/engineering/setup-workflow/templates/pilot-idle-wait.mjs');
+  const from = (file, pattern) => [...probeKeywords(read(`skills/engineering/setup-workflow/templates/${file}`))].filter(kind => pattern.test(kind));
+  const kinds = new Set([
+    ...from('pilot-probe.mjs', /./),
+    // Probe 轉印的行；排除的是那支腳本自己的 CLI 才印的
+    ...from('pilot-retro-due.mjs', /^RETRO_(?!LOGGED$|PAUSE_SET$|STARTED$|START_FAILED$)/),
+    ...from('memory-audit.mjs', /^MEMORY_AUDIT_DUE$/),
+    ...from('pilot-capacity.mjs', /^CAPACITY_ENV_MISSING$/),
+    ...from('lib/pilot-store.mjs', /^GATE/),
+  ]);
+  assert.deepEqual(Object.keys(LINE_WAKES).sort(), [...kinds].sort());
+  assert.deepEqual(Object.keys(LINE_WAKES).filter(kind => !LINE_WAKES[kind]), ['OVERLAP']);
+});

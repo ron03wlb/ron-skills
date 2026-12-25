@@ -22,7 +22,7 @@
 //       但它記的 commit 已不是正本 repo HEAD（合併中含 MERGE_HEAD）的祖先時改記 HEAD（#998：wip 被 squash；commit 物件已不在也算）；正本 repo 是淺 clone 時查不出來，不動。
 //       --register：只在目標是 ron-skills 本身時可用（其他目標 exit 2），把明列但清單沒有的範本登記進清單（template、commit、sha256 由腳本算）再照常複製，
 //       每個登記的檔先印一行 `REGISTER <副本路徑>`；只登記明列的檔，它帶入的未登記相依照樣不複製（合計印一行 `SKIP_UNLISTED_DEPS <n>`），要一起登記就也明列（#420）。
-// 輸出每檔一行 `COPY|SAME|UPDATE|DIFF <副本路徑>`（UPDATE、DIFF 後接 unified diff，--staged 的 UPDATE 不接：diff 已在 git diff --cached；
+// 輸出每檔一行 `COPY|SAME|UPDATE|DIFF|SOURCE_OLDER <副本路徑>`（UPDATE、DIFF 後接 unified diff，--staged 的 UPDATE 不接：diff 已在 git diff --cached；
 //   UPDATE 是 sha256 與清單記錄一致、沒手改過的舊副本，直接覆寫），其下視情況多一行：
 //   `MODE <副本路徑> <舊>→<新>`：既有副本的權限位元（八進位，例如 755→644）和正本不同，複製時改成正本的（#526：
 //     scripts/check-node-version.mjs 手建時是 755、正本 644，重拷才在 diff 冒出 mode change）。正本權限才對就照常複製；副本該可執行時改正本的權限。
@@ -32,7 +32,7 @@
 //   `ALSO_CHANGED <副本路徑> (<commit 前 8 碼>)`：這次 UPDATE 的副本，自清單記的 commit 以來改它正本的 commit，同時也改了清單裡另一支副本的正本，
 //     而那支副本不在這次的計畫裡（沒明列也沒被帶入）、沒被排除、也還落後（UPDATE／DIFF）：印在觸發它的 UPDATE 那幾行之後、diff 之前，
 //     每個（副本, commit）只印一次；只提示，不複製、不動清單。清單記的 commit 正本 repo 不認得時略過不印。
-//   --status-only：隱含 --dry-run（不寫檔、不寫清單、不查 SOURCE_BEHIND），輸出與 --dry-run 相同但 UPDATE、DIFF 與鏡像 UPDATE 後都不接 unified diff；最後一行仍是 PLANNED <n>。
+//   --status-only：隱含 --dry-run（不寫檔、不寫清單），輸出與 --dry-run 相同但 UPDATE、DIFF 與鏡像 UPDATE 後都不接 unified diff；最後一行仍是 PLANNED <n>。
 //   `LOCAL_EXPORT_MISSING <副本路徑> <本地檔> <名稱>`：計畫裡的 .mjs 副本具名 import（含 `export { … } from`）了被 localExceptions／--exclude 排除的 .mjs，
 //     而目標 repo 那份本地檔沒有這個匯出（或檔案不存在）：副本一載入就 SyntaxError。actionable：先在本地檔補上這個匯出（對照正本同名檔）。
 //     印在狀態行之後、最後一行之前，--dry-run 也印；只提示，照常複製、exit code 不變。`import * as`、預設 import、動態 import 不查；註解與字串裡的 import 不算；
@@ -43,7 +43,11 @@
 //   VERIFIED <n>（--verify 全部一致；有 MISMATCH／MISSING／NO_ORIGIN／EXCEPTION_LISTED 或沒有清單時 exit 1；--all 複製後也印，不一致時 exit 1）。
 // 來源 checkout 有 upstream 且落後（`git rev-list --count HEAD..@{u}` > 0，只看上次 fetch）時，複製前 stderr 印
 //   `SOURCE_BEHIND <n> <upstream> → git -C <來源> merge --ff-only <upstream>`（actionable：照箭頭快轉後重跑）、exit 1、不寫任何檔；
-//   與 spay2 check-template-copies.mjs --against-source 的同名行一致（#568）。沒有 upstream、--dry-run、--verify 不查。
+//   與 spay2 check-template-copies.mjs --against-source 的同名行一致（#568）。--dry-run、--status-only 印同一行但照常印計畫、exit code 不變（#1063：
+//   同步從預覽開始，落後的來源要在讀差異之前就看到）。沒有 upstream、--verify 不查。
+// `SOURCE_OLDER <副本路徑> <commit 前 8 碼>`（取代 UPDATE，不接 diff）：副本沒手改過，但清單記的 commit 接在來源 HEAD 之後，或已在來源的 upstream、HEAD 還沒有：來源比副本舊，
+//   不是副本沒同步（#1063）。actionable：來源換到含那個 commit 的版本再跑。複製時有這一行就 stderr 印原因、exit 1、不寫任何檔（--yes 也不寫）；--dry-run 照常印計畫。
+//   查不到那個 commit、沒有 ref 含它（被 squash 或 rebase 掉的）、來源是淺 clone、目標是 ron-skills 本身時不猜方向，維持 UPDATE。
 // --verify 另查每個登記的 .mjs／.sh 副本（fixtures/ 下的不算）前三行有沒有來源行（ORIGIN），沒有印 `NO_ORIGIN <副本路徑>`：
 //   正本檔頭都帶它，讓 consumer 不必查清單就知道檔案是副本（investing#529）；ron-skills 的 tests/template-copies.test.mjs 檢查每支正本都有。參數或旗標錯誤、正本不存在或有未提交改動時 exit 2。
 // `正本不存在：templates/<檔>` 是相依時接 `（templates/<引用檔>:<行>）`（retro spay2 ff00a288#1(b)：只寫缺的檔名，要自己 grep 是誰引用的）；
@@ -93,7 +97,8 @@ const excluded = file => [...exclusions.keys()].find(path => file === path || fi
 /** --help／-h：用法，每個旗標一句。 */
 const USAGE = `用法：copy-templates.mjs <repo> [旗標]... <template>... | <repo> --all [旗標]... | <repo> --verify | --help
   --dry-run              只列出計畫（COPY／UPDATE／DIFF 等狀態與 diff），不寫任何檔、不寫清單，最後一行 PLANNED <n>。
-  --status-only          和 --dry-run 一樣不寫檔，但 UPDATE、DIFF 後不接 unified diff，只看狀態行。
+  --status-only          和 --dry-run 一樣不寫檔，但 UPDATE、DIFF 後不接 unified diff，只看狀態行。兩者在來源落後 upstream 時只在 stderr 提醒 SOURCE_BEHIND；
+                         SOURCE_OLDER 是副本比來源新（複製時會停下，不寫檔）。
   --no-tests             不帶入正本旁的測試與測試相依。
   --yes                  既有檔內容不同且與清單不一致（DIFF）時直接覆蓋，不停在 CONFIRM_OVERWRITE。
   --staged               正本已 git add、還沒 commit 時用：以 index 為準，清單記現在的 HEAD。
@@ -104,7 +109,7 @@ const USAGE = `用法：copy-templates.mjs <repo> [旗標]... <template>... | <r
   --help, -h             印這份用法，exit 0。`;
 if (args.some(arg => arg === '--help' || arg === '-h')) { console.log(USAGE); await exit(0); }
 const flags = new Set(args.filter(arg => arg.startsWith('--')));
-// --status-only 只是少印 diff 的 --dry-run：所有查 --dry-run 的地方（不寫檔、不查 SOURCE_BEHIND、不擋未提交正本）一併生效。
+// --status-only 只是少印 diff 的 --dry-run：所有查 --dry-run 的地方（不寫檔、SOURCE_BEHIND 只提醒、不擋未提交正本）一併生效。
 if (flags.has('--status-only')) flags.add('--dry-run');
 const [repoArg, ...names] = args.filter(arg => !arg.startsWith('--'));
 const unknown = [...flags].filter(flag => !['--dry-run', '--status-only', '--no-tests', '--yes', '--verify', '--staged', '--all', '--register'].includes(flag));
@@ -167,14 +172,14 @@ const git = (...rest) => spawnSync('git', ['-C', TEMPLATES, ...rest], { encoding
 const sourceGit = (...rest) => spawnSync('git', ['-C', sourceRoot, ...rest], { encoding: 'utf8', env: sourceEnv });
 
 // 來源 checkout 落後 upstream（只看上次 fetch）時不複製：舊版範本會進下游，下游的 --against-source 也比對舊版（#568，spay2 retro 0b324fb8#2）。
-// --dry-run 不寫檔，不擋。
-if (!flags.has('--dry-run')) {
+// --dry-run 不寫檔，只提醒、不擋（#1063）。
+{
   const upstream = sourceGit('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}');
   const behind = upstream.status === 0 ? Number(sourceGit('rev-list', '--count', 'HEAD..@{u}').stdout.trim()) : 0;
   if (behind > 0) {
     const ref = upstream.stdout.trim();
     console.error(`SOURCE_BEHIND ${behind} ${ref} → git -C ${sourceRoot} merge --ff-only ${ref}`);
-    process.exit(1);
+    if (!flags.has('--dry-run')) process.exit(1);
   }
 }
 
@@ -283,11 +288,18 @@ const checkClean = template => {
     if (status.startsWith('??') || (status && status[1] !== ' ')) fail(`正本有未暫存改動：${template}（--staged 以 index 的內容為準，先 git add）`);
   } else if (!flags.has('--dry-run') && status.trim()) fail(`正本有未提交改動：${template}（先 commit，記錄的 commit 才對得上內容；副本要同一個 commit 時先 git add 再加 --staged）`);
 };
+/** 清單記的 commit 比來源 HEAD 新（SOURCE_OLDER，輸出契約見檔頭）；看不出方向時 false。 */
+const shallowSource = sourceGit('rev-parse', '--is-shallow-repository').stdout.trim() !== 'false';
+const sourceOlder = commit => !selfTarget && !shallowSource && /^[0-9a-f]{7,64}$/.test(commit ?? '')
+  && sourceGit('merge-base', '--is-ancestor', commit, 'HEAD').status === 1
+  // 只是有某個 ref 含著它不算：squash 合入後沒刪的分支也含著，那時來源其實比較新
+  && (sourceGit('merge-base', '--is-ancestor', 'HEAD', commit).status === 0 || sourceGit('merge-base', '--is-ancestor', commit, '@{u}').status === 0);
 const plan = [...broughtBy.keys()].filter(file => !unlisted.includes(file)).sort().map(file => {
   const template = relative(sourceRoot, join(TEMPLATES, file));
   checkClean(template);
   const dest = join('scripts', file);
-  return { file, template, dest, target: join(repo, dest), state: stateOf(file) };
+  const state = stateOf(file);
+  return { file, template, dest, target: join(repo, dest), state: state === 'UPDATE' && sourceOlder(manifest.copies[dest].commit) ? 'SOURCE_OLDER' : state };
 });
 /** 鏡像只列內容不同的檔（SAME 不印、不寫）；正本改動照樣要先提交或暫存。 */
 const mirrors = !selfTarget ? [] : MIRRORS.filter(([from]) => existsSync(join(TEMPLATES, from))).flatMap(([from, to]) => (isDir(from)
@@ -409,7 +421,8 @@ const alsoChanged = dest => {
   }
 };
 for (const { file, dest, target, state } of plan) {
-  console.log(`${state} ${dest}`);
+  console.log(state === 'SOURCE_OLDER' ? `${state} ${dest} ${manifest.copies[dest].commit.slice(0, 8)}` : `${state} ${dest}`);
+  if (state === 'SOURCE_OLDER') continue;
   if (state !== 'COPY' && modeOf(target) !== modeOf(join(TEMPLATES, file))) console.log(`MODE ${dest} ${modeOf(target)}→${modeOf(join(TEMPLATES, file))}`);
   const alsoTested = join('tests', file.replace(/\.(mjs|sh)$/, '.test.mjs'));
   if (state !== 'SAME' && !file.endsWith('.test.mjs') && /\.(mjs|sh)$/.test(file) && existsSync(join(repo, alsoTested))) console.log(`ALSO_TESTED ${alsoTested}`);
@@ -426,6 +439,11 @@ for (const { file, dest, target, state } of mirrors) {
 }
 for (const line of localExportMissing(plan)) console.log(line);
 if (flags.has('--dry-run')) { console.log(`PLANNED ${plan.length + mirrors.length}`); await exit(0); }
+const older = plan.filter(({ state }) => state === 'SOURCE_OLDER').length;
+if (older) {
+  console.error(`copy-templates: ${older} 個副本比來源 ${sourceRoot} 的 HEAD 新（上面的 SOURCE_OLDER），沒有複製任何檔；把來源換到含那些 commit 的版本再跑`);
+  await exit(1);
+}
 if (diffs.length && !flags.has('--yes')) { console.log(`CONFIRM_OVERWRITE ${diffs.join(' ')}`); await exit(3); }
 
 for (const { file, target } of [...plan, ...mirrors]) {

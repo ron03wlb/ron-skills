@@ -505,6 +505,9 @@ async function waitChecks(cwd, number, head) {
 /** 檢查入口要在暫時 worktree 裡跑，不能被呼叫端（hook、別的 worktree）的 GIT_* 帶到別的 repo。 */
 const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE'].includes(key)));
 
+/** 檢查輸出裡的結果行：`CHECK_PASS`（後面可以沒有內容，#1061）自成一行的那行，沒有時是最後一行（沒有輸出時空字串）。 */
+export const checkResultLine = output => output.match(/^CHECK_PASS(?: .*)?$/m)?.[0] ?? output.trim().split('\n').pop();
+
 /**
  * 在 tip 的暫時 detached worktree 以 sh 跑 command，回傳結果行（CHECK_PASS 行，沒有時是輸出的最後一行）；完整輸出留在主 checkout 的 `.scratch/`。
  * expected 不是 SHA（ref 一定等於 tip，比對就沒作用）、tip 不是 expected、檢查失敗或沒有任何輸出時 Stop，這時還沒 push。
@@ -522,7 +525,7 @@ function runLocalChecks(main, branch, tip, expected, command) {
     mkdirSync(join(main, '.scratch'), { recursive: true });
     const log = join(main, '.scratch', `land-local-checks-${tip}.log`);
     writeFileSync(log, output);
-    const pass = output.match(/^CHECK_PASS .*$/m)?.[0] ?? output.trim().split('\n').pop();
+    const pass = checkResultLine(output);
     if (result.error?.code === 'ETIMEDOUT') throw new Stop(`local-checks-timeout ${tip} ${log}`);
     if (result.status !== 0 || !pass) throw new Stop(`local-checks-failed ${tip} exit ${result.error?.code ?? result.status}${pass ? '' : ' 沒有輸出'} ${log}`);
     return pass;
@@ -615,7 +618,7 @@ async function mergeMainAndRestamp(main, branch, tree, number, command, { local 
     await pushOrStop(main, 'origin', branch);
     // 合併沒有衝突（main 前進的部分合得起來）時沒有 restamp，印 MAIN_MERGED，不印 RESTAMPED。
     console.log(`${restamped.length ? 'RESTAMPED' : 'MAIN_MERGED'} ${number} ${sha}`);
-    return { sha, pass: output.match(/^CHECK_PASS .*$/m)?.[0] ?? (output.trim().split('\n').pop() || 'exit 0') };
+    return { sha, pass: checkResultLine(output) || 'exit 0' };
   } finally {
     if (temp) {
       run('git', ['worktree', 'remove', '--force', path], main);
