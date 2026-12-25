@@ -367,6 +367,20 @@ test('#746：雙引號的靜態、副作用、動態 import 與 new URL 都算�
   ]);
 });
 
+test('真正的範本：複製任一支 Bash hook 都帶上它凍結的底線檔與執行器', () => {
+  const temp = mkdtempSync(join(realTmpdir(), 'setup-workflow-copy-floor-'));
+  try {
+    git(temp, 'init', '-q', '-b', 'main');
+    for (const [name, files] of [['claude-hook-git-bypass', ['git-bypass']], ['claude-hook-zsh-equals', ['zsh-equals', 'lib/shell-quote']], ['heredoc-hook-pair', ['git-bypass', 'zsh-equals', 'lib/shell-quote']]]) {
+      const { status, stdout, stderr } = run(script, temp, '--dry-run', '--no-tests', name);
+      assert.equal(status, 0, stderr);
+      assert.deepEqual(stdout.match(/(?<=^COPY scripts\/hook-floor\/).*(?=\.mjs$)/gm).sort(), [...files, 'run'].sort(), name);
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
 test('#746：真正的範本 isolate-git-env 帶上它雙引號 import 的 isolate-*；pilot-probe.test 帶上 pilot-retro-due，--no-tests 不帶', () => {
   const temp = mkdtempSync(join(realTmpdir(), 'setup-workflow-copy-real-'));
   try {

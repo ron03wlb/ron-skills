@@ -26,15 +26,18 @@
 //   `EXPORT_ONLY <base|current> <名稱>`（只有一版有，算差異）、`EXPORT_DIFF <名稱>`（常數的值不同）、
 //   `EXPORT_UNKNOWN <名稱>`（本腳本不知道怎麼呼叫的函式：沒比到，要補進 CALLS）、
 //   `EXPORT_UNEXERCISED <名稱>`（這次選的模式裡每一條結果都相同：RESULT SAME 對它不算證據，只提醒、不影響 exit）
-//   每個模式一行 `MODE <模式> count=<n> denied=<n> threw=<n> diff=<n> seconds=<n>`
+//   每個模式一行 `MODE <模式> count=<n> denied=<n> threw=<n> diff=<n> seconds=<n> loosened=<n>`
 //     denied：基準版 bypassReason 或 heredocBacktickReason 非 null；threw：任一版有 export 丟例外
+//     loosened：基準版整支 hook 會擋、現行版不擋的條數（放行方向）。整支 hook＝任一條拒絕規則命中或丟例外；該版有 hook-floor/ 時，底線的規則命中也算。
+//       diff 只比各版自己的 export，不含底線：改判定而宣稱「不會少擋」時看 loosened=0，宣稱判定不變時看 RESULT SAME。
+//   放行方向最短的反例 `LOOSENED <模式> cmd=<JSON>`（real 模式同樣只印長度與 sha256）
 //   其後最短的反例 `DIFF <模式> <不同的 export> cmd=<JSON> base=<JSON> current=<JSON>`
 //   最後一行：`RESULT SAME`｜`RESULT DIFF diff=<n>`｜`RESULT INCOMPLETE <原因>`｜`MUTANT_CAUGHT diff=<n> <模式>=<n>…`｜`MUTANT_MISSED count=<n>`
 // exit：0 沒有差異（--mutant 時是抓到）；1 有差異（--mutant 時是沒抓到）；
 //   2 用法錯誤（含突變原文或 MAX_STEPS 行找不到恰好一次、載入失敗），或比對不完整（某模式 0 條、子行程掛掉、有 EXPORT_UNKNOWN）。
 import { fork, spawnSync } from 'node:child_process';
 import { createHash, randomInt } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { availableParallelism, homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -86,6 +89,13 @@ const CALLS = [
   ['heredocBacktickReason', (h, c) => h.heredocBacktickReason(c)],
   ['bypassReason', (h, c) => h.bypassReason(c)],
 ];
+
+/** 命中就 exit 2 的規則；其餘 export 只組訊息或供測試。 */
+const DENY = new Set(['bypassReason', 'heredocBacktickReason', 'slowGitGrepReason', 'wideGrepReason', 'detachReason', 'selfMatchLoopReason', 'symlinkedSedReason',
+  'backgroundJobReason', 'chainedLongWaitReason', 'probeFilterReason', 'exitGateReason', 'pipeStatusReason', 'foregroundReason', 'chainedHandoff']);
+const DENY_CALLS = CALLS.filter(([name], i) => DENY.has(name) && CALLS.findIndex(([first]) => first === name) === i);
+/** 凍結的舊版 hook（底線）在一版裡的路徑；沒有這個檔的版本就沒有底線。 */
+const FLOOR = 'hook-floor/git-bypass.mjs';
 
 // ---- 隨機語料
 
@@ -180,10 +190,13 @@ const mergeConstant = (into, name, value) => {
 
 async function runShard({ dir, mode, shard, jobs, seed, count, seconds, commands, names }) {
   const [base, current] = await Promise.all(['base', 'current'].map(side => import(pathToFileURL(join(dir, side, HOOK)).href)));
+  const floors = await Promise.all(['base', 'current'].map(side => (existsSync(join(dir, side, FLOOR)) ? import(pathToFileURL(join(dir, side, FLOOR)).href) : null)));
   const calls = CALLS.filter(([name]) => names.includes(name));
   const cwd = join(dir, 'cwd');
+  const hits = (hook, command) => DENY_CALLS.some(([name, call]) => hook[name] && !['null', 'false'].includes(outcome(() => call(hook, command, cwd))));
+  const denies = (side, command) => hits([base, current][side], command) || Boolean(floors[side] && hits(floors[side], command));
   // constant：每個 export 到目前為止唯一的結果；出現第二種就是 null
-  const result = { count: 0, denied: 0, threw: 0, diff: 0, examples: [], constant: {} };
+  const result = { count: 0, denied: 0, threw: 0, diff: 0, loosened: 0, examples: [], loose: [], constant: {} };
   const compare = command => {
     const sides = [base, current].map(hook => calls.map(([, call]) => outcome(() => call(hook, command, cwd))));
     const [before, after] = sides;
@@ -193,6 +206,12 @@ async function runShard({ dir, mode, shard, jobs, seed, count, seconds, commands
     if (sides.some(values => values.some(value => value.startsWith('THROW')))) result.threw++;
     const differing = calls.flatMap(([name], i) => (before[i] === after[i] ? [] : [{ name, base: before[i], current: after[i] }]));
     if (!differing.length) return;
+    // 各 export 都相同時不必算：底線只會多擋
+    if (denies(0, command) && !denies(1, command)) {
+      result.loosened++;
+      result.loose.push({ command, differing });
+      result.loose.sort(shorter).splice(SHOWN);
+    }
     result.diff++;
     result.examples.push({ command, differing });
     result.examples.sort(shorter).splice(SHOWN);
@@ -226,10 +245,12 @@ function sources(commit) {
   if (commit === undefined) {
     const read = path => readFileSync(join(REPO, TEMPLATES, path), 'utf8');
     const lib = readdirSync(join(REPO, TEMPLATES, 'lib')).filter(name => name.endsWith('.mjs'));
-    return Object.fromEntries([HOOK, ...lib.map(name => `lib/${name}`)].map(path => [path, read(path)]));
+    const floor = existsSync(join(REPO, TEMPLATES, FLOOR)) ? [FLOOR] : [];
+    return Object.fromEntries([HOOK, ...floor, ...lib.map(name => `lib/${name}`)].map(path => [path, read(path)]));
   }
   const lib = git(['ls-tree', '--name-only', commit, `${TEMPLATES}/lib/`]).split('\n').filter(path => path.endsWith('.mjs'));
-  return Object.fromEntries([`${TEMPLATES}/${HOOK}`, ...lib].map(path => [path.slice(TEMPLATES.length + 1), git(['show', `${commit}:${path}`])]));
+  const floor = git(['ls-tree', '--name-only', commit, `${TEMPLATES}/${FLOOR}`]).split('\n').filter(Boolean);
+  return Object.fromEntries([`${TEMPLATES}/${HOOK}`, ...floor, ...lib].map(path => [path.slice(TEMPLATES.length + 1), git(['show', `${commit}:${path}`])]));
 }
 
 function applyMutant(source, file) {
@@ -305,6 +326,12 @@ function shardProcess(job) {
 
 const clip = (text, max = 600) => (text.length <= max ? text : `${text.slice(0, max)}…(${text.length} 字)`);
 
+function looseLine(mode, { command }, showReal) {
+  return mode === 'real' && !showReal
+    ? `LOOSENED ${mode} len=${command.length} sha256=${createHash('sha256').update(command).digest('hex').slice(0, 12)}`
+    : `LOOSENED ${mode} cmd=${clip(JSON.stringify(command))}`;
+}
+
 function exampleLine(mode, { command, differing }, showReal) {
   const names = [...new Set(differing.map(item => item.name))].join(',');
   if (mode === 'real' && !showReal) {
@@ -365,7 +392,7 @@ async function main(opts, dir) {
   symlinkFixture(join(dir, 'cwd'));
   for (const [side, files] of Object.entries(sides)) {
     mkdirSync(join(dir, side, 'lib'), { recursive: true });
-    for (const [path, text] of Object.entries(files)) writeFileSync(join(dir, side, path), text);
+    for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(dir, side, path)), { recursive: true }); writeFileSync(join(dir, side, path), text); }
   }
   let base, current;
   try {
@@ -408,7 +435,8 @@ async function main(opts, dir) {
     })));
     const sum = key => shards.reduce((all, shard) => all + shard[key], 0);
     const [count, diff] = [sum('count'), sum('diff')];
-    console.log(`MODE ${mode} count=${count} denied=${sum('denied')} threw=${sum('threw')} diff=${diff} seconds=${Math.round((Date.now() - started) / 1000)}`);
+    console.log(`MODE ${mode} count=${count} denied=${sum('denied')} threw=${sum('threw')} diff=${diff} seconds=${Math.round((Date.now() - started) / 1000)} loosened=${sum('loosened')}`);
+    for (const example of shards.flatMap(shard => shard.loose).sort(shorter).slice(0, SHOWN)) console.log(looseLine(mode, example, opts.showReal));
     for (const example of shards.flatMap(shard => shard.examples).sort(shorter).slice(0, SHOWN)) console.log(exampleLine(mode, example, opts.showReal));
     total += count;
     for (const shard of shards) for (const [name, value] of Object.entries(shard.constant)) mergeConstant(constant, name, value);

@@ -2,8 +2,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnHook, unfinishedExports, unfinishedHookRuns } from './test/hook-timeout.mjs';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { argGlobWords, bareLogWords, equalsWords, forGlobWords, modifierWords, nomatchWords, splitWords, unmatchedArgGlobs, unmatchedForGlobs, usesPipestatus } from './claude-hook-zsh-equals.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
@@ -50,11 +51,19 @@ test('heredoc 結束之後的字照樣檢查', () => {
   assert.deepEqual(equalsWords("cat <<'EOF'\n==\nEOF\necho ==="), ['===']);
 });
 
-test('不是 Bash、沒有 command 或輸入不是 JSON 時 exit 0 不輸出', () => {
-  for (const input of [{ tool_name: 'Edit', tool_input: { command: 'echo ===' } }, { tool_name: 'Bash', tool_input: {} }, 'not json']) {
+test('不是 Bash 或沒有 command 時 exit 0 不輸出', () => {
+  for (const input of [{ tool_name: 'Edit', tool_input: { command: 'echo ===' } }, { tool_name: 'Bash', tool_input: {} }]) {
     const result = run(input);
     assert.equal(result.status, 0);
     assert.equal(result.stderr, '');
+  }
+});
+
+test('輸入不是 JSON 或 command 不是字串時 exit 2：判斷不了就不放行', () => {
+  for (const input of ['not json', '', { tool_name: 'Bash', tool_input: { command: 5 } }]) {
+    const result = run(input);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /判斷不了/);
   }
 });
 
@@ -166,7 +175,7 @@ test('帶 (N) 且沒有相符檔案的 glob 照擋（exit 2），建議 find、�
 });
 
 // #1060：檔案由同一串指令前面的步驟寫出，此刻沒有、執行到 glob 時就有了；四個 session 整串被擋下重送。
-test('glob 之前的指令會寫出相符的檔案時放行；沒寫、寫在之後、寫到別處的照擋（#1060）', t => {
+test('glob 之前的指令會寫出相符的檔案時新版判定放行；沒寫、寫在之後、寫到別處的照擋（#1060）', t => {
   const home = forFixture(t);
   for (const dir of ['d', 'src']) mkdirSync(join(home, dir));
   writeFileSync(join(home, 'src/a.mjs'), '');
@@ -208,7 +217,7 @@ test('glob 之前的指令會寫出相符的檔案時放行；沒寫、寫在之
     ['cp src/a.mjs other/; for f in out/*.mjs; do node --check $f; done', 'out/*.mjs'],
     ['echo cp src/a.mjs out/; ls out/*.mjs', 'out/*.mjs'],
   ]) assert.deepEqual(missing(command), [glob], command);
-  assert.equal(run({ tool_name: 'Bash', cwd: home, tool_input: { command: 'cp src/a.mjs out/; for f in out/*.mjs; do node --check $f; done' } }).status, 0);
+  assert.equal(run({ tool_name: 'Bash', cwd: home, tool_input: { command: 'cp src/a.mjs out/; for f in out/*.mjs; do node --check $f; done' } }).status, 2, '#1060 之前的舊版會擋，底線照擋：接受的代價');
 });
 
 // session 8d8ec702 jsonl 第 183 行的原指令：zsh 裡 `${PIPESTATUS[0]}` 展開成空字串，印 `exit=`（#238）。
@@ -369,15 +378,37 @@ test('值沒有空白、雙引號裡、陣列、${=VAR}、[[ ]]、echo 的參數
 
 // #498 的 heredoc 反引號改由 claude-hook-git-bypass.mjs 的 heredocBacktickReason 攔（#939：兩支 hook 都攔，同一指令被拒兩次、改法不同）；
 // 原本的案例搬到 claude-hook-git-bypass.test.mjs。這裡只確認 zsh-equals 不再報，heredoc 內容照舊放行。
-test('未加引號的 heredoc 本文含反引號：zsh-equals 不擋（由 git-bypass 擋），heredoc 內容照舊放行', () => {
+// 新版判定把這類交給 git-bypass（#939）；底線是 #939 之前的版本，兩支都會擋，這是接受的代價。
+test('未加引號的 heredoc 本文含反引號由底線擋下，其他 heredoc 內容照舊放行', () => {
   for (const command of [
     'cat > $S/axes-brief-r1.md <<EOF\n# 審查 brief\n\n- 沒有 session 時回 `_no_session`，不呼叫 `send`。\n- 判斷式是 `_taipei_day(asked_at) <= session`。\nEOF\necho ok',
     'cat <<-END\n\tsee `x`\n\tEND\necho ok',
-    'cat <<EOF\necho ===\nls *.nomatch\nEOF',
   ]) {
     const result = bash(command);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stderr, '', command);
+    assert.equal(result.status, 2, command);
+    assert.match(result.stderr, /反引號[\s\S]*底線的舊版判定/);
+  }
+  const plain = bash('cat <<EOF\necho ===\nls *.nomatch\nEOF');
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal(plain.stderr, '');
+});
+
+test('底線是凍結的舊版原檔：不要改檔，也不要改這裡的雜湊', () => {
+  for (const [file, blob] of [['zsh-equals.mjs', '28b857d2eb166e4f8f65a63ebdfcdad2ec8956d8'], ['lib/shell-quote.mjs', 'ea319a912fc6da653b7850a7303f98f52d20be2d']]) {
+    const bytes = readFileSync(new URL(`./hook-floor/${file}`, import.meta.url));
+    assert.equal(createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'), blob, file);
+  }
+});
+
+test('底線缺檔時拒絕，不放行', t => {
+  const dir = mkdtempSync(join(realTmpdir(), 'zsh-equals-floor-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const missing of ['zsh-equals.mjs', 'lib/shell-quote.mjs', 'run.mjs']) {
+    for (const file of ['claude-hook-zsh-equals.mjs', 'lib/shell-quote.mjs', 'hook-floor']) cpSync(join(dirname(HOOK), file), join(dir, file), { recursive: true });
+    rmSync(join(dir, 'hook-floor', missing));
+    const result = spawnHook('node', [join(dir, 'claude-hook-zsh-equals.mjs')], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'ls' } }), encoding: 'utf8', env: { ...process.env, SHELL: '/bin/zsh' } });
+    assert.equal(result.status, 2, missing);
+    assert.match(result.stderr, /copy-templates/, missing);
   }
 });
 

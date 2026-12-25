@@ -34,7 +34,10 @@
 // 裸 log（#830）：zsh 有內建指令 `log`，蓋掉 macOS 的 /usr/bin/log；`log show …` 打到內建指令只印 `zsh:log:1: too many arguments`，
 // 寫了 2>/dev/null 就成了空輸出（investing session 5d60f71c 把它當成「TCC 沒有相關紀錄」，下錯結論）。指令位置的裸字 `log` 後接
 // show／stream／collect／stats／config／erase／repack 才算；引號、heredoc、註解內、`git log`、`/usr/bin/log`、`sudo log` 放行。
-// 命中時 exit 2，stderr 說明原因與改法；$SHELL 不是 zsh（#301）、輸入不合法或不是 Bash 時 exit 0 不輸出。
+// 命中時 exit 2，stderr 說明原因與改法；$SHELL 不是 zsh（#301）或不是 Bash 時 exit 0 不輸出；輸入不合法、分析丟例外時 exit 2。
+// 底線（hook-floor/）：這裡的判定放行後，主程式再跑一次凍結的舊版 hook，舊版會擋的照樣擋（上面說「放行」的 #1060、#939 兩類因此仍會被舊版擋下）。
+//   不要改 hook-floor/ 的檔（原因與核對方式見 hook-floor/run.mjs）。各 export 只是新版判定，整支 hook 的結果要以行程的 exit code 為準。
+// copy-templates: requires hook-floor/run.mjs hook-floor/zsh-equals.mjs
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, normalize, resolve } from 'node:path';
@@ -442,17 +445,41 @@ function scan(command, writes = []) {
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isMain) {
-  // 全部只在 zsh 才擋：bash 沒有 EQUALS、NOMATCH，`$PIPESTATUS` 又是對的，在 bash 照建議改成 `${pipestatus[1]}` 只拿到空字串（#301）。
+  // 全部只在 zsh 才擋：bash 沒有 EQUALS、NOMATCH，`$PIPESTATUS` 又是對的，在 bash 照建議改成 `${pipestatus[1]}` 只拿到空字串（#301）。舊版同樣只看 zsh。
   if (!/(?:^|\/)zsh$/.test(process.env.SHELL ?? '')) process.exit(0);
-  let input;
-  try { input = JSON.parse(readFileSync(0, 'utf8')); } catch { process.exit(0); }
+  let raw;
+  let lines;
+  try {
+    raw = readFileSync(0, 'utf8');
+    lines = problems(JSON.parse(raw));
+  } catch (err) {
+    // 輸入不是 JSON，或分析丟例外（極深的巢狀）：exit 1 等於放行，改成拒絕。
+    console.error(`拒絕：hook 判斷不了這條指令（${err?.name ?? 'Error'}）；拆成較短的指令或改寫巢狀引號後重送。`);
+    process.exit(2);
+  }
+  if (lines.length) {
+    console.error(lines.join('\n'));
+    process.exit(2);
+  }
+  // 底線：放行之前一定要跑到這裡。
+  try {
+    const { runFloor } = await import('./hook-floor/run.mjs');
+    runFloor(new URL('./hook-floor/zsh-equals.mjs', import.meta.url), raw);
+  } catch (err) {
+    console.error(`拒絕：底線判定載入失敗（${err?.code ?? err?.name ?? 'Error'}），以 copy-templates.mjs 重新複製這支 hook，連同 hook-floor/ 一起帶入。`);
+    process.exit(2);
+  }
+}
+
+/** 這次 hook 輸入要報的每一行；空的就是新版判定放行。 */
+function problems(input) {
   const command = input?.tool_input?.command;
-  if (input?.tool_name && input.tool_name !== 'Bash') process.exit(0);
-  if (typeof command !== 'string') process.exit(0);
+  if (input?.tool_name && input.tool_name !== 'Bash') return [];
+  if (command === undefined || command === null) return [];
+  if (typeof command !== 'string') throw new TypeError('command 不是字串');
   const { equals, nomatch, pipestatus, modifiers, splits, logs } = scan(command);
   const unmatchedFor = unmatchedForGlobs(command, { cwd: input?.cwd });
   const args = unmatchedArgGlobs(command, { cwd: input?.cwd });
-  if (!equals.length && !nomatch.length && !pipestatus && !unmatchedFor.length && !args.length && !modifiers.length && !splits.length && !logs.length) process.exit(0);
   const lines = [];
   if (equals.length) lines.push(
     `zsh 會把沒加引號、以 = 開頭的字當 EQUALS 展開成指令路徑：${equals.map(w => `\`${w}\``).join('、')}。`,
@@ -499,6 +526,5 @@ if (isMain) {
     'Bash 工具跑的是 zsh，bash 的 `$PIPESTATUS` 在 zsh 展開成空字串，pipe 前那支指令的 exit code 會不見（#238）。',
     '改用 zsh 的 `${pipestatus[1]}`（從 1 起算），或不要 pipe，直接看結果行。',
   );
-  console.error(lines.join('\n'));
-  process.exit(2);
+  return lines;
 }

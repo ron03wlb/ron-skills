@@ -68,6 +68,17 @@ describe('git-bypass-diff', { concurrency: 4 }, () => {
     assert.equal(result.lines.at(-1), 'RESULT DIFF diff=1');
   });
 
+  // 舊的誤擋（不繞過）：基準擋、之後的版本放行
+  test('loosened 數放行方向的差異，real 模式只印長度與 hash；多擋不算', async () => {
+    const [FLOOR, AFTER] = ['55de884e', 'f1fa9e85'];
+    const dir = transcripts('loosened', ['git log v1.0^{commit} -n 3', 'echo ok']);
+    const [loose, strict] = await Promise.all([[FLOOR, '--current', AFTER], [AFTER, '--current', FLOOR]].map(args => run(...args, '--mode', 'real', '--transcripts', dir)));
+    assert.match(loose.stdout, /^MODE real count=2 .* loosened=1$/m);
+    assert.match(loose.stdout, /^LOOSENED real len=26 sha256=[0-9a-f]{12}$/m);
+    assert.match(strict.stdout, /^MODE real count=2 .* loosened=0$/m);
+    assert.doesNotMatch(strict.stdout, /^LOOSENED/m);
+  });
+
   test('--show-real 才印指令全文', async () => {
     const result = await run(...older, '--transcripts', transcripts('shown', [JOINED]), '--show-real');
     assert.equal(result.status, 1, result.stdout + result.stderr);
