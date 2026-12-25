@@ -15,7 +15,8 @@ import { gateLoop, killGroup } from './test/gate-loop.mjs';
 import { noDesktop } from './test/no-desktop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { gateIssues, workerAlive, workerStart } from './lib/pilot-store.mjs';
-import { needsMacos } from './pilot-land.mjs';
+import { overdueMs } from './heavy-slot.mjs';
+import { REGRESSION_SLOT_TIMEOUT_S, needsMacos } from './pilot-land.mjs';
 
 // 正本的通用路徑：沒有專案 resolver 時只自己解 workflow-templates.json 的 restamp，其他衝突一律 STOP conflict；
 // 專案值（regression 指令、整合分支、主分支、resolver）都從參數來。ron-skills 的條目解法另在 tests/pilot-land.test.mjs 測。
@@ -1839,4 +1840,43 @@ test('沿用後停在 hold：時限內重跑印 RESUME；關掉沿用或已超�
     assert.equal(result.lines[0].startsWith('RESUME '), !real, `${name}\n${result.stdout}`);
     assert.equal(f.checks(), real ? 'check \n' : '', name);
   }
+});
+
+// #1059：擱置的 done 成員沒有 gate 也不能整合。
+test('checkpoint 有 done 成員的 held 行：STOP held <n> <原因>、不 stage；拿掉後 MERGED', t => {
+  const f = fixture(t, { members: [{ n: 7, files: { 'a.txt': 'a\n' } }] });
+  store('pilot-batch.mjs', [f.repo, 'hold', '7', '7', '--reason', '先改兩行'], 'HELD_MEMBER 7 先改兩行\n');
+  const held = f.land(f.key);
+  assert.equal(held.status, 4, held.stdout + held.stderr);
+  assert.equal(held.last, 'STOP held 7 先改兩行');
+  assert.equal(f.checks(), '');
+  assert.match(f.read(), /^current: dispatched /m);
+  store('pilot-batch.mjs', [f.repo, 'unhold', '7', '7'], 'UNHELD 7\n');
+  assert.match(f.land(f.key).last, /^MERGED 7 [0-9a-f]{40}$/);
+});
+
+// #1070：成員的內容已全在整合分支裡時，stage 出來就是剛通過的那個 SHA，仍排了 17 分鐘的名額。
+test('stage 出的 SHA 已有別的 batch 的通過紀錄：不再跑 Regression，REUSED … SAME_SHA；那個 SHA 另有沒過的紀錄時照跑', t => {
+  const landed = failed => {
+    const f = fixture(t, { members: [{ n: 1, files: { 'a.txt': 'a\n' } }] });
+    const tree = join(f.temp, 'issue-1');
+    git(f.repo, 'update-ref', 'refs/heads/pilot/integration', git(tree, 'rev-parse', 'HEAD'));
+    git(f.stageTree, 'reset', '-q', '--hard');
+    const tip = git(f.repo, 'rev-parse', 'pilot/integration');
+    write(f.repo, { '.scratch/pilot/batch-2.md': `# batch 2\ncurrent: merged ${tip}\n\n${failed ? `regression: ${tip} exit 1\n` : ''}regression: ${tip} exit 0 CHECK_PASS tests 1+2\n` });
+    return { f, tip, result: f.land(f.key) };
+  };
+  const { f, tip, result } = landed(false);
+  assert.equal(result.last, `MERGED 1 ${tip}`, result.stdout + result.stderr);
+  assert.ok(result.lines.includes(`REUSED 1 ${tip} SAME_SHA batch-2`), result.stdout);
+  assert.equal(f.checks(), '');
+  assert.match(f.read(), new RegExp(`^regression: ${tip} exit 0 SAME_SHA batch-2$`, 'm'));
+  const again = landed(true);
+  assert.equal(again.result.last, `MERGED 1 ${again.tip}`);
+  assert.equal(again.f.checks(), 'check \n');
+});
+
+// #1053：等名額的上限低於等滿優先門檻時，低優先的 repo 每次都在輪到之前就逾時，多叫醒一次 coordinator、多 stage 一次。
+test('Regression 等名額的上限高於 heavy-slot 的等滿優先門檻', () => {
+  assert.ok(REGRESSION_SLOT_TIMEOUT_S * 1000 > overdueMs({}), `${REGRESSION_SLOT_TIMEOUT_S}s <= ${overdueMs({})}ms`);
 });

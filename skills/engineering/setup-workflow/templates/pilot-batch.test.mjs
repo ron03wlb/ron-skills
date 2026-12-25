@@ -615,12 +615,11 @@ test('hold：stop 成員在表格下方記一行 held，印 HELD_MEMBER；再 ho
   assert.equal(statSync(join(pilot, 'batch-412-413.md')).mtimeMs, 1000);
 });
 
-test('hold：不是 stop 的成員、不存在的成員、沒有 batch 檔時 STOP、exit 4，不改檔；--reason 不合法與多餘參數 exit 2', t => {
+test('hold：不是 stop、done 的成員、不存在的成員、沒有 batch 檔時 STOP、exit 4，不改檔；--reason 不合法與多餘參數 exit 2', t => {
   const text = batchText('5-6', 'dispatched 2026-12-02T09:00:00+08:00', [row(5, 'running'), row(6, 'done', A)]);
   const { run, read } = fixture(t, { '5-6': text });
   for (const [args, stop] of [
     [['hold', '5-6', '5', '--reason', 'x'], 'STOP 5 state running\n'],
-    [['hold', '5-6', '6', '--reason', 'x'], 'STOP 6 state done\n'],
     [['hold', '5-6', '7', '--reason', 'x'], 'STOP 7 state missing\n'],
     [['hold', '9', '9', '--reason', 'x'], 'STOP 9 missing\n'],
     [['unhold', '5-6', '7'], 'STOP 7 state missing\n'],
@@ -999,4 +998,139 @@ test('rehandle、gone 用法錯誤 exit 2：缺參數、多參數、沒有 ORCA_
   const plain = fixture(t, {});
   assert.equal(plain.run('gone', '946', '946').status, 2);
   assert.equal(plain.run('rehandle', '996', '996').status, 2);
+});
+
+// #1059：gate 的答案是「可以，但先改某處」、或等人決定整合順序的 done 成員，原本只能寫在交接紀錄裡，Probe 照印 STAGEABLE。
+test('hold 收 done 成員；accept 新候選、park 之後那一行移除，move 帶著走', t => {
+  const { run, read, pilot } = fixture(t, { '5-6': batchText('5-6', 'dispatched 2026-12-02T09:00:00+08:00', [row(5, 'done', A), row(6, 'done', B)]) });
+  assert.equal(run('hold', '5-6', '6', '--reason', '先改兩行').stdout, 'HELD_MEMBER 6 先改兩行\n');
+  assert.match(read('5-6'), /^held: #6 \S+ 先改兩行$/m);
+  assert.equal(run('move', '5-6', '6').stdout, 'MOVED 5-6 6 batch-6\n');
+  assert.doesNotMatch(read('5-6'), /^held:/m);
+  assert.match(read('6'), /^held: #6 \S+ 先改兩行$/m);
+  assert.equal(run('park', '6', '6', '--after', '5', '--reason', '等 #5').stdout, 'PARKED_MEMBER 6 after #5\n');
+  assert.doesNotMatch(read('6'), /^held:/m);
+  assert.ok(existsSync(join(pilot, 'batch-6.md')));
+});
+
+// #1053：合併後才能做的驗收沒有地方記，PR body 寫 Closes、pilot-close 一律關單。
+test('keep-open 寫唯一一行、move 帶著走；allow-close 連 kept-open 一起刪、沒有時不寫檔；closed 的 batch 不收', t => {
+  const { run, read, pilot } = fixture(t, { '5-6': batchText('5-6', 'dispatched 2026-12-02T09:00:00+08:00', [row(5, 'done', A), row(6, 'done', B)]), 8: batchText('8', 'closed', [row(8, 'done', A)]) });
+  run('keep-open', '5-6', '6', '--reason', 'x');
+  assert.equal(run('keep-open', '5-6', '6', '--reason', '等 main 的 CI').stdout, 'KEEP_OPEN 6 等 main 的 CI\n');
+  assert.equal(read('5-6').match(/^keep-open: /gm).length, 1);
+  run('move', '5-6', '6');
+  assert.doesNotMatch(read('5-6'), /^keep-open:/m);
+  assert.match(read('6'), /^keep-open: #6 \S+ 等 main 的 CI$/m);
+  writeFileSync(join(pilot, 'batch-6.md'), `${read('6')}kept-open: 2026-12-25T00:00:00Z\n`);
+  assert.equal(run('allow-close', '6', '6').stdout, 'ALLOW_CLOSE 6\n');
+  assert.doesNotMatch(read('6'), /open:/);
+  utimesSync(join(pilot, 'batch-6.md'), 1, 1);
+  assert.equal(run('allow-close', '6', '6').stdout, 'ALLOW_CLOSE 6\n');
+  assert.equal(statSync(join(pilot, 'batch-6.md')).mtimeMs, 1000);
+  assert.equal(run('keep-open', '8', '8', '--reason', 'x').stdout, 'STOP 8 current closed\n');
+  assert.equal(run('keep-open', '5-6', '6', '--reason', 'x').stdout, 'STOP 6 state moved batch-6\n');
+  assert.equal(run('allow-close', '5-6', '7').stdout, 'STOP 7 state missing\n');
+  assert.equal(run('keep-open', '5-6', '5').status, 2);
+});
+
+/** 在 fixture 的 checkout 建 git repo 與成員分支：`files` 是 { <n>: { <檔>: <內容> } }，每個分支從同一個 base 開出。 */
+function branches({ dir }, files) {
+  const git = (...args) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  git('init', '-q', '-b', 'main');
+  writeFileSync(join(dir, 'same.txt'), 'base\n');
+  writeFileSync(join(dir, '.gitignore'), '.scratch/\nclaude/\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  for (const [n, contents] of Object.entries(files)) {
+    git('switch', '-qc', `issue/${n}-x`, 'main');
+    for (const [path, text] of Object.entries(contents)) writeFileSync(join(dir, path), text);
+    git('add', '.');
+    git('commit', '-qm', n);
+  }
+  git('switch', '-q', 'main');
+}
+
+// #1070：八張已完成的單各跑一次完整 Regression；併成一批只跑一次，沒過再 move 拆回去。
+test('join：done 成員併進另一個 batch（列與附註照抄），舊 batch 關閉；重跑印同一行；move 拆回原本的檔並重開', t => {
+  const f = fixture(t, { 5: batchText('5', 'dispatched 2026-12-02T09:00:00+08:00', [row(5, 'done', A)]),
+    6: `${batchText('6', `staged ${B} onto ${A}`, [row(6, 'done', B)])}regression: ${B} exit 1\npostland: #6 make x\nkeep-open: #6 2026-12-02T09:00:00+08:00 等 CI\n` });
+  branches(f, { 5: { 'a.txt': 'a\n' }, 6: { 'b.txt': 'b\n' } });
+  const result = f.run('join', '6', '6', '--into', '5');
+  assert.equal(result.stdout, 'JOINED 6 6 batch-5 closed\n', result.stderr);
+  const joined = `${batchText('5', 'dispatched 2026-12-02T09:00:00+08:00', [row(5, 'done', A), row(6, 'done', B)])}postland: #6 make x\nkeep-open: #6 2026-12-02T09:00:00+08:00 等 CI\n`;
+  assert.equal(f.read('5'), joined);
+  assert.match(f.read('6'), /^current: closed moved$/m);
+  assert.match(f.read('6'), /\| moved batch-5 \|/);
+  assert.equal(f.run('join', '6', '6', '--into', '5').stdout, 'JOINED 6 6 batch-5\n');
+  assert.equal(f.read('5'), joined);
+
+  assert.equal(f.run('move', '5', '6').stdout, 'MOVED 5 6 batch-6\n');
+  const back = parseBatch(f.read('6'));
+  assert.match(back.current, /^dispatched \S+$/);
+  assert.deepEqual(back.members.map(({ n, state, candidate }) => [n, state, candidate]), [['6', 'done', B]]);
+  assert.match(f.read('6'), /^keep-open: #6 /m);
+  assert.deepEqual(parseBatch(f.read('5')).members.map(({ n, state }) => [n, state]), [['5', 'done'], ['6', 'moved batch-6']]);
+  // 拆開後還能再併一次：目標檔裡它那一列換回來，不多一列。
+  assert.equal(f.run('join', '6', '6', '--into', '5').stdout, 'JOINED 6 6 batch-5 closed\n');
+  assert.equal(f.read('5'), joined);
+});
+
+// #1070 審查：搬回已合入的 batch 會讓 PR body 寫 Closes、Close 關單，程式碼卻沒有落地。
+test('join 與 move：batch-<n> 還有別的成員時 #n 不能搬走；搬回的目標不是全員搬走而關掉的檔時 STOP、兩個檔都不動', t => {
+  const at = '2026-12-02T09:00:00+08:00';
+  const f = fixture(t, {
+    5: batchText('5', `dispatched ${at}`, [row(5, 'done', A)]),
+    6: batchText('6', `dispatched ${at}`, [row(6, 'done', B), row(7, 'done', A)]),
+  });
+  branches(f, { 5: { 'a.txt': 'a\n' }, 6: { 'b.txt': 'b\n' }, 7: { 'c.txt': 'c\n' } });
+  assert.equal(f.run('join', '6', '6', '--into', '5').stdout, 'STOP 6 members 2\n');
+  assert.equal(f.run('join', '6', '7', '--into', '5').stdout, 'JOINED 6 7 batch-5\n');
+  assert.equal(f.run('join', '6', '6', '--into', '5').stdout, 'JOINED 6 6 batch-5 closed\n');
+  for (const current of [`merged ${A}`, `pushed ${A}`, `closed ${at}`, `staged ${A} onto ${B}`]) {
+    writeFileSync(join(f.pilot, 'batch-6.md'), f.read('6').replace(/^current: .*$/m, `current: ${current}`));
+    const before = [f.read('5'), f.read('6')];
+    assert.equal(f.run('move', '5', '6').stdout, 'STOP 6 target batch-6.md\n', current);
+    assert.deepEqual([f.read('5'), f.read('6')], before, current);
+  }
+  assert.equal(f.run('move', '5', '7').stdout, 'MOVED 5 7 batch-7\n');
+});
+
+test('unhold：staged 的 batch 行尾提示重跑 Stage；keep-open 在 push 進行中時 STOP', t => {
+  const f = fixture(t, { 5: `${batchText('5', `staged ${A} onto ${B}`, [row(5, 'done', A)])}regression: ${A} exit 0\nheld: #5 2026-12-02T09:00:00+08:00 x\n` });
+  assert.equal(f.run('unhold', '5', '5').stdout, 'UNHELD 5 → 照 Stage 重跑 5\n');
+  const script = join(f.dir, 'pilot-land.mjs');
+  writeFileSync(script, 'setInterval(() => {}, 1000);');
+  const land = spawn('node', [script, 'push', '--title', 'x'], { stdio: 'ignore' });
+  t.after(() => land.kill());
+  writeFileSync(join(f.pilot, 'landing.pid'), `pid=${land.pid} command=push key=main out=/tmp/x.out\n`);
+  assert.equal(f.run('keep-open', '5', '5', '--reason', 'x').stdout, `STOP 5 landing pid=${land.pid}\n`);
+});
+
+test('join：衝突、不是 done、目標已通過或已合入、pilot-land 正在跑目標、整合分支不同時 STOP，兩個檔都不動', t => {
+  const texts = {
+    5: batchText('5', 'dispatched 2026-12-02T09:00:00+08:00', [row(5, 'done', A)]),
+    6: batchText('6', 'dispatched 2026-12-02T09:00:00+08:00', [row(6, 'done', B)]),
+    7: batchText('7', 'dispatched 2026-12-02T09:00:00+08:00', [row(7, 'running')]),
+    8: batchText('8', `merged ${A}`, [row(8, 'done', A)]),
+    9: `${batchText('9', `staged ${A} onto ${B}`, [row(9, 'done', A)])}regression: ${A} exit 0 CHECK_PASS\n`,
+    10: batchText('10', 'dispatched 2026-12-02T09:00:00+08:00', [row(10, 'done', A)]).replace('integration: pilot/integration', 'integration: other'),
+  };
+  const f = fixture(t, texts);
+  branches(f, { 5: { 'same.txt': 'five\n' }, 6: { 'same.txt': 'six\n' }, 10: { 'c.txt': 'c\n' } });
+  for (const [args, stop] of [
+    [['6', '6', '--into', '5'], 'STOP 6 conflict 5 same.txt'],
+    [['7', '7', '--into', '5'], 'STOP 7 state running'],
+    [['6', '6', '--into', '8'], 'STOP 8 current merged'],
+    [['6', '6', '--into', '9'], 'STOP 9 current staged'],
+    [['6', '6', '--into', '10'], 'STOP 10 integration other'],
+    [['6', '6', '--into', '6'], 'STOP 6 same-batch'],
+    [['6', '6', '--into', '99'], 'STOP 99 missing'],
+  ]) {
+    const result = f.run('join', ...args);
+    assert.equal(result.stdout, `${stop}\n`, args.join(' ') + result.stderr);
+    assert.equal(result.status, 4);
+  }
+  assert.equal(f.run('join', '6', '6').status, 2);
+  for (const [key, text] of Object.entries(texts)) assert.equal(f.read(key), text, key);
 });

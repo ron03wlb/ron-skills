@@ -292,6 +292,15 @@ export function addPostland(text, n, commands) {
 /** 成員 #n 的 `held: #<n> <time> <原因>` 行（#765，pilot-batch hold 寫在表格下方：stop 成員停住的原因，Probe 有它就不印 UNBLOCKED）。 */
 export const heldLine = n => new RegExp(`^held: #${n} `, 'm');
 
+/** 成員 #n 停住的原因（held 行時間之後的文字）；沒有時 undefined。done 成員有它就不能 Stage（#1059：pilot-probe 印 HELD、pilot-land 印 STOP held）。 */
+export const heldReason = (text, n) => text.match(new RegExp(`^held: #${n} \\S+ (.*)$`, 'm'))?.[1];
+
+/** 成員 #n 的 `keep-open: #<n> <time> <原因>` 行（#1053，pilot-batch keep-open 寫）：合入後 Issue 先不關，pilot-pr-body 寫 `Refs`、pilot-close 不關單。 */
+export const keepOpenLine = n => new RegExp(`^keep-open: #${n} `, 'm');
+export const dropKeepOpen = (text, n) => text.replace(new RegExp(`^keep-open: #${n} .*\\n?`, 'gm'), '');
+/** pilot-close 除了關單都做完時寫的 `kept-open: <time>` 行：Probe 改印 IN_MAIN_OPEN；allow-close 刪掉它，Probe 就再印 IN_MAIN。 */
+export const KEPT_OPEN = /^kept-open: .*\n?/m;
+
 /** 拿掉成員 #n 的 held 行（unhold；成員離開 stop、搬走或重派時）；沒有時原樣傳回。 */
 export const dropHeld = (text, n) => text.replace(new RegExp(`^held: #${n} .*\\n?`, 'gm'), '');
 

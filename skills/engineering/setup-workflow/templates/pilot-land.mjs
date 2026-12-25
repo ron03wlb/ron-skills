@@ -27,8 +27,8 @@
 //               staged SHA 與 stage 時的 integration tip 寫成 checkpoint 的 `current: staged <sha> onto <tip>`，同一次寫入留 land 存活標記
 //               `regressing: <sha> pid <本行程 pid>`（#361：Probe 看到標記的 pid 還是 pilot-land 時印 REGRESSING，不印 RESTAGE … none）。
 //   held 關卡   成員都 done 之後、load 關卡之前：<主 checkout>/.scratch/pilot/gates.md 開著的 gate 以 `- hold：#<n>` hold 住 done 成員 #n
-//               （pilot-gate open --hold）時印 `STOP held <n> <gate id>`（依成員列順序取第一個），stage worktree、checkpoint 與整合分支都不動；
-//               gate resolve 之後重跑同一行（#367：investing#320 等 G28 時仍可被 stage）。RESUME 也經過這一關。
+//               （pilot-gate open --hold）時印 `STOP held <n> <gate id>`，checkpoint 有它的 `held:` 行（pilot-batch hold，#1059）時印 `STOP held <n> <原因>`（各依成員列順序取第一個），stage worktree、checkpoint 與整合分支都不動；
+//               gate resolve 或 pilot-batch unhold 之後重跑同一行（#367：investing#320 等 G28 時仍可被 stage）。RESUME 也經過這一關。
 //   operator-questions 關卡  held 關卡之後：done 成員 #n 的 issue-run checkpoint（`--worker-state` 的路徑，預設成員列 worktree 下的 `.scratch/issue-run-<n>/state.md`）有
 //               `[confirm]` ruling 行（行首，前面可有 `- `），而 gates.md 沒有任何 gate（開著或已 resolved）的 Issue 指向 #n 時，
 //               印 `STOP operator-questions <n> <confirm 行數>`（依成員列順序取第一個），什麼都不動；開 gate（pilot-gate open）後重跑同一行
@@ -42,6 +42,10 @@
 //   Regression  在 staged SHA 跑 Regression 指令，完整輸出寫到 <主 checkout>/.scratch/pilot/reg-<key>.log，
 //               checkpoint 追加 `regression: <sha> exit <code>`（通過、而且輸出最後一行以 `CHECK_PASS ` 開頭時附上那一行），同一次寫入拿掉 regressing 標記。
 //               指令經同目錄 heavy-slot.mjs 的全機共用 slot 執行（label `<主 checkout 目錄名>:regression`，排隊時 log 有 SLOT_WAIT 行）；
+//               等 slot 的上限是 9000 秒（$HEAVY_CHECK_TIMEOUT 有設時照它）：本檔已脫離 session，等久不占誰；要高於 heavy-slot 的等滿優先門檻（overdueMs），
+//               否則低優先的 repo 每次都在輪到之前就逾時、重新 stage（#1053）。
+//               這次 stage 的 SHA 已有別的 batch（或 sync-main）記下的通過紀錄時（成員已全在整合分支裡，沒有新的合併 commit）不再跑一次，
+//               regression 行記 `<sha> exit 0 SAME_SHA batch-<key>`，印 `REUSED <key> <sha> SAME_SHA batch-<key>`（#1070）。
 //               等 slot 逾時（exit 75）時 regression 行照記 `exit 75`，印 `STOP load slot-timeout <已等秒數>s`：負載關卡，下一輪重跑同一行，不是 Regression 沒過。
 //               沒過、而 reg-<key>.log（本機輸出，或接在後面的 ci-run 輸出：ci-run 在 CI_FAIL 之前印 CI log 的漂移行）有上游漂移行時，
 //               印 `STOP upstream-drift <名稱>…` 取代 `STOP regression <exit>`（#810：上游 Matt／pstack 改了，與成員無關，要開 tooling fix unit）。
@@ -144,14 +148,14 @@
 // 用法：node scripts/pilot-land.mjs <batch key> [--branch retro/<x>] [<選項>…] | sync-main [<選項>…]（在主 checkout 跑；沒有 stage worktree 時要 ORCA_CLI_COMMAND）
 //   | push --title <標題> [<選項>…]
 //   選項：--check-command <指令>、--integration <分支>、--main <分支>、--resolver <模組>、--load-max <n>、--worker-state <路徑>、--macos-job <名稱>
-// stdout：最後一行是 `MERGED <key> <sha>`，或 `STOP regression <exit>`、`STOP upstream-drift <名稱>…`（Regression 沒過而 log 有上游漂移行，#810）、`STOP hold`、`STOP held <n> <gate id>`、`STOP operator-questions <n> <數量>`、`STOP drift`（tip 變了，下一輪重新 stage）、
+// stdout：最後一行是 `MERGED <key> <sha>`，或 `STOP regression <exit>`、`STOP upstream-drift <名稱>…`（Regression 沒過而 log 有上游漂移行，#810）、`STOP hold`、`STOP held <n> <gate id 或原因>`、`STOP operator-questions <n> <數量>`、`STOP drift`（tip 變了，下一輪重新 stage）、
 //   `STOP conflict <n> <檔>=<來源>:<種類> …`（已 abort，stage worktree 乾淨；每個衝突檔一項）：來源是 `member <m>`（本次 stage
 //     依號碼先合入、自己的分支改過這個檔的成員）、`integration`（成員開分支之後整合分支改過），或以 + 相連的多個來源（`member 79+integration`、`member 1+member 3`），
 //     都看不出來（不該發生）時是 `unknown`；種類是 resolver 的 conflictKind，沒有時 `code`（程式檔）或 `other`。
 //     例：`STOP conflict 108 scripts/lib/hosts.mjs=member 79:code docs/notes.md=integration:other`。以及 `STOP checkpoint …`、`STOP member <n> <state>`、`STOP dirty <worktree>`、
 //   `STOP no-stage-worktree`、`STOP busy <子命令> <key> pid=<pid>`（另一支 pilot-land 還持有執行鎖）、`STOP create …`、`STOP merge <n> …`、`STOP git …`、`STOP load <load> <門檻>`、`STOP load slot-timeout <秒數>s`、`STOP load ci-pending <run url>`，
 //   `STOP member <n> running (<WORKER 狀態>)，先跑 pilot-probe.mjs --apply`。之前的行：`WORKER <n> DONE <sha>`、`WORKER <n> STOP <cause>`（讀畫面寫回的 running 成員）、`STAGED <key> <sha> onto <tip>`、
-//   `RESUME <key> <sha>`、`RESUME <key> <sha> ci-pending`、`RESUME sync-main <sha> merge`（沿用手動解完的合併，#1007）、`REUSED <key> <sha> <來源 run url> tree <tree> from <來源 commit> checked <時間>`（Regression 沿用、沒有重新跑）、`RESOLVED <n> <解法> <檔案…>`，Bare guard 還原主 checkout 時的 `UNBARE <主 checkout>`；
+//   `RESUME <key> <sha>`、`RESUME <key> <sha> ci-pending`、`RESUME sync-main <sha> merge`（沿用手動解完的合併，#1007）、`REUSED <key> <sha> <來源 run url> tree <tree> from <來源 commit> checked <時間>`（Regression 沿用、沒有重新跑）、`REUSED <key> <sha> SAME_SHA batch-<key>`（同一個 SHA 已在別的 batch 通過，#1070）、`RESOLVED <n> <解法> <檔案…>`，Bare guard 還原主 checkout 時的 `UNBARE <主 checkout>`；
 //   MERGED 之前（已 merged 的重跑也印）對 checkpoint 每個 done 成員的每條 `postland: #<n> <command>` 印 `POSTLAND_PENDING <n> <command>`（#502，依成員號碼；沒有 postland 行時不印）。
 // exit：0 MERGED；4 STOP；3 checkpoint 鎖等到逾時（印 `CHECKPOINT_LOCKED <lock> <持鎖內容>`，#345）；2 用法錯誤；1 其他失敗（程式錯誤，不印 STOP；例外是脫離時讀不到工作行程 pid 的 `STOP detach`，見下方脫離 session）。
 import { spawnSync } from 'node:child_process';
@@ -162,7 +166,7 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CI_PENDING_EXIT, CI_UNAVAILABLE_EXIT, DEFAULT_JOB, upstreamDriftNames } from './ci-run.mjs';
 import { slotCommand, slotDelegatedLine, slotTimeoutLine } from './heavy-slot.mjs';
-import { acquireLanding, batchMembers, CheckpointLocked, dropRegressing, exitIfLocked, gateIssues, heldIssues, openGates, pidAlive, postlandEntries, runInStageWorktree, unaskedConfirms, updateCheckpoint, WORKER_STATE, workerAlive, workerStart } from './lib/pilot-store.mjs';
+import { acquireLanding, batchMembers, CheckpointLocked, dropRegressing, exitIfLocked, gateIssues, heldIssues, heldReason, openGates, pidAlive, postlandEntries, runInStageWorktree, unaskedConfirms, updateCheckpoint, WORKER_STATE, workerAlive, workerStart } from './lib/pilot-store.mjs';
 
 const USAGE = '用法：node scripts/pilot-land.mjs <batch key> [--branch retro/<x>] [--check-command <指令>] [--integration <分支>] [--main <分支>] [--resolver <模組>] [--load-max <n>] [--worker-state <路徑>] [--macos-job <名稱>] | sync-main [同上選項，不含 --branch] | push --title <標題> [同 sync-main 的選項]（--branch 時 key 是 req-<n>；門檻預設 $PILOT_LOAD_MAX，再來 3 × 核心數；在主 checkout 跑；沒有 stage worktree 時要 ORCA_CLI_COMMAND）';
 const LOAD = /^\d+(\.\d+)?$/;
@@ -523,6 +527,10 @@ function regressionStop({ code, drift = [] }, scope = '') {
   return new Stop(drift.length ? `upstream-drift ${at}${drift.join(' ')}` : `regression ${at}${code}`);
 }
 
+/** Regression 等 slot 的上限秒數（#1053，見檔頭）；環境變數有設時傳 undefined，由 heavy-slot 照環境變數。 */
+export const REGRESSION_SLOT_TIMEOUT_S = 9000;
+const slotTimeoutSec = () => (childEnv.HEAVY_CHECK_TIMEOUT === undefined ? REGRESSION_SLOT_TIMEOUT_S : undefined);
+
 function runRegression(main, tree, key, sha, { ciOnly = false, macosJob, reuseSince } = {}) {
   const log = join(main, `.scratch/pilot/reg-${key}.log`);
   mkdirSync(dirname(log), { recursive: true });
@@ -541,7 +549,7 @@ function runRegression(main, tree, key, sha, { ciOnly = false, macosJob, reuseSi
     return { code, pass, line: `${sha} exit ${code}${pass ? ` ${pass}` : ''}`, slotTimeout: slotTimeoutLine(code, output) };
   };
   if (!ciOnly) {
-    const code = step(slotCommand(label, ['sh', '-c', config.check]), 'w');
+    const code = step(slotCommand(label, ['sh', '-c', config.check], { timeoutSec: slotTimeoutSec() }), 'w');
     if (!slotDelegatedLine(code, readFileSync(log, 'utf8'))) return local(code);
   }
   const ciArgs = [join(here, 'ci-run.mjs'), sha, '--ref', `pilot/stage-${key}`, '--timeout', config.ciTimeout, ...(macosJob ? ['--job', `${DEFAULT_JOB},${macosJob}`, '--dispatch'] : []),
@@ -551,7 +559,7 @@ function runRegression(main, tree, key, sha, { ciOnly = false, macosJob, reuseSi
   // CI 不可用：以 --fallback 回到本機排隊（排在名額大於 0 的 repo 後面），結果照本機 Regression 判讀。
   // #857：本機跑不到 macosJob，退回時在 stderr 留一行，不無聲地只看本機的結果。
   if (macosJob) process.stderr.write(`pilot-land: ${macosJob} 未驗：CI 不可用（${readFileSync(log, 'utf8').trimEnd().split('\n').pop()}），退回本機 Regression\n`);
-  return local(step(slotCommand(label, ['sh', '-c', config.check], { fallback: true }), 'a'));
+  return local(step(slotCommand(label, ['sh', '-c', config.check], { fallback: true, timeoutSec: slotTimeoutSec() }), 'a'));
 }
 
 /**
@@ -594,6 +602,17 @@ function failedBefore(main, file, before, sha) {
   const dir = dirname(file);
   const others = readdirSync(dir).filter(name => /^batch-.+\.md$/.test(name) && name !== basename(file));
   return [...new Set(others.flatMap(name => unproven(readFileSync(join(dir, name), 'utf8'))))].some(rev => treeOf(rev) === tree);
+}
+
+/** 別的 batch checkpoint 記下的、同一個 commit SHA 的 Regression 通過紀錄 `SAME_SHA batch-<key>`（#1070）；沒有，或有沒過的紀錄（75 是沒跑，不算）時 undefined。 */
+function passedElsewhere(main, file, sha) {
+  const dir = dirname(file);
+  const runs = readdirSync(dir).filter(name => /^batch-.+\.md$/.test(name) && name !== basename(file))
+    .flatMap(name => [...readFileSync(join(dir, name), 'utf8').matchAll(/^regression:[ \t]*(\S+) exit (\d+)\b/gm)]
+      .filter(([, rev]) => rev === sha).map(([, , code]) => ({ code, batch: name.slice(0, -'.md'.length) })));
+  if (runs.some(({ code }) => code !== '0' && code !== '75')) return undefined;
+  const passed = runs.find(({ code }) => code === '0');
+  return passed && `SAME_SHA ${passed.batch}`;
 }
 
 /** 可以 RESUME 的 regression 行：沿用的結果（CI_REUSED）還要沿用沒關掉、而且仍在時限內；自己跑過的照舊。 */
@@ -671,6 +690,10 @@ async function readyMembers(main, file, key) {
   // 成員列的 n 是數字（請求分支是分支名稱），heldIssues 的 key 是號碼字串。
   const blocked = members.find(m => held.has(String(m.n)));
   if (blocked) throw new Stop(`held ${blocked.n} ${held.get(String(blocked.n))}`);
+  // pilot-batch hold 擱置的 done 成員（#1059）：原因寫在 checkpoint，沒有 gate。
+  const text = readFileSync(file, 'utf8');
+  const shelved = members.find(m => heldReason(text, m.n));
+  if (shelved) throw new Stop(`held ${shelved.n} ${heldReason(text, shelved.n)}`);
   const unasked = operatorQuestions(members, gateIssues(gatesText));
   if (unasked) throw new Stop(`operator-questions ${unasked.n} ${unasked.count}`);
   return { checkpoint, members };
@@ -732,8 +755,10 @@ async function land(key, loadMax) {
     }
     // #857：批次相對整合分支 tip 的變更檔有腳本時，交給 CI 的 Regression 加跑 --macos-job；CI_PENDING 之後的重跑以同一對 SHA 重算，結論相同。
     const changed = config.macosJob ? must(main, 'diff', '--name-only', '--no-renames', '-z', tip, sha).split('\0').filter(Boolean) : [];
-    const reuseSince = config.reuseMaxAge > 0 && !ciResume && !failedBefore(main, file, before, sha) ? tip : undefined;
-    const result = regression(main, tree, key, sha, { ciOnly: ciResume, macosJob: needsMacos(changed) ? config.macosJob : undefined, reuseSince });
+    const failed = !ciResume && failedBefore(main, file, before, sha);
+    const same = !ciResume && !failed ? passedElsewhere(main, file, sha) : undefined;
+    const reuseSince = config.reuseMaxAge > 0 && !ciResume && !failed ? tip : undefined;
+    const result = same ? { code: 0, reused: same, line: `${sha} exit 0 ${same}` } : regression(main, tree, key, sha, { ciOnly: ciResume, macosJob: needsMacos(changed) ? config.macosJob : undefined, reuseSince });
     appendRegression(file, result.line);
     if (result.reused) console.log(`REUSED ${key} ${sha} ${result.reused}`);
     const load = regressionLoadStop(result);
@@ -803,7 +828,7 @@ function push(title, loadMax, mainOption) {
   // 不用它為前景設的預設 480 秒。期限在每次等 CI 時起算，sync-main 之後那輪 CI 由第二次 land.mjs 從頭計。
   const checksTimeout = String(Math.round(Number(config.ciTimeout) * 1000));
   for (let attempt = 0; ; attempt++) {
-    const prBody = runScript(main, 'pilot-pr-body.mjs', [main, '--out', body]);
+    const prBody = runScript(main, 'pilot-pr-body.mjs', [main, '--out', body, ...(mainOption ? ['--main', mainOption] : [])]);
     if (prBody.code !== 0) return prBody.code;
     const landed = runScript(main, 'land.mjs', [config.integration, '--keep-branch', '--title', title, '--body-file', body, '--check-command', config.check,
       ...(mainOption ? ['--main', mainOption] : [])], { hide: line => attempt === 0 && behind(line), env: { LAND_RERUN_COMMAND: rerunSelf(), LAND_CHECKS_TIMEOUT_MS: checksTimeout } });
