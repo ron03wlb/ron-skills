@@ -223,6 +223,13 @@ const uncertain = { found: false };
 const MAX_STEPS = 3_000_000;
 const budget = { steps: MAX_STEPS };
 
+/**
+ * 這次掃描遇過看字面分不出是不是註解的 `#`：`)` 之後（`(a)#` 是註解，`<(a)#`、`x=(a)#` 是字的一部分，zsh 又不同），
+ * 以及全形空白、NBSP、跳脫空白之後（JS 的 \s 與 shell 的空白不同）；或含跳脫撇號的 `$'a\'b'`。讀錯就會藏住同一行後面的指令或弄錯引號的範圍，
+ * 所以遇到時整條的引號都不可信：bypassReason 以 mentionsAnywhere 看原文，有繞過的字樣就擋；只有 runsNoText 證明字串不會被執行才放行。
+ */
+const murky = { found: false };
+
 /** 這條指令是不是只有單獨一支直譯器（見 loneInterpreter）。 */
 const lone = { found: false };
 
@@ -234,6 +241,7 @@ function resetScan(command) {
   scanned = command;
   uncertain.found = false;
   quoteAmbiguity.found = false;
+  murky.found = false;
   lone.found = loneInterpreter(command);
   memos.clear();
   budget.steps = MAX_STEPS;
@@ -251,7 +259,13 @@ const SHELL_BLANK = /[ \t\n]/;
 
 /** text[i] 是 `#` → 是不是註解開頭：在字的開頭才是，跳脫過的空白、分隔符是字的一部分。
  *  `\⏎#` 也算：前一行是註解時反斜線不接續；接在字後面時（`a\⏎#b`）其實不是註解，由 noteComment 標成不確定。 */
-const startsComment = (text, i) => i === 0 || (/[ \t\n;&|()]/.test(text[i - 1]) && (text[i - 1] === '\n' || !escaped(text, i - 1)));
+const startsComment = (text, i) => {
+  if (i === 0) return true;
+  const before = text[i - 1];
+  const comment = /[ \t\n;&|()]/.test(before) && (before === '\n' || !escaped(text, i - 1));
+  if (before === ')' || comment !== /[\s;&|(]/.test(before)) murky.found = true;
+  return comment;
+};
 
 /**
  * 追蹤目前是不是在還沒收尾的 `((`、`${`、`$[`、下標 `[` 裡：那裡的 `<<` 是位移、`#` 不是註解。
@@ -313,17 +327,20 @@ function noteBackticks(text, start) {
 const ANSI_ESCAPES = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', v: '\v' };
 const ANSI_ESCAPE = /\\(?:x([\da-fA-F]{1,2})|u([\da-fA-F]{1,4})|U([\da-fA-F]{1,8})|([0-7]{1,3})|([\s\S]))/g;
 
+/** `$'…'` 的內容解開跳脫。 */
+const decodeAnsi = text => text.replace(ANSI_ESCAPE, (_, hex, u4, u8, octal, other) => {
+  const code = octal ? parseInt(octal, 8) : parseInt(hex ?? u4 ?? u8, 16);
+  if (other === undefined) return code <= 0x10ffff ? String.fromCodePoint(code) : '';
+  return ANSI_ESCAPES[other] ?? other;
+});
+
 /** text[start] 是 `$'` → 同 singleQuoted，反斜線跳脫下一字（`$'\''` 是一個撇號，#993）；不成對為 null。 */
 function ansiQuoted(text, start) {
   let end = start + 2;
   while (end < text.length && text[end] !== "'") end += text[end] === '\\' ? 2 : 1;
   if (end >= text.length) return null;
-  const literal = text.slice(start + 2, end).replace(ANSI_ESCAPE, (_, hex, u4, u8, octal, other) => {
-    const code = octal ? parseInt(octal, 8) : parseInt(hex ?? u4 ?? u8, 16);
-    if (other === undefined) return code <= 0x10ffff ? String.fromCodePoint(code) : '';
-    return ANSI_ESCAPES[other] ?? other;
-  });
-  return { literal, subs: [], end: end + 1 };
+  if (text.slice(start + 2, end).includes("\\'")) murky.found = true;
+  return { literal: decodeAnsi(text.slice(start + 2, end)), subs: [], end: end + 1 };
 }
 
 /** text[i] 開始一個引號字串（`'…'`、`"…"`、`$'…'`、`$"…"`）→ 讀出它的函式結果；不是引號為 undefined，不成對為 null。 */
@@ -993,11 +1010,8 @@ const configuresHooksPath = part => {
 /** 每一行，接上下一行開頭的字：旗標前的空白可以就是換行。 */
 const lines = part => part.split('\n').map((line, i, all) => (i + 1 < all.length ? `${line}\n${/^\S*/.exec(all[i + 1])[0]}` : line));
 const skipsVerify = part => lines(part).some(line => /\s--no-verify\b/.test(after(line, GIT_WORD)));
-/**
- * `commit` 這個 subcommand。`<rev>^{commit}` 是修訂語法，git 不會把它當 subcommand，不算（retro spay2 78c47587#3：
- * python here-doc 裡的 `'git', …, `${sha}^{commit}`` 和後面另一條 `grep -n '…'` 湊成 `commit -n`）；`^{` 與 `}` 緊貼兩側才算修訂語法。
- */
-const COMMIT_WORD = /(?!(?<=\^\{)commit\})\bcommit(?![-\w])/;
+/** `commit` 這個 subcommand。`<rev>^{commit}` 也算；確定是修訂語法的由 peeled 先換掉。 */
+const COMMIT_WORD = /\bcommit(?![-\w])/;
 const commitsWithDashN = part => lines(part).some(line => {
   const flags = after(after(line, GIT_WORD), COMMIT_WORD).matchAll(/\s-([a-zA-Z]+)(?=[\s()<>]|$)/g);
   return [...flags].some(([, letters]) => letters.includes('n'));
@@ -1072,15 +1086,46 @@ function viewReason(command) {
   return null;
 }
 
+/** 只讀資料、印資料，沒有任何選項會執行程式的指令（sort、rg、sed 有，不列）。 */
+const PRINTS = ['cat', 'head', 'tail', 'wc', 'grep', 'cut', 'tr'];
+
+/**
+ * 「整條指令都是單純查詢」的文法，見 peeled。只收看得懂的字，沒列的字元（反斜線、反引號、`$(`、`#`、萬用字元、單獨的 `&`…）一律不符。
+ * 每個字元只有一種讀法，不會回溯爆炸。
+ */
+const PLAIN_COMMAND = (() => {
+  const literal = String.raw`(?:[\w./:@%+=,~^-]|\^\{\w*\}|'[^']*'|"[^"$\`\\]*")+`;
+  const variable = String.raw`\$(?:[A-Za-z]\w*(?![\w[])|\{[A-Za-z]\w*\})`; // 不含 `$_`：它是上一條指令的最後一個字
+  const word = String.raw`(?:[\w./:@%+=,~^-]|\^\{\w*\}|${variable}|'[^']*'|"(?:[^"$\`\\]|${variable})*")+`;
+  const args = String.raw`(?:[ \t]+(?:2>&1|[12]?>[ \t]?/dev/null|${word})(?=[\s;&|]|$))*`;
+  const git = String.raw`git(?:[ \t]+(?:--no-pager|-C[ \t]+${literal}))*[ \t]+(?:rev-parse|rev-list|cat-file|merge-base|name-rev|describe|ls-tree|show-ref|log|show)`;
+  const step = String.raw`(?:${git}|cd|pwd|ls|echo|true|${PRINTS.join('|')})(?=[\s;&|]|$)${args}`;
+  return new RegExp(String.raw`^\s*${step}(?:[ \t]*(?:&&|\|\|?|;|\n)\s*${step})*[ \t]*;?\s*$`);
+})();
+
+/**
+ * 把修訂語法 `<rev>^{commit}` 換成同義的 `^{}`，`git rev-parse --verify 'HEAD^{commit}' -n` 才不會湊成 `commit -n`（retro spay2 78c47587#3）。
+ * 只看 `^{` 與 `}` 分不出來：`git ${x#^{commit} -n`、`printf 'git ^{commit} -n' | tr -d '^{}' | sh` 執行的是 commit -n。
+ * 所以反過來：整條指令都是列在 PLAIN_COMMAND 的唯讀 git 查詢與只處理文字的指令，沒有指派、替換、here-doc、寫檔，才換；其餘原樣，`commit` 照算。
+ * git 的 `--output`（可縮寫）會寫檔，不算查詢。真的 `git commit` 不在清單裡，換掉也不影響它的判定。
+ */
+function peeled(command) {
+  if (!command.includes('^{commit}') || command.length > 4000) return command;
+  if (/--ou/.test(command.replace(/["']/g, '')) || !PLAIN_COMMAND.test(command)) return command;
+  return command.replaceAll('^{commit}', '^{}');
+}
+
 /**
  * @param {string} command Bash tool 的完整指令
  * @returns {string|null} 命中的繞過方式；未命中為 null
  */
 export function bypassReason(command) {
+  command = peeled(command);
   resetScan(command);
   const seen = viewReason(command);
   if (seen) return seen;
   if (quoteAmbiguity.found) return AMBIGUOUS_QUOTE;
+  if (murky.found && mentionsAnywhere(command) && !runsNoText(command)) return UNCERTAIN_SHAPE;
   if (uncertain.found && rawBypass(command)) return UNCERTAIN_SHAPE;
   return unprovenHeredoc(command) ? UNPROVEN_HEREDOC : null;
 }
@@ -1121,6 +1166,31 @@ function rawBypass(command) {
     commit ||= at >= 0;
   }
   return false;
+}
+
+/**
+ * 原文裡 `git` 之後有沒有繞過的字樣，不切段、也不問 -n 是誰的旗標：比 rawBypass 寬，只在 murky 時用。`$'…'` 的 `\n` 不解開會黏在旗標後面，所以也看解開跳脫的那份。
+ * rawBypass 會把 `xargs git commit -n`、`sh -c git\ commit\ -n` 的 -n 當成 xargs、sh 自己的（OWN_DASH_N）。
+ */
+function mentionsAnywhere(command) {
+  return [command.replace(CONTINUATION, ''), command.replace(CONTINUATION, ' '), decodeAnsi(command)].some(text => {
+    const bare = after(text.replace(/\$?["']|\\/g, ''), /\bgit\b/);
+    return /--no-verify\b|core\.hookspath/i.test(bare) || /(?<![\w-])-[a-zA-Z]*n/.test(after(bare, /\bcommit(?![-\w])/));
+  });
+}
+
+/** 第一個引號、跳脫、展開之前的 `(true)# 註解`：確定是子殼與註解，readStrictly 不收，先換成裡面的指令。 */
+const SUBSHELL_COMMENT = /^((?:[^'"`\\#<$()]*\n)?[ \t]*)\(([\w \t]*)\)#.*/;
+
+/** 整條只有印字、換目錄、讀資料的指令（PLAIN、PRINTS）與幾個 git 子命令，沒有展開、寫檔、here-doc，也沒有會執行文字的字：引號裡的字樣不可能被執行。讀不懂就是 false（read.unsafe 只說 here-doc 本文，不看）。 */
+function runsNoText(command) {
+  const read = readStrictly(command.replace(SUBSHELL_COMMENT, '$1$2'));
+  if (!read || read.heredocs || /[$>]/.test(read.outline) || EXECUTES.test(read.outline)) return false;
+  return read.outline.split(';\n').every(line => {
+    const [name = ''] = line.trim().split(' ');
+    // 其他子命令可能執行選項裡的文字（`difftool -x`、`push --receive-pack`）
+    return /^git (?:commit|status|log|show|diff|add|rev-parse)(?: |$)/.test(line.trim()) || PLAIN.has(name) || PRINTS.includes(name);
+  });
 }
 
 /** bypassReason 的結果：指令有 here-doc 又有繞過 git hook 的字樣，而且證明不了 here-doc 本文是資料，訊息另寫。 */

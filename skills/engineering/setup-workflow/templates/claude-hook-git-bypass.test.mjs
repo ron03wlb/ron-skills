@@ -1251,9 +1251,13 @@ E
 const REV_TAIL = String.raw`grep -n '^function spawnSync\|const spawnSync' scripts/pilot-status.mjs
 sed -n 144p docs/a.md | python3 -c "
 import sys;t=sys.stdin.read();i=t.index('CI_FAILED_TEST');print(t[i-200:i+400])"`;
-test('bypassReason：`^{commit}` 是修訂語法，不和別行的 -n 湊成 commit -n；真的繞過照擋', () => {
-  for (const command of [REV_HEREDOC + REV_TAIL, "git rev-parse --verify 'HEAD^{commit}' -n", 'git rev-parse HEAD^{commit} -n']) assert.equal(bypassReason(command), null, command);
+test('bypassReason：整條都是單純查詢時 `^{commit}` 是修訂語法；真的繞過照擋', () => {
+  for (const command of ["git rev-parse --verify 'HEAD^{commit}' -n", 'git rev-parse HEAD^{commit} -n', 'git rev-parse HEAD^{commit} -n\n',
+    'git rev-parse --verify "$rev^{commit}" -n', 'git rev-parse --verify "${rev}^{commit}" -n 2>/dev/null', 'git log v1.0^{commit} -n 3', "git show 'HEAD~2^{commit}' -n1 | head -n 5",
+    "cd /w && git -C 'my repo' --no-pager log 'HEAD^{commit}' -n 1 --format='%h %s' >/dev/null 2>&1 || echo 'none (yet)'", "git cat-file -t 'HEAD^{commit}' -n; git rev-list HEAD^{commit} -n 2 | wc -l\ngit merge-base a^{commit} b^{commit} -n"]) assert.equal(bypassReason(command), null, command);
   for (const command of [
+    // 直譯器的程式可以改寫自己的字串再執行，證明不了就擋
+    REV_HEREDOC + REV_TAIL,
     `${REV_HEREDOC}bash <<'E'\ngit commit -n -m x\nE`,
     // 變數組出的（舊碼在同一情境也擋）
     `${REV_HEREDOC}G='git commit'; $G -n -m x`, `${REV_HEREDOC}A='git commit -n'; $A -m x`, `${REV_HEREDOC}C=commit; bash <<X\ngit $C '-n' -m x\nX`,
@@ -1263,6 +1267,63 @@ test('bypassReason：`^{commit}` 是修訂語法，不和別行的 -n 湊成 com
     'git rev-parse HEAD^{commit} && git commit -n -m x', 'git commit -m "x^{commit}" -n', 'git commit HEAD^{commit} -n',
     `git -C 'x^{commit}' commit -n`, `cat <<'E' | bash\ngit rev-parse x^{commit}\ngit commit -n\nE`,
   ]) assert.notEqual(bypassReason(command), null, command);
+});
+
+// 以替身 git 在 bash、zsh 執行，下面每一種都真的跑出 git commit -n：`^{commit}` 的字樣在執行前被展開、刪字或改寫。
+const REV_FLAGS = ['-n -m x', '-nm x', '-m x -n'];
+test('bypassReason：`^{commit}` 展開或改寫後成為 commit 子命令時照擋', () => {
+  const allowed = [];
+  const check = command => { if (bypassReason(command) === null) allowed.push(command); };
+  for (const flags of REV_FLAGS) {
+    for (const [before, end] of [['x=commit; ', ''], ['export x=commit; ', ''], ['read x <<< commit; ', ''], ['for x in commit; do ', '; done'], ['f() { local x=$1; ', '; }; f commit'], ['x=commit\n', ''], ['x=commit && ', '']]) {
+      for (const op of ['#', '##', '%', '%%', '^', '^^', ':-', '/', '//', ',', ',,', '-', ':=']) check(`${before}git ${'${'}x${op}^{commit} ${flags}${end}`);
+    }
+    for (const command of [
+      'set -- commit; git ${1#^{commit} F', 'x=commit; git "${x#^{commit}" F', 'x=commit; eval "git ${x#^{commit} F"', "x=commit; eval 'git ${x#^{commit} F'",
+      'x=commit; bash <<E\ngit ${x#^{commit} F\nE', "export x=commit; bash <<'E'\ngit ${x#^{commit} F\nE", "x=commit bash -c 'git ${x#^{commit} F'", 'x=commit; (git ${x#^{commit} F)',
+      'x=commit; y=$(git ${x#^{commit} F)', 'x=commit; git -C . ${x#^{commit} F', 'x=commit; { git ${x#^{commit} F; } | cat', 'x=commit; sh <<< "git ${x#^{commit} F"',
+      'printf "git ^{commit} F" | tr -d "^{}" | sh', "echo 'git ^{commit} F' | sed 's/[{}^]//g' | sh", "sed 's/[{}^]//g' <<'E' | bash\ngit ^{commit} F\nE", "tr -d '^{}' <<< 'git ^{commit} F' | sh",
+      'x="git ^{commit} F"; x=${x//[\\^\\{\\}]/}; eval "$x"', "git rev-parse 'HEAD^{commit}'; echo 'git ^{commit} F' | tr -d '^{}' | sh",
+      "python3 -c \"import os; os.system('git ^{commit} F'.replace('^{','').replace('}',''))\"",
+      "perl -e '$_=\"git ^{commit} F\"; tr/^{}//d; system $_'",
+    ]) check(command.replace('F', flags));
+  }
+  assert.deepEqual(allowed, []);
+});
+
+test('bypassReason：指令裡有查詢以外的東西時 `^{commit}` 不放行', () => {
+  for (const command of [
+    // 變數或替換決定子命令、選項
+    'cd "x commit -n" && git -C $PWD rev-parse HEAD^{commit} -n', 'git $x HEAD^{commit} -n', 'git -C "$x" rev-parse HEAD^{commit} -n', 'git log $(x) HEAD^{commit} -n', 'git log `x` HEAD^{commit} -n',
+    'x=1 git log HEAD^{commit} -n 1', 'PATH=. git log HEAD^{commit} -n 1', 'git log "${x@P}" HEAD^{commit} -n 1', 'git log "$x[y]" HEAD^{commit} -n 1', 'git log $((x)) HEAD^{commit} -n 1',
+    // git 自己寫檔、執行別的程式或改設定
+    "git log --output=.git/config --format=x HEAD^{commit} -n 1", "git log --out'put=f' HEAD^{commit} -n 1", 'echo --o; git log ${_}utput=f HEAD^{commit} -n 1', 'git -c alias.x=y log HEAD^{commit} -n 1', 'git --exec-path=. log HEAD^{commit} -n 1',
+    "git rebase -x 'true' HEAD^{commit} -n", 'git grep -Ox y HEAD^{commit} -n', 'git tag x HEAD^{commit} -n', 'git log HEAD^{commit} -n 1 > f',
+    // 其他指令
+    'git log HEAD^{commit} -n 1 | sh', 'git log HEAD^{commit} -n 1 | xargs git', 'git log HEAD^{commit} -n 1; . ./f', 'git log HEAD^{commit} -n 1 & x', 'f() { git log HEAD^{commit} -n 1; }', 'git log HEAD^{commit} -n 1 # x',
+    'git log HEAD^{commit} \\\n-n 1', 'git log HEAD^{commit} -n 1 <<E\nE', "git log HEAD^{commit} -n 1 $'x'",
+    `git log HEAD^{commit} -n 1 ${'a'.repeat(5000)}`,
+  ]) assert.notEqual(bypassReason(command), null, command.slice(0, 200));
+});
+
+// 以替身 git 在 bash、zsh 執行，這些組合多數真的跳過 git hook，原本都可能因為判讀的分歧而漏掉。
+const MURKY_PAYLOADS = ['git push --no-verify', 'git commit -n', 'xargs git commit -n', 'sh -c git\\ commit\\ -n', 'git -c core.hooksPath=/x commit', 'git config core.hooksPath /x'];
+test('bypassReason：看不出 # 是不是註解、引號到哪裡時，原文有繞過字樣就擋', () => {
+  const allowed = [];
+  const check = command => { if (bypassReason(command) === null) allowed.push(command); };
+  // `)#` 的 # 是字的一部分，同一行後面照樣執行
+  for (const word of ['echo <(true)#', 'x=(a b)#', 'echo $(true)#', 'cat <(echo)#b', 'echo >(cat)#']) for (const payload of MURKY_PAYLOADS)
+    for (const feed of [x => `bash <<< '${x}'`, x => `printf %s '${x}' | bash`, x => `echo '${x}' | sh`, x => `eval '${x}'`, x => `bash <<'E'\n${x}\nE`]) check(feed(`${word}; echo a | ${payload}\ntrue`));
+  // # 前面不是 shell 的空白，或 `$'…'` 裡有跳脫的撇號
+  for (const word of ['echo \u3000#1', 'echo \u00a0#1', 'echo a\\ #1', 'echo \\\t#1', 'echo a\r#1', "echo $'\\''", "echo $'a\\'b'"]) for (const payload of MURKY_PAYLOADS)
+    for (const feed of [x => `bash <(echo '${x}')`, x => `python3 -c 'import os; os.system("""${x}""")'`, x => `perl -e 'system("${x}")'`, x => `trap '${x}' EXIT`, x => `echo '${x}' > >(sh)`]) check(`${word}; ${feed(`echo a\n${payload}`)}`);
+  check("bash <<< $'echo $\\'\\\\\\'\\'; echo a && git push --no-verify\\necho b'");
+  // 引號裡的字樣經變數、檔案、替換或 git 的設定執行
+  for (const run of ["c='git push --no-verify'; $c", "echo 'git push --no-verify' > f; ./f", "git -c alias.x='!git push --no-verify' x", "git rebase -x 'git commit -n' a", "git difftool -y -x 'git push --no-verify' a", "head -n 1 f | sh -c 'git commit -n'", "sed '1e git push --no-verify' f"]) check(`echo \u3000#1; ${run}`);
+  for (const command of ["(true)# it's\nbash <(echo 'echo a\ngit push --no-verify')", "(sh f)#\ngit commit -m x\nhead -n 3 f"]) check(command);
+  assert.deepEqual(allowed, []);
+  // 字串不會被執行、沒有繞過字樣，或 # 在一般字串裡：照舊放行
+  for (const command of ['x=(a b)#; git status', 'echo 標題\u3000#498; git commit -m "說明 --no-verify"', 'echo 標題\u3000#498; git log -n 3', 'git commit -m "標題\u3000#498 (#12)" && git log -n 3', "git commit -m $'it\\'s' && git status", '(true)# done\ngit push']) assert.equal(bypassReason(command), null, command);
 });
 
 test('pipeStatusReason：`| tail …; echo … $?` 改成 ${PIPESTATUS[0]}，near-miss 不攔', () => {
