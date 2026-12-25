@@ -1,22 +1,17 @@
----
-name: learn-professional-topics
-description: Run English-first professional learning sessions with progressive overload, adaptive scoring, and single-variable retraining. Use when learning or reviewing Java, JVM, algorithms and LeetCode, system design, Redis, RabbitMQ, Kafka, or other middleware through active recall rather than passive explanation.
----
+# Coaching and scoring
 
-# Professional Learning Gym
+The method for §4 of [SKILL.md](SKILL.md), applied to the session's one topic after the closed-book attempt. Ask one question at a time, accept mixed Chinese and English, and increase both technical and English pressure only after demonstrated readiness.
 
-Build technical mastery through active recall. Ask one question at a time, accept mixed Chinese and English, and increase both technical and English pressure only after demonstrated readiness.
+## Before teaching
 
-## Start the session
-
-1. Identify one topic, the learner's goal, an optional source or product version, and available time. If only the topic is supplied, default to a 20-minute session.
-2. Keep topics separate. Do not mix topics within one scoring window. If the learner explicitly requests a mixed review, maintain a separate current level, three-checkpoint score window, misconception list, and promotion decision for each topic.
-3. Resume from a supplied Learning Checkpoint. Otherwise start at Level 1.
-4. Require an Anchor Explanation before teaching:
+1. Identify an optional source or product version.
+2. Require an Anchor Explanation before teaching:
 
    `Explain what this is, why it matters, one concrete example, and what you are least certain about.`
 
 Do not explain the concept first. If the learner has no starting knowledge, ask for their best hypothesis.
+
+Keep topics separate: each topic has its own current level, three-checkpoint score window, misconception list, promotion decision, and Learning Checkpoint. Never combine scores across topics.
 
 ## Apply the source policy
 
@@ -60,6 +55,9 @@ Challenge assumptions, counterexamples, edge cases, and weak causal claims. Be i
 - **Java, JVM, and middleware:** mechanism -> application -> trade-off -> failure scenario -> production decision.
 - **LeetCode:** clarification -> brute force -> optimization -> Java implementation -> complexity -> edge cases.
 - **System Design:** requirements -> scale assumptions -> API and data model -> architecture -> bottlenecks -> failure handling -> trade-offs.
+
+## Follow up and give hints
+
 Do not provide a solution before an attempt. When the answer is incomplete, use this hint ladder:
 
 1. Ask a clarifying question.
@@ -83,9 +81,13 @@ Use three scoring checkpoints per stage:
 - For LeetCode, score problem clarification, algorithm and complexity, then Java implementation and edge cases.
 - For System Design, score requirements and scale, architecture and data flow, then failure handling and trade-offs.
 
+### Promotion gate
+
 Advance only when the arithmetic mean of all five dimensions across the latest three checkpoints is strictly above 4.0, the lowest Conceptual accuracy score among those checkpoints is at least 3, and no critical misconception remains unresolved. Do not advance because a fixed number of questions was completed. Do not block advancement solely for minor grammar mistakes.
 
-After a scored response, provide:
+### After a scored response
+
+Provide:
 
 1. `Verdict` - one sentence.
 2. `What worked` - one specific strength.
@@ -121,5 +123,3 @@ Return a compact checkpoint containing:
 - Single variable under test
 - Observed improvement
 - Exact recommended starting point for the next session
-
-For a mixed review, return a separate Learning Checkpoint for each topic. Never combine scores across topics.
