@@ -8,6 +8,9 @@
 // unexpectedHookExits：同樣跑整支 hook，回報 exit code 不是 0 或 2 的形狀；DEEP_SHAPES 是會讓遞迴 parser 爆堆疊的極深形狀（ron-skills #959）：
 // 例外使行程 exit 1，Claude Code 只在 exit 2 才拒絕，exit 1 等於放行。
 import { execFile, spawnSync } from 'node:child_process';
+import { readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 export const HOOK_TIMEOUT_MS = 10_000;
 
@@ -74,6 +77,10 @@ export const SHELL_SHAPES = [
   'A=1 B=2 sed -i.bak -l 5 --line-length=3 --expression s/a/b/ -f x.sed a b',
   'sed', 'sed -n', 'sed -e', 'sed --expression', 'sed -- -n', 'f=$f; f=${f}$f sed "$f" $f',
   'A=1 B=2 bin/check | tail -1',
+  // #1050、#1058、#1060、#1062
+  'bin/check; exit $c', 'if bin/check; then', '{ bin/check; c=$?; exit', 'bin/check || {',
+  '[[ a > b ]]', '[[ a >', '(( a > b', 'echo x > d/f-$s.log; cat d/f-*.log', 'cp a out/ 2>&1; ls out/*', 'a=$a$a; a=$a$a; echo $a*',
+  'grep x docs/a.md | cut -c1-9', '{ cd; grep x docs/a.md | cut -c',
   'A=1 B=2 bin/check 2>&1 | grep -E x | tail -1',
   'a && b || c; d & e | f |& g',
   ';;',
@@ -165,35 +172,65 @@ export const linearShapes = (bytes = 100_000) => {
     .concat(`cat <<E ${fill('ssh ')}\nx\nE`);
 };
 
+/** hookCpu 的逾時。 */
+const CPU_TIMEOUT_MS = 30_000;
+/**
+ * 開子行程的 sh：逾時收到 TERM 時，先把子行程到此用掉的 CPU 時間寫進 $HOOK_CPU_FILE 再殺掉它（#1071）；spawnSync 逾時就關掉管線，寫 stderr 收不到。
+ * 只看牆鐘分不出「迴圈不前進」（CPU 接近逾時）和「行程卡住或排不到 CPU」（幾乎沒用 CPU），後者曾擋下和 hook 無關的改動。
+ */
+const CPU_WATCH = `exec 3<&0
+"$@" <&3 3<&- &
+child=$!
+trap 'ps -o time= -p "$child" > "$HOOK_CPU_FILE"; kill -9 "$child"; exit 124' TERM
+wait "$child"`;
+
+/** `ps -o time=` 的 `[[日-]時:]分:秒[.百分秒]` → 毫秒；讀不出來時 NaN。 */
+export function psTimeMs(text) {
+  const match = /^\s*(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+(?:\.\d+)?)\s*$/.exec(text ?? '');
+  return match ? Math.round((((Number(match[1] ?? 0) * 24 + Number(match[2] ?? 0)) * 60 + Number(match[3])) * 60 + Number(match[4])) * 1000) : NaN;
+}
+
 /**
  * 整支 hook 跑一條 Bash 指令用掉的 CPU 毫秒（含 node 啟動）。量 CPU 而不是牆鐘時間：機器忙時等排程的時間不算（#993，macOS CI 併發時牆鐘是單獨跑的八倍）；
  * `--single-threaded` 讓 V8 的平行編譯與 GC 不另外計入 CPU。
+ * 逾時時錯誤帶子行程用掉的 CPU（#1071）：用不到逾時的一成就是卡住或排不到 CPU，沒有量到 hook，重跑一次；第二次還是這樣，或 CPU 用掉很多，才丟錯。
  * @param {string} script hook 路徑
  * @param {string} command
- * @param {{cwd?: string}} [options]
+ * @param {{cwd?: string, timeout?: number}} [options]
  * @returns {{cpu: number, status: number|null, stderr: string}}
  */
-export function hookCpu(script, command, { cwd } = {}) {
+export function hookCpu(script, command, { cwd, timeout = CPU_TIMEOUT_MS } = {}) {
   const report = "import { writeSync } from 'node:fs'; process.on('exit', () => { const { user, system } = process.cpuUsage(); writeSync(2, `\\n@@CPU ${user + system}`); });";
-  const result = spawnHook(process.execPath, ['--single-threaded', '--import', `data:text/javascript,${encodeURIComponent(report)}`, script], {
-    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', cwd, timeout: 30_000,
+  const cpuFile = join(tmpdir(), `hook-cpu-${process.pid}-${Date.now()}`); // portability-ok: 只寫入再讀回同一個路徑，不比對
+  const measure = () => spawnHook('sh', ['-c', CPU_WATCH, 'sh', process.execPath, '--single-threaded', '--import', `data:text/javascript,${encodeURIComponent(report)}`, script], {
+    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', cwd, timeout, killSignal: 'SIGTERM', env: { ...process.env, HOOK_CPU_FILE: cpuFile }, cpuFile,
   });
+  let result;
+  try { result = measure(); } catch (error) {
+    if (!(error.cpuMs < timeout / 10)) throw error;
+    console.error(`HOOK_STALLED ${error.message.split('\n')[0]}（重跑一次）`);
+    result = measure();
+  }
   const [stderr, micros] = result.stderr.split('\n@@CPU ');
   return { cpu: Number(micros) / 1000, status: result.status, stderr };
 }
 
 /**
- * spawnSync 加上逾時；逾時時丟出寫明指令與 stdin 開頭的錯誤。
+ * spawnSync 加上逾時；逾時時丟出寫明指令與 stdin 開頭的錯誤，帶 cpuFile（CPU_WATCH 寫的）時一起寫明用掉的 CPU（錯誤的 cpuMs）。
  * @param {string} command
  * @param {string[]} args
- * @param {import('node:child_process').SpawnSyncOptions} [options] 可帶 timeout 覆寫 HOOK_TIMEOUT_MS
+ * @param {import('node:child_process').SpawnSyncOptions} [options] 可帶 timeout 覆寫 HOOK_TIMEOUT_MS；cpuFile 是記 CPU 時間的檔，讀完就刪
  */
-export function spawnHook(command, args, options = {}) {
+export function spawnHook(command, args, { cpuFile, ...options } = {}) {
   const timeout = options.timeout ?? HOOK_TIMEOUT_MS;
   const result = spawnSync(command, args, { killSignal: 'SIGKILL', ...options, timeout });
   if (result.error?.code === 'ETIMEDOUT') {
     const input = String(options.input ?? '').slice(0, 300);
-    throw new Error(`hook 子行程 ${timeout}ms 內沒有結束（多半是切字迴圈不前進）：${[command, ...args].join(' ')}\nstdin：${input}`);
+    let cpuMs = NaN;
+    if (cpuFile) { try { cpuMs = psTimeMs(readFileSync(cpuFile, 'utf8')); } catch { /* 沒記到 */ } rmSync(cpuFile, { force: true }); }
+    const reason = Number.isNaN(cpuMs) ? '多半是切字迴圈不前進；CPU 時間不明'
+      : `用了 ${cpuMs}ms CPU：${cpuMs < timeout / 10 ? '卡住或排不到 CPU，不是切字迴圈' : '切字迴圈不前進或耗時不是線性'}`;
+    throw Object.assign(new Error(`hook 子行程 ${timeout}ms 內沒有結束（${reason}）：${[command, ...args].join(' ')}\nstdin：${input}`), { cpuMs });
   }
   return result;
 }

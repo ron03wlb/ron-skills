@@ -10,6 +10,7 @@
 // Bash 也擋（曾有 session 在主 checkout 以 sed -i 改三支追蹤檔，Edit|Write hook 擋不到）：啟發式辨識 sed -i／perl -i、`>`／`>>` 重導向與 tee 的寫入目標，
 // 依指令中的 cd 與 hook 輸入的 cwd 解析相對路徑並展開 `{a,b}`，每個目標用和 Edit|Write 同一個判斷；heredoc 內文與引號內文字不算。eval、子 shell 字串等寫法不在辨識範圍。
 // `$NAME`／`${NAME}` 先用同一條指令裡的賦值、再用 hook 的環境變數代換；`$_` 只取同一條指令前一個指令的最後一個引數（retro 0095107d#3）；
+// `[[ … ]]`、`(( … ))`、`$(( … ))` 裡的 `<`、`>` 是比較或位移，不是重導向（#1058：`[[ "$N" == <-> ]]` 被當成寫入 `]]`）；裡面的 `$( … )` 照指令判斷。
 // 解析不了的（未賦值、`$(…)`、`${X:-y}`）不算寫入目標，
 // 否則 `cat > "$SP/x.md"` 會被接在 cwd 底下誤判成主 checkout 內的新檔（#71）。
 // 主 checkout 切分支也擋（git switch、git checkout -b 或切到其他本機分支，切回它該停的分支放行：adapter `## Detect` 宣告的整合分支，沒宣告時是預設分支）：曾有兩個 session 先後在主 checkout 開分支，
@@ -74,6 +75,22 @@ function stripHeredocs(command) {
 const LITERAL_DOLLAR = '\u0000';
 const literal = word => word.replaceAll(LITERAL_DOLLAR, '$');
 
+/** 這些字之後仍是指令開頭（`if [[ … ]]`、`for (( … ))`）。 */
+const KEEPS_COMMAND = new Set(['if', 'elif', 'then', 'else', 'while', 'until', 'do', 'for', 'time', '!', '{', '(']);
+
+/** 從 start（第一個內文字元）找 `[[` 條件式的 `]]`：前面是空白、後面是字的邊界，引號與命令替換裡的不算；沒有時 -1。 */
+function conditionalEnd(command, start) {
+  for (let i = start; i < command.length; i += 1) {
+    const c = command[i];
+    if (c === '\\') i += 1;
+    else if (c === "'") { i = command.indexOf("'", i + 1); if (i < 0) return -1; }
+    else if (c === '"') i = doubleQuoteEnd(command, i).end;
+    else if (c === '$' && command[i + 1] === '(') i = substitutionEnd(command, i);
+    else if (command.startsWith(']]', i) && /\s/.test(command[i - 1]) && (i + 2 >= command.length || /[\s;&|()<>]/.test(command[i + 2]))) return i;
+  }
+  return -1;
+}
+
 /**
  * 依 shell 引號規則切成 token；運算子（&& || ; | & 換行）與重導向（> >> 2> &>）各自成 token。
  * @returns {Array<{word?: string, op?: string}>}
@@ -81,9 +98,29 @@ const literal = word => word.replaceAll(LITERAL_DOLLAR, '$');
 function tokenize(command) {
   const tokens = [];
   let word = null;
-  const flush = () => { if (word !== null) tokens.push({ word }); word = null; };
+  let atCommand = true;
+  let plainEnd = -1; // 目前這個條件式或算術式的結尾：之前的 `<`、`>` 是一般字元
+  let substitutedUntil = -1; // 條件式裡的 `$( … )`、反引號到這裡為止是指令，照常判斷
+  let conditionals = true; // 往後沒有 `]]`／`))` 時不再重掃，維持線性
+  let arithmetics = true;
+  let nested = 0; // `((` 其實是巢狀子 shell 的次數；太多就不再找，維持線性
+  const flush = () => { if (word !== null) { tokens.push({ word }); atCommand &&= KEEPS_COMMAND.has(word); } word = null; };
+  const op = value => { tokens.push({ op: value }); atCommand = value === ';'; };
   for (let i = 0; i < command.length; i += 1) {
     const c = command[i];
+    const plain = i < plainEnd && i > substitutedUntil;
+    if (plain && c === '$' && command[i + 1] === '(' && command[i + 2] !== '(') substitutedUntil = substitutionEnd(command, i);
+    else if (plain && c === '`') { const end = command.indexOf('`', i + 1); substitutedUntil = end < 0 ? command.length : end; }
+    else if (!plain && conditionals && atCommand && command.startsWith('[[', i) && /\s/.test(command[i + 2] ?? '') && (word === null || /^\(+$/.test(word))) {
+      plainEnd = conditionalEnd(command, i + 2);
+      conditionals = plainEnd >= 0;
+    } else if (!plain && arithmetics && command.startsWith('((', i) && (word === null ? atCommand : word.endsWith('$'))) {
+      const end = substitutionEnd(command, i); // 第二個 `(` 的閉合；下一個字不是 `)` 就是巢狀子 shell（`((a); b)`）
+      arithmetics = end < command.length;
+      if (command[end + 1] === ')') plainEnd = end;
+      else if (++nested > 100) arithmetics = false;
+    }
+    if (i < plainEnd && i > substitutedUntil && (c === '<' || c === '>')) { word = (word ?? '') + c; continue; }
     if (c === "'") { const end = command.indexOf("'", i + 1); if (end < 0) throw new Error('quote'); word = (word ?? '') + command.slice(i + 1, end).replaceAll('$', LITERAL_DOLLAR); i = end; }
     else if (c === '"') {
       // 雙引號裡的 `$( … )`、反引號引號狀態重設（#360）：整段原樣留在字裡，帶著 `$` 或反引號，代換時解析不了、不算寫入目標。
@@ -99,18 +136,18 @@ function tokenize(command) {
     } else if (c === '\\' && command[i + 1] === '\n') i += 1; // 續行：反斜線加換行兩個都去掉，不成字也不分段（#185）
     else if (c === '\\' && i + 1 < command.length) { word = (word ?? '') + (command[i + 1] === '$' ? LITERAL_DOLLAR : command[i + 1]); i += 1; }
     else if (/\s/.test(c) && c !== '\n') flush();
-    else if (c === '\n' || c === ';') { flush(); tokens.push({ op: ';' }); }
+    else if (c === '\n' || c === ';') { flush(); op(';'); }
     else if (c === '&' || c === '|') {
       flush();
-      if (c === '&' && command[i + 1] === '>') { tokens.push({ op: '>' }); i += command[i + 2] === '>' ? 2 : 1; continue; }
+      if (c === '&' && command[i + 1] === '>') { op('>'); i += command[i + 2] === '>' ? 2 : 1; continue; }
       if (command[i + 1] === c) i += 1;
-      tokens.push({ op: ';' });
+      op(';');
     } else if (c === '>') {
       if (word !== null && /^\d$/.test(word)) word = null; else flush();
       if (command[i + 1] === '>') i += 1;
       if (command[i + 1] === '&') { i += 1; continue; }
-      tokens.push({ op: '>' });
-    } else if (c === '<') { flush(); if (command[i + 1] === '<') i += 1; tokens.push({ op: '<' }); }
+      op('>');
+    } else if (c === '<') { flush(); if (command[i + 1] === '<') i += 1; op('<'); }
     else if (c === '~' && (word === null || /^[A-Za-z_][A-Za-z0-9_]*=$/.test(word)) && (i + 1 === command.length || /[\s/;&|<>]/.test(command[i + 1]))) word = `${word ?? ''}\${HOME}`;
     else word = (word ?? '') + c;
   }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
-// Claude Code Bash PreToolUse hook：擋下五種 agent 反覆踩、錯誤訊息又不指向原因的 Bash 寫法（#444、#428、#479、#571、#636）。
+// Claude Code Bash PreToolUse hook：擋下六種 agent 反覆踩、錯誤訊息又不指向原因的 Bash 寫法（#444、#428、#479、#571、#636、#1050）。
 // 1. heredoc 分隔字沒加引號（#444）：`cat > f.md <<EOF` 的內文 bash 與 zsh 都照命令替換處理，內文裡 Markdown 的 `` `git cherry-pick 84554ca` ``
 //    會被當命令執行，輸出換進檔案、命令本身也真的跑了（retro-418.md 的內文被吃掉三段）。分隔字有任何引號（`'EOF'`、`"EOF"`、`\EOF`、`E"OF"`）內文就不展開。
 //    命中：`<<WORD`／`<<-WORD`（不是 `<<<` here-string，不在引號、註解或 `$(( … ))` 裡）的分隔字沒引號，且內文含沒跳脫的反引號或 `$(`。
@@ -14,14 +14,24 @@
 //    命中的詞常在截斷處之後，印出來的那行看不到它，agent 誤判沒有殘留。命中：同一條管線裡 grep（egrep／fgrep／rg）的搜尋目標
 //    有文件類路徑（`docs`、`…/docs/…`、`*.md`、`GLOSSARY`，或 `--include=*.md`），後面接 `cut -c`／`cut -b`、`head -c` 或 awk 的 `substr(`。
 //    `cut -d… -f…`（欄位切）、`head -n`、grep 程式碼目錄都不擋。
+//    沒有切掉任何命中詞就不擋（#1062：近一半是誤擋）：字面的 `grep … <檔案> | cut -c1-N` 由 hook 自己跑一次同樣的 grep，每一行的命中詞都在前 N 個 bytes 內就放行
+//    （BSD 的 `cut -c` 數字元、GNU 數 bytes，取較短的）。拆不出來的（變數、沒加引號的萬用字元、`-A`／`-B`／`-C`、`-v`、`head -c`、`substr`、讀檔失敗、
+//    太慢、前面有唯讀以外的指令，它可能改過那個檔）照擋。
 // 5. `git commit` 的訊息主旨以 `#` 開頭（`#395 Push gate：…`，#636）：commit-msg 的 check-commit-message.mjs（與 git 的 strip cleanup）
 //    把 `#` 開頭的行當註解刪掉，內文第一行頂上來當主旨，於是報 `COMMIT_MSG_SECOND_LINE`、提示加空行，指錯方向；
 //    而且要等 pre-commit 跑完檢查子集才擋。這裡在 commit 之前就擋。命中：簡單指令（去掉 `VAR=…` 與前綴、git 的 `-C`／`-c` 等全域選項後）
 //    是 `git commit`，訊息第一個非空行以 `#` 開頭：`-m`／`--message` 的值（含 `"$(cat <<'EOF' … EOF)"`）、`-F -` 時該指令的 heredoc、
 //    `-F <檔>` 時讀該檔（相對路徑依 hook 輸入的 cwd 與 `git -C`；讀不到就放行）。只看主旨，內文行以 `#` 開頭不擋。
+// 6. `run_in_background` 的 `bin/check` 後面以 `;` 或換行接別的指令（`bin/check > x.log 2>&1; echo "exit $?"; tail -4 x.log`，#1050）：
+//    背景工作的 exit code 是最後一個指令的，沒過的檢查通知成 `completed (exit code 0)`，兩個 session 都照通知當成通過。
+//    命中：後面還有別的指令，而且沒有還原 exit code，前面也沒有 `set -e`。`&&` 接的不擋：檢查沒過時不會跑，exit code 仍是檢查的。
+//    算還原的只有：緊接著 `c=$?` 而後面有 `exit $c`、緊接著 `exit $?`、`|| exit 1`／`|| { …; exit 1; }`、`if bin/check` 之後有 `exit <非 0>`（exit 換成 return 也算）。
+//    `$?` 只在緊接檢查時才是檢查的結果，隔了一個指令就不是。
 // 命中時 exit 2，stderr 用繁體中文說明原因與改法；輸入不合法或不是 Bash 時 exit 0 不輸出。
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { doubleQuoteEnd, substitutionEnd } from './lib/shell-quote.mjs';
 
@@ -31,7 +41,13 @@ const SEPARATORS = new Set([';', '|', '&', '(', ')', '\n']);
 /** 內文會被 bash 當命令替換執行：含沒跳脫的反引號或 `$(`。 */
 const substitutes = body => /`|\$\(/.test(body.replace(/\\[\s\S]/g, ''));
 
-/** 掃描指令：每個 heredoc（分隔字、有沒有引號、內文）與每個簡單指令的字（引號已去掉）。 */
+/** 雙引號裡 shell 會改寫的內容：變數、命令替換、反引號、跳脫的 `"` 與反斜線。 */
+const REWRITTEN = /[$`]|\\["\\\n]/;
+
+/**
+ * 掃描指令：每個 heredoc（分隔字、有沒有引號、內文）與每個簡單指令的字（引號已去掉）。
+ * 簡單指令另帶 after（後面的分隔字）、targets（重導向目標）與 dynamic（有 shell 會改寫的字：變數、沒加引號的萬用字元或 `~`，字面不等於實際引數）。
+ */
 function scan(command) {
   const heredocs = [];
   const simple = [];
@@ -41,13 +57,22 @@ function scan(command) {
   const pending = [];
   let target = false;
   /** 重導向的目標（`> f`、`2>&1` 的 `1`）不算指令的字。 */
-  const endWord = () => { if (inWord) { if (target) target = false; else words.push(word); } word = ''; inWord = false; };
-  const endCommand = (piped = false) => { endWord(); target = false; if (words.length) { if (piped) words.piped = true; simple.push(words); } words = []; };
+  const endWord = () => { if (inWord) { if (target) { target = false; (words.targets ??= []).push(word); } else words.push(word); } word = ''; inWord = false; };
+  const endCommand = (after = '') => {
+    endWord();
+    target = false;
+    if (words.length) {
+      if (after === '|') words.piped = true;
+      words.after = after;
+      simple.push(words);
+    } else if (simple.at(-1)?.after === ')') simple.at(-1).after = after; // `(…);`：子 shell 後面的分隔字
+    words = [];
+  };
   let i = 0;
   while (i < command.length) {
     const c = command[i];
     if (c === '\n') {
-      endCommand();
+      endCommand(c);
       i++;
       while (pending.length) {
         const doc = pending.shift();
@@ -77,6 +102,7 @@ function scan(command) {
       const quoted = doubleQuoteEnd(command, i);
       word += command.slice(i + 1, quoted.end);
       inWord = true;
+      if (REWRITTEN.test(command.slice(i + 1, quoted.end))) words.dynamic = true;
       for (const inner of quoted.commands) {
         const sub = scan(inner);
         heredocs.push(...sub.heredocs);
@@ -130,10 +156,11 @@ function scan(command) {
       continue;
     }
     if (c === '&' && command[i + 1] === '>') { endWord(); i += 2; target = true; continue; }
-    if (c === '|' && command[i + 1] === '|') { endCommand(); i += 2; continue; }
-    if (c === '|') { endCommand(true); i += command[i + 1] === '&' ? 2 : 1; continue; }
-    if (SEPARATORS.has(c)) { endCommand(); i++; continue; }
+    if ((c === '|' || c === '&') && command[i + 1] === c) { endCommand(c + c); i += 2; continue; }
+    if (c === '|') { endCommand('|'); i += command[i + 1] === '&' ? 2 : 1; continue; }
+    if (SEPARATORS.has(c)) { endCommand(c); i++; continue; }
     if (c === ' ' || c === '\t') { endWord(); i++; continue; }
+    if (/[$`*?[{]/.test(c) || ('~='.includes(c) && !inWord)) words.dynamic = true;
     word += c;
     inWord = true;
     i++;
@@ -213,16 +240,105 @@ function truncates(args) {
   return false;
 }
 
-/** 同一條管線裡 grep 文件、後面又把每行截短（回傳 grep 那個簡單指令，字以空白相接）。 */
-export function truncatedDocGrep(command) {
+/** 中間只挑行、不改行內容的指令：`head -20`、`tail -n 5`、`sort -u`。 */
+const picksLines = args => /^(?:head|tail|sort)$/.test(args[0]) && !truncates(args);
+/** 不改檔的指令（重導向另外看）；其他指令看不出會改什麼（`git pull`、`node x.mjs`），一律當成可能改過。 */
+const READERS = new Set([...GREPS, 'cat', 'ls', 'head', 'tail', 'wc', 'echo', 'pwd', 'cd']);
+const readsOnly = words => {
+  const [name, sub] = words.slice(commandIndex(words));
+  return name === undefined || READERS.has(name) || (name === 'git' && ['status', 'log', 'rev-parse'].includes(sub));
+};
+const GREP_TIMEOUT_MS = 1500;
+
+/** `cut -c1-N` 的 N（`-c 1-N`、`-b1-N`、`-c-N` 也算）；其他形狀 null。 */
+function cutWidth(args) {
+  const match = /^cut (?:-[cb] ?|--(?:characters|bytes)[= ])1?-(\d+)$/.exec(args.join(' '));
+  return match ? Number(match[1]) : null;
+}
+
+/** 簡單指令 at 執行時的目錄；前面的 cd 看不出目標、或可能在子 shell 裡時 null。 */
+function dirAt(simple, at, command, cwd) {
+  let dir = cwd;
+  for (const words of simple.slice(0, at)) {
+    if (words[0] !== 'cd') {
+      if (words.some(word => /^(?:cd|pushd|popd)$/.test(word))) return null; // `{ cd x`、`command cd x`
+      continue;
+    }
+    if (words.dynamic || words.length !== 2 || words[1] === '-' || command.includes('(')) return null;
+    dir = resolve(dir, words[1]);
+  }
+  return dir;
+}
+
+/** 前面的指令可能改過 grep 要讀的檔：有唯讀以外的指令，或重導向的目標就是它（或上下層目錄）、看不出是哪裡。 */
+function touched(simple, at, files, dir) {
+  const overlaps = word => {
+    const path = resolve(dir, word.replace(/^~(?=\/)/, homedir()));
+    return files.some(file => file === path || file.startsWith(join(path, '/')) || path.startsWith(join(file, '/')));
+  };
+  return simple.slice(0, at).some(words => !readsOnly(words) || (words.targets ?? []).some(word => /[$`*?{]/.test(word) || overlaps(word)));
+}
+
+/**
+ * 字面的 `grep … <檔案>` 照樣跑一次，看截到前 width 個 bytes 會不會切掉命中詞。
+ * @returns {{safe: boolean, line?: string}} safe：每個命中詞都看得到；line 是第一個被切掉的 `檔名:行號`（看得出來時）
+ */
+function matchesVisible(args, width, cwd) {
+  // 只收不影響「一行輸出對一個命中行」的選項
+  for (let i = 1; i < args.length && args[i] !== '--'; i++) {
+    if (args[i] === '-e') i++;
+    else if (args[i].startsWith('-') && !/^-[nHhrREFGiwxsI]+$/.test(args[i]) && !/^--include=/.test(args[i])) return { safe: false };
+  }
+  const env = { ...process.env, GREP_COLORS: 'mt=01;31:ms=01;31:mc=01;31:sl=:cx=:fn=:ln=:bn=:se=' };
+  delete env.GREP_COLOR;
+  delete env.GREP_OPTIONS;
+  const grep = extra => spawnSync(args[0], [extra, ...args.slice(1)], { cwd, env, input: '', timeout: GREP_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 });
+  const result = grep('--color=always');
+  if (result.error || (result.status !== 0 && result.status !== 1)) return { safe: false };
+  // latin1：一個字元一個 byte
+  const cut = result.stdout.toString('latin1').split('\n').findIndex(line => {
+    let length = 0; // 去掉色碼後的長度
+    let matched = 0; // 最後一個命中詞的結尾
+    let inside = false;
+    for (const [part] of line.matchAll(/\x1b\[[\d;]*[mK]|\x1b|[^\x1b]+/g)) {
+      if (part.length === 1 || part[0] !== '\x1b') length += part.length;
+      else if (part === '\x1b[01;31m') inside = true;
+      else if (/^\x1b\[0?m$/.test(part)) inside = false;
+      if (inside) matched = length;
+    }
+    return length > width && (matched === 0 || matched > width);
+  });
+  if (cut < 0) return { safe: true };
+  const named = grep('-nH').stdout?.toString('utf8').split('\n')[cut];
+  return { safe: false, line: /^(.+?:\d+):/.exec(named ?? '')?.[1] };
+}
+
+/**
+ * 同一條管線裡 grep 文件、後面又把每行截短（回傳 { command, line }：grep 那個簡單指令，字以空白相接；line 是看得出來時第一個被切掉的 `檔名:行號`）。
+ * 字面的 `grep … | cut -c1-N` 而且沒有切掉任何命中詞時不算（#1062）。
+ */
+export function truncatedDocGrep(command, { cwd = process.cwd() } = {}) {
   const { simple } = scan(command);
   const hits = [];
+  const visible = (at, rest) => {
+    const args = simple[at];
+    const cutter = rest.findIndex(truncates);
+    const width = cutWidth(rest[cutter]);
+    if (args.dynamic || simple[at + 1 + cutter].dynamic || !/^[ef]?grep$/.test(args[0]) || width === null) return { safe: false };
+    if (!rest.slice(0, cutter).every(picksLines) || rest.slice(cutter + 1).some(truncates)) return { safe: false };
+    const dir = dirAt(simple, at, command, cwd);
+    if (dir === null || touched(simple, at, args.slice(1).map(word => resolve(dir, word)), dir)) return { safe: false };
+    return matchesVisible(args, width, dir);
+  };
   for (let start = 0; start < simple.length;) {
     let end = start;
     while (simple[end].piped && end + 1 < simple.length) end++;
     const pipeline = simple.slice(start, end + 1).map(words => words.slice(commandIndex(words)));
     pipeline.forEach((args, k) => {
-      if (GREPS.has(args[0]) && grepsDocs(args) && pipeline.slice(k + 1).some(truncates)) hits.push(args.join(' '));
+      if (GREPS.has(args[0]) && grepsDocs(args) && pipeline.slice(k + 1).some(truncates)) {
+        const { safe, line } = visible(start + k, pipeline.slice(k + 1));
+        if (!safe) hits.push({ command: args.join(' '), line });
+      }
     });
     start = end + 1;
   }
@@ -294,6 +410,54 @@ export function hashSubjectCommits(command, { cwd = process.cwd(), readFile = pa
   return hits;
 }
 
+/** 接在後面也不改變 exit code 的收尾字。 */
+const CLOSERS = new Set(['fi', 'done', '}', 'esac']);
+
+/** `set -e`、`set -euo pipefail`、`set -o errexit`。 */
+const setsErrexit = words => words[0] === 'set' && (words.slice(1).some(word => /^-[a-zA-Z]*e/.test(word)) || words.includes('errexit'));
+
+/** 指令前面的關鍵字（`{ bin/check`、`if ! bin/check`）。 */
+const KEYWORDS = new Set(['{', '!', 'if', 'elif', 'while', 'until', 'then', 'else', 'do']);
+const CONDITIONS = new Set(['if', 'elif', 'while', 'until']);
+
+/** `exit <arg>`／`return <arg>` 的 arg；不是這種指令時 null。 */
+function exitArg(words) {
+  const args = words.slice(words.findIndex(word => !KEYWORDS.has(word)));
+  return /^(?:exit|return)$/.test(args[0]) ? args[1] ?? '' : null;
+}
+const failsLater = later => later.some(words => /^(?:[1-9]|\$)/.test(exitArg(words) ?? ''));
+
+/** 檢查（簡單指令 check）沒過時，後面的指令 later 有沒有讓整串以非 0 結束。 */
+function restoresExit(check, later) {
+  if (check.some(word => CONDITIONS.has(word))) return failsLater(later);
+  // `check && … || exit 1`、`check || { …; exit 1; }`
+  let at = 0;
+  for (let after = check.after; after === '&&' || after === '||'; after = later[at++]?.after) {
+    if (after !== '||') continue;
+    if (/^[1-9]/.test(exitArg(later[at] ?? []) ?? '')) return true;
+    if (later[at]?.[0] === '{' && failsLater(later.slice(at))) return true;
+  }
+  const next = later.findIndex(words => !CLOSERS.has(words[0]));
+  if (next < 0) return false;
+  if (exitArg(later[next]) === '$?') return true;
+  const name = /^(\w+)=\$\?$/.exec(later[next].join(' '))?.[1];
+  return name !== undefined && later.slice(next + 1).some(words => [`$${name}`, `\${${name}}`].includes(exitArg(words)));
+}
+
+/** 後面以 `;` 或換行接了別的指令、又沒有還原 exit code 的 `bin/check`（回傳該簡單指令，字以空白相接）；只對背景跑的指令有意義。 */
+export function maskedBackgroundCheck(command) {
+  const { simple } = scan(command);
+  const isCheck = words => {
+    const args = words.slice(words.findIndex(word => !KEYWORDS.has(word)));
+    return /(?:^|\/)bin\/check$/.test(args[commandIndex(args)] ?? '');
+  };
+  return simple.filter((words, at) => {
+    if (!isCheck(words) || simple.slice(0, at).some(setsErrexit)) return false;
+    const later = simple.slice(at + 1);
+    return later.some((next, i) => /[;\n]/.test(simple[at + i].after) && !CLOSERS.has(next[0])) && !restoresExit(words, later);
+  }).map(words => words.join(' '));
+}
+
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isMain) {
   let input;
@@ -304,9 +468,11 @@ if (isMain) {
   const heredocs = unquotedHeredocs(command);
   const views = ghViewCommentsWithoutJson(command);
   const piped = checkPiped(command);
-  const truncated = truncatedDocGrep(command);
-  const hashed = hashSubjectCommits(command, typeof input.cwd === 'string' ? { cwd: input.cwd } : {});
-  if (!heredocs.length && !views.length && !piped.length && !truncated.length && !hashed.length) process.exit(0);
+  const where = typeof input.cwd === 'string' ? { cwd: input.cwd } : {};
+  const truncated = truncatedDocGrep(command, where);
+  const hashed = hashSubjectCommits(command, where);
+  const masked = input.tool_input.run_in_background === true ? maskedBackgroundCheck(command) : [];
+  if (!masked.length && !heredocs.length && !views.length && !piped.length && !truncated.length && !hashed.length) process.exit(0);
   const lines = [];
   if (heredocs.length) lines.push(
     `heredoc 的分隔字沒加引號（${heredocs.map(d => `<<${d.tag}`).join('、')}），內文又含反引號或 $(：bash 會把內文裡 Markdown 的行內碼當命令替換執行，`,
@@ -319,10 +485,14 @@ if (isMain) {
   );
   if (piped.length) lines.push(
     `\`${piped[0]}\` 接了管線：exit code 是管線最後一個指令的（tail 一律 0），背景跑時輸出還可能是空的，結果行與 exit 都拿不到（#479）。`,
-    '改成 `bin/check > <log> 2>&1; echo exit=$?; tail -1 <log>`，只讀 log 的最後一行；真要接管線先 `set -o pipefail`。',
+    '改成 `bin/check > <log> 2>&1; c=$?; tail -1 <log>; exit $c`，只讀 log 的最後一行；真要接管線先 `set -o pipefail`。',
+  );
+  if (masked.length) lines.push(
+    `背景跑的 \`${masked[0]}\` 後面還接了別的指令：完成通知的 exit code 是最後一個指令的，檢查沒過也會寫成 exit code 0，看起來像通過（#1050）。`,
+    '檢查後面什麼都不接最簡單：`bin/check > <log> 2>&1`，收到通知再讀 log；要接就緊接著存 exit code：`bin/check > <log> 2>&1; c=$?; tail -4 <log>; exit $c`。',
   );
   if (truncated.length) lines.push(
-    `\`${truncated[0]}\` 的結果接了截斷（cut -c／head -c／substr）：文件的條目是單行長條目，命中的詞可能剛好在截斷處之後被切掉，看起來像沒有殘留（#571）。`,
+    `\`${truncated[0].command}\` 的結果接了截斷（cut -c／head -c／substr）：文件的條目是單行長條目，${truncated[0].line ? `${truncated[0].line} 的命中詞就在截斷處之後` : '命中的詞可能剛好在截斷處之後被切掉'}，看起來像沒有殘留（#571）。`,
     "改用 `node scripts/doc-excerpt.mjs '<regex>' <檔案或目錄>...`，它以命中處為中心截取前後文。",
     '它的目錄參數只搜 *.md：要查程式目錄就不要用它，改成拿掉截斷的 grep（`grep -l` 只列檔名，或把輸出導到檔案再讀）（#1016）。',
   );

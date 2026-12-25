@@ -72,8 +72,8 @@
     },
     "scripts/claude-hook-bash-pitfalls.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-bash-pitfalls.mjs",
-      "commit": "5f9b3f52562ebaf80aab0e7a9c54bccc3801f780",
-      "sha256": "ad20c02c0c33629108f31a92bcf5dfcc0d198a1c9eec410fa73b6d9167cdaf4c"
+      "commit": "ccb6caaeadec4b2957ac7a0503498af897751a99",
+      "sha256": "bdd0d4f830d7313042e8990033c39593456570c88c2cc3c055df821645c3aa88"
     },
     "scripts/claude-hook-language.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-language.mjs",
@@ -82,8 +82,8 @@
     },
     "scripts/claude-hook-main-checkout.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-main-checkout.mjs",
-      "commit": "7481d67665425094ea1ae085f1f631120c7ccbe1",
-      "sha256": "04e19561f7b2b8f0f00ba90d42331b62ce710ca019e33c4c477e562dc508d2fb"
+      "commit": "ccb6caaeadec4b2957ac7a0503498af897751a99",
+      "sha256": "d56d0871c6f07035f1ab316687143c87fbc7accb255d622688e93f78e55312b3"
     },
     "scripts/claude-hook-tab-state.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-tab-state.mjs",
@@ -97,8 +97,8 @@
     },
     "scripts/claude-hook-zsh-equals.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-zsh-equals.mjs",
-      "commit": "d8297ce2db646c40bd2a264793edc018c8f23ceb",
-      "sha256": "3364078ea0ebb7507d8b758cc232f8b1c1d6e9960f71dfff7340528cc9fe1071"
+      "commit": "ccb6caaeadec4b2957ac7a0503498af897751a99",
+      "sha256": "6b99125ded53b2733953a9a21bd56500b0c267c9d904a5b7b3f9dcb7ca937fec"
     },
     "scripts/doc-excerpt.mjs": {
       "template": "skills/engineering/setup-workflow/templates/doc-excerpt.mjs",

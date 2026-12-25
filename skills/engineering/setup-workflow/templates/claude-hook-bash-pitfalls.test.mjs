@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { join } from 'node:path';
-import { checkPiped, ghViewCommentsWithoutJson, hashSubjectCommits, truncatedDocGrep, unquotedHeredocs } from './claude-hook-bash-pitfalls.mjs';
+import { checkPiped, ghViewCommentsWithoutJson, hashSubjectCommits, maskedBackgroundCheck, truncatedDocGrep, unquotedHeredocs } from './claude-hook-bash-pitfalls.mjs';
 
 const HOOK = fileURLToPath(new URL('./claude-hook-bash-pitfalls.mjs', import.meta.url));
 const run = input => spawnHook('node', [HOOK], { input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8' });
@@ -71,7 +71,7 @@ test('bin/check 接管線、沒有 pipefail：exit 2，說明 exit 是 tail 的�
   const result = bash('bin/check 2>&1 | tail -3');
   assert.equal(result.status, 2);
   assert.match(result.stderr, /bin\/check 2>&1 \| tail|`bin\/check`/);
-  assert.match(result.stderr, /bin\/check > <log> 2>&1; echo exit=\$\?; tail -1 <log>/);
+  assert.match(result.stderr, /bin\/check > <log> 2>&1; c=\$\?; tail -1 <log>; exit \$c/);
   assert.match(result.stderr, /pipefail/);
   for (const command of [
     'kill 506539; cd /home/ron/orca/workspaces/ron-skills/issue-356 && bin/check 2>&1 | tail -1',
@@ -103,12 +103,15 @@ test('bin/check 導到 log、有 pipefail／PIPESTATUS、|| 或只是讀 bin/che
 // #571：#402 worker（session 6c132d80 第 243 行）跑這條，issue-run-landing.md:16 真正命中的 `STOP local-checks-timeout` 在第 160 字元之後被切掉，判定沒有殘留。
 const ISSUE_571 = 'grep -rn "local-checks\\|ci-not-started" docs/agents GLOSSARY.md docs/adr 2>/dev/null | cut -c1-160';
 
-test('grep 文件後接 cut -c／head -c／awk substr：exit 2，改用 doc-excerpt（#571）', () => {
+test('grep 文件後接 cut -c／head -c／awk substr：exit 2，改用 doc-excerpt（#571）', t => {
   const result = bash(ISSUE_571);
   assert.equal(result.status, 2);
   assert.match(result.stderr, /#571/);
   assert.match(result.stderr, /node scripts\/doc-excerpt\.mjs '<regex>' <檔案或目錄>\.\.\./);
-  assert.deepEqual(truncatedDocGrep(ISSUE_571), ['grep -rn local-checks\\|ci-not-started docs/agents GLOSSARY.md docs/adr']);
+  assert.deepEqual(truncatedDocGrep(ISSUE_571).map(hit => hit.command), ['grep -rn local-checks\\|ci-not-started docs/agents GLOSSARY.md docs/adr']);
+  // 檔案讀不到就看不出有沒有切掉命中詞；不用執行目錄，免得從 repo 根目錄跑時真的讀到檔案
+  const empty = mkdtempSync(join(realTmpdir(), 'bash-pitfalls-571-'));
+  t.after(() => rmSync(empty, { recursive: true, force: true }));
   for (const command of [
     "grep -n foo docs/agents/issue-run.md | cut -c 1-200",
     "cd x && grep -rn foo docs | sort | cut -b1-120",
@@ -116,7 +119,7 @@ test('grep 文件後接 cut -c／head -c／awk substr：exit 2，改用 doc-exce
     "LC_ALL=C grep -rn foo . --include=*.md | cut -c1-100",
     "rg -n foo skills/x/SKILL.md | awk '{print substr($0, 1, 160)}'",
     "grep -n foo -- GLOSSARY.md | cut --characters=1-80",
-  ]) assert.equal(bash(command).status, 2, command);
+  ]) assert.equal(run({ tool_name: 'Bash', cwd: empty, tool_input: { command } }).status, 2, command);
 });
 
 test('截斷提示寫明 doc-excerpt 的目錄參數只搜 *.md，程式目錄改用不截斷的 grep（#1016）', () => {
@@ -138,6 +141,113 @@ test('欄位切、head -n、grep 程式碼、沒截斷、引號裡的字放行�
     'echo "grep -rn foo docs | cut -c1-160"',
     "node scripts/doc-excerpt.mjs 'local-checks' docs/agents/*.md | cut -c1-300",
   ]) assert.equal(bash(command).status, 0, command);
+});
+
+/** 暫存 cwd：短行、命中詞在前面與在截斷處之後的長行。 */
+function docs1062(t) {
+  const cwd = mkdtempSync(join(realTmpdir(), 'bash-pitfalls-1062-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, 'docs'));
+  const pad = '字'.repeat(300);
+  writeFileSync(join(cwd, 'docs/short.md'), 'a target b\n');
+  writeFileSync(join(cwd, 'docs/x.md'), `- **Retro.** ${pad}\n`);
+  writeFileSync(join(cwd, 'docs/late.md'), `early target ${pad}\n${pad} target\n`);
+  writeFileSync(join(cwd, 'docs/twice.md'), `target ${pad} other\n`);
+  writeFileSync(join(cwd, 'docs/wide.md'), `${'字'.repeat(40)}target ${pad}\n`);
+  return cwd;
+}
+
+// #1062：這條規則近一半是誤擋，命中詞根本沒有被切掉。
+test('grep 文件接 cut -c1-N：沒有切掉任何命中詞時放行，切掉一個就擋並指出是哪一行（#1062）', t => {
+  const cwd = docs1062(t);
+  const at = command => run({ tool_name: 'Bash', cwd, tool_input: { command } });
+  for (const command of [
+    'grep -n target docs/short.md | cut -c1-160',
+    "grep -nE '^- \\*\\*(Retro|Review)' docs/x.md | cut -c1-120",
+    'grep -rn early docs | head -20 | cut -c 1-160 | head',
+    `cd ${cwd}/docs && grep -n early late.md | cut -b1-60`,
+    'grep -n missing docs/late.md | cut -c1-20',
+    'cat docs/short.md; grep -n -e target -- docs/short.md 2>/dev/null | cut -c-80',
+    'grep -n target docs/wide.md | cut -c1-200',
+    'git status --short; grep -n target docs/short.md | cut -c1-160',
+    'f=x; pwd; grep -n target docs/short.md | cut -c1-160',
+  ]) { const result = at(command); assert.equal(result.status, 0, `${command}\n${result.stderr}`); }
+  for (const command of [
+    'grep -n target docs/late.md | cut -c1-160', // 兩個命中行只有一行被切掉
+    "grep -nE 'target|other' docs/twice.md | cut -c1-160", // 同一行有一個命中詞看不到
+    'grep -n target docs/wide.md | cut -c1-60', // macOS 數字元看得到，GNU 數 bytes 看不到：取較短的
+    'grep -n "$p" docs/short.md | cut -c1-160',
+    'grep -n $p docs/short.md | cut -c1-160',
+    'grep -n -A25 target docs/short.md | cut -c1-160',
+    'grep -nv other docs/short.md | cut -c1-160',
+    'grep -n target docs/*.md | cut -c1-9000',
+    'grep -n target docs/short.md | head -c 2000',
+    'grep -n target docs/short.md | cut -c5-160',
+    'grep -n target docs/short.md docs/none.md | cut -c1-160',
+    'grep -n target docs/short.md | tr a b | cut -c1-160',
+    'cd "$D" && grep -n target docs/short.md | cut -c1-160',
+    'node gen.mjs >> docs/short.md; grep -n target docs/short.md | cut -c1-160',
+    "sed -i '' s/a/b/ docs/short.md; grep -n target docs/short.md | cut -c1-160",
+    // 看不出會改什麼的指令
+    'git pull; grep -n target docs/short.md | cut -c1-160',
+    'node gen.mjs && grep -n target docs/short.md | cut -c1-160',
+    "python3 - <<'PY'\nopen('docs/short.md', 'w')\nPY\ngrep -n target docs/short.md | cut -c1-160",
+    // cd 不在指令開頭
+    '{ cd /tmp; grep -n target docs/short.md | cut -c1-160; }',
+    'command cd /tmp; grep -n target docs/short.md | cut -c1-160',
+  ]) assert.equal(at(command).status, 2, command);
+  assert.match(at('grep target docs/late.md | cut -c1-160').stderr, /docs\/late\.md:2 的命中詞就在截斷處之後/);
+});
+
+// #1050、session af4060b1：通知寫 completed (exit code 0)，輸出檔其實是 CHECK_FAIL。
+const MASKED = 'bin/check > x.log 2>&1; echo "exit $?"; tail -4 x.log';
+
+test('背景跑的 bin/check 後面接別的指令而沒有還原 exit code：exit 2，給 exit $c 的寫法（#1050）', () => {
+  const background = (command, value = true) => run({ tool_name: 'Bash', tool_input: { command, run_in_background: value } });
+  const result = background(MASKED);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /#1050/);
+  assert.match(result.stderr, /bin\/check > <log> 2>&1; c=\$\?; tail -4 <log>; exit \$c/);
+  assert.deepEqual(maskedBackgroundCheck(MASKED), ['bin/check']);
+  for (const command of [
+    'cd /x && bin/check --upstream > x.log 2>&1\ntail -1 x.log',
+    'bin/check > x.log 2>&1; c=$?; tail -4 x.log',
+    'bin/check > x.log 2>&1; tail -4 x.log; exit 0',
+    'bin/check > x.log && echo ok; tail x.log',
+    '(cd x; bin/check > x.log); tail x.log',
+    // `$?` 已經不是檢查的；別的指令的 `|| exit 1` 也不是
+    'bin/check > x.log 2>&1; tail -4 x.log; exit $?',
+    'bin/check > x.log 2>&1; echo "exit $?"; c=$?; exit $c',
+    'bin/check > x.log 2>&1; c=$?; tail -4 x.log; exit $d',
+    'bin/check > x.log 2>&1; tail -4 x.log || exit 1',
+    'bin/check > x.log 2>&1 || true; tail -4 x.log || exit 1',
+    'if bin/check > x.log 2>&1; then echo ok; else echo bad; fi; tail x.log',
+    'cd /x; { bin/check > x.log 2>&1; tail x.log; }',
+    '{ bin/check > x.log; }; tail x.log',
+  ]) assert.equal(background(command).status, 2, command);
+  for (const command of [
+    'bin/check > x.log 2>&1; c=$?; tail -4 x.log; exit $c',
+    'bin/check > x.log 2>&1\nc=$?\ntail -4 x.log\nexit "$c"',
+    'bin/check > x.log 2>&1 || { tail x.log; exit 1; }',
+    'bin/check > x.log 2>&1 && echo ok || exit 1; tail x.log',
+    'bin/check > x.log 2>&1; exit $?',
+    '{ bin/check > x.log 2>&1; }; c=$?; tail x.log; exit ${c}',
+    'if bin/check > x.log; then echo ok; else tail x.log; exit 1; fi',
+    'if ! bin/check > x.log; then tail x.log; exit 1; fi; echo ok',
+    'set -euo pipefail; bin/check > x.log 2>&1; tail -4 x.log',
+    'set -o errexit; bin/check > x.log 2>&1; tail -4 x.log',
+    'bin/check > x.log 2>&1 && node scripts/land.mjs b',
+    'bin/check > x.log 2>&1',
+    'bin/check > x.log 2>&1;\n',
+    'bin/check &&\n  tail x.log',
+    '{ bin/check; }',
+    'git status; bin/check > x.log 2>&1',
+    'echo "bin/check; tail x"; tail x.log',
+    'tail x.log # bin/check; tail',
+    'cat bin/check; tail x.log',
+  ]) { const allowed = background(command); assert.equal(allowed.status, 0, `${command}\n${allowed.stderr}`); }
+  assert.equal(background(MASKED, false).status, 0, '前景跑看得到輸出');
+  assert.equal(bash(MASKED).status, 0);
 });
 
 // #636 兩次真實再現：#395 worker（session 88d4ebfb jsonl 第 451 行）以 -F 讀訊息檔，#560 worker（session fbf1a134）以 -F - heredoc。
@@ -220,7 +330,7 @@ test('shell 形狀語料：每個解析指令的 export 與整支 hook 都在逾
   const dir = mkdtempSync(join(realTmpdir(), 'bash-pitfalls-shapes-'));
   try {
     assert.deepEqual(unfinishedExports(new URL('./claude-hook-bash-pitfalls.mjs', import.meta.url), {
-      unquotedHeredocs: [], ghViewCommentsWithoutJson: [], checkPiped: [], truncatedDocGrep: [], hashSubjectCommits: [],
+      unquotedHeredocs: [], ghViewCommentsWithoutJson: [], checkPiped: [], truncatedDocGrep: [], hashSubjectCommits: [], maskedBackgroundCheck: [],
     }, { cwd: dir }), []);
     assert.deepEqual(await unfinishedHookRuns(HOOK, { cwd: dir }), []);
   } finally {
