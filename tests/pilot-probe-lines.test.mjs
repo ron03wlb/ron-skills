@@ -137,3 +137,11 @@ test('檔頭漏寫一個輸出行（3259b92 的 BUDGET）時報 BUDGET header', 
   const source = read(PROBE).split('\n').map(line => (line.startsWith('//') ? line.replaceAll('BUDGET', 'B') : line)).join('\n');
   assert.deepEqual(keywordGaps(probeKeywords(source), probeDocs(source)), ['BUDGET header']);
 });
+
+// #1057：probe 多印一種行時，新增的人要在 pilot-idle-wait 的 LINE_WAKES 決定它要不要喚醒等待，不再等資訊行反覆叫醒 coordinator 才補。
+test('pilot-probe 的每一種輸出行都在 pilot-idle-wait 的 LINE_WAKES 裡，表裡也沒有多的；只有 OVERLAP 不喚醒', async () => {
+  const { LINE_WAKES } = await import('../skills/engineering/setup-workflow/templates/pilot-idle-wait.mjs');
+  const kinds = probeKeywords(read('skills/engineering/setup-workflow/templates/pilot-probe.mjs'));
+  assert.deepEqual(Object.keys(LINE_WAKES).sort(), [...kinds].sort());
+  assert.deepEqual(Object.keys(LINE_WAKES).filter(kind => !LINE_WAKES[kind]), ['OVERLAP']);
+});

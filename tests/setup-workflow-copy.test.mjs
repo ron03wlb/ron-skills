@@ -851,7 +851,7 @@ test('清單的 localExceptions 不是字串陣列時 exit 2、不寫任何檔',
   assert.equal(existsSync(join(target, 'scripts')), false);
 });
 
-test('#568：來源 checkout 落後 upstream 時 stderr 印 SOURCE_BEHIND、exit 1、不寫任何檔；快轉後照常複製；--dry-run 不擋', t => {
+test('#568：來源 checkout 落後 upstream 時 stderr 印 SOURCE_BEHIND、exit 1、不寫任何檔；快轉後照常複製；--dry-run、--status-only 印同一行但照常印計畫（#1063）', t => {
   const { source, target, copier } = fixture(t);
   const upstream = join(source, '..', 'upstream');
   git(join(source, '..'), 'clone', '-q', source, upstream);
@@ -866,12 +866,63 @@ test('#568：來源 checkout 落後 upstream 時 stderr 印 SOURCE_BEHIND、exit
   assert.equal(behind.stderr.trim(), `SOURCE_BEHIND 1 origin/main → git -C ${source} merge --ff-only origin/main`);
   assert.equal(existsSync(join(target, 'scripts')), false);
   assert.equal(existsSync(join(target, MANIFEST)), false);
-  assert.equal(run(copier, target, '--dry-run', 'a').status, 0, '--dry-run 不寫檔，不擋');
+  for (const flag of ['--dry-run', '--status-only']) {
+    const preview = run(copier, target, flag, 'a');
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.equal(preview.stderr, behind.stderr);
+    assert.match(preview.stdout, /\nPLANNED \d+\n$/);
+    assert.equal(existsSync(join(target, 'scripts')), false);
+  }
 
   git(source, 'merge', '-q', '--ff-only', 'origin/main');
   const caughtUp = run(copier, target, 'a');
   assert.equal(caughtUp.status, 0, caughtUp.stderr);
   assert.equal(readFileSync(join(target, 'scripts/b.mjs'), 'utf8'), 'export const b = 2;\n');
+});
+
+// #1063：拿落後的來源驗收剛同步好的副本，6 個 UPDATE 全是「來源比副本舊」，看起來卻像沒同步完。
+test('#1063：副本取自來源 HEAD 還沒有的 commit 時印 SOURCE_OLDER、不印 UPDATE 與 diff；複製時 exit 1、不寫檔', t => {
+  const { source, target, copier, commit } = fixture(t);
+  write(source, { 'skills/engineering/setup-workflow/templates/b.mjs': 'export const b = 2;\n' });
+  git(source, 'commit', '-qam', 'b 2');
+  assert.equal(run(copier, target, '--no-tests', 'a').status, 0);
+  const newer = git(source, 'rev-parse', 'HEAD');
+  const files = () => ['scripts/b.mjs', MANIFEST].map(file => readFileSync(join(target, file), 'utf8'));
+  const before = files();
+  git(source, 'branch', 'newer');
+  git(source, 'reset', '-q', '--hard', commit);
+
+  const preview = run(copier, target, '--no-tests', '--dry-run', 'a');
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(preview.stdout, `SAME scripts/a.mjs\nSOURCE_OLDER scripts/b.mjs ${newer.slice(0, 8)}\nSAME scripts/lib/pre.mjs\nPLANNED 3\n`);
+  const copied = run(copier, target, '--no-tests', '--yes', 'a');
+  assert.equal(copied.status, 1);
+  assert.match(copied.stderr, /1 個副本比來源/);
+  assert.doesNotMatch(copied.stdout, /COPIED/);
+  assert.deepEqual(files(), before);
+
+  // 沒有 ref 含那個 commit（被 squash 掉的 wip）：看不出方向，維持 UPDATE、照常複製
+  git(source, 'branch', '-qD', 'newer');
+  assert.match(run(copier, target, '--no-tests', '--status-only', 'a').stdout, /^UPDATE scripts\/b\.mjs$/m);
+  // commit 在來源查不到
+  const manifest = JSON.parse(before[1]);
+  manifest.copies['scripts/b.mjs'].commit = '0'.repeat(40);
+  writeFileSync(join(target, MANIFEST), JSON.stringify(manifest));
+  const unknown = run(copier, target, '--no-tests', 'a');
+  assert.equal(unknown.status, 0, unknown.stderr);
+  assert.match(unknown.stdout, /^UPDATE scripts\/b\.mjs$/m);
+});
+
+test('#1063 負向：來源最新、副本真的落後時照舊印 UPDATE 並複製', t => {
+  const { source, target, copier } = fixture(t);
+  assert.equal(run(copier, target, '--no-tests', 'a').status, 0);
+  write(source, { 'skills/engineering/setup-workflow/templates/b.mjs': 'export const b = 2;\n' });
+  git(source, 'commit', '-qam', 'b 2');
+  const result = run(copier, target, '--no-tests', 'a');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.match(result.stdout, /^UPDATE scripts\/b\.mjs$/m);
+  assert.doesNotMatch(result.stdout, /SOURCE_OLDER/);
 });
 
 // #855：macOS 的 stdout 管道（Node 的 socketpair）緩衝小，寫不進去的輸出排在行程內的佇列；

@@ -4,6 +4,7 @@
 // 同檔有人在改就先合上或放棄自己的，不要落地重複的修改。唯讀。
 // 用法：node scripts/concurrent-edits.mjs [--base <sha>] [--json] <file>...  （cwd 在 repo 任一 worktree；--base 預設為目前 HEAD 與整合分支的 merge-base）
 // stdout 預設文字：每筆一行 `<kind> <who> <file> [<detail>]`；kind：COMMITTED（他人分支已提交）、UNCOMMITTED（他人 worktree 工作目錄）、INTEGRATION（整合分支 base 之後的 commit）。
+//   COMMITTED 只算目前 HEAD 還沒有的變更：起點已含的分支（從沒併回主分支的整合分支開出來時）與那個整合分支本身不列，它們之後又改了同檔才列（#1069）。
 //   無任何命中時印 `CLEAR`。--json 印 { integration, base, hits: [{ kind, worktree, branch, file, detail }], templateCopies: [{ file, template }] }。
 // 指定檔案是 repo 的 docs/agents/workflow-templates.json（copy-templates.mjs 的副本清單）列出的副本時，先依輸入順序各印一行
 //   `TEMPLATE_COPY <file> <template>` 與下一步（同 worktree-overlap.mjs；沒有清單或讀不懂時不印，不改 exit code）。看到這行不要直接改副本：
@@ -147,9 +148,15 @@ export function collect(cwd, options) {
   if (!integration) throw new Error(`主 worktree ${worktrees[0].path} 不在分支上（detached HEAD），無法判定整合分支`);
   const base = options.base ?? git(cwd, 'merge-base', 'HEAD', integration);
   const list = (path, ...args) => { try { return git(path, ...args).split('\n').filter(Boolean); } catch { return []; } };
+  // HEAD 已含的變更不是別人正在改（#1069）：兩邊都有才算，HEAD 的 merge-base 比整合分支的新。
+  const head = git(cwd, 'rev-parse', 'HEAD');
+  const committed = tree => {
+    const ahead = new Set(list(tree.path, 'diff', '--name-only', `${head}...${tree.branch}`));
+    return list(tree.path, 'diff', '--name-only', `${integration}...${tree.branch}`).filter(file => ahead.has(file));
+  };
   const trees = worktrees.map(tree => ({
     ...tree,
-    committed: tree.branch && tree.branch !== integration ? list(tree.path, 'diff', '--name-only', `${integration}...${tree.branch}`) : [],
+    committed: tree.branch && tree.branch !== integration ? committed(tree) : [],
     uncommitted: list(tree.path, 'status', '--porcelain').map(line => line.slice(3).split(' -> ').at(-1)),
   }));
   const integrationCommits = list(cwd, 'log', '--format=%H%x00%s', '--name-only', `${base}..${integration}`, '--', ...files)

@@ -2,8 +2,8 @@
   "copies": {
     "scripts/adapter-line.mjs": {
       "template": "skills/engineering/setup-workflow/templates/adapter-line.mjs",
-      "commit": "4893fe1df4dea10e8e2cc6e21d8e1687e42e3849",
-      "sha256": "8979a882e39540228a5d7f19cd092693a24b5c8a85b0e375a8fdcb021933d91b"
+      "commit": "8ec7ec8f929b236c9330fb3769cc3ac213793340",
+      "sha256": "af84d2e4fdd5014276e4b1c055af3a15d16e5e4a911dd3317fd44b7412a1634d"
     },
     "scripts/agent-model-audit.mjs": {
       "template": "skills/engineering/setup-workflow/templates/agent-model-audit.mjs",
@@ -132,8 +132,8 @@
     },
     "scripts/land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/land.mjs",
-      "commit": "615c9fcc6333e32b908b9a6516665a569e22b569",
-      "sha256": "c4604c0cbf66da9a90c7c02b7a4f1e56a9e3e57f4a6c819b83fc386cccc73adf"
+      "commit": "8ec7ec8f929b236c9330fb3769cc3ac213793340",
+      "sha256": "364a223df8cc6372ae09fc73387611318cd0b49c88d82c5a7d9ee3140a9b223a"
     },
     "scripts/lib/changed-units.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/changed-units.mjs",
@@ -187,8 +187,8 @@
     },
     "scripts/orca-session-send.mjs": {
       "template": "skills/engineering/setup-workflow/templates/orca-session-send.mjs",
-      "commit": "f4b45afa26b79883b11d9abe691208ab655422a7",
-      "sha256": "c71ff339b1590e116eff109664f04ca959969d9935ec0a5a7865022950767f47"
+      "commit": "8ec7ec8f929b236c9330fb3769cc3ac213793340",
+      "sha256": "ec62ccfaa3078df23d5e32e523de69dfaed5ba2f2ed946a8a04fa1bb86b7cfac"
     },
     "scripts/orca-session-split.mjs": {
       "template": "skills/engineering/setup-workflow/templates/orca-session-split.mjs",
@@ -252,8 +252,8 @@
     },
     "scripts/pilot-idle-wait.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-idle-wait.mjs",
-      "commit": "ff755313f88599dfb82cb7bd83af5291d4f394e5",
-      "sha256": "47168c9dee40d099321b8e0ba9c738573ed8be1fdfbea343250bdc436f0195e4"
+      "commit": "8ec7ec8f929b236c9330fb3769cc3ac213793340",
+      "sha256": "ad0573471a902f1e29912b57edd6c0f78a206bd29d632ee3e6de278b6cc5cad7"
     },
     "scripts/pilot-land-main.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-land-main.mjs",

@@ -8,6 +8,8 @@ import { spawnSync } from 'node:child_process';
 import { FAST, ORCA_SAMPLES, fakeOrcaPrelude, orcaReplySource } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
+import { queuedOnScreen } from './orca-session-send.mjs';
+
 const script = new URL('./orca-session-send.mjs', import.meta.url).pathname;
 
 // 記錄呼叫的假 Orca CLI（回應由 test/fake-orca.mjs 的真實樣本長出）；`swallow` 次送出不出現在畫面上，`busy` 次 wait 不成立；
@@ -213,7 +215,8 @@ else if (b === 'read') reply('read', { terminal: { tail: ['● 先前的報告',
 // 忙碌中的 session 的假 Orca：wait 永遠不成立，畫面一直有 `esc to interrupt` 和開頭相同的上一則提醒（也會捲出畫面），
 // 所以排隊只能看 composer：不帶 `--enter` 的文字進 `draft`（前 `lostText` 次被吞），Enter 把 `draft` 清空排進佇列（前 `lostEnter` 次被吞）。
 // `draft` 是第一次 read 前 composer 已有的文字；`noDraft` 為 'always' 時 read 一律不帶 `draft` 欄位，'enter' 時第一次 Enter 之後才不帶，'null' 時一律回 `draft: null`，'empty' 時只在 `draft` 為空字串時不帶（真實 Orca：composer 為空就沒有這個欄位）。
-function busySession(t, { lostText = 0, lostEnter = 0, draft = '', noDraft } = {}) {
+// `screen(enters)`（原始碼字串）是排在工作列之下、輸入框之上的畫面行；`staleDraft` 時 Enter 之後 `draft` 不清空（#1067）。
+function busySession(t, { lostText = 0, lostEnter = 0, draft = '', noDraft, screen, staleDraft = false } = {}) {
   return fakeOrca(t, temp => {
     const state = join(temp, 'state.json');
     writeFileSync(state, JSON.stringify({ draft, texts: 0, enters: 0, reads: 0 }));
@@ -222,12 +225,12 @@ const s = JSON.parse(fs.readFileSync(${JSON.stringify(state)}, 'utf8'));
 if (b === 'wait') reply('wait', { wait: { satisfied: false } });
 else if (b === 'send') {
   if (arg('--text')) { s.texts++; if (s.texts > ${lostText}) s.draft += arg('--text'); }
-  if (has('--enter')) { s.enters++; if (s.enters > ${lostEnter}) s.draft = ''; }
+  if (has('--enter')) { s.enters++; if (s.enters > ${lostEnter} && !${staleDraft}) s.draft = ''; }
   reply('send', { send: { accepted: true } });
 } else if (b === 'read') {
   s.reads++;
   const old = s.reads % 2 ? ['> ' + ${JSON.stringify(PROMPT)} + '（上一則）'] : [];
-  const terminal = { tail: [...old, '✻ Working… (esc to interrupt)', '> ' + s.draft], draft: s.draft };
+  const terminal = { tail: ${screen ? `['✻ Working… (esc to interrupt)', ...(${screen})(s.enters), '────', '❯ ', '────']` : "[...old, '✻ Working… (esc to interrupt)', '> ' + s.draft]"}, draft: s.draft };
   if (${JSON.stringify(noDraft)} === 'always' || (${JSON.stringify(noDraft)} === 'empty' && !s.draft) || (${JSON.stringify(noDraft)} === 'enter' && s.enters)) {
     const result = mergeSample(ORCA_SAMPLES.read, { terminal }, 'read');
     delete result.terminal.draft;
@@ -310,6 +313,32 @@ test('--queue：Enter 之後 draft 欄位消失視為已清空，印 QUEUED', t 
   const { send, sends } = busySession(t, { noDraft: 'enter' });
   assert.equal(send(['--terminal', 'term_w', '--prompt', PROMPT, '--queue']).stdout.trim(), 'QUEUED term_w');
   assert.deepEqual(sends(), [QUEUE_TYPE, QUEUE_ENTER]);
+});
+
+// #1067：draft 沒有清空，但畫面上整段文字已排在佇列、輸入框是空的；照 STOP 重送，worker 會收到兩份。
+test('--queue：draft 確認不到而畫面顯示整段文字已 Queued、輸入框是空的：QUEUED，不再補 Enter', t => {
+  const wrapped = [`❯ ${PROMPT.slice(0, 20)}`, `  ${PROMPT.slice(20)}`, '  Queued · ctrl+enter to send now'];
+  const queued = busySession(t, { staleDraft: true, screen: `enters => enters ? ${JSON.stringify(wrapped)} : []` });
+  const result = queued.send(['--terminal', 'term_w', '--prompt', PROMPT, '--queue']);
+  assert.equal(result.stdout.trim(), 'QUEUED term_w', result.stderr);
+  assert.equal(result.status, 0);
+  assert.deepEqual(queued.sends(), [QUEUE_TYPE, QUEUE_ENTER]);
+  for (const [name, screen] of [
+    ['佇列裡是開頭不同的舊提醒', `() => ['❯ 別的提醒', '  Queued · ctrl+enter to send now']`],
+    ['佇列裡是開頭相同、內容不同的舊提醒', `() => ${JSON.stringify([`❯ ${PROMPT.slice(0, 30)}（舊）`, '  Queued · ctrl+enter to send now'])}`],
+    ['送出前就排著同一段文字', `() => ${JSON.stringify(wrapped)}`],
+    ['有文字但沒有 Queued', `enters => enters ? ${JSON.stringify(wrapped.slice(0, 2))} : []`],
+  ]) {
+    const { send } = busySession(t, { staleDraft: true, screen });
+    assert.equal(send(['--terminal', 'term_w', '--prompt', PROMPT, '--queue']).stdout.trim(), 'STOP send term_w', name);
+  }
+});
+
+test('queuedOnScreen：輸入框裡還有字就不算', () => {
+  const queue = [`❯ ${PROMPT}`, 'Queued · ctrl+enter to send now'];
+  assert.equal(queuedOnScreen([...queue, '────', '❯'], PROMPT), true);
+  assert.equal(queuedOnScreen([...queue, '────', `❯ ${PROMPT}`], PROMPT), false);
+  assert.equal(queuedOnScreen(queue, PROMPT), false);
 });
 
 test('send 被拒：STOP send；handle 失效：STOP orca <錯誤碼>', t => {

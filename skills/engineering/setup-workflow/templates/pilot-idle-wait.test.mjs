@@ -124,6 +124,17 @@ test('probe 行只差隨時間變動的欄位（oldest=、WORKER RUNNING 分鐘�
   assert.equal(wake.stdout, 'WAKE probe RETRO_DUE 5 oldest=1.6h → go\n');
 });
 
+// #1057：OVERLAP 的檔數與共同檔隨 worker 的 commit 變，沒有可做的事，卻每次都叫醒 coordinator。
+test('OVERLAP 新出現、檔數變：不喚醒；同一輪別的新行仍喚醒，而且不帶 OVERLAP（#1057）', t => {
+  const base = ['OVERLAP 7 8 a.mjs +2', 'WORKER 7 RUNNING 3'];
+  const later = ['OVERLAP 7 8 a.mjs +5', 'OVERLAP 7 9 b.mjs', 'WORKER 7 RUNNING 8'];
+  assert.match(fixture(t, [{ lines: base }, { lines: later }]).run(['--max-wait', '0.2']).stdout, /^IDLE_TIMEOUT /);
+  assert.match(fixture(t, [idle, { lines: later.slice(0, 2) }]).run(['--max-wait', '0.2']).stdout, /^IDLE_TIMEOUT /);
+  for (const line of ['WORKER 7 DONE abc1234', 'REQUEST 7 plan', 'BRAND_NEW_LINE 1']) {
+    assert.equal(fixture(t, [{ lines: base }, { lines: [...later, line] }]).run(['--max-wait', '30']).stdout, `WAKE probe ${line}\n`);
+  }
+});
+
 // #975：`RETRO_RUNNING … stuck=<h>` 的 stuck 小時數也是隨時間自己變動的數字，不能讓 4.9h → 5.0h 每約 5 分鐘 WAKE 一次。
 test('RETRO_RUNNING 只差 stuck=<h>：不算新行；基準沒有 stuck= 而現在有仍 WAKE（#975）', t => {
   const base = ['RETRO_RUNNING term_x 4 oldest=13.2h stuck=4.9h → 讀'];

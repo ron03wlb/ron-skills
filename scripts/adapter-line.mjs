@@ -18,9 +18,11 @@
 //      先印 `== <檔>:<行> <條目名>`，再一句一行。句子以 `。`、後接空白的 `.`、換行、後接反引號的 `；` 切開（**Probe lines.** 這類條目以
 //      `；`<行名>…` 逐行說明；其他 `；` 多接同一行的下一步，不切），行內程式碼與括號內不切（**Probe lines.** 一行 18 KB，
 //      coordinator 要的只是 `UNBLOCKED` 那一段）。要讀整條就用印出的條目名再查。資訊輸出。
+//      有句子在說明這個結果行時（句首或 `：` 之後就是它，前面只能是並列的其他行名）只印那些句子、從它的行名印起（#1067）；只是在別行的說明裡提到它的句子不印，
+//      stdout 末行印 `ADAPTER_LINE_MORE <n> ｜ <指令>`：另有 n 句提到它，可能是前提或例外，指令帶 --full 印出全部。沒有這種句子時照舊全印。
 // stdout：每條前一行 `== <檔>:<行>`，再印本文。--list 每條印 `<檔> <名稱>`。
 //   摘要（#1010）：查法 1～3 找到的條目或標題節，本文以 `Summary:` 或 `摘要：` 起頭時預設只印那一句（內容同 --head）；沒有摘要的照印全文。
-//   有任一段只印了摘要時，stdout 末行是 `ADAPTER_LINE_SUMMARY ｜ <指令>`：可直接執行，帶 --full 與那些條目名，印出全文。查法 4 搜的是全文，輸出不受影響。
+//   有任一段只印了摘要時，stdout 末行是 `ADAPTER_LINE_SUMMARY ｜ <指令>`：可直接執行，帶 --full 與那些條目名，印出全文。查法 4 搜的是全文，不受摘要影響。
 //   --full：全部印全文，沒有提示行。不能與 --head、--list 同用（exit 2）。舊版不認得它：照印全文，另在 stderr 印 `ADAPTER_LINE_NOT_FOUND --full`、exit 1。
 //   --head（#796）：查法 1～3 找到的每處只印開頭一句：條目印 `- **<名稱>.**` 接本文第一句（條目開頭的摘要句；沒有摘要句就是整條的第一句），
 //   標題節印標題行再接本文第一句；切句同查法 4。查法 4 的輸出不變。不能與 --list 同用（exit 2）。
@@ -152,6 +154,34 @@ export function mentionSentences(text, name) {
   return [...new Set(sentences(text).filter(sentence => mention.test(sentence)))];
 }
 
+/**
+ * 句子裡說明 `` `<名稱>`` 的那一段：從句首或行內程式碼與括號外的 `：` 之後起、開頭就是這個行名（前面可有以 `、`／`／`／「與」「和」「或」並列的其他行名）；
+ * 只在別的說明中間提到它時 null。
+ */
+export function definition(sentence, name) {
+  const lead = new RegExp('^(?:`[^`]*`(?:（[^（）]*）)?\\s*(?:[、／/,]|與|和|或)\\s*)*`' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9_])');
+  const starts = [sentence.match(ENTRY)?.[0].length ?? 0];
+  let code = false;
+  let depth = 0;
+  for (let i = 0; i < sentence.length; i += 1) {
+    if (sentence[i] === '`') code = !code;
+    if (code) continue;
+    if (sentence[i] === '(' || sentence[i] === '（') depth += 1;
+    if ((sentence[i] === ')' || sentence[i] === '）') && depth > 0) depth -= 1;
+    if (!depth && sentence[i] === '：') starts.push(i + 1);
+  }
+  const found = starts.map(start => sentence.slice(start).trim()).find(text => lead.test(text));
+  return found ?? null;
+}
+
+/** 查法 4 的區塊只留說明 wanted 的句子：{ shown: 區塊, omitted: 沒印的句數 }；都沒有說明時照原樣全留。 */
+export function definitions(mentioned, wanted) {
+  const shown = mentioned.map(block => ({ ...block, sentences: block.sentences.map(sentence => definition(sentence, wanted)).filter(Boolean) })).filter(({ sentences }) => sentences.length);
+  if (!shown.length) return { shown: mentioned, omitted: 0 };
+  const count = blocks => blocks.reduce((sum, { sentences }) => sum + sentences.length, 0);
+  return { shown, omitted: count(mentioned) - count(shown) };
+}
+
 /** --head 的輸出：條目留 `- **<名稱>.**` 接本文第一句，標題節留標題行再接本文第一句；沒有本文時只留開頭。 */
 export function headText(text) {
   const entry = text.match(ENTRY);
@@ -221,10 +251,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   }
   let missing = false;
   const summarized = new Set();
+  const more = [];
   for (const wanted of args) {
     const { hits, prefix, candidates, mentioned } = lookup(files, wanted);
     if (prefix) console.log(`ADAPTER_LINE_PREFIX ${wanted} → ${prefix}`);
-    for (const { file, line, name, sentences } of mentioned) console.log(`== ${file}:${line} ${name}\n${sentences.join('\n')}`);
+    const { shown, omitted } = full ? { shown: mentioned, omitted: 0 } : definitions(mentioned, wanted);
+    if (omitted) more.push([wanted, omitted]);
+    for (const { file, line, name, sentences } of shown) console.log(`== ${file}:${line} ${name}\n${sentences.join('\n')}`);
     if (!hits.length && !mentioned.length) {
       console.error(`ADAPTER_LINE_NOT_FOUND ${wanted}`);
       for (const { file, line, name } of candidates) console.error(`  candidate ${file}:${line} ${name}`);
@@ -236,10 +269,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       console.log(`== ${file}:${line}\n${head || summary ? headText(text) : text}`);
     }
   }
-  if (summarized.size) {
+  const fullCommand = names => {
     const self = relative(process.cwd(), process.argv[1]);
-    const command = ['node', self.startsWith('..') ? process.argv[1] : self, ...(at >= 0 ? ['--root', root] : []), '--full', ...summarized];
-    console.log(`ADAPTER_LINE_SUMMARY ｜ ${command.map(shellQuote).join(' ')}`);
-  }
+    return ['node', self.startsWith('..') ? process.argv[1] : self, ...(at >= 0 ? ['--root', root] : []), '--full', ...names].map(shellQuote).join(' ');
+  };
+  for (const [name, omitted] of more) console.log(`ADAPTER_LINE_MORE ${omitted} ｜ ${fullCommand([name])}`);
+  if (summarized.size) console.log(`ADAPTER_LINE_SUMMARY ｜ ${fullCommand(summarized)}`);
   process.exit(missing ? 1 : 0);
 }
