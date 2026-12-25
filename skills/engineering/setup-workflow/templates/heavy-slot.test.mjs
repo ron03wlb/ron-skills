@@ -3,13 +3,13 @@ import './test/isolate-heavy-slot-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { gateLoop, killGroup } from './test/gate-loop.mjs';
 import { noDesktop } from './test/no-desktop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
-import { repoSlots, repoSlotsFile, slotDelegatedLine, SLOT_DELEGATED_EXIT, ageMs, effectivePriority, holdersField, labelPriority, parseArgs, percentile, queuePlan, repoOf, resumeKey, resumeMs, repoPriority, repoPriorityFile, slotCommand, slotCount, slotDir, slotTimeoutLine, starveMs, statsLines, reclaimStaleLock, withResumeLock, SLOT_TIMEOUT_EXIT } from './heavy-slot.mjs';
+import { repoSlots, repoSlotsFile, slotDelegatedLine, SLOT_DELEGATED_EXIT, ageMs, effectivePriority, holdersField, labelPriority, parseArgs, percentile, queuePlan, repoOf, resumeKey, resumeMs, repoPriority, repoPriorityFile, slotCommand, slotCount, slotDir, slotTimeoutLine, overdueMs, stallMs, stallWatch, statsLines, reclaimStaleLock, withResumeLock, SLOT_TIMEOUT_EXIT } from './heavy-slot.mjs';
 
 const script = new URL('./heavy-slot.mjs', import.meta.url).pathname;
 
@@ -20,7 +20,8 @@ function fixture(t, slots = 2, extraEnv = {}) {
   delete env.HEAVY_SLOT_HELD;
   delete env.HEAVY_CHECK_AGE_S;
   delete env.HEAVY_CHECK_RESUME_S;
-  delete env.HEAVY_CHECK_STARVE_S;
+  delete env.HEAVY_CHECK_OVERDUE_S;
+  delete env.HEAVY_CHECK_STALL_S;
   // repo 優先序固定成預設值：不讀機器上真實的 ~/.config/orca-heavy-check/repo-priority。
   env.HEAVY_CHECK_REPO_PRIORITY = 'spay2,ron-skills';
   // 每個 repo 的名額預設不限：不讀機器上真實的 ~/.config/orca-heavy-check/repo-slots（ron-skills 0 時這裡的 ron-skills:* 都會被交給 CI）。
@@ -29,9 +30,9 @@ function fixture(t, slots = 2, extraEnv = {}) {
   const children = [];
   // detached：heavy-slot 與它的命令自成一個程序群組，killGroup 連 sh 一起收（#917）。
   t.after(() => children.forEach(child => killGroup(child)));
-  /** 背景跑 run：傳回 { child, done（{ code, stderr }）, stderr() }。 */
-  const start = (label, command, extra = []) => {
-    const child = spawn(...noDesktop(process.execPath, [script, 'run', '--label', label, '--interval', '0.1', ...extra, '--', 'sh', '-c', command]), { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+  /** 背景跑 run：傳回 { child, done（{ code, stderr }）, stderr() }；own 是只給這一支的環境變數。 */
+  const start = (label, command, extra = [], own = {}) => {
+    const child = spawn(...noDesktop(process.execPath, [script, 'run', '--label', label, '--interval', '0.1', ...extra, '--', 'sh', '-c', command]), { env: { ...env, ...own }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     children.push(child);
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
@@ -53,13 +54,19 @@ function fixture(t, slots = 2, extraEnv = {}) {
     return { ...run, release: () => spawnSync('touch', [gate]) };
   };
   /** 背景排一支命令（記下自己的名字到 order 檔），等到 status 列出它在排隊才傳回，確保 since 依呼叫順序。 */
-  const enqueue = async (label, extra = []) => {
-    const run = start(label, `echo ${label} >> ${dir}/order`, extra);
+  const enqueue = async (label, extra = [], own = {}) => {
+    const run = start(label, `echo ${label} >> ${dir}/order`, extra, own);
     await until(() => new RegExp(`^WAITER ${label} pid=${run.child.pid} `, 'm').test(status().stdout), `${label} 排進隊伍`);
     return run;
   };
+  /** 把等待者的 since 改成 min 分鐘前（先寫暫存檔再 rename，別支不會讀到一半）。 */
+  const backdate = (run, min) => {
+    const file = join(env.HEAVY_CHECK_DIR, `wait-${run.child.pid}.json`);
+    writeFileSync(`${file}.tmp`, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), since: new Date(Date.now() - min * 60_000).toISOString() }));
+    renameSync(`${file}.tmp`, file);
+  };
   const order = () => (existsSync(join(dir, 'order')) ? readFileSync(join(dir, 'order'), 'utf8').trim().split('\n') : []);
-  return { dir, env, start, status, until, holdUntil, enqueue, order };
+  return { dir, env, start, status, until, holdUntil, enqueue, order, backdate };
 }
 
 test('同時最多 HEAVY_CHECK_SLOTS 支，第三支排隊印 SLOT_WAIT（帶持有者），有人釋放才執行', async t => {
@@ -375,8 +382,8 @@ test('labelPriority、effectivePriority、queuePlan：對照表、升級與分�
   plan = queuePlan({ holders: [{ label: 'ron-skills:h', pid: 8 }, { label: 'ron-skills:h', pid: 9 }], waiters: [w(1, 'spay2:push-gate', 'high', 0)], slots: 2, now, repos });
   assert.deepEqual([...plan.granted], []);
   // 防餓死只給最前面那一級：spay2 在等時，等了很久的 ron-skills pre-commit 不升級；spay2 不在時才升。
-  const late = at(60);
-  plan = queuePlan({ holders: [], waiters: [w(1, 'ron-skills:pre-commit', 'low', 0), w(2, 'spay2:pre-commit', 'low', 3500)], slots: 1, now: late, age: 900_000, repos });
+  const late = at(40); // 還沒等滿 45 分鐘
+  plan = queuePlan({ holders: [], waiters: [w(1, 'ron-skills:pre-commit', 'low', 0), w(2, 'spay2:pre-commit', 'low', 2300)], slots: 1, now: late, age: 900_000, repos });
   assert.equal(plan.order.find(x => x.pid === 1).effective, 'low');
   assert.deepEqual([...plan.granted], [2]);
   plan = queuePlan({ holders: [], waiters: [w(1, 'ron-skills:pre-commit', 'low', 0)], slots: 1, now: late, age: 900_000, repos });
@@ -461,116 +468,178 @@ test('resume 紀錄過期（HEAVY_CHECK_RESUME_S）不沿用並清掉；不同�
   assert.equal(resumeMs({ HEAVY_CHECK_RESUME_S: '0' }), 0);
 });
 
-test('餓死保底 queuePlan：低優先 repo 等滿門檻可拿 1 個空出的 slot；未滿、已有保底 slot、沒空 slot、門檻 0 都拿不到', () => {
-  const since = '2026-11-26T00:00:00Z';
-  const w = (pid, label, priority, sec) => ({ pid, label, priority, since: new Date(Date.parse(since) + sec * 1000).toISOString() });
-  const repos = ['spay2', 'ron-skills'];
-  const starve = 7_200_000;
-  const now = Date.parse(since) + starve; // pid 1（since 0 秒）剛好等滿門檻
-  const spay = w(9, 'spay2:check', 'normal', 7000);
-  // 等滿門檻、1 個 slot 空出：ron-skills 拿到，spay2 這輪不拿（只剩的那個給了保底）。
-  let plan = queuePlan({ holders: [{ label: 'x:h', pid: 50 }], waiters: [w(1, 'ron-skills:pre-commit', 'low', 0), spay], slots: 2, now, repos, starve });
-  assert.equal(plan.starved, 1);
-  assert.deepEqual([...plan.granted], [1]);
-  assert.deepEqual(plan.order.map(x => [x.pid, x.starve]), [[9, false], [1, true]], '排序不變，只是標出 starve');
-  // 2 個 slot 空出：保底拿 1 個，另一個照舊給 spay2。
-  plan = queuePlan({ holders: [], waiters: [w(1, 'ron-skills:pre-commit', 'low', 0), spay], slots: 2, now, repos, starve });
-  assert.deepEqual([...plan.granted].sort(), [1, 9]);
-  // 差 1 秒未滿門檻：拿不到。
-  plan = queuePlan({ holders: [{ label: 'x:h', pid: 50 }], waiters: [w(1, 'ron-skills:pre-commit', 'low', 1), spay], slots: 2, now, repos, starve });
-  assert.equal(plan.starved, undefined);
-  assert.deepEqual([...plan.granted], [9]);
-  assert.equal(plan.order.find(x => x.pid === 1).starve, false);
-  // 已有 1 個保底 slot 在用：第 2 個等滿門檻的低優先等待者拿不到，空出的 slot 給 spay2。
-  plan = queuePlan({ holders: [{ label: 'ron-skills:pre-commit', pid: 1, starve: true }], waiters: [w(2, 'ron-skills:check', 'normal', 0), spay], slots: 2, now, repos, starve });
-  assert.equal(plan.starved, undefined);
-  assert.deepEqual([...plan.granted], [9]);
-  assert.equal(plan.order.find(x => x.pid === 2).starve, true, '仍標出已符合，只是保底 slot 被佔');
-  // 沒有空 slot：不搶占正在跑的檢查。
-  plan = queuePlan({ holders: [{ label: 'spay2:a', pid: 50 }, { label: 'spay2:b', pid: 51 }], waiters: [w(1, 'ron-skills:pre-commit', 'low', 0), spay], slots: 2, now, repos, starve });
-  assert.deepEqual([...plan.granted], []);
-  assert.equal(plan.starved, undefined);
-  // 門檻 0：規則關閉，等再久也不拿、不標。
-  plan = queuePlan({ holders: [{ label: 'x:h', pid: 50 }], waiters: [w(1, 'ron-skills:pre-commit', 'low', -86400), spay], slots: 2, now, repos, starve: 0 });
-  assert.deepEqual([...plan.granted], [9]);
-  assert.equal(plan.order.find(x => x.pid === 1).starve, false);
-  // 多個符合：給 since 最早的（跨 repo 級別），而且只給 1 個。
-  plan = queuePlan({ holders: [], waiters: [w(1, 'ron-skills:check', 'normal', -10), w(2, 'dbg', 'normal', -20), spay], slots: 3, now, repos, starve });
-  assert.equal(plan.starved, 2);
-  assert.deepEqual([...plan.granted].sort(), [2, 9]);
-  // 最前面那一級自己不適用保底（它本來就會拿到）。
-  plan = queuePlan({ holders: [], waiters: [w(1, 'ron-skills:check', 'normal', -10)], slots: 1, now, repos, starve });
-  assert.equal(plan.starved, undefined);
-  assert.deepEqual([...plan.granted], [1]);
-  assert.equal(starveMs({}), 7_200_000);
-  assert.equal(starveMs({ HEAVY_CHECK_STARVE_S: '0' }), 0);
-  assert.equal(starveMs({ HEAVY_CHECK_STARVE_S: '30' }), 30_000);
-  assert.equal(starveMs({ HEAVY_CHECK_STARVE_S: 'x' }), 7_200_000);
+/** `min` 分鐘前開始等的等待者。 */
+const NOW = Date.parse('2026-12-25T00:00:00Z');
+const waiting = (pid, label, priority, min, extra = {}) => ({ pid, label, priority, since: new Date(NOW - min * 60_000).toISOString(), ...extra });
+const overdue = 45 * 60_000;
+
+test('等滿優先 queuePlan：等滿門檻的排到所有沒等滿的前面，不看 repo 與用途；彼此先等的先跑；沒等滿的照舊', () => {
+  const plan = (waiters, extra = {}) => queuePlan({ holders: [], waiters, slots: 1, now: NOW, repos: ['a', 'b'], overdue, quotas: new Map(), ...extra });
+  const pids = result => result.order.map(w => w.pid);
+  // 剛好 45 分鐘就算；差一點不算。
+  let result = plan([waiting(1, 'z:pre-commit', 'low', 45), waiting(2, 'a:push-gate', 'high', 44.9)]);
+  assert.deepEqual(pids(result), [1, 2]);
+  assert.deepEqual([...result.granted], [1]);
+  assert.deepEqual(result.order.map(w => w.overdue), [true, false]);
+  result = plan([waiting(1, 'z:pre-commit', 'low', 44.9), waiting(2, 'a:push-gate', 'high', 2)]);
+  assert.deepEqual([...result.granted], [2], '沒等滿：照 repo 優先序');
+  // 等滿的彼此只看 since：優先序第一的 repo、high 用途也不插隊。
+  result = plan([waiting(1, 'a:push-gate', 'high', 50), waiting(2, 'z:pre-commit', 'low', 70), waiting(3, 'b:check', 'normal', 60)]);
+  assert.deepEqual(pids(result), [2, 3, 1]);
+  // 沒有「同時最多 1 個」：兩個 slot 都給等滿的。
+  assert.deepEqual([...plan([waiting(1, 'z:x', 'normal', 50), waiting(2, 'z:y', 'normal', 60), waiting(3, 'a:x', 'high', 1)], { slots: 2 }).granted], [2, 1]);
+  // 舊版持有者的鎖檔可能還帶 starve 記號：不影響新規則。
+  assert.deepEqual([...plan([waiting(1, 'z:x', 'normal', 50), waiting(3, 'a:x', 'high', 1)], { slots: 2, holders: [{ label: 'q:x', pid: 9, starve: true }] }).granted], [1]);
+  // 等滿的分完還有空 slot：剩下的照舊給沒等滿的最前面那一級。
+  assert.deepEqual([...plan([waiting(1, 'z:x', 'normal', 50), waiting(2, 'b:x', 'normal', 3), waiting(3, 'a:x', 'low', 1)], { slots: 2 }).granted], [1, 3]);
+  // 不搶占。
+  assert.deepEqual([...plan([waiting(1, 'z:x', 'normal', 500)], { holders: [{ label: 'q:x', pid: 9 }] }).granted], []);
+  // repo 名額照舊：已滿的 repo 等滿了也不拿，也不擋別人；兩個空 slot 也只給它名額內的數量。
+  const quotas = new Map([['z', 1]]);
+  assert.deepEqual([...plan([waiting(1, 'z:x', 'normal', 90), waiting(2, 'b:x', 'normal', 3)], { slots: 2, holders: [{ label: 'z:h', pid: 9 }], quotas }).granted], [2]);
+  assert.deepEqual([...plan([waiting(1, 'z:x', 'normal', 90), waiting(2, 'z:y', 'normal', 80), waiting(3, 'b:x', 'normal', 3)], { slots: 2, quotas }).granted], [1, 3]);
+  // 0 關閉。
+  assert.deepEqual([...plan([waiting(1, 'z:x', 'normal', 5000), waiting(2, 'a:x', 'normal', 1)], { overdue: 0 }).granted], [2]);
+  assert.equal(overdueMs({}), 2_700_000);
+  assert.equal(overdueMs({ HEAVY_CHECK_OVERDUE_S: '0' }), 0);
+  assert.equal(overdueMs({ HEAVY_CHECK_OVERDUE_S: '30' }), 30_000);
+  assert.equal(overdueMs({ HEAVY_CHECK_OVERDUE_S: 'x' }), 2_700_000);
 });
 
-test('餓死保底實跑：spay2 在等、ron-skills 等滿 HEAVY_CHECK_STARVE_S，持有者放掉後 ron-skills 拿到（status、SLOT_WAIT、log 都標 starve）；不搶占', async t => {
-  const { dir, env, start, status, holdUntil, enqueue, order, until } = fixture(t, 1, { HEAVY_CHECK_STARVE_S: '1' });
+test('等滿優先實跑：後面的 repo 等滿就先跑（status、SLOT_WAIT、SLOT_ACQUIRED、log 標 overdue）；不搶占', async t => {
+  const { env, status, holdUntil, enqueue, order, until, backdate } = fixture(t, 1);
   const hold = await holdUntil('t:hold');
-  const gate = join(dir, 'release-ron');
-  const ron = start('ron-skills:pre-commit', `echo ron-skills:pre-commit >> ${dir}/order; ${gateLoop(gate, dir)}`);
-  await until(() => /^WAITER ron-skills:pre-commit /m.test(status().stdout), 'ron-skills 排進隊伍');
-  const spay = await enqueue('spay2:check');
-  await until(() => /^WAITER ron-skills:pre-commit .* repo_rank=2 starve=1$/m.test(status().stdout), 'ron-skills 標 starve=1');
-  await until2(() => ron.stderr(), /^SLOT_WAIT ron-skills:pre-commit \d+s holders=t:hold@\d+:\d+s rank=2\/2 priority=low starve=1$/m);
-  // 不搶占：持有者還在跑時誰都沒拿到。
-  assert.deepEqual(order(), []);
-  assert.match(status().stdout, /^SLOTS 1\/1 /m);
+  const ron = await enqueue('ron-skills:pre-commit');
+  const spay = await enqueue('spay2:push-gate');
+  assert.match(status().stdout, /^WAITER spay2:push-gate .* rank=1 /m, '沒等滿時照 repo 優先序');
+  backdate(ron, 46);
+  assert.match(status().stdout, /^WAITER ron-skills:pre-commit .* rank=1 .* overdue=1$/m);
+  await until2(() => ron.stderr(), /^SLOT_WAIT ron-skills:pre-commit \d+s holders=t:hold@\d+:\d+s rank=1\/2 priority=high overdue=1$/m);
+  assert.deepEqual(order(), [], '不搶占');
   hold.release();
-  await until(() => order().includes('ron-skills:pre-commit'), 'ron-skills 用保底拿到 slot');
-  assert.match(ron.stderr(), /^SLOT_ACQUIRED ron-skills:pre-commit slot-1\/1 waited=\d+s starve=1$/m);
-  assert.match(status().stdout, /^HOLDER slot-1 ron-skills:pre-commit pid=\d+ held=\d+s cwd=\S+ starve=1$/m);
-  spawnSync('touch', [gate]);
   assert.deepEqual((await Promise.all([hold.done, ron.done, spay.done])).map(r => r.code), [0, 0, 0]);
-  assert.deepEqual(order(), ['ron-skills:pre-commit', 'spay2:check']);
+  assert.deepEqual(order(), ['ron-skills:pre-commit', 'spay2:push-gate']);
+  assert.match(ron.stderr(), /^SLOT_ACQUIRED ron-skills:pre-commit slot-1\/1 waited=\d+s overdue=1$/m);
   const log = readFileSync(join(env.HEAVY_CHECK_DIR, 'log.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  assert.deepEqual(log.map(r => [r.label, r.starve]).sort(), [['ron-skills:pre-commit', true], ['spay2:check', false], ['t:hold', false]]);
-  assert.doesNotMatch(spay.stderr(), /starve=1/);
+  assert.deepEqual(log.map(r => [r.label, r.overdue, r.stall]).sort(), [['ron-skills:pre-commit', true, false], ['spay2:push-gate', false, false], ['t:hold', false, false]]);
 });
 
-test('餓死保底實跑：已有 1 個保底 slot 在用時，第 2 個等滿門檻的低優先等待者拿不到，空出的 slot 給 spay2', async t => {
-  const { dir, start, status, holdUntil, order, until } = fixture(t, 2, { HEAVY_CHECK_STARVE_S: '1' });
-  const h1 = await holdUntil('t:one');
-  const h2 = await holdUntil('t:two');
-  const gated = (label, name) => start(label, `echo ${label} >> ${dir}/order; ${gateLoop(join(dir, `release-${name}`), dir)}`);
-  const ronA = gated('ron-skills:pre-commit', 'a');
-  await until(() => /^WAITER ron-skills:pre-commit /m.test(status().stdout), 'ron-skills:pre-commit 排進隊伍');
-  const ronB = gated('ron-skills:check', 'b');
-  await until(() => /^WAITER ron-skills:check /m.test(status().stdout), 'ron-skills:check 排進隊伍');
-  const spay = gated('spay2:check', 's');
-  await until(() => /^WAITER spay2:check /m.test(status().stdout), 'spay2 排進隊伍');
-  await until(() => (status().stdout.match(/ starve=1$/gm) ?? []).length === 2, '兩個 ron-skills 都符合保底');
-  h1.release();
-  await until(() => order().includes('ron-skills:pre-commit'), '較早的 ron-skills 用保底拿到 slot');
-  await until(() => /^HOLDER .* ron-skills:pre-commit .* starve=1$/m.test(status().stdout), '保底 slot 記在鎖檔');
-  h2.release();
-  await until(() => order().includes('spay2:check'), 'spay2 拿到第二個空出的 slot');
-  await sleep(300);
-  assert.deepEqual(order(), ['ron-skills:pre-commit', 'spay2:check'], '第 2 個低優先等待者沒拿到');
-  // spay2 已不在等：ron-skills 成了最前面那一級，不再標 starve，等一般 slot 空出。
-  assert.match(status().stdout, /^WAITER ron-skills:check .* repo_rank=2$/m);
-  // 保底 slot 釋放後，ron-skills:check 照常拿到空出的 slot。
-  spawnSync('touch', [join(dir, 'release-a')]);
-  await until(() => order().includes('ron-skills:check'), '保底 slot 釋放後 ron-skills:check 拿到');
-  for (const name of ['b', 's']) spawnSync('touch', [join(dir, `release-${name}`)]);
-  assert.deepEqual((await Promise.all([h1.done, h2.done, ronA.done, ronB.done, spay.done])).map(r => r.code), [0, 0, 0, 0, 0]);
-});
-
-test('餓死保底：HEAVY_CHECK_STARVE_S=0 關閉，spay2 在等時 ron-skills 等再久也不拿、不標 starve', async t => {
-  const { status, holdUntil, enqueue, order } = fixture(t, 1, { HEAVY_CHECK_STARVE_S: '0' });
+test('等滿優先：HEAVY_CHECK_OVERDUE_S=0 關閉，等再久也照 repo 優先序', async t => {
+  const { status, holdUntil, enqueue, order, backdate } = fixture(t, 1, { HEAVY_CHECK_OVERDUE_S: '0' });
   const hold = await holdUntil('t:hold');
   const ron = await enqueue('ron-skills:pre-commit');
   const spay = await enqueue('spay2:check');
-  await sleep(1200);
-  assert.doesNotMatch(status().stdout, /starve=1/);
+  backdate(ron, 600);
+  assert.doesNotMatch(status().stdout, /overdue=1/);
   hold.release();
   await Promise.all([hold.done, ron.done, spay.done]);
   assert.deepEqual(order(), ['spay2:check', 'ron-skills:pre-commit']);
-  assert.doesNotMatch(ron.stderr(), /starve=1/);
+});
+
+test('排隊中改了 repo-priority：每次重算都重讀，前後開始排的等待者看法一致，不互相禮讓', async t => {
+  // 自我解開的門檻拉到很長：拿得到 slot 只能是因為重讀了設定檔。
+  const { dir, env, status, holdUntil, enqueue, order } = fixture(t, 1, { HEAVY_CHECK_STALL_S: '600' });
+  env.HOME = join(dir, 'home');
+  delete env.HEAVY_CHECK_REPO_PRIORITY;
+  mkdirSync(join(env.HOME, '.config/orca-heavy-check'), { recursive: true });
+  const file = repoPriorityFile(env);
+  // a 開始時 b 在前、b 開始時 a 在前：只讀一次的話，兩邊都以為輪到對方。
+  writeFileSync(file, 'b\na\n');
+  const hold = await holdUntil('t:hold');
+  const a = await enqueue('a:check', ['--timeout', '20']);
+  writeFileSync(file, 'a\nb\n');
+  const b = await enqueue('b:check', ['--timeout', '20']);
+  assert.match(status().stdout, /^WAITER a:check .* rank=1 /m);
+  hold.release();
+  assert.deepEqual((await Promise.all([hold.done, a.done, b.done])).map(r => r.code), [0, 0, 0]);
+  assert.deepEqual(order(), ['a:check', 'b:check']);
+});
+
+test('看法不同而互相禮讓：slot 空著沒人拿滿 HEAVY_CHECK_STALL_S 就自己解開（SLOT_ACQUIRED、log 標 stall）', async t => {
+  const { env, holdUntil, enqueue, order } = fixture(t, 1, { HEAVY_CHECK_STALL_S: '1' });
+  const hold = await holdUntil('t:hold');
+  // 用環境變數固定各自的看法：重讀也不會一致。
+  const a = await enqueue('a:check', ['--timeout', '20'], { HEAVY_CHECK_REPO_PRIORITY: 'b,a' });
+  const b = await enqueue('b:check', ['--timeout', '20'], { HEAVY_CHECK_REPO_PRIORITY: 'a,b' });
+  hold.release();
+  const results = await Promise.all([hold.done, a.done, b.done]);
+  assert.deepEqual(results.map(r => r.code), [0, 0, 0]);
+  assert.deepEqual(order().sort(), ['a:check', 'b:check']);
+  assert.equal(results.filter(r => / stall=1$/m.test(r.stderr)).length, 1, '第一支靠自我解開，剩下那支照常輪到');
+  const log = readFileSync(join(env.HEAVY_CHECK_DIR, 'log.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(log.filter(r => r.stall).length, 1);
+});
+
+test('新舊版混跑：排在第一的舊版等待者以為輪到別人、一直不拿，新版等待者照樣解開', async t => {
+  const { env, status, holdUntil, enqueue, order } = fixture(t, 1, { HEAVY_CHECK_STALL_S: '2' });
+  const hold = await holdUntil('t:hold');
+  // 舊版等待者在別人眼中的全部：一個活著的行程和一份沒有 queue 欄的 wait 檔。等滿 50 分鐘，所以新版把它排第一。
+  const old = spawn('sleep', ['60'], { stdio: 'ignore' });
+  t.after(() => old.kill('SIGKILL'));
+  writeFileSync(join(env.HEAVY_CHECK_DIR, `wait-${old.pid}.json`), JSON.stringify({ label: 'z:check', pid: old.pid, cwd: '/', since: new Date(Date.now() - 50 * 60_000).toISOString(), priority: 'normal' }));
+  const one = await enqueue('spay2:check', ['--timeout', '20']);
+  const two = await enqueue('ron-skills:check', ['--timeout', '20']);
+  assert.match(status().stdout, /^WAITER z:check .* rank=1 .* overdue=1$/m);
+  hold.release();
+  assert.deepEqual((await Promise.all([hold.done, one.done, two.done])).map(r => r.code), [0, 0, 0]);
+  assert.deepEqual(order(), ['spay2:check', 'ron-skills:check'], '解開時照共同順序，不是亂搶');
+});
+
+test('自我解開不突破 repo 名額：名額已滿的 repo，slot 空著再久也不拿', async t => {
+  const { holdUntil, enqueue, order } = fixture(t, 2, { HEAVY_CHECK_STALL_S: '0.3', HEAVY_CHECK_REPO_SLOTS: 'r=1' });
+  const hold = await holdUntil('r:hold');
+  const next = await enqueue('r:next');
+  await sleep(1500);
+  assert.deepEqual(order(), []);
+  hold.release();
+  assert.deepEqual((await Promise.all([hold.done, next.done])).map(r => r.code), [0, 0]);
+  assert.doesNotMatch(next.stderr(), / stall=1$/m);
+});
+
+test('stallWatch：同一個 slot 一直空著滿門檻才放行；前面每多一支新版等待者晚半個門檻；情況一變或中斷很久就重算', () => {
+  const at = (watch, sec, idle, ahead = []) => watch({ idle, ahead, now: NOW + sec * 1000 });
+  let watch = stallWatch(10_000);
+  assert.deepEqual([0, 5, 9.9, 10].map(sec => at(watch, sec, '1:x')), [false, false, false, true]);
+  watch = stallWatch(10_000);
+  assert.deepEqual([0, 10, 14.9, 15].map(sec => at(watch, sec, '1:x', [7])), [false, false, false, true]);
+  watch = stallWatch(10_000);
+  assert.deepEqual([[0, '1:x'], [9, '1:y'], [18, '1:y'], [19, '1:y']].map(([sec, idle]) => at(watch, sec, idle)), [false, false, false, true], '中間有人用過那個 slot');
+  watch = stallWatch(10_000);
+  assert.deepEqual([[0, '1:x'], [9, undefined], [10, '1:x'], [20, '1:x']].map(([sec, idle]) => at(watch, sec, idle)), [false, false, false, true], '中間滿過');
+  watch = stallWatch(10_000);
+  at(watch, 0, '1:x');
+  assert.equal(at(watch, 9, '1:x', [7]), false);
+  assert.equal(at(watch, 20, '1:x', [7]), false, '前面多了一支：從那時重算，兩支才不會同時試');
+  assert.equal(at(watch, 24, '1:x', [7]), true);
+  watch = stallWatch(10_000);
+  at(watch, 0, '1:x');
+  assert.equal(at(watch, 3600, '1:x'), false, '電腦睡眠醒來不算一直空著');
+  assert.equal(stallMs({}), 10_000);
+  assert.equal(stallMs({ HEAVY_CHECK_STALL_S: '2' }), 2000);
+  assert.equal(stallMs({ HEAVY_CHECK_STALL_S: '0' }), 10_000, '不能關閉');
+});
+
+test('外部工具把 since 往前撥一天、原值存 real_since：照撥過的排第一，status 的 waited 照原值；還原後照舊', async t => {
+  const { env, status, holdUntil, enqueue, order } = fixture(t, 1);
+  const hold = await holdUntil('t:hold');
+  const first = await enqueue('spay2:check');
+  const pinned = await enqueue('z:check');
+  const other = await enqueue('y:check');
+  const rewrite = (pid, change) => {
+    const file = join(env.HEAVY_CHECK_DIR, `wait-${pid}.json`);
+    const info = change(JSON.parse(readFileSync(file, 'utf8')));
+    writeFileSync(`${file}.tmp-1`, JSON.stringify(info));
+    renameSync(`${file}.tmp-1`, file);
+  };
+  const pin = w => ({ ...w, since: new Date(Date.parse(w.since) - 86_400_000).toISOString(), real_since: w.since });
+  rewrite(other.child.pid, pin);
+  assert.match(status().stdout, /^WAITER y:check .* rank=1 /m);
+  rewrite(other.child.pid, ({ real_since, ...w }) => ({ ...w, since: real_since }));
+  rewrite(pinned.child.pid, pin);
+  assert.match(status().stdout, /^WAITER z:check pid=\d+ waited=\d{1,3}s .* rank=1 .* overdue=1$/m);
+  hold.release();
+  assert.deepEqual((await Promise.all([hold.done, first.done, pinned.done, other.done])).map(r => r.code), [0, 0, 0, 0]);
+  assert.deepEqual(order(), ['z:check', 'spay2:check', 'y:check']);
 });
 
 test('同一筆 resume 紀錄只給一個重跑行程沿用：同時重跑兩次，只有一支印 SLOT_RESUMED（spay2 #1159 Codex 發現）', async t => {
@@ -776,8 +845,4 @@ test('沒設 repo-slots：同一組等待者的分配和以前一樣；名額 n 
   assert.deepEqual([...queuePlan({ holders: [{ label: 'spay2:x', pid: 9 }], waiters, slots: 2, now, repos, quotas: new Map([['spay2', 1]]) }).granted], [3]);
   // 名額 0 的 repo（只有 --fallback 會排進來）照舊排隊、不受名額限制。
   assert.deepEqual([...queuePlan({ holders: [], waiters: [w(3, 'ron-skills:regression', 'normal', 2)], slots: 2, now, repos, quotas: new Map([['ron-skills', 0]]) }).granted], [3]);
-  // 餓死保底也看名額：已滿的 repo 不用保底拿 slot。
-  const old = w(4, 'ron-skills:pre-commit', 'low', -10_000);
-  assert.deepEqual([...queuePlan({ holders: [{ label: 'ron-skills:h', pid: 8 }], waiters: [w(1, 'spay2:push-gate', 'high', 0), old], slots: 2, now, repos, starve: 1000, quotas: new Map([['ron-skills', 1]]) }).granted], [1]);
-  assert.deepEqual([...queuePlan({ holders: [{ label: 'ron-skills:h', pid: 8 }], waiters: [w(1, 'spay2:push-gate', 'high', 0), old], slots: 2, now, repos, starve: 1000, quotas: new Map() }).granted], [4]);
 });
