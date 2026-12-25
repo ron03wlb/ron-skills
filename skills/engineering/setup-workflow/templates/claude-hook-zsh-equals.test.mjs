@@ -165,6 +165,52 @@ test('帶 (N) 且沒有相符檔案的 glob 照擋（exit 2），建議 find、�
   }
 });
 
+// #1060：檔案由同一串指令前面的步驟寫出，此刻沒有、執行到 glob 時就有了；四個 session 整串被擋下重送。
+test('glob 之前的指令會寫出相符的檔案時放行；沒寫、寫在之後、寫到別處的照擋（#1060）', t => {
+  const home = forFixture(t);
+  for (const dir of ['d', 'src']) mkdirSync(join(home, dir));
+  writeFileSync(join(home, 'src/a.mjs'), '');
+  const opts = { cwd: home, home };
+  const missing = command => [...unmatchedArgGlobs(command, opts), ...unmatchedForGlobs(command, opts)];
+  const d = join(home, 'd');
+  for (const command of [
+    `for s in a b; do echo x > ${d}/f-$s.log; done; grep -h x ${d}/f-*.log`,
+    `echo x > ${d}/f-a.log; grep -h x ${d}/f-*.log`,
+    `for s in a b; do (cmd > ${d}/f-$s.log 2>&1) & done; wait; cat ${d}/f-*.log`,
+    'mkdir -p out; cp src/a.mjs out/; for f in out/*.mjs; do node --check $f; done',
+    'cp src/*.mjs out/ && ls out/*.mjs',
+    'cp -R src out; ls out/*',
+    'mv src/a.mjs d/b.txt; cat d/*.txt',
+    'cp src/a.mjs out/ 2>/dev/null; ls out/*.mjs',
+    'mv src/a.mjs d/b.txt 2>&1; cat d/*.txt',
+    "cat > d/tmp-a.mjs <<'EOF'\nx\nEOF\nnode d/tmp-a.mjs; rm d/tmp-*.mjs",
+    'echo x >| "d/f-${s}.log"; cat d/f-?.log',
+    'echo x &> d/f-$(date +%s).log; cat d/f-*.log',
+    'echo x | tee -a d/f-1.log; cat ./d/f-[0-9]*.log',
+    'touch d/{a,b}.log && ls ~/d/*.log',
+    `D=${d}; echo x > "$D/f.log"; cat ${d}/*.log`,
+    '{ echo x > d/f.log; }; cat d/*.log',
+    'echo "$(echo x > d/f.log)"; cat d/*.log',
+  ]) assert.deepEqual(missing(command), [], command);
+  for (const [command, glob] of [
+    [`cat ${d}/f-*.log`, `${d}/f-*.log`],
+    [`cat ${d}/f-*.log; echo x > ${d}/f-a.log`, `${d}/f-*.log`],
+    [`cat ${d}/f-*.log > ${d}/f-all.log`, `${d}/f-*.log`],
+    ['echo x > src/f-a.log; cat d/f-*.log', 'd/f-*.log'],
+    ['echo x > d/g-$s.log; cat d/f-*.log', 'd/f-*.log'],
+    ['echo x > d/sub/f-a.log; cat d/f-*.log', 'd/f-*.log'],
+    ["echo '> d/f-a.log'; cat d/f-*.log", 'd/f-*.log'],
+    ['true # > d/f-a.log\ncat d/f-*.log', 'd/f-*.log'],
+    ["cat <<'EOF'\necho x > d/f-a.log\nEOF\ncat d/f-*.log", 'd/f-*.log'],
+    ['[[ b > d/f-a.log ]]; cat d/f-*.log', 'd/f-*.log'],
+    ['cmd 2>&1; cat d/f-*.log', 'd/f-*.log'],
+    ['LOG=src/x.log; cmd > $LOG; cat d/f-*.log', 'd/f-*.log'],
+    ['cp src/a.mjs other/; for f in out/*.mjs; do node --check $f; done', 'out/*.mjs'],
+    ['echo cp src/a.mjs out/; ls out/*.mjs', 'out/*.mjs'],
+  ]) assert.deepEqual(missing(command), [glob], command);
+  assert.equal(run({ tool_name: 'Bash', cwd: home, tool_input: { command: 'cp src/a.mjs out/; for f in out/*.mjs; do node --check $f; done' } }).status, 0);
+});
+
 // session 8d8ec702 jsonl 第 183 行的原指令：zsh 裡 `${PIPESTATUS[0]}` 展開成空字串，印 `exit=`（#238）。
 // session 3cf4e67c jsonl 第 196 行的原指令（路徑換成 fixture）：scripts/*health* 沒有相符，`(eval):1: no matches found`、exit 1，後面的指令都沒跑（#287）。
 const S196 = dir => `cd ${dir} && grep -l -iE 'merged|is-ancestor' scripts/*health* 2>/dev/null; echo after`;
@@ -389,4 +435,15 @@ test('shell 形狀語料：每個解析指令的 export 與整支 hook 都在逾
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('極端輸入不當掉也不拖慢：自我加倍的變數、大量寫入 × 大量 glob（#1060）', t => {
+  const home = forFixture(t);
+  const opts = { cwd: home, home };
+  const doubled = `a=xx; ${'a=$a$a; '.repeat(60)}echo x > $a; ls none-*`;
+  assert.doesNotThrow(() => unmatchedArgGlobs(doubled, opts));
+  const start = process.cpuUsage();
+  unmatchedArgGlobs(`${Array.from({ length: 499 }, (_, i) => `echo > dir/f${i}.log; `).join('')}ls ${Array.from({ length: 3000 }, (_, i) => `none/x${i}-*`).join(' ')}`, opts);
+  const { user, system } = process.cpuUsage(start);
+  assert.ok(user + system < 10_000_000, `${user + system}`);
 });
