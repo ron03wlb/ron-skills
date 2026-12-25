@@ -117,8 +117,8 @@
     },
     "scripts/heavy-slot.mjs": {
       "template": "skills/engineering/setup-workflow/templates/heavy-slot.mjs",
-      "commit": "a13d8ccdc30d91fb77ddeaa25b5b648906bac446",
-      "sha256": "390c0796bc47b208156bb72e81a5c9cdada7b3251ebc2f69af68979987fb38a9"
+      "commit": "8ec7ec8f929b236c9330fb3769cc3ac213793340",
+      "sha256": "cd733dbbf42dfad8027b455ff3a3d2e20021ce1471c3001911506f1725de618e"
     },
     "scripts/hook-acceptance.mjs": {
       "template": "skills/engineering/setup-workflow/templates/hook-acceptance.mjs",
