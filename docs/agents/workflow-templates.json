@@ -2,8 +2,8 @@
   "copies": {
     "scripts/adapter-line.mjs": {
       "template": "skills/engineering/setup-workflow/templates/adapter-line.mjs",
-      "commit": "8ec7ec8f929b236c9330fb3769cc3ac213793340",
-      "sha256": "af84d2e4fdd5014276e4b1c055af3a15d16e5e4a911dd3317fd44b7412a1634d"
+      "commit": "879230e6215bd7c94cad56df23b60edcf614c17b",
+      "sha256": "42ef719ad368a28c2d348ad50b7f5c1d52b4e0f93a7c45d8344adaea3420167d"
     },
     "scripts/agent-model-audit.mjs": {
       "template": "skills/engineering/setup-workflow/templates/agent-model-audit.mjs",
@@ -72,8 +72,8 @@
     },
     "scripts/claude-hook-bash-pitfalls.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-bash-pitfalls.mjs",
-      "commit": "5f9b3f52562ebaf80aab0e7a9c54bccc3801f780",
-      "sha256": "ad20c02c0c33629108f31a92bcf5dfcc0d198a1c9eec410fa73b6d9167cdaf4c"
+      "commit": "ccb6caaeadec4b2957ac7a0503498af897751a99",
+      "sha256": "bdd0d4f830d7313042e8990033c39593456570c88c2cc3c055df821645c3aa88"
     },
     "scripts/claude-hook-language.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-language.mjs",
@@ -82,8 +82,8 @@
     },
     "scripts/claude-hook-main-checkout.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-main-checkout.mjs",
-      "commit": "7481d67665425094ea1ae085f1f631120c7ccbe1",
-      "sha256": "04e19561f7b2b8f0f00ba90d42331b62ce710ca019e33c4c477e562dc508d2fb"
+      "commit": "ccb6caaeadec4b2957ac7a0503498af897751a99",
+      "sha256": "d56d0871c6f07035f1ab316687143c87fbc7accb255d622688e93f78e55312b3"
     },
     "scripts/claude-hook-tab-state.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-tab-state.mjs",
@@ -97,8 +97,8 @@
     },
     "scripts/claude-hook-zsh-equals.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-zsh-equals.mjs",
-      "commit": "d8297ce2db646c40bd2a264793edc018c8f23ceb",
-      "sha256": "3364078ea0ebb7507d8b758cc232f8b1c1d6e9960f71dfff7340528cc9fe1071"
+      "commit": "ccb6caaeadec4b2957ac7a0503498af897751a99",
+      "sha256": "6b99125ded53b2733953a9a21bd56500b0c267c9d904a5b7b3f9dcb7ca937fec"
     },
     "scripts/doc-excerpt.mjs": {
       "template": "skills/engineering/setup-workflow/templates/doc-excerpt.mjs",
@@ -117,8 +117,8 @@
     },
     "scripts/heavy-slot.mjs": {
       "template": "skills/engineering/setup-workflow/templates/heavy-slot.mjs",
-      "commit": "a13d8ccdc30d91fb77ddeaa25b5b648906bac446",
-      "sha256": "390c0796bc47b208156bb72e81a5c9cdada7b3251ebc2f69af68979987fb38a9"
+      "commit": "8ec7ec8f929b236c9330fb3769cc3ac213793340",
+      "sha256": "cd733dbbf42dfad8027b455ff3a3d2e20021ce1471c3001911506f1725de618e"
     },
     "scripts/hook-acceptance.mjs": {
       "template": "skills/engineering/setup-workflow/templates/hook-acceptance.mjs",
@@ -187,8 +187,8 @@
     },
     "scripts/orca-session-send.mjs": {
       "template": "skills/engineering/setup-workflow/templates/orca-session-send.mjs",
-      "commit": "8ec7ec8f929b236c9330fb3769cc3ac213793340",
-      "sha256": "ec62ccfaa3078df23d5e32e523de69dfaed5ba2f2ed946a8a04fa1bb86b7cfac"
+      "commit": "879230e6215bd7c94cad56df23b60edcf614c17b",
+      "sha256": "72056c5733fa164f1fc4ea448a135b7e5d6449b8fc2252050f6159b7b7759719"
     },
     "scripts/orca-session-split.mjs": {
       "template": "skills/engineering/setup-workflow/templates/orca-session-split.mjs",
@@ -252,8 +252,8 @@
     },
     "scripts/pilot-idle-wait.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-idle-wait.mjs",
-      "commit": "8ec7ec8f929b236c9330fb3769cc3ac213793340",
-      "sha256": "ad0573471a902f1e29912b57edd6c0f78a206bd29d632ee3e6de278b6cc5cad7"
+      "commit": "879230e6215bd7c94cad56df23b60edcf614c17b",
+      "sha256": "03ac6f793816dd21e6f2764beef31b15a40164c831764f6e2dc2bf9fcd7bec2e"
     },
     "scripts/pilot-land-main.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-land-main.mjs",

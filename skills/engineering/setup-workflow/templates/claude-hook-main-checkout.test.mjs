@@ -117,6 +117,40 @@ test('Bash：sed -i／perl -i／重導向／tee 寫主 checkout 追蹤檔或新�
 });
 
 // macOS 的 BSD sed 把備份後綴寫成獨立的空字串參數 `-i ''`；曾被當成 sed script，script 又被當成主 checkout 內的新檔擋下（#100）。
+// #1058：`[[ "$N" == <-> ]]`（zsh 判斷整數）被當成寫入 `]]`，連同無關的指令整個呼叫被擋。
+test('Bash：[[ … ]]、(( … ))、$(( … )) 裡的 < 與 > 不是重導向；它們之後與裡面命令替換的重導向照擋（#1058）', () => {
+  const { main } = fixture();
+  const bash = command => hook(JSON.stringify({ tool_name: 'Bash', cwd: main, tool_input: { command } }));
+  for (const command of [
+    '[[ "$N" == <-> ]] && echo ok',
+    '[[ a > b ]] && echo ok',
+    '(( a > b )) && echo ok',
+    'if (( $# > 1 )); then echo x; fi',
+    'if [[ a > b && c > d ]]; then echo x; elif ! [[ e > f ]]; then :; fi',
+    'for ((i = 9; i > 0; i--)); do echo $i; done',
+    'echo $((a > b)) $(( (a >> 1) > b ))',
+    '([[ a > b ]] && echo ok)',
+    'x=1; while (( x > 0 )); do x=0; done',
+  ]) {
+    const allowed = bash(command);
+    assert.equal(allowed.status, 0, `${command}\n${allowed.stderr}`);
+  }
+  for (const command of [
+    '[[ -n x ]] > new.md',
+    '(( 1 )) && echo hi > new.md',
+    '[[ a == b ]]; echo hi > new.md',
+    '( (echo hi > new.md) )',
+    '((echo a); (echo hi > new.md) )',
+    '[[ -n $(echo hi > new.md ) ]]',
+    '[[ -n `echo hi > new.md ` ]]',
+    'echo [[ > new.md ]]',
+    'echo if [[ a > new.md ]]',
+    '[[ a > b ]] || echo hi > new.md',
+    'echo $((1 + 1)) > new.md',
+    '[[ a; echo hi > new.md',
+  ]) assert.equal(bash(command).status, 2, command);
+});
+
 test("Bash：sed -i '' 的空字串是備份後綴，sed script 不算寫入目標；目標檔照常判斷", () => {
   const { main } = fixture();
   const bash = (command, cwd = main) => hook(JSON.stringify({ tool_name: 'Bash', cwd, tool_input: { command } }));

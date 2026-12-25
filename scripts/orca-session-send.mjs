@@ -9,7 +9,7 @@
 // session 仍在忙時 tui-idle 不成立，兩輪逾時即 STOP tui-timeout，不把 prompt 排進忙碌中的 turn。
 // 就緒只看 Orca 的 tui-idle，本 repo 不重判畫面（#593：#395 的分頁是空 `❯`、footer `← 1 agent`，仍連續 tui-timeout；重複時的下一步見 adapter 的 Resume）。
 // `--queue` 給忙碌中的 session 補送（例如 Dispatch 之後補範圍，#133）：不等 tui-idle，直接送出排到下一輪；
-// 忙碌畫面本來就有 `esc to interrupt`，也可能留著開頭相同的上一則提醒（還會捲出畫面），所以不看畫面，只看 composer：
+// 忙碌畫面本來就有 `esc to interrupt`，也可能留著開頭相同的上一則提醒（還會捲出畫面），所以判斷有沒有送出先看 composer，不看畫面：
 // 先只打字、等 `draft` 出現 prompt，再只補 Enter、等 `draft` 清空；整段文字最多送一次，只有 Enter 會重送。
 // 印 STOP send 之前再讀一次畫面（#1067：訊息已排進佇列，畫面有全文與 `Queued · ctrl+enter to send now`、輸入框是空的，仍印 STOP send，照著重送 worker 會收到兩份）：
 // 送出前畫面沒有這段文字，現在有整段、後面標著 Queued、輸入框是空的，就印 QUEUED。
@@ -224,16 +224,16 @@ export async function queuePrompt(ctx, handle, text) {
   if (draft.trim()) return 'draft-not-empty';
   // 之前就排著同一段文字時，畫面分不出是哪一次送的：不拿畫面當證據。
   const already = squash((await readTail()).join('\n')).includes(squash(text));
-  const unconfirmed = async () => (!already && queuedOnScreen(await readTail(), text) ? null : 'send');
+  const stopUnlessQueued = async () => (!already && queuedOnScreen(await readTail(), text) ? null : 'send');
   if (!(await orca(ctx, 'terminal', 'send', '--terminal', handle, '--text', text)).send?.accepted) return 'send';
   const typed = await poll(draft => draft.includes(promptHead(text)));
-  if (typed) return unconfirmed();
+  if (typed) return stopUnlessQueued();
   for (const delay of SEND_DELAYS) {
     if (delay) await sleep(delay, undefined, { signal: ctx.signal });
     if (!(await orca(ctx, 'terminal', 'send', '--terminal', handle, '--enter')).send?.accepted) return 'send';
     const queued = await poll(draft => !draft.trim());
     if (queued !== 'send') return queued;
-    if (!await unconfirmed()) return null; // 已在佇列就不再補 Enter
+    if (!await stopUnlessQueued()) return null; // 已在佇列就不再補 Enter
   }
   return 'send';
 }

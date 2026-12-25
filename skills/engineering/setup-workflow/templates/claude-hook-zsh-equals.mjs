@@ -16,6 +16,9 @@
 // 比對時看的是 `(N)` 之前的 glob。
 // 一般參數（#287）：`grep -l x scripts/*health* 2>/dev/null` 沒有相符檔案時一樣 NOMATCH 中止（session 3cf4e67c jsonl 第 196 行），而且 2>/dev/null 救不了。和 for 清單一樣比對檔案系統，有相符的放行；
 // bash 把沒有相符的 glob 原樣傳給指令，無害。`case`、`noglob` 看不出是不是 glob，放行。
+// 同一串指令先寫檔、後面才用 glob 讀（#1060：`for s in a b; do echo x > d/f-$s.log; done; cat d/f-*.log`、`cp src/a.mjs out/; for f in out/*.mjs`）：
+// 此刻沒有檔案，執行到 glob 時就有了。glob 之前的指令以重導向或 cp／mv／ln／tee／touch／mkdir 寫的目標可能符合 glob 時放行（目標裡的變數先用同一串指令的賦值代換，代換不了的和命令替換、大括號一樣當成任意字串）；
+// 寫在 glob 之後、同一條指令裡，或目錄、前綴對不上的照擋。
 // 指令開頭只有一個 `cd <字面絕對路徑>` 時，相對路徑以該路徑解析（#287 的兩條指令都以 `cd /Users/…` 開頭）；其他 cd、pushd 看不出當時的目錄，相對路徑放行。
 // PIPESTATUS：Bash 工具跑的是 zsh，bash 的 `${PIPESTATUS[0]}` 在 zsh 展開成空字串，pipe 前那支指令的 exit code 就不見了
 // （session 8d8ec702 jsonl 第 183 行 `… | tail -20; echo "exit=${PIPESTATUS[0]}"` 印 `exit=`，#238）。沒加引號或在雙引號裡的才算，單引號與 heredoc 內容放行。
@@ -34,7 +37,7 @@
 // 命中時 exit 2，stderr 說明原因與改法；$SHELL 不是 zsh（#301）、輸入不合法或不是 Bash 時 exit 0 不輸出。
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { doubleQuoteEnd } from './lib/shell-quote.mjs';
 
@@ -54,12 +57,12 @@ export function nomatchWords(command) {
 
 /** `for … in` 清單裡沒加引號、含 `*`／`?` 的字（依出現順序；`(N)` 後綴不算在字裡）。 */
 export function forGlobWords(command) {
-  return scan(command).forGlobs;
+  return scan(command).forGlobs.map(glob => glob.word);
 }
 
 /** 一般參數（不在 for 清單、`--opt=` 或 ref 字裡）沒加引號、含 `*`／`?` 的字（依出現順序；`(N)` 後綴不算在字裡）。 */
 export function argGlobWords(command) {
-  return scan(command).argGlobs;
+  return scan(command).argGlobs.map(glob => glob.word);
 }
 
 /** 一個 glob 此刻有沒有相符的路徑；`**`、大括號這類看不出會展開成什麼的算有，不擋。 */
@@ -99,21 +102,95 @@ function globCwd(command, { cwd, home = homedir() } = {}) {
   return dir && existsSync(dir) ? { cwd: dir } : null;
 }
 
-/** 這些字裡此刻沒有相符檔案的；相對路徑看不出當時的目錄時放行。 */
-function unmatched(words, command, { cwd, home } = {}) {
+/** 寫入目標裡看不出值的部分（變數、命令替換、大括號、萬用字元）換成這個字元，比對時當成任意字串。 */
+const ANY = '\u0001';
+/** 比對量的上限（glob 總字數 × 寫入目標總字數，約 1 秒）；超過就看不出來，放行。 */
+const MAX_CELLS = 2_000_000;
+/** 一個字代換變數後最多多出這麼多字；自我加倍的賦值（`a=$a$a`）不設上限會用光記憶體。 */
+const MAX_EXPANSION = 4096;
+const totalLength = words => words.reduce((sum, word) => sum + word.length, 0);
+
+/** 寫入目標的原文（含引號）→ 引號去掉、看不出值的部分換成 ANY 的路徑。 */
+function writePath(raw) {
+  // `$(…)` 的 `(` 會斷字，只剩結尾的 `$`；反引號裡有空白時也一樣，其後都看不出來。
+  return raw.replace(/`.*$/s, ANY).replace(/\$$/, ANY)
+    .replace(/\$\{[^}]*\}?|\$(?:\w+|[?#@!*$-])/g, ANY).replace(/\{[^{}]*\}|[*?]/g, ANY).replace(/\\(.)/gs, '$1').replace(/['"]/g, '');
+}
+
+/** 絕對化：ANY 開頭的可能是任何目錄，不接目前目錄；看不出目前目錄（cwd 空）時相對路徑前面也是 ANY。 */
+function absolute(path, { cwd, home }) {
+  if (path === '~' || path.startsWith('~/')) return join(home, path.slice(1));
+  if (path.startsWith(ANY)) return normalize(path);
+  if (path.startsWith('/')) return resolve(path);
+  return cwd ? resolve(cwd, path) : normalize(`${ANY}/${path}`);
+}
+
+/** 有沒有一個字串同時符合 glob（`*`、`?`、`[…]` 不跨 `/`）與 target（ANY 是任意字串）。 */
+function mayMatch(glob, target) {
+  const parts = glob.match(/\[[^\]/]*\]|[\s\S]/g) ?? [];
+  // reach[j]：glob 目前為止的部分可以和 target 的前 j 個字同時走完
+  const skipAny = reach => { for (let j = 0; j < target.length; j++) if (reach[j] && target[j] === ANY) reach[j + 1] = true; return reach; };
+  let reach = skipAny([true, ...Array(target.length).fill(false)]);
+  for (const part of parts) {
+    const next = Array(target.length + 1).fill(false);
+    const fits = c => (part === '*' || part === '?' || part.length > 1 ? c !== '/' : c === part);
+    if (part === '*') reach.forEach((ok, j) => { next[j] = ok; });
+    for (let j = 0; j <= target.length; j++) {
+      const from = part === '*' ? next : reach;
+      if (from[j] && target[j] === ANY) next[j] = true; // ANY 多出一個字
+      if (j < target.length && from[j] && target[j] !== ANY && fits(target[j])) next[j + 1] = true;
+      if (next[j] && target[j] === ANY) next[j + 1] = true; // ANY 到此為止
+    }
+    if (!next.includes(true)) return false;
+    reach = next;
+  }
+  return reach[target.length];
+}
+
+/** 這些 glob 裡此刻沒有相符檔案、前面的指令也不像會寫出相符檔案的；相對路徑看不出當時的目錄時放行。 */
+function unmatched(globs, writes, command, { cwd, home = homedir() } = {}) {
   if (NOMATCH_OFF.test(command)) return [];
   const at = globCwd(command, { cwd, home });
-  return words.filter(word => (at || /^[~/]/.test(word)) && !globMatches(word, { cwd: at?.cwd, home }));
+  const missing = globs.filter(({ word }) => (at || /^[~/]/.test(word)) && !globMatches(word, { cwd: at?.cwd, home }));
+  if (!missing.length || !writes.length) return missing.map(glob => glob.word);
+  if (totalLength(missing.map(glob => glob.word)) * totalLength(writes) > MAX_CELLS) return missing.filter(glob => !glob.before).map(glob => glob.word);
+  const where = { cwd: at?.cwd ?? (at ? process.cwd() : undefined), home };
+  const targets = writes.map(raw => absolute(writePath(raw), where));
+  return missing.filter(({ word, before }) => {
+    const pattern = absolute(word, where);
+    return !targets.slice(0, before).some(target => mayMatch(pattern, target));
+  }).map(glob => glob.word);
 }
+
+/** 會建立檔案的指令 → 它寫的目標（原文）；不是這類指令時是空的。 */
+function commandWrites(words) {
+  let at = 0;
+  while (LEADING.has(words[at])) at++;
+  const name = words[at];
+  if (!['cp', 'mv', 'ln', 'tee', 'touch', 'mkdir'].includes(name)) return [];
+  const args = words.slice(at + 1);
+  const files = args.filter(word => !word.startsWith('-'));
+  if (!['cp', 'mv', 'ln'].includes(name)) return files;
+  if (files.length < 2) return [];
+  const target = files.at(-1);
+  // 目標是資料夾時檔案在它底下；整個目錄搬或複製時，底下有什麼看不出來。
+  const inside = files.slice(0, -1).map(file => (/[$`]/.test(file) ? '$x' : basename(file.replace(/['"]/g, ''))));
+  const tree = name === 'mv' || args.some(word => /^-\w*[rRa]/.test(word) || word === '--recursive' || word === '--archive');
+  return [target, ...inside.map(file => `${target}/${file}`), ...(tree ? [`${target}/$x`] : [])];
+}
+const LEADING = new Set(['if', 'elif', 'while', 'until', 'time', '!', '{', 'command', 'sudo']);
 
 /** 指令裡 for 清單中此刻沒有相符檔案的 glob。 */
 export function unmatchedForGlobs(command, options) {
-  return unmatched(forGlobWords(command), command, options);
+  const { forGlobs, writes } = scan(command);
+  return unmatched(forGlobs, writes, command, options);
 }
 
 /** 指令裡一般參數中此刻沒有相符檔案的 glob。 */
 export function unmatchedArgGlobs(command, options) {
-  return NOT_GLOB_CONTEXT.test(command) ? [] : unmatched(argGlobWords(command), command, options);
+  if (NOT_GLOB_CONTEXT.test(command)) return [];
+  const { argGlobs, writes } = scan(command);
+  return unmatched(argGlobs, writes, command, options);
 }
 
 /** 沒加大括號、後接 zsh 修飾字字母的 `$name:x`（依出現順序，不重複），例如 `git show $c:engine/x.py` 的 `$c:e`。 */
@@ -152,7 +229,8 @@ export function usesPipestatus(command) {
 // 雙引號裡跳脫過的 `\$PIPESTATUS` 不展開（retro 1101b：留言內文提到它就被擋下）。
 const PIPESTATUS = /(?:^|[^\\])\$\{?PIPESTATUS\b/;
 
-function scan(command) {
+/** @param {string[]} [writes] 目前為止的指令寫入的目標（原文），命令替換裡的掃描接著累積；每個 glob 的 before 是它之前有幾個 */
+function scan(command, writes = []) {
   const found = [];
   const nomatch = [];
   const forGlobs = [];
@@ -167,15 +245,32 @@ function scan(command) {
   let cmdStart = true; // 目前的字還在指令名稱之前（指令開頭或前面只有賦值）
   let cmd = null; // 目前這條指令的名稱
   let pending = []; // 這條指令裡的賦值 [名稱, 值含空白]：指令結束、確定不是前綴賦值後才生效
+  const values = new Map(); // 目前為止賦值的變數 → 值（原文，已代換）
+  const expandKnown = raw => {
+    let room = MAX_EXPANSION;
+    return raw.replace(/\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})/g, (all, plain, braced) => {
+      const value = values.get(plain ?? braced);
+      if (value === undefined || value.length > room) return all;
+      room -= value.length;
+      return value;
+    });
+  };
+  let words = []; // 這條指令的字（賦值與重導向目標不算）
+  let redirected = []; // 這條指令的重導向寫入目標
+  let target = false; // 目前的字是 `>` 的目標
   // 一條指令結束：只有賦值或宣告指令（export F="a b"）的賦值生效，再重設指令狀態。
   const newCommand = () => {
     if (cmd === null || DECLARE.has(cmd)) {
-      for (const [name, spaced] of pending) {
+      for (const [name, spaced, value] of pending) {
+        values.set(name, expandKnown(value));
         if (spaced) assigned.add(name);
         else assigned.delete(name);
       }
     }
     pending = [];
+    writes.push(...redirected.map(expandKnown), ...commandWrites(words.map(expandKnown)));
+    words = [];
+    redirected = [];
     cmdStart = true;
     cmd = null;
     afterLog = false;
@@ -203,19 +298,22 @@ function scan(command) {
       }
       if (cmdStart && !assign) { cmd = word; cmdStart = false; afterLog = word === 'log'; }
       // 賦值的右邊（`G=$F`）兩種 shell 都不切分。
-      if (assign) pending.push([assign[1], /\s/.test(assign[2])]);
+      if (target) redirected.push(word);
+      else if (!assign) words.push(word);
+      if (assign) pending.push([assign[1], /\s/.test(assign[2]), assign[2]]);
       else for (const name of vars) if (assigned.has(name) && !SPLIT_HARMLESS.has(cmd)) splits.push(`$${name}`);
     }
+    if (word) target = false;
     vars = [];
     if (startsWithEquals && word.length > 1 && depth === 0) found.push(word);
     if (glob && depth === 0) nomatch.push(word);
     if (word && depth === 0) {
-      if (wild && !glob && forList !== 3 && !/^\w+=/.test(word)) argGlobs.push(word);
+      if (wild && !glob && forList !== 3 && !/^\w+=/.test(word)) argGlobs.push({ word, before: writes.length });
       if (forList === 3) {
         if (word === 'do') forList = 0;
-        else if (wild) forGlobs.push(word);
+        else if (wild) forGlobs.push({ word, before: writes.length });
       } else if (forList === 2) forList = word === 'in' ? 3 : 0;
-      else if (forList === 1) forList = 2;
+      else if (forList === 1) { forList = 2; values.delete(word); }
       else if (word === 'for' && atCommand) forList = 1;
       atCommand = word === 'then' || word === 'do' || word === 'else';
       if (atCommand) newCommand();
@@ -262,7 +360,7 @@ function scan(command) {
           else if (command[k] === '$') modifier(command.slice(k, j));
         }
         for (const inner of quoted.commands) {
-          const sub = scan(inner);
+          const sub = scan(inner, writes);
           found.push(...sub.equals);
           nomatch.push(...sub.nomatch);
           forGlobs.push(...sub.forGlobs);
@@ -302,8 +400,20 @@ function scan(command) {
       i += 2;
       continue;
     }
+    if (c === '>' && depth === 0) {
+      if (/^\d+$/.test(word)) { word = ''; wordStart = true; } // `2>` 的 fd 不是參數
+      end();
+      i++;
+      if (command[i] === '>') i++;
+      if (command[i] === '|' || command[i] === '!') i++;
+      // `>&2`、`>&-` 是複製 fd；`&` 之後照原本的分隔處理
+      target = !/^&[\d-]/.test(command.slice(i, i + 2));
+      if (target && command[i] === '&') i++;
+      continue;
+    }
     if (BREAK.has(c)) {
       end();
+      if (c !== ' ' && c !== '\t') target = false;
       if (c === ';' || c === '&' || c === '|') { forList = 0; atCommand = true; }
       if (c === '(') atCommand = true;
       if (c === ';' || c === '&' || c === '|' || c === '(') newCommand();
@@ -324,9 +434,10 @@ function scan(command) {
     i++;
   }
   end();
+  newCommand();
   const seen = new Set();
   const unique = modifiers.filter(m => !seen.has(m.word) && seen.add(m.word));
-  return { equals: found, nomatch, pipestatus, forGlobs, argGlobs, modifiers: unique, splits: [...new Set(splits)], logs };
+  return { equals: found, nomatch, pipestatus, forGlobs, argGlobs, modifiers: unique, splits: [...new Set(splits)], logs, writes };
 }
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];

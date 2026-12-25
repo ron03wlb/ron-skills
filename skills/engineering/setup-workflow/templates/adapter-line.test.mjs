@@ -139,6 +139,13 @@ test('結果行查詢只印說明它的句子，別行說明裡提到它的不�
   assert.match(full, /很長的說明/);
   assert.match(full, /gate 還開著就跳過/);
   assert.doesNotMatch(full, /ADAPTER_LINE_MORE/);
+  // `WORKER <n> STUCK` 的第一個字不是行名也算說明；「`MERGED` 之前」說的是別的行
+  writeFileSync(join(root, 'docs/agents/pilot.md'), '- **States.** `WORKER <n> SLOPPY …`（結束了）回報人；看 `x`：`SLOPPY` 之前印的 `EARLY <n>` 要先跑。\n');
+  assert.equal(run(root, 'SLOPPY').stdout.split('\n')[1], '`WORKER <n> SLOPPY …`（結束了）回報人；看 `x`：`SLOPPY` 之前印的 `EARLY <n>` 要先跑。');
+  writeFileSync(join(root, 'docs/agents/pilot.md'), '- **States.** 印 `SLOPPY` 接 Push gate。`SLOPPY` 之前印的 `EARLY <n>` 要先跑。\n');
+  assert.match(run(root, 'SLOPPY').stdout, /印 `SLOPPY` 接 Push gate/);
+  writeFileSync(join(root, 'docs/agents/pilot.md'), '- **States.** `SLOPPY a`：甲。其他照舊，`WORKER <n> SLOPPY` 回報人，`x` 不管。\n');
+  assert.equal(run(root, 'SLOPPY').stdout, '== docs/agents/pilot.md:1 States\n`SLOPPY a`：甲。\n`WORKER <n> SLOPPY` 回報人，`x` 不管。\n');
   // 並列的行名算說明；下一步的 `；` 不切
   assert.equal(run(root, 'NOT_IN_MAIN').stdout, '== docs/agents/pilot-round.md:4 Probe lines\n`RESUME_PUSH`、`NOT_IN_MAIN <key>` 重跑 Push gate；原因見下；\n');
   // 只被別行提到的名稱：沒有說明可印，照舊印提到它的句子

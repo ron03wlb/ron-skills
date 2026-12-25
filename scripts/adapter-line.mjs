@@ -14,12 +14,12 @@
 //   3. 前綴：仍找不到時，名稱以 <條目名> 開頭、下一字不是英數字的條目只有一種名稱（核心 pointer 與拆出檔本文同名算一種），就先印 `ADAPTER_LINE_PREFIX <條目名> → <實際名稱>`
 //      再照 1 的格式印那些條目（資訊輸出；名稱含反引號時引用處可只寫前綴）；有多種名稱時算找不到，stderr 逐條列 `  candidate <檔>:<行> <實際名稱>`。
 //   4. 結果行名稱（#459）：仍找不到、名稱第一個字是兩字以上的全大寫（`UNBLOCKED`、`CAPACITY_ENV_MISSING`，或多字的 `STOP conflict`）時，
-//      不印整條，改印各檔提及 `` `<名稱>`` 的句子（後一字不得是英數字或底線，`UNBLOCKED_X` 不算）：每個條目（或條目外的段落行，名稱取所在標題）
+//      不印整條，改印各檔提及 `` `<名稱>`` 或 `` `WORKER <n> <名稱>`` 的句子（後一字不得是英數字或底線，`UNBLOCKED_X` 不算）：每個條目（或條目外的段落行，名稱取所在標題）
 //      先印 `== <檔>:<行> <條目名>`，再一句一行。句子以 `。`、後接空白的 `.`、換行、後接反引號的 `；` 切開（**Probe lines.** 這類條目以
 //      `；`<行名>…` 逐行說明；其他 `；` 多接同一行的下一步，不切），行內程式碼與括號內不切（**Probe lines.** 一行 18 KB，
 //      coordinator 要的只是 `UNBLOCKED` 那一段）。要讀整條就用印出的條目名再查。資訊輸出。
 //      有句子在說明這個結果行時（句首或 `：` 之後就是它，前面只能是並列的其他行名）只印那些句子、從它的行名印起（#1067）；只是在別行的說明裡提到它的句子不印，
-//      stdout 末行印 `ADAPTER_LINE_MORE <n> ｜ <指令>`：另有 n 句提到它，可能是前提或例外，指令帶 --full 印出全部。沒有這種句子時照舊全印。
+//      這個名稱的輸出之後印 `ADAPTER_LINE_MORE <n> ｜ <指令>`：另有 n 句提到它，可能是前提或例外，指令帶 --full 印出全部。沒有這種句子時照舊全印。
 // stdout：每條前一行 `== <檔>:<行>`，再印本文。--list 每條印 `<檔> <名稱>`。
 //   摘要（#1010）：查法 1～3 找到的條目或標題節，本文以 `Summary:` 或 `摘要：` 起頭時預設只印那一句（內容同 --head）；沒有摘要的照印全文。
 //   有任一段只印了摘要時，stdout 末行是 `ADAPTER_LINE_SUMMARY ｜ <指令>`：可直接執行，帶 --full 與那些條目名，印出全文。查法 4 搜的是全文，不受摘要影響。
@@ -148,18 +148,21 @@ export function sentences(text) {
   return found.map(sentence => sentence.trim()).filter(Boolean);
 }
 
+/** 行名在行內程式碼裡的開頭：直接是它，或前面有帶參數的行首（`` `WORKER <n> STUCK …` ``）。 */
+const NAME_START = '`(?:[A-Z_]+ <[^<>`]+> )?';
+
 /** 區塊文字切句（同 sentences）後，含 `` `<名稱>`` 的句子，去重。 */
 export function mentionSentences(text, name) {
-  const mention = new RegExp('`' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9_])');
+  const mention = new RegExp(NAME_START + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9_])');
   return [...new Set(sentences(text).filter(sentence => mention.test(sentence)))];
 }
 
 /**
  * 句子裡說明 `` `<名稱>`` 的那一段：從句首或行內程式碼與括號外的 `：` 之後起、開頭就是這個行名（前面可有以 `、`／`／`／「與」「和」「或」並列的其他行名）；
- * 只在別的說明中間提到它時 null。
+ * 行名前可有帶參數的行首（`` `WORKER <n> STUCK …` ``，這種在 `，` 之後也算）；只在別的說明中間提到它、或說的是它「之前」「之後」時 null。
  */
-export function definition(sentence, name) {
-  const lead = new RegExp('^(?:`[^`]*`(?:（[^（）]*）)?\\s*(?:[、／/,]|與|和|或)\\s*)*`' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9_])');
+export function definingClause(sentence, name) {
+  const lead = new RegExp('^(?:`[^`]*`(?:（[^（）]*）)?\\s*(?:[、／/,]|與|和|或)\\s*)*' + NAME_START + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9_])(?![^`]*`\\s*(?:之|以)?[前後])');
   const starts = [sentence.match(ENTRY)?.[0].length ?? 0];
   let code = false;
   let depth = 0;
@@ -168,15 +171,15 @@ export function definition(sentence, name) {
     if (code) continue;
     if (sentence[i] === '(' || sentence[i] === '（') depth += 1;
     if ((sentence[i] === ')' || sentence[i] === '）') && depth > 0) depth -= 1;
-    if (!depth && sentence[i] === '：') starts.push(i + 1);
+    if (!depth && (sentence[i] === '：' || (sentence[i] === '，' && /^`[A-Z_]+ </.test(sentence.slice(i + 1))))) starts.push(i + 1);
   }
   const found = starts.map(start => sentence.slice(start).trim()).find(text => lead.test(text));
   return found ?? null;
 }
 
 /** 查法 4 的區塊只留說明 wanted 的句子：{ shown: 區塊, omitted: 沒印的句數 }；都沒有說明時照原樣全留。 */
-export function definitions(mentioned, wanted) {
-  const shown = mentioned.map(block => ({ ...block, sentences: block.sentences.map(sentence => definition(sentence, wanted)).filter(Boolean) })).filter(({ sentences }) => sentences.length);
+export function keepDefiningClauses(mentioned, wanted) {
+  const shown = mentioned.map(block => ({ ...block, sentences: block.sentences.map(sentence => definingClause(sentence, wanted)).filter(Boolean) })).filter(({ sentences }) => sentences.length);
   if (!shown.length) return { shown: mentioned, omitted: 0 };
   const count = blocks => blocks.reduce((sum, { sentences }) => sum + sentences.length, 0);
   return { shown, omitted: count(mentioned) - count(shown) };
@@ -255,7 +258,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   for (const wanted of args) {
     const { hits, prefix, candidates, mentioned } = lookup(files, wanted);
     if (prefix) console.log(`ADAPTER_LINE_PREFIX ${wanted} → ${prefix}`);
-    const { shown, omitted } = full ? { shown: mentioned, omitted: 0 } : definitions(mentioned, wanted);
+    const { shown, omitted } = full ? { shown: mentioned, omitted: 0 } : keepDefiningClauses(mentioned, wanted);
     if (omitted) more.push([wanted, omitted]);
     for (const { file, line, name, sentences } of shown) console.log(`== ${file}:${line} ${name}\n${sentences.join('\n')}`);
     if (!hits.length && !mentioned.length) {

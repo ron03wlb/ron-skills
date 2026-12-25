@@ -252,6 +252,9 @@ export const LINE_WAKES = {
   REGRESSING: true, REPO_CAP_FULL: true, REQUEST: true, RESTAGE: true, RESUME_PUSH: true, SCOPE_CHANGED: true, SCRIPT_AHEAD: true,
   SETTINGS_INVALID: true, SLOT_HELD: true, SLOT_WAIT: true, STAGEABLE: true, STAGE_WAIT: true, TEMPLATES_BEHIND: true, TEMPLATES_SKIPPED: true,
   UNBLOCKED: true, UNPARK: true, UNPARK_FRESH: true, WORKER: true,
+  // Probe 轉印別的腳本產生的行
+  CAPACITY_ENV_MISSING: true, GATE: true, GATE_MALFORMED: true, GATE_RESOLVED: true, MEMORY_AUDIT_DUE: true, RETRO_ASKING: true, RETRO_DUE: true,
+  RETRO_FAILED: true, RETRO_IDLE: true, RETRO_OFF: true, RETRO_RESUME: true, RETRO_RUNNING: true, RETRO_WAIT: true,
 };
 const wakes = line => LINE_WAKES[line.split(' ', 1)[0]] !== false;
 

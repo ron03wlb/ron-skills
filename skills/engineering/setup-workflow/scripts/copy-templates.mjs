@@ -45,7 +45,7 @@
 //   `SOURCE_BEHIND <n> <upstream> → git -C <來源> merge --ff-only <upstream>`（actionable：照箭頭快轉後重跑）、exit 1、不寫任何檔；
 //   與 spay2 check-template-copies.mjs --against-source 的同名行一致（#568）。--dry-run、--status-only 印同一行但照常印計畫、exit code 不變（#1063：
 //   同步從預覽開始，落後的來源要在讀差異之前就看到）。沒有 upstream、--verify 不查。
-// `SOURCE_OLDER <副本路徑> <commit 前 8 碼>`（取代 UPDATE，不接 diff）：副本沒手改過，但清單記的 commit 來源 repo 有某個 ref 含著它、卻不是來源 HEAD 的祖先：來源比副本舊，
+// `SOURCE_OLDER <副本路徑> <commit 前 8 碼>`（取代 UPDATE，不接 diff）：副本沒手改過，但清單記的 commit 接在來源 HEAD 之後，或已在來源的 upstream、HEAD 還沒有：來源比副本舊，
 //   不是副本沒同步（#1063）。actionable：來源換到含那個 commit 的版本再跑。複製時有這一行就 stderr 印原因、exit 1、不寫任何檔（--yes 也不寫）；--dry-run 照常印計畫。
 //   查不到那個 commit、沒有 ref 含它（被 squash 或 rebase 掉的）、來源是淺 clone、目標是 ron-skills 本身時不猜方向，維持 UPDATE。
 // --verify 另查每個登記的 .mjs／.sh 副本（fixtures/ 下的不算）前三行有沒有來源行（ORIGIN），沒有印 `NO_ORIGIN <副本路徑>`：
@@ -292,7 +292,8 @@ const checkClean = template => {
 const shallowSource = sourceGit('rev-parse', '--is-shallow-repository').stdout.trim() !== 'false';
 const sourceOlder = commit => !selfTarget && !shallowSource && /^[0-9a-f]{7,64}$/.test(commit ?? '')
   && sourceGit('merge-base', '--is-ancestor', commit, 'HEAD').status === 1
-  && sourceGit('for-each-ref', '--count=1', `--contains=${commit}`).stdout.trim() !== '';
+  // 只是有某個 ref 含著它不算：squash 合入後沒刪的分支也含著，那時來源其實比較新
+  && (sourceGit('merge-base', '--is-ancestor', 'HEAD', commit).status === 0 || sourceGit('merge-base', '--is-ancestor', commit, '@{u}').status === 0);
 const plan = [...broughtBy.keys()].filter(file => !unlisted.includes(file)).sort().map(file => {
   const template = relative(sourceRoot, join(TEMPLATES, file));
   checkClean(template);

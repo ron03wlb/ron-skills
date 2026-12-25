@@ -52,10 +52,13 @@ test('超過預算：stderr 每檔一行 ADAPTER_SIZE_OVER 加拆檔提示，exi
   assert.match(hint, /adapter-line\.mjs --full /);
 });
 
-test('沒有預算表 exit 2；範本附的預算表把兩個必讀核心各訂 14000 bytes、PILOT-ROUND-TEMPLATE 的拆出檔 58000', t => {
+test('沒有預算表 exit 2；預算表把兩個必讀核心各訂 14000 bytes，範本附的只另有 PILOT-ROUND-TEMPLATE 的拆出檔 58000', t => {
   const root = fixture(t);
   assert.equal(run(root).status, 2);
   assert.equal(spawnSync('node', [script, '--root'], { encoding: 'utf8' }).status, 2, '--root 沒給值是用法錯誤');
   const seed = JSON.parse(readFileSync(new URL('./adapter-size-budget.json', import.meta.url), 'utf8'));
-  assert.deepEqual(seed, { 'docs/agents/issue-run.md': 14000, 'docs/agents/pilot.md': 14000, 'docs/agents/pilot-round.md': 58000 });
+  const core = { 'docs/agents/issue-run.md': 14000, 'docs/agents/pilot.md': 14000 };
+  // 複製出去之後預算表歸採用的 repo，每個拆出檔加一行（#1050）：只有範本本身才比對整份。
+  if (new URL('.', import.meta.url).pathname.endsWith('/setup-workflow/templates/')) assert.deepEqual(seed, { ...core, 'docs/agents/pilot-round.md': 58000 });
+  else assert.deepEqual({ ...seed, ...core }, seed);
 });

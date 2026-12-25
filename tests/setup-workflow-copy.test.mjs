@@ -901,8 +901,9 @@ test('#1063：副本取自來源 HEAD 還沒有的 commit 時印 SOURCE_OLDER、
   assert.doesNotMatch(copied.stdout, /COPIED/);
   assert.deepEqual(files(), before);
 
-  // 沒有 ref 含那個 commit（被 squash 掉的 wip）：看不出方向，維持 UPDATE、照常複製
-  git(source, 'branch', '-qD', 'newer');
+  // 那個 commit 被 squash 合入、來源之後又往前走，舊分支沒刪：來源才是新的，維持 UPDATE、照常複製
+  write(source, { 'skills/engineering/setup-workflow/templates/b.mjs': 'export const b = 3;\n' });
+  git(source, 'commit', '-qam', 'b 3');
   assert.match(run(copier, target, '--no-tests', '--status-only', 'a').stdout, /^UPDATE scripts\/b\.mjs$/m);
   // commit 在來源查不到
   const manifest = JSON.parse(before[1]);
