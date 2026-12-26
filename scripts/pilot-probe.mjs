@@ -227,7 +227,7 @@ import { hasRefs, templateRefs } from './lib/template-refs.mjs';
 import { batchMembers, CheckpointLocked, checkpointCandidate, gateIssues, gateLines, gateSections, heldIssues, heldLine, heldReason, isResolvedSection, keepOpenLine, KEPT_OPEN, resolvedGateLines, resolvedGates, isOpenRequest, landAlive, landingHolder, now, openGates, parksAllPush, pidAlive, readWorkerCheckpoint, regressingMark, requestBatchKey, tableCells, unaskedConfirms, updateCheckpoint, workerCheckpointPath, WORKER_STATE } from './lib/pilot-store.mjs';
 import { SPINNER, orca } from './orca-session-send.mjs';
 import { PENDING, check as capacityCheck, closeSession, envMissingLines, ledgerPath, machineCap, readLedger, repoSessions, report, sessionKinds, sessionRows, touchSessions, validRepo } from './pilot-capacity.mjs';
-import { POOL_FIELDS, blockerOpenScope, landedOn, mainPause, pool, prerequisiteOf } from './issue-pool.mjs';
+import { POOL_FIELDS, asCloud, blockerOpenScope, controlIssue, landedOn, mainPause, pool, prerequisiteOf } from './issue-pool.mjs';
 import { counterparts, declaredProjects } from './pilot-counterpart.mjs';
 import { MEMORY_AUDIT_FILE, declaredDays, memoryAuditLine } from './memory-audit.mjs';
 
@@ -666,6 +666,12 @@ export function templateClosure(repo, ref, named, excluded) {
 
 const sha256 = buffer => createHash('sha256').update(buffer).digest('hex');
 
+/** 正本在 ref 已不存在，而且歷史有刪除它的 commit（和 copy-templates.mjs --all 的 RETIRED 同一條規則）。 */
+const isRetired = (repo, ref, file) => {
+  const path = `${TEMPLATE_ROOT}/${file}`;
+  return git(repo, 'cat-file', '-e', `${ref}:${path}`).status !== 0 && git(repo, 'log', '-1', '--no-renames', '--diff-filter=D', '--format=%H', ref, '--', path).stdout.trim() !== '';
+};
+
 /** git fetch 的 stderr 摘成一行：`fatal:`／`error:` 開頭的那行（後面的說明行常只剩半句），沒有就取最後一行。 */
 const fetchError = stderr => {
   const lines = String(stderr).trim().split('\n').map(line => line.trim()).filter(Boolean);
@@ -685,7 +691,8 @@ const fetchError = stderr => {
  * - 主分支的副本清單（docs/agents/workflow-templates.json）讀不到印 `TEMPLATES_SKIPPED no-manifest <清單路徑>`。
  * - 比對同 `copy-templates.mjs <repo> --all --dry-run --no-tests` 的 UPDATE：從清單的程式副本（.mjs／.sh，測試、fixtures 與 localExceptions 除外）照來源 ref 的正本走訪相依（templateClosure）走到的副本，在主分支的內容與清單記的 sha256 一致（沒手改；照 .gitattributes 轉出的檢出位元組一致也算）、
  *   git 正規化後的 blob 和正本的 blob 不同時算落後（只差行尾不算）；有 n > 0 份時印一行 `TEMPLATES_BEHIND <n> <副本路徑,…>`（依路徑排序），全部一致時不印。
- * - 走訪中明列或被引用的正本（含引用的 fixtures 目錄）在來源不存在時 copy-templates 會失敗：改印 `TEMPLATES_SKIPPED missing-source templates/<路徑>[（templates/<引用檔>）]`，不印 TEMPLATES_BEHIND。
+ * - 清單列的程式副本、正本已從來源刪掉（歷史有刪除它的 commit）：`--all` 會把它從清單拿掉，算一份落後。
+ * - 其他明列或被引用的正本（含引用的 fixtures 目錄）在來源不存在時 copy-templates 會失敗：改印 `TEMPLATES_SKIPPED missing-source templates/<路徑>[（templates/<引用檔>）]`，不印 TEMPLATES_BEHIND。
  * 每種情況最多一行，probe 照常完成。
  */
 export function templatesBehind(checkout, { main = 'main', pilot = join(checkout, '.scratch/pilot'), now = Date.now(), beforeFetchLock, onStaleLock, afterSourceRev } = {}) {
@@ -757,7 +764,8 @@ export function templatesBehind(checkout, { main = 'main', pilot = join(checkout
   // `--all` 明列的名稱：清單裡的程式副本（.mjs／.sh），測試、fixtures 與 localExceptions 除外；再照正本走訪相依（templateClosure）。
   const named = Object.keys(manifest.copies).map(dest => dest.replace(/^scripts\//, ''))
     .filter(file => /\.(mjs|sh)$/.test(file) && !file.endsWith('.test.mjs') && !/(^|\/)fixtures\//.test(file) && !excluded(file));
-  const { reached, missing } = templateClosure(repo, sourceSha, named, excluded);
+  const retired = named.filter(file => isRetired(repo, sourceSha, file));
+  const { reached, missing } = templateClosure(repo, sourceSha, named.filter(file => !retired.includes(file)), excluded);
   // copy-templates --all 會 exit 2 的來源：印 TEMPLATES_BEHIND 只會導向一張同步不了的單（#845 review）。
   if (missing.length) return [`TEMPLATES_SKIPPED missing-source ${missing[0]}`];
   const entries = [...reached.keys()].map(file => [`scripts/${file}`, file]).filter(([dest]) => typeof manifest.copies[dest]?.sha256 === 'string');
@@ -773,7 +781,7 @@ export function templatesBehind(checkout, { main = 'main', pilot = join(checkout
     const recorded = manifest.copies[dest].sha256;
     const untouched = sha256(copy) === recorded || (checkedOut.get(spec) && sha256(checkedOut.get(spec)) === recorded);
     return untouched && !copy.equals(reached.get(file));
-  }).map(([dest]) => dest).sort();
+  }).map(([dest]) => dest).concat(retired.map(file => `scripts/${file}`)).sort();
   return behind.length ? [`TEMPLATES_BEHIND ${behind.length} ${behind.join(',')}`] : [];
 }
 
@@ -1155,12 +1163,13 @@ export function trackerLines(checkout, batched = new Set(), projects = new Set()
   try {
     const repo = gh(checkout, 'repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner').trim();
     const [owner, name] = repo.split('/');
-    const issues = [];
+    const nodes = [];
     for (let cursor = null, more = true; more;) {
       const page = JSON.parse(gh(checkout, 'api', 'graphql', '-f', `owner=${owner}`, '-f', `name=${name}`, ...(cursor ? ['-f', `cursor=${cursor}`] : []), '-f', `query=${TRACKER_QUERY}`)).data.repository.issues;
-      issues.push(...page.nodes);
+      nodes.push(...page.nodes);
       ({ hasNextPage: more, endCursor: cursor } = page.pageInfo);
     }
+    const issues = asCloud(nodes, controlIssue(checkout));
     const { lines, fixes } = parentFixes(issues, repo);
     return { lines: [...depsProse(issues, repo, skipLabels), ...counterpartLines(issues, repo, batched, projects, skipLabels), ...humanNoGateLines(issues, repo, gates, resolved), ...humanLandedLines(issues, repo, landed), ...blockerOpenScopeLines(issues, repo, landed, skipLabels), ...externalFixLines(issues, repo, { batched, skipLabels, manifest, gh: (...args) => gh(checkout, ...args) }), ...lines, ...poolSummary(issues, repo, { batched, skipLabels, log: triageLog(checkout), paused: mainPause(checkout) !== undefined })], fixes, issues };
   } catch (error) {

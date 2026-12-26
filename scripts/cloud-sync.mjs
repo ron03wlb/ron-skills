@@ -6,6 +6,7 @@
 //   --signal 沒帶時沿用清單上次記的；目標的檢查流程（GitHub Actions 的 workflow name）完成時會叫醒總管。
 //   不產生 .github/cloud-flow.json（每個 repo 自己寫，欄位見 docs/cloud-flow.md），也不改 .claude/settings.json：目標沒有設定檔、沒掛保護檔案的 hook 時各印一行 NEXT。
 //   目標裡同名、但不在上次清單裡的 skill 目錄不覆寫：印 `STOP foreign-skill <路徑>`、exit 4，什麼都不寫。
+//   複製來的 skill 指到沒同步的檔案時，自家 skill 的連結改成 ron-skills 的網址；寫出去之前用 check-markdown-links.mjs 核對，還有斷連結就失敗、什麼都不寫。
 // 上游 skill 取 matt-skills.txt 的 pin 版（同 bin/sync-skills）。更新：pin 或 overlay 改了之後重跑；走樣由 scripts/cloud/check-sync.mjs 比對。
 // stdout：`SYNCED <檔數> <目標>`，以及 NEXT 行。exit：0 完成、2 用法錯誤、4 STOP、1 其他失敗。
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -23,6 +24,8 @@ const OWN = ['issue-run', 'retro-collect'];
 const UPSTREAM = ['code-review', 'codebase-design', 'diagnosing-bugs', 'domain-modeling', 'implement', 'pr', 'retro', 'tdd', 'triage', 'writing-for-agents'];
 const WORKFLOWS = ['cloud-coordinator', 'cloud-pr-signal'].map(name => `.github/workflows/${name}.yml`);
 const LICENSE = '.claude/cloud-skills-LICENSE.txt';
+const LINKS = join(ROOT, 'skills/engineering/setup-workflow/templates/check-markdown-links.mjs');
+const SOURCE_URL = 'https://github.com/ron03wlb/ron-skills/blob/main';
 const SIGNALS = /^( {4}workflows: \[Cloud PR signal).*\]$/m;
 
 const git = (cwd, ...args) => {
@@ -40,6 +43,31 @@ function buildUpstream(name, dir) {
   const overlay = existsSync(patch) ? digest(patch) : undefined;
   if (overlay && applyPatch(patch, dir).status !== 0) throw new Error(`overlay ${name} 套不上`);
   return { overlay, base: git(found.dir, 'rev-parse', '--show-toplevel'), label: found.label };
+}
+
+/** stage 裡斷掉的 Markdown 連結 [{ path, line, href, error }]；規則和目標 repo 跑的 check-markdown-links.mjs 是同一支。 */
+function brokenLinks(stage) {
+  // 從 git hook 呼叫時繼承的 GIT_* 指向別的 repo。
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  spawnSync('git', ['init', '-q', stage], { env });
+  const result = spawnSync(process.execPath, [LINKS], { cwd: stage, encoding: 'utf8', env });
+  rmSync(join(stage, '.git'), { recursive: true, force: true });
+  if (result.status === 0) return [];
+  try { return result.stderr.trim().split('\n').map(line => JSON.parse(line)); } catch { throw new Error(`連結檢查跑不起來：${result.stderr.trim()}`); }
+}
+/** 自家 skill 裡指到沒同步的檔案的連結，改成 ron-skills 的網址；改完還有斷的就丟錯。 */
+function fixLinks(stage) {
+  for (const { path, line, href, error } of brokenLinks(stage)) {
+    const [, name, inside] = path.match(/^\.claude\/skills\/([^/]+)\/(.+)$/) ?? [];
+    const [file, anchor] = href.split('#');
+    const source = OWN.includes(name) && relative(ROOT, join(ROOT, 'skills/engineering', name, dirname(inside), file));
+    if (error === 'MISSING_ANCHOR' || !source || source.startsWith('..') || !existsSync(join(ROOT, source))) continue;
+    const lines = readFileSync(join(stage, path), 'utf8').split('\n');
+    lines[line - 1] = lines[line - 1].replaceAll(`](${href})`, `](${SOURCE_URL}/${source}${anchor ? `#${anchor}` : ''})`);
+    writeFileSync(join(stage, path), lines.join('\n'));
+  }
+  const left = brokenLinks(stage);
+  if (left.length) throw new Error(`同步出來的檔案有斷連結：${left.map(({ path, line, href }) => `${path}:${line} ${href}`).join('、')}`);
 }
 
 export function sync(target, signals) {
@@ -83,6 +111,7 @@ export function sync(target, signals) {
         singles.push(path);
       }
     }
+    fixLinks(stage);
     const paths = [...managed, ...singles].flatMap(path => filesIn(stage, path)).sort();
     const files = Object.fromEntries(paths.map(path => [path, digest(join(stage, path))]));
     // 舊清單有、這次沒有的檔也拿掉。

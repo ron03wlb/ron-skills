@@ -12,6 +12,8 @@
 //       node copy-templates.mjs <repo> --all [--dry-run | --status-only] [--no-tests] [--yes] [--staged]：整批刷新（#549，investing #616 的同步每一步都靠臨時拼湊）：
 //       名稱取自清單 `copies` 裡的程式副本（.mjs／.sh，測試與 fixtures 由明列正本照常帶入），扣掉 `localExceptions` 與 --exclude，不能再明列名稱；
 //       複製完接著跑 --verify（--dry-run 不跑）。`copies` 仍列著被排除的檔時先印 `UNLIST <副本路徑>`，並把它從清單的 `copies` 拿掉（--dry-run 只印）。
+//       清單列的副本、正本已從來源刪掉時（來源的 git 歷史有刪除它的 commit）印 `RETIRED <副本路徑> (<commit 前 8 碼>)`，從 `copies` 拿掉、檔案留著（--dry-run 只印）：
+//       整批刷新後別的副本已不用它，沒有自己的程式引用就 `git rm`。歷史裡沒有刪除紀錄（來源太舊、淺 clone）時照舊 exit 2。
 //       --verify 遇到同樣的重疊印 `EXCEPTION_LISTED <副本路徑>`（不再印 MISMATCH／NO_ORIGIN，exit 1）；actionable：跑 `--all`，或手動把它從 `copies` 移除。
 //       --exclude <路徑>（可重複；templates/ 下的檔或目錄，可帶 scripts/ 前綴）：目標 repo 有自己版本的檔，不複製、不記清單、不追它的相依，
 //       既有檔與清單項目不動（spay2 的 scripts/test/fake-orca.mjs 與 scripts/test/fixtures/orca/），每個被排除的檔印一行 `EXCLUDE <副本路徑>`。
@@ -161,7 +163,7 @@ if (flags.has('--all')) {
   }
   names.push(...Object.keys(manifest.copies).map(fromCopy).filter(file => /\.(mjs|sh)$/.test(file) && !file.endsWith('.test.mjs') && !/(^|\/)fixtures\//.test(file) && !excluded(file)));
 }
-if (!names.length) fail(flags.has('--all') ? `${MANIFEST} 的 copies 沒有程式副本` : '沒有指定正本');
+if (!names.length && !flags.has('--all') || flags.has('--all') && !Object.keys(manifest.copies).length) fail(flags.has('--all') ? `${MANIFEST} 的 copies 沒有程式副本` : '沒有指定正本');
 
 // 對正本 repo 的 git 查詢：從下游 repo 的 git hook 呼叫時，繼承的 GIT_DIR／GIT_WORK_TREE／GIT_INDEX_FILE 指向下游，
 // 清單 commit 會查成空字串、未提交檢查看不到正本、ALSO_CHANGED 查到下游歷史（#924）。templates/git-env.mjs 剝掉 GIT_*，
@@ -170,6 +172,19 @@ const sourceEnv = gitEnv(TEMPLATES);
 const sourceRoot = spawnSync('git', ['-C', TEMPLATES, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', env: sourceEnv }).stdout.trim();
 const git = (...rest) => spawnSync('git', ['-C', TEMPLATES, ...rest], { encoding: 'utf8', env: sourceEnv });
 const sourceGit = (...rest) => spawnSync('git', ['-C', sourceRoot, ...rest], { encoding: 'utf8', env: sourceEnv });
+
+// 清單還列著、正本已刪掉的副本：從清單拿掉，不讓一個退役的檔擋住整批（使用端 2026-12-26 回報：#1088 刪了 hook-floor/ 兩個檔）。檔案不刪：目標可能自己還在用。
+if (flags.has('--all')) {
+  for (const path of Object.keys(manifest.copies)) {
+    const file = fromCopy(path);
+    if (existsSync(join(TEMPLATES, file))) continue;
+    const deleted = git('log', '-1', '--no-renames', '--diff-filter=D', '--format=%H', '--', join(TEMPLATES, file)).stdout.trim();
+    if (!deleted) continue;
+    console.log(`RETIRED ${path} (${deleted.slice(0, 8)})`);
+    delete manifest.copies[path];
+    if (names.includes(file)) names.splice(names.indexOf(file), 1);
+  }
+}
 
 // 來源 checkout 落後 upstream（只看上次 fetch）時不複製：舊版範本會進下游，下游的 --against-source 也比對舊版（#568，spay2 retro 0b324fb8#2）。
 // --dry-run 不寫檔，只提醒、不擋（#1063）。
