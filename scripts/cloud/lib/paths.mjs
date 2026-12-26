@@ -49,6 +49,26 @@ export function followLinks(path, links) {
   return { paths, loop: true };
 }
 
+const same = text => text.normalize('NFC').toLowerCase();
+/**
+ * 一個檔在主線上的每個名稱：自己，加上經過 symlink 指到它的路徑，一層一層往回找。規則用名稱比對，內容仍讀實際的檔。
+ * links：主線的 symlink [{ path, target }]。同一條路上每個 symlink 只走一次，繞圈時會停。
+ */
+export function namesOf(path, links) {
+  const resolved = links.filter(({ target }) => !posix.isAbsolute(target))
+    .map(link => ({ path: link.path, to: posix.normalize(posix.join(posix.dirname(link.path), link.target)).replace(/\/$/, '') }));
+  const names = new Map([[path, []]]);
+  for (const [name, used] of names) {
+    for (const link of resolved) {
+      if (used.includes(link.path)) continue;
+      const rest = link.to === '.' ? `/${name}` : same(name) === same(link.to) ? '' : same(name).startsWith(`${same(link.to)}/`) ? name.slice(link.to.length) : null;
+      const alias = rest === null ? null : `${link.path}${rest}`;
+      if (alias !== null && !names.has(alias)) names.set(alias, [...used, link.path]);
+    }
+  }
+  return [...names.keys()];
+}
+
 /**
  * PR 碰到的保護檔案：files 是改到的保護路徑，opaque 是判斷不了、一定要問擁有者的情形（給人看的一行）。
  * files：REST `pulls/<n>/files` 的項目（改名時 previous_filename 是舊路徑，刪除也在列表裡）；complete：列表有沒有取完整。

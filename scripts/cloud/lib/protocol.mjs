@@ -96,6 +96,11 @@ export const parse = {
     const m = single(body, `CLOUD_REVIEW (${DISPATCH_ID}) (${SHA}) (pass|fix) session=(${SESSION})(?: code=([0-9a-f]{64}))?`);
     return m && { id: m[1], sha: m[2], verdict: m[3], session: m[4], code: m[5] ?? null };
   },
+  /** 同一則寫了兩行以上結論時，裡面提到的派工代號；正常的一則是空陣列。那次派工的「通過」都不算。 */
+  reviewClash(body) {
+    const found = (body ?? '').match(/^CLOUD_REVIEW\b.*$/gm) ?? [];
+    return found.length < 2 ? [] : found.flatMap(line => line.match(new RegExp(DISPATCH_ID, 'g')) ?? []);
+  },
   check(body) {
     const m = single(body, `(CLOUD_CHECK sha=(${SHA}) result=([\\w-]+) exit=(\\d+|-) start=(\\S+) end=(\\S+) log_sha256=([0-9a-f]{64}|-) line=(.*\\S))`);
     return m && { raw: m[1], sha: m[2], result: m[3], exit: m[4] === '-' ? null : Number(m[4]), start: Date.parse(m[5]), end: Date.parse(m[6]), log: orNull(m[7]), line: orNull(m[8]) };

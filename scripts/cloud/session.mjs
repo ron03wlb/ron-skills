@@ -63,6 +63,25 @@ function ackers(comments, id, owner) {
   return comments.slice(from + 1).filter(comment => isOwner(comment, owner)).map(comment => parse.ack(comment.body)).filter(ack => ack?.id === id).map(ack => ack.session);
 }
 
+/**
+ * 更新前就接手的工作沒有本機紀錄：照 GitHub 上的派工與接手留言認。最早接手的就是這個 session、派工還沒結束時補寫紀錄並回傳，否則 null。
+ * 審查時 n 是 PR，單號由分支名稱來。
+ */
+function adopt(command, n, id, session) {
+  const issue = command === 'review' ? Number(gh([`repos/{owner}/{repo}/pulls/${n}`]).head?.ref?.match(/^cloud\/issue-(\d+)$/)?.[1]) : n;
+  if (!issue) return null;
+  const comments = commentsOf(issue);
+  const { dispatch: d } = currentDispatch(comments, id);
+  if (!d || d.issue !== issue || ackers(comments, id, ownerLogin())[0] !== session) return null;
+  return remember(d, session);
+}
+/** 把接手的派工記在本機給 hook 用。 */
+function remember(d, session) {
+  const role = { id: d.id, role: d.role, issue: d.issue, pr: d.pr, sha: d.sha, session, files: d.files };
+  writeRole(role);
+  return role;
+}
+
 async function start(n, wanted, session) {
   const comments = commentsOf(n);
   const { dispatch: d, stop } = currentDispatch(comments, wanted);
@@ -76,7 +95,7 @@ async function start(n, wanted, session) {
   // 同時啟動兩個時，留言較早的繼續、另一個停下。
   await sleep(Number(process.env.CLOUD_ACK_SETTLE_MS || 5000));
   if (ackers(commentsOf(n), d.id, owner)[0] !== session) return { stop: `taken ${d.id}` };
-  writeRole({ id: d.id, role: d.role, issue: d.issue, pr: d.pr, sha: d.sha, session, files: d.files });
+  remember(d, session);
   const line = `CLOUD_SESSION ${d.id} role=${d.role} issue=${d.issue} pr=${d.pr ?? '-'} sha=${d.sha ?? '-'} mode=${d.mode ?? '-'} protected=${d.protected ? 'yes' : 'no'}`;
   return { line: [line, ...d.files.map(path => `PROTECTED_FILE ${JSON.stringify(path)}`)].join('\n') };
 }
@@ -151,7 +170,7 @@ export async function main(argv, env = process.env) {
     console.log(stop ? `STOP ${stop}` : text);
     return stop ? 4 : 0;
   }
-  const held = readRole();
+  const held = readRole() ?? (['result', 'review'].includes(command) ? adopt(command, Number(n), id, session) : null);
   const mine = held?.id === id && held.session === session;
   if (command === 'result' && rest.length === 1 && ['done', 'owner', 'blocked'].includes(rest[0]) && (flags.sha === undefined || isSha(flags.sha))) {
     if (!mine || held.issue !== Number(n)) { console.log(`STOP not-mine ${id}`); return 4; }

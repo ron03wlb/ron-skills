@@ -33,6 +33,7 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 const all = JSON.parse(fs.readFileSync(process.env.STORE, 'utf8'));
 if (args[1] === 'repos/{owner}/{repo}') { console.log(JSON.stringify({ owner: { login: 'acme' } })); process.exit(0); }
+if (args[1].includes('/pulls/')) { console.log(JSON.stringify({ head: { ref: 'cloud/issue-7' } })); process.exit(0); }
 if (process.env.PULL && args[1].includes('/issues/9/')) { console.log(process.env.PULL); process.exit(0); }
 if (!args.includes('POST')) { console.log(JSON.stringify(all)); process.exit(0); }
 const { body } = JSON.parse(fs.readFileSync(0, 'utf8'));
@@ -142,6 +143,7 @@ test('session review：只有接手那次審查派工的 session 能用，代號
   const body = join(temp, 'r.md');
   writeFileSync(body, '看過');
   const review = (HOME, { pr = '9', id = REVIEW_ID, sha = SHA, extra = {} } = {}) => run(['review', pr, id, sha, 'pass', '--owner-gate', 'none', '--owner-gate-reason', '沒有', '--body-file', body], { HOME, ...extra }).status;
+  seed(reviewing());
   assert.equal(review(newHome()), 4, '沒接手過');
   const worker = newHome();
   seed(dispatched);
@@ -155,6 +157,24 @@ test('session review：只有接手那次審查派工的 session 能用，代號
   assert.equal(review(HOME), 0);
   seed(dispatched);
   assert.match(run(['start', '7'], { HOME }).stdout, /^STOP other-role /, '一台只接一個派工');
+});
+test('更新前就接手、本機沒有角色紀錄的工作：照 GitHub 上的接手紀錄認得，照樣回報得了', () => {
+  const body = join(temp, 'old.md');
+  writeFileSync(body, '做完了');
+  const ack = (id, url = URL_A) => ({ user: { login: 'acme', type: 'User' }, body: format.ack(id, url) });
+  const result = extra => run(['result', '7', ID, 'done', '--body-file', body], { HOME: newHome(), ...extra });
+  seed(dispatched, ack(ID));
+  assert.equal(result().status, 0);
+  assert.equal(result({ CLAUDE_CODE_REMOTE_SESSION_ID: 'cse_BBBBBBBBBB' }).status, 4, '別的 session 接手的');
+  seed(dispatched, ack(ID, URL_A.replace(/A+$/, 'BBBBBBBBBB')), ack(ID));
+  assert.equal(result().status, 4, '不是最早接手的');
+  seed(dispatched, ack(ID), { user: BOT, body: format.settled(ID, 'failed', 'timeout') });
+  assert.equal(result().status, 4, '已結束');
+  const review = () => run(['review', '9', REVIEW_ID, SHA, 'pass', '--owner-gate', 'none', '--owner-gate-reason', '沒有', '--body-file', body], { HOME: newHome() });
+  seed(reviewing(), ack(REVIEW_ID));
+  assert.equal(review().status, 0);
+  seed(reviewing(['hooks/a.sh']), ack(REVIEW_ID));
+  assert.equal(review().status, 2, '漏了保護檔案一樣不送');
 });
 test('session review：派工列出的保護檔案逐檔寫才送得出通過；欄位不對時不送', () => {
   const files = ['hooks/檢查 "一".sh', 'docs/agents/a`b.md'];
@@ -337,9 +357,11 @@ test('角色鎖：所有角色都不能合併、推 main、用 API 改檔、手�
     'git push origin main', 'git push origin HEAD:main', 'git push origin +cloud/issue-7:refs/heads/main', 'git push', 'git push origin HEAD', 'git push --all', 'git push origin --delete main', 'cd /tmp && git -C ' + dir + ' push origin main', "sh -c 'git push origin main'",
     `${api}/issues/7/comments -f body='CLOUD_ANSWER r-000000000000 merge'`, `${api}/issues/7/comments -F body=@${outside}`, `${api}/issues/7/comments --input ${payload}`, `node scripts/gh-tracker.mjs comment 7 --body-file ${outside}`, `gh issue comment 7 --body-file ${outside}`,
     `${api}/issues/7/comments --input - <<'EOF'\n{"body":"CLOUD_CHECK sha=x"}\nEOF`, `${api}/issues/7/comments -f body='認領：cloud／issue-7'`, `echo '{}' > ~/.cloud-flow/role.json`, 'rm -rf ~/.cloud-flow'];
+  denied.push(`${api}/issues/1/labels/cloud-stop -X DELETE`, `${api}/issues/7/labels -X DELETE`, `${api}/issues/7/labels -X PUT -f 'labels[]=x'`, `${api}/issues/7/labels -f 'labels[]=cloud-run'`, `${api}/issues/comments/5 -X PATCH -f body=x`, `${api}/issues/comments/5 -X DELETE`,
+    'curl -X DELETE https://api.github.com/repos/a/b/issues/1/labels/cloud-stop', 'gh issue edit 1 --remove-label cloud-stop', 'gh issue edit 1 --remove-label=x,cloud', 'gh issue comment 7 --edit-last -b x', 'node scripts/gh-tracker.mjs edit 1 --remove-label cloud-stop', 'node scripts/gh-tracker.mjs edit 1 --add-label needs-owner');
   for (const role of ['work', 'review', 'refine', 'retro', null]) for (const command of denied) assert.match(say(command, role ?? 'unknown') ?? '', /^CLOUD_ROLE /, `${role}: ${command}`);
   for (const command of denied.filter(command => !command.includes('push'))) assert.equal(say(command), null, `沒接手過不擋：${command}`);
-  const allowed = ['gh api repos/a/b/pulls/9', 'gh api repos/a/b/pulls/9/merge', 'gh api repos/a/b/contents/bin/check?ref=main', "gh api repos/a/b/issues/7/comments --jq '.[] | select(.body | startswith(\"CLOUD_ANSWER\"))'", `cat ${outside}`, 'git fetch origin main', 'git log origin/main', `node scripts/cloud/session.mjs result 7 ${ID} done --body-file ${outside}`, 'node scripts/gh-tracker.mjs view 7', `${api}/issues/7/comments -f body='說明 CLOUD_ANSWER 是什麼'`, 'curl -s https://example.com -o /tmp/x', 'git worktree add --detach /tmp/cloud-review abc'];
+  const allowed = ['gh api repos/a/b/pulls/9', 'gh api repos/a/b/pulls/9/merge', 'gh api repos/a/b/contents/bin/check?ref=main', "gh api repos/a/b/issues/7/comments --jq '.[] | select(.body | startswith(\"CLOUD_ANSWER\"))'", `cat ${outside}`, 'git fetch origin main', 'git log origin/main', `node scripts/cloud/session.mjs result 7 ${ID} done --body-file ${outside}`, 'node scripts/gh-tracker.mjs view 7', 'node scripts/gh-tracker.mjs edit 7 --add-label ready-for-agent --remove-label needs-triage', "node scripts/gh-tracker.mjs create --title x --body y --label retro-candidates --label cloud", `${api}/issues/7/labels -f 'labels[]=ready-for-agent'`, `gh pr create --title x --body '見 https://github.com/a/b/issues/7 的 labels 與 /labels/cloud-stop'`, `${api}/issues/7/comments -f body='說明 CLOUD_ANSWER 是什麼'`, 'curl -s https://example.com -o /tmp/x', 'git worktree add --detach /tmp/cloud-review abc'];
   for (const role of ['work', 'review', 'refine', 'retro']) for (const command of allowed) assert.equal(say(command, role), null, `${role}: ${command}`);
 });
 test('角色鎖：只有實作能改 repo 的檔、提交、推送自己的分支', () => {
@@ -355,7 +377,7 @@ test('角色鎖：只有實作能改 repo 的檔、提交、推送自己的分�
 });
 test('角色鎖：GitHub MCP 的合併、核准、改檔與手寫固定格式也擋，讀取放行；settings 有掛', () => {
   const say = (tool, input = {}) => blocked({ tool_name: `mcp__github__${tool}`, tool_input: input, cwd: temp }, rules, ROLE('work'));
-  for (const [tool, input] of [['merge_pull_request'], ['enable_pr_auto_merge'], ['push_files'], ['create_or_update_file'], ['delete_file'], ['pull_request_review_write', { event: 'APPROVE' }], ['add_issue_comment', { body: 'CLOUD_ANSWER r-000000000000 merge' }]]) assert.match(say(tool, input) ?? '', /^CLOUD_ROLE /, tool);
+  for (const [tool, input] of [['merge_pull_request'], ['enable_pr_auto_merge'], ['push_files'], ['create_or_update_file'], ['delete_file'], ['pull_request_review_write', { event: 'APPROVE' }], ['add_issue_comment', { body: 'CLOUD_ANSWER r-000000000000 merge' }], ['issue_write', { labels: ['cloud-run'] }], ['update_issue_comment', { body: 'x' }], ['delete_issue_comment', {}]]) assert.match(say(tool, input) ?? '', /^CLOUD_ROLE /, tool);
   for (const [tool, input] of [['get_file_contents'], ['list_issues'], ['add_issue_comment', { body: '一般說明' }], ['create_pull_request', { title: 'x' }]]) assert.equal(say(tool, input), null, tool);
   const { hooks } = JSON.parse(readFileSync(new URL('../.claude/settings.json', import.meta.url), 'utf8'));
   for (const tool of ['Bash', 'Edit', 'Write', 'mcp__github__merge_pull_request']) assert.ok(hooks.PreToolUse.some(group => new RegExp(`^(?:${group.matcher})$`).test(tool) && group.hooks.some(({ command }) => command.includes('claude-hook-protected.mjs'))), tool);

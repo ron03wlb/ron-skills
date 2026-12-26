@@ -1,5 +1,5 @@
 // 角色鎖：session.mjs 接手時把角色記在本機，保護檔案的 hook 依它擋下越界的動作。只防弄錯與角色越界，防不了存心繞過；真正的關卡在總管。
-// 每個角色都不能：合併或核准 PR、推 main、用 API 直接改 repo 的檔案或分支、自己寫固定格式的留言（只由 session.mjs 送）、改角色紀錄。
+// 每個角色都不能：合併或核准 PR、推 main、用 API 直接改 repo 的檔案或分支、自己寫固定格式的留言（只由 session.mjs 送）、編輯或刪除留言、動流程自己的標籤、改角色紀錄。
 // 審查、整理、回顧另外不能改 repo 裡的檔，也不能提交或推送。
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -22,10 +22,14 @@ const FIXED = /(?:^|\\n|["'=])[ \t]*(CLOUD_[A-Z_]+|已接手 d-|認領：|釋放
 const MERGES = /\/pulls\/[^/\s]+\/(?:merge|update-branch)\b|\/merges\b|enablePullRequestAutoMerge|mergePullRequest|enqueuePullRequest/;
 const REPO_WRITES = /\/git\/(?:refs|commits|trees|blobs|tags)\b|\/contents\/|createCommitOnBranch|updateRef/;
 const APPROVES = /\/pulls\/[^/\s]+\/reviews\b/;
+/** 流程自己的標籤，只由總管或擁有者加減；`cloud` 可以加在新單上，不能拿掉。 */
+const FLOW_LABEL = /^(?:cloud-run|cloud-stop|needs-owner|ready-to-merge)$/i;
 const deny = text => `CLOUD_ROLE ${text}`;
 const NO_MERGE = deny('雲端工作不能合併或核准 PR，由總管核對後處理。');
 const NO_API = deny('雲端工作不能用 API 直接改 repo 的檔案或分支，走 git commit 與 push。');
 const NO_FIXED = deny('固定格式的留言只由 scripts/cloud/session.mjs 送，CLOUD_ANSWER 只有擁有者能寫。改用 session.mjs，或拿掉那一行。');
+const NO_EDIT = deny('雲端工作不能編輯或刪除留言，寫錯就再留一則。');
+const NO_LABEL = deny('cloud、cloud-run、cloud-stop、needs-owner、ready-to-merge 由總管與擁有者管理，雲端工作不能動。');
 const NO_MAIN = deny('雲端工作不能推 main，只推自己的 cloud/issue-<單號> 分支。');
 const NO_WRITE = role => deny(`${role ?? '讀不出角色的'} 工作不改 repo 裡的檔，也不提交或推送；暫存檔放 /tmp。`);
 
@@ -37,6 +41,22 @@ function writesOut(name, args) {
   if (method) return !/^(?:GET|HEAD)$/i.test(method);
   const data = name === 'curl' ? /^(?:-[a-zA-Z]*[dFT]$|--(?:data|json|form|upload-file)|-[dFT].)/ : /^(?:-[fF]|--(?:field|raw-field|input)\b)/;
   return args.some(arg => data.test(arg));
+}
+
+/** 編輯或刪除留言、動到流程標籤的原因；沒有時 null。api：這是 gh api、curl 或 wget；text 是全部參數，all 另外含參數提到的檔案內容。 */
+function flowReason(api, args, text, all) {
+  if (args.some(arg => /^--(?:edit|delete)-last$/.test(arg))) return NO_EDIT;
+  const names = pattern => optionsOf(args, pattern).flatMap(value => value.split(',')).map(value => value.trim());
+  if (names(/^(?:-l|--(?:add-|remove-)?label(?:=|$))(.*)$/).some(label => FLOW_LABEL.test(label)) || names(/^--remove-label(?:=|$)(.*)$/).some(label => /^cloud$/i.test(label))) return NO_LABEL;
+  // 網址只在呼叫 API 時才算：PR 說明或留言裡提到連結不是動作。
+  if (!api) return null;
+  if (/\/issues\/comments\/|(?:update|delete)IssueComment\b/.test(all)) return NO_EDIT;
+  if (/\/labels\/cloud(?:-run|-stop)?(?![\w-])|\/labels\/(?:needs-owner|ready-to-merge)(?![\w-])|(?:remove|clear)LabelsFromLabelable|(?:delete|update)Label\b/i.test(all)) return NO_LABEL;
+  if (!/\/issues\/[^/\s]+(?:\/labels)?(?=[\s?]|$)/.test(text)) return null;
+  const method = optionsOf(args, /^(?:-X|--(?:method|request)(?:=|$))(.*)$/).at(-1) ?? 'POST';
+  // 整批取代或清空標籤會連帶拿掉流程的標籤。
+  if (/\/labels(?=[\s?]|$)/.test(text) ? /^(?:PUT|DELETE)$/i.test(method) : /\blabels\b/.test(all)) return NO_LABEL;
+  return /\/labels(?=[\s?]|$)/.test(text) && all.split(/[\s"'=,[\]]+/).some(word => FLOW_LABEL.test(word)) ? NO_LABEL : null;
 }
 
 /** 參數，加上參數提到的檔案內容：`--input 檔`、`--body-file 檔`、`body=@檔`。 */
@@ -63,6 +83,8 @@ function commandReason(command, readText) {
   const all = content.join('\n');
   if (MERGES.test(all) || (APPROVES.test(text) && /\bAPPROVE\b/.test(all))) return NO_MERGE;
   if (REPO_WRITES.test(all)) return NO_API;
+  const flow = flowReason(name !== 'gh' ? !/^node/.test(name) : args.find(arg => !arg.startsWith('-')) === 'api', args, text, all);
+  if (flow) return flow;
   return content.some(item => FIXED.test(item)) ? NO_FIXED : null;
 }
 
@@ -87,7 +109,9 @@ function mcpReason(tool, input) {
   if (/merge/.test(name)) return NO_MERGE;
   if (/^(?:push_files|create_or_update_file|delete_file|update_ref|create_ref|create_commit)/.test(name)) return NO_API;
   if (/^(?:get|list|search)_|_read$/.test(name)) return null;
+  if (/^(?:update|edit|delete)_.*comment/.test(name)) return NO_EDIT;
   const values = strings(input);
+  if (values.some(value => FLOW_LABEL.test(value))) return NO_LABEL;
   if (/review/.test(name) && values.includes('APPROVE')) return NO_MERGE;
   return values.some(value => FIXED.test(value)) ? NO_FIXED : null;
 }

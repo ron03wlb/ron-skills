@@ -258,10 +258,17 @@ export class Coordinator {
     return (await gh.get(`/compare/${main}...${sha}?per_page=1`)).behind_by === 0 ? null : 'behind';
   }
 
+  /** 重讀全部狀態再判斷一次，結論還是合併同一個 PR 的同一版：審查留言、檢查、草稿、認領都可能剛剛改變。 */
+  async stillMerges({ pr, sha }) {
+    const { action } = decide(await this.load(), { secret: this.secret, merger: 'here', refused: this.refused });
+    return action?.type === 'merge' && action.pr === pr && action.sha === sha;
+  }
+
   /** 合併一個 PR：先留紀錄再合併，主線核對靠它認出自動合併。被拒時不重試，下一次判斷會改成交給外部工具。 */
   async putMerge(step) {
     const { issue, pr, sha, from } = step;
-    const problem = await this.mergeProblem(step);
+    const still = await this.stillMerges(step);
+    const problem = await this.mergeProblem(step) ?? (still ? null : 'state-changed');
     if (problem) { this.log(`ACTION merge-skipped PR #${pr} ${problem}`); return problem; }
     await this.gh.comment(pr, `${format.merge({ pr, sha, ...from })}\n\n檢查與獨立審查都通過，合併這一版。`);
     try {

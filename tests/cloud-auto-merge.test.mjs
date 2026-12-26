@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BOT_LOGIN } from '../scripts/cloud/lib/config.mjs';
-import { decisionReason, entryReason, settingsReason, testReason, workflowReason } from '../scripts/cloud/lib/owner-gate.mjs';
-import { classifyHits } from '../scripts/cloud/lib/paths.mjs';
+import { decisionReason, ownerReasons, settingsReason, testReason, workflowReason } from '../scripts/cloud/lib/owner-gate.mjs';
+import { classifyHits, namesOf } from '../scripts/cloud/lib/paths.mjs';
 import { format, parse } from '../scripts/cloud/lib/protocol.mjs';
 import { CONTROL, World, auto, session } from './helpers/fake-cloud-github.mjs';
 
@@ -85,6 +85,12 @@ const LATE = {
   behind: w => w.land(w.otherPull()),
   'pr-changed': (w, pr) => { pr.sha = 'e'.repeat(40); pr.versions.set(pr.sha, new Map()); },
 };
+const RECHECKED = {
+  檢查變失敗: (w, pr) => w.check(pr, 'failure'),
+  變成草稿: (w, pr) => { pr.draft = true; },
+  補了要修正: (w, pr, d) => w.review(d, 2, 'fix'),
+  第二個接手者: (w, pr, d) => w.ack(d, 3),
+};
 for (const config of [LABEL, auto]) for (const [reason, change] of Object.entries(LATE)) test(`送出合併前最後再看一次：${config.start_mode ?? 'label'} ${reason}`, async () => {
   const { w, d, pr } = await ready(config);
   w.review(d, 2, 'pass');
@@ -100,6 +106,24 @@ for (const config of [LABEL, auto]) for (const [reason, change] of Object.entrie
   await w.run(config === LABEL ? 'merge' : 'run');
   assert.equal(armed, false);
   assert.ok(w.log.includes(`ACTION merge-skipped PR #${pr.number} ${reason}`), w.log.join('\n'));
+  assert.equal(w.merges().length, 0);
+});
+
+for (const config of [LABEL, auto]) for (const [name, change] of Object.entries(RECHECKED)) test(`送出合併前重看審查、檢查與草稿：${config.start_mode ?? 'label'} ${name}`, async () => {
+  const { w, d, pr } = await ready(config);
+  w.review(d, 2, 'pass');
+  if (config === LABEL) await w.run();
+  const real = w.route.bind(w);
+  let armed = true;
+  w.route = (method, path, ...rest) => {
+    const result = real(method, path, ...rest);
+    // 判斷合併的那次讀取，最後讀的是 PR 留言（label 的合併 job）或執行紀錄（api，留言先前讀過）。
+    if (armed && method === 'GET' && path === (config === LABEL ? `/issues/${pr.number}/comments` : '/actions/runs') && !w.active().length) { armed = false; change(w, pr, d); }
+    return result;
+  };
+  await w.run(config === LABEL ? 'merge' : 'run');
+  assert.equal(armed, false);
+  assert.ok(w.log.includes(`ACTION merge-skipped PR #${pr.number} state-changed`), w.log.join('\n'));
   assert.equal(w.merges().length, 0);
 });
 
@@ -214,7 +238,7 @@ test('放寬流程檔權限：審查寫沒有放寬也要問擁有者', async ()
   w.review(d, 2, 'pass', { check: w.passLine(pr.sha) });
   await w.cycle();
   assert.equal(w.merges().length, 0);
-  assert.match(w.bodies(7).join('\n'), /checks\.yml：改到流程檔的權限/);
+  assert.match(w.bodies(7).join('\n'), /checks\.yml：流程檔的改動不只是/);
 });
 
 test('分支跑過主線沒有或內容不同的流程檔時問擁有者，之後改回去也算', async () => {
@@ -253,32 +277,64 @@ jobs:
     steps:
       - run: npm test
 `;
-test('流程檔：權限、鑰匙、environment、觸發條件、runs-on、略過、刪步驟要問；註解與多加步驟不用', () => {
-  for (const head of [YAML.replace('permissions: {}', 'permissions: # x\n  contents: write'), YAML.replace('pull_request:', 'pull_request:\n    branches: [x]'), YAML.replace('ubuntu-latest', 'self-hosted'),
-    YAML.replace('npm test', 'echo ${{ secrets.X }}'), YAML.replace('    steps:', '    environment: prod\n    steps:'), YAML.replace('      - run: npm test\n', ''), YAML.replace('npm test', 'true'),
-    `${YAML}        continue-on-error: true\n`, YAML.replace('    steps:', '    if: false\n    steps:'), `${YAML}      - uses: a/b@v1\n`, `${YAML}  b:\n    steps:\n      - run: x\n`, null]) assert.ok(workflowReason(YAML, head), head);
+test('流程檔：只有整行註解與空行的改動不用問，其他一律問', () => {
+  const block = YAML.replace('- run: npm test', '- run: |\n          cat <<X\n          # 內容\n          X\n          npm test');
+  for (const [base, head] of [[YAML, YAML], [YAML, `# 說明\n${YAML}`], [YAML, YAML.replace('jobs:', '\n# 說明\njobs:')], [`# 舊\n${YAML}`, `# 新\n${YAML}`], [block, block.replace('jobs:', '# 說明\njobs:')]]) assert.equal(workflowReason(base, head), null, head);
+  for (const head of [YAML.replace('permissions: {}', 'permissions: # x\n  contents: write'), YAML.replace('ubuntu-latest', 'self-hosted'), YAML.replace('      - run: npm test\n', ''), YAML.replace('npm test', 'true'), YAML.replace('npm test', 'npm test # 說明'),
+    `${YAML}      - run: npm run lint\n`, YAML.replace('      - run', '      - run: echo true > bin/check\n      - run'), `${YAML}        shell: "true {0}"\n`, YAML.replace('- run: npm test', '- run:\n          npm test\n          # x\n          && true'), null]) assert.ok(workflowReason(YAML, head), head);
   assert.ok(workflowReason(null, YAML), '新增流程檔');
-  for (const head of [YAML, `# 說明\n${YAML}`, YAML.replace('npm test', 'npm test # 說明'), `${YAML}      - run: npm run lint\n`]) assert.equal(workflowReason(YAML, head), null, head);
+  assert.ok(workflowReason(block, block.replace('# 內容', '# 別的')), '多行區塊裡的 # 是內容');
+  const quoted = YAML.replace('npm test', '"npm test\n          # x\n          "');
+  assert.ok(workflowReason(quoted, quoted.replace('# x', '# y')), '看不懂的寫法不猜');
 });
-test('Claude 設定：改權限、移除或改掉 hook 要問；多掛 hook 不用', () => {
+test('Claude 設定：只有排版不同才不用問，多掛 hook 也要問', () => {
   const hook = command => ({ matcher: 'Bash', hooks: [{ type: 'command', command }] });
   const text = (hooks, extra = {}) => JSON.stringify({ permissions: { allow: ['a'] }, hooks: { PreToolUse: hooks }, ...extra });
   const base = text([hook('a')]);
-  assert.equal(settingsReason(base, text([hook('a'), hook('b')])), null);
-  for (const head of [text([]), text([hook('b')]), text([hook('a')], { permissions: { allow: ['a', 'b'] } }), text([hook('a')], { disableAllHooks: true }), 'x', null]) assert.ok(settingsReason(base, head), head);
+  assert.equal(settingsReason(base, JSON.stringify(JSON.parse(base), null, 2)), null);
+  for (const head of [text([hook('a'), hook('b')]), text([]), text([hook('b')]), text([hook('a')], { permissions: { allow: ['a', 'b'] } }), text([hook('a')], { disableAllHooks: true }), 'x', null]) assert.ok(settingsReason(base, head), head);
 });
-test('測試、檢查入口、「誰能決定」的規則', () => {
+test('測試：少了案例、多了略過或只跑一部分、認不出案例都要問；單純加案例不用', () => {
   const base = "test('a', () => {});\ntest('b', () => {});\n";
   assert.equal(testReason(base, `${base}test('c', () => {});\n`), null);
-  assert.ok(testReason(base, "test('a', () => {});\n"));
-  assert.ok(testReason(base, base.replace("test('b'", "test.skip('b'")));
-  assert.equal(entryReason('a\nb\n', 'a\nc\nb\n'), null);
-  for (const head of ['a\n', 'a\nexit 0\nb\n', 'a\nb || true\n']) assert.ok(entryReason('a\nb\n', head), head);
+  for (const head of ["test('a', () => {});\n", base.replace("test('b'", "test.skip('b'"), base.replace("test('b'", "test.only('b'"), base.replace("test('b'", "fit('b'"), `if (false) {\n${base}}\n`, `/*\n${base}*/\n`, `process.exit();\n${base}`, base.replace('() => {});', "t => { t.skip('x'); });")]) assert.ok(testReason(base, head), head);
+  const go = 'func TestA(t *testing.T) {\n\tcheck(t)\n}\n';
+  assert.ok(testReason(go, go.replace('check', 't.Skip()\n\tcheck')));
+  assert.ok(testReason('自製框架(1)\n自製框架(2)\n', '自製框架(1)\n'), '認不出案例就問');
+  assert.equal(testReason('自製框架(1)\n', '自製框架(1)\n\n'), null, '只差空行');
+  assert.equal(testReason("test('a', () => {\n  one();\n});\n", "test('a', () => {\n  one();\n  two();\n});\n"), null, '案例裡多做一點');
+  for (const head of [`const never = () => {\n${base}};\n`, `describe('x', () => {\n${base}});\n`]) assert.ok(testReason(base, head), `案例被包起來：${head}`);
   assert.equal(decisionReason('只有擁有者能合併\nx', '只有擁有者能合併\ny'), null);
   assert.ok(decisionReason('只有擁有者能合併\nx', 'x'));
 });
 
+test('流程檔：看不懂的 YAML 寫法不猜，會影響工具的註解也算內容', () => {
+  const step = text => YAML.replace('- run: npm test', text);
+  const pairs = [['- run: npm\n          - x', '- run: npm\n\n          - x'], ['- run: "a\n\n          b: c"', '- run: "a\n          b: c"'], ['- run: |\n          a\n          b: c', '- run: |\n          a\n# x\n          b: c'],
+    ['- run: |\n          a\n          b: c\n      - run: z', '- run: |\n          a\n# x\n          b: c\n      - run: z'], ['- run: a # 甲', '- run: a # 乙'], ['- run: a', '# zizmor: ignore\n      - run: a'], ['- run: a', '- run: a\r'], ['- run: a\n        with: { a: b,\n          c: d }', '- run: a\n        with: { a: b,\n          # x\n          c: d }']];
+  for (const [base, head] of pairs) assert.ok(workflowReason(step(base), step(head)), head);
+  for (const hidden of ['\r', '\u0085', '\u2028']) assert.ok(workflowReason(YAML, `# x${hidden}permissions: write-all\n${YAML}`), '註解後面藏了一行');
+});
+
+const CHECKER = 'scripts/check-x.mjs';
+const moved = (from, to) => ({ files: [{ filename: to, previous_filename: from, status: 'renamed' }], main: { [from]: "test('a', f);\n" }, texts: { [to]: "test('a', f);\n" } });
+const edited = (path, head, base = 'a\nb\n') => ({ files: [{ filename: path }], main: { [path]: base }, texts: { [path]: head } });
 const ASKED = {
+  '檢查入口包進 if false': edited('bin/check', 'if false; then\na\nfi\nb\n'),
+  '檢查入口用 heredoc 包起來': edited('bin/check', ": <<'X'\na\nX\nb\n"),
+  '檢查入口蓋掉指令': edited('bin/check', 'node() { :; }\na\nb\n'),
+  '檢查入口關掉 errexit': edited('bin/check', 'set +o errexit\na\nb\n'),
+  '檢查入口只加註解也問：看不出註解有沒有作用': edited('bin/check', '# x\na\nb\n'),
+  '檢查程式清成直接通過': edited(CHECKER, 'process.exit(0)\n'),
+  'hook 開頭直接結束': edited('tools/claude-hook-x.mjs', 'process.exit(0);\na\nb\n'),
+  '其他受保護的程式': edited('hooks/lib.sh', 'a\nb\nc\n'),
+  '測試搬到不會執行的地方': moved('tests/a.test.mjs', 'archive/a.test.mjs'),
+  '測試只改檔案權限': { files: [{ filename: 'tests/a.test.sh' }], main: { 'tests/a.test.sh': 'x\n' }, texts: { 'tests/a.test.sh': 'x\n' } },
+  '新增檢查程式': { files: [{ filename: CHECKER, status: 'added' }], texts: { [CHECKER]: 'x\n' } },
+  '測試改名': moved('tests/a.test.mjs', 'tests/a.mjs'),
+  'hook 搬走': moved('scripts/claude-hook-x.mjs', 'old/claude-hook-x.mjs'),
+  '檢查程式搬走': moved(CHECKER, 'old/check-x.mjs'),
+  '測試資料夾裡的檔搬走': moved('tests/helpers/x.mjs', 'archive/x.mjs'),
   '刪掉測試檔': { files: [{ filename: 'tests/a.test.mjs', status: 'removed' }] },
   '停用測試': { files: [{ filename: 'tests/a.test.mjs' }], main: { 'tests/a.test.mjs': "test('a', f);\n" }, texts: { 'tests/a.test.mjs': "test.skip('a', f);\n" } },
   '刪掉 hook': { files: [{ filename: 'hooks/a.sh', status: 'removed' }] },
@@ -298,6 +354,97 @@ for (const [name, { main = {}, ...push }] of Object.entries(ASKED)) test(`一定
   assert.equal(w.merges().length, 0);
   assert.equal(w.request(7).kind, 'merge');
   assert.ok(w.bodies(7).join('\n').includes(`\`${push.files[0].filename}：`));
+});
+
+test('決定檢查、權限或合併的每一種檔案，改了就問；一般檔與保護的 .md 不問', async () => {
+  const config = { check_command: ['node', 'tools/run-checks.mjs'], protected_paths: ['docs/agents/**', 'lib/shared/**'] };
+  const why = async (path, more = {}) => (await ownerReasons({ files: [{ filename: path, ...more }], opaque: [], config, read: async (p, side) => (side === 'base' ? 'a\n' : 'a\nb\n') })).length;
+  for (const path of ['.github/CODEOWNERS', '.github/workflows/a.yml', 'x/action.yaml', 'action.yml', '.claude/settings.json', '.claude/settings.local.json', 'hooks/a', '.githooks/pre-commit', 'bin/check', 'tools/run-checks.mjs', 'a/check-b.py', 'a/claude-hook-b.mjs', 'lib/shared/x.mjs', 'docs/agents/x.json', 'scripts/cloud-sync.mjs', 'a/.env', 'b/secret.txt']) assert.equal(await why(path), 1, path);
+  for (const path of ['src/a.mjs', 'docs/agents/a.md', 'docs/a.md', 'tests/helpers/a.mjs', 'bin/other', 'a/check-b.test.mjs']) assert.equal(await why(path), 0, path);
+  for (const path of ['spec/a.rb', 'x/__tests__/a.ts', 'src/ATest.java', 'test/a.txt', 'a_test.go', 'tests/data/a.json']) assert.equal(await why(path, { status: 'removed' }), 1, path);
+});
+
+const REAL = { '.claude/settings.json': 'conf/s.json', 'bin/check': 'tools/check.sh', 'scripts/cloud': 'pkg/cloud', '.github/cloud-flow.json': 'conf/flow.json' };
+for (const [link, target] of Object.entries(REAL)) test(`主線上是 symlink 時，改它實際指到的檔一樣問擁有者：${link}`, async () => {
+  const w = new World(LABEL);
+  const path = link === 'scripts/cloud' ? `${target}/lib/x.mjs` : target;
+  w.mainTree.set(link, { mode: '120000', target: `${'../'.repeat(link.split('/').length - 1)}${target}` });
+  w.files.set(path, '{}');
+  w.issue(7);
+  const pr = await w.implement(7, { files: [{ filename: path }], texts: { [path]: '{"permissions":{"allow":["x"]}}' } });
+  w.review(await w.startReview(7), 2, 'pass', { check: w.passLine(pr.sha), gates: `${format.ownerGate('none', 'x')}\n${format.fileGate(path, 'none', 'x')}` });
+  await w.cycle();
+  assert.equal(w.merges().length, 0);
+  assert.equal(w.request(7).kind, 'merge');
+  assert.ok(w.bodies(7).join('\n').includes(`\`${path}：`));
+  if (link === 'bin/check') assert.equal((await w.state()).prs.get(7).changesChecks, true);
+});
+test('symlink 的別名：一層、多層、資料夾裡面都解得到，繞圈不會卡住', () => {
+  const links = [{ path: 'a/x', target: '../b/y' }, { path: 'b/y', target: '../real/z' }, { path: 'dir', target: 'real' }, { path: 'l1', target: 'l2' }, { path: 'l2', target: 'l1' }];
+  assert.deepEqual(namesOf('real/z', links).sort(), ['a/x', 'b/y', 'dir/z', 'real/z']);
+  assert.deepEqual(namesOf('src/a', links), ['src/a']);
+  assert.deepEqual(namesOf('d/x', [{ path: 'd/self', target: '.' }]), ['d/x', 'd/self/x']);
+  assert.deepEqual(namesOf('tools/x', [{ path: 'all', target: '.' }, { path: 'out', target: '/tools' }]), ['tools/x', 'all/tools/x']);
+});
+
+// ── 結論或檢查不再成立 ──
+test('同一則審查寫了兩種結論：那次派工作廢重審，之後補一則乾淨的通過也不算', async () => {
+  for (const order of ['before', 'after', 'only']) {
+    const { w, d, pr } = await ready();
+    const both = () => w.comment(pr.number, `${format.review(d.id, pr.sha, 'pass', session(2))}\n${format.review(d.id, pr.sha, 'fix', session(2))}\n${w.gates(pr.number)}`);
+    if (order !== 'after') both();
+    if (order !== 'only') w.review(d, 2, 'pass');
+    if (order === 'after') both();
+    await w.cycle();
+    assert.equal(w.merges().length, 0, order);
+    assert.ok(w.outcomes().includes('failed conflict'));
+    const again = w.active().find(({ role }) => role === 'review');
+    assert.ok(again && again.id !== d.id, '派新的審查');
+    w.ack(again, 3);
+    w.review(again, 3, 'pass');
+    await w.cycle();
+    assert.equal(w.merges().length, 1, `${order}：重審通過後才合併`);
+  }
+});
+test('擁有者同意後，檢查重跑失敗或還沒跑完、審查變了：收回「可以合併」', async () => {
+  const changes = {
+    失敗: (w, pr) => w.check(pr, 'failure'), 跑到一半: (w, pr) => w.check(pr, null), 補了要修正: (w, pr, d) => w.review(d, 2, 'fix'), 審查留言編輯過: w => { w.comments.find(({ body }) => /^CLOUD_REVIEW/m.test(body)).edited = w.tick(); },
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    const { w, d, pr } = await ready({});
+    w.review(d, 2, 'pass');
+    await w.run();
+    w.answer(7, 'merge');
+    await w.run();
+    assert.ok(pr.labels.has('ready-to-merge'));
+    change(w, pr, d);
+    await w.run();
+    assert.ok(!pr.labels.has('ready-to-merge'), name);
+    assert.deepEqual(readies(w).map(({ state }) => state), ['void'], name);
+    if (name !== '跑到一半') continue;
+    pr.checks = [];
+    w.check(pr);
+    await w.run();
+    assert.ok(pr.labels.has('ready-to-merge'), '重跑通過後不必再問一次');
+    assert.deepEqual(readies(w).map(({ state }) => state), ['open']);
+  }
+});
+
+test('擁有者同意後審查作廢而重審：新的審查沒有疑慮就照原本的同意，有疑慮再問一次', async () => {
+  for (const owner of ['none', 'needed']) {
+    const { w, d, pr } = await ready({});
+    w.review(d, 2, 'pass');
+    await w.run();
+    const first = w.request(7).id;
+    w.answer(7, 'merge');
+    await w.run();
+    w.comments.find(({ body }) => /^CLOUD_REVIEW/m.test(body)).edited = w.tick();
+    const again = await w.startReview(7, 3);
+    w.review(again, 3, 'pass', { gates: format.ownerGate(owner, '新發現的疑慮') });
+    await w.run();
+    assert.equal(pr.labels.has('ready-to-merge'), owner === 'none');
+    assert.equal(w.request(7).id === first, owner === 'none');
+  }
 });
 
 // ── 是誰做的 ──
