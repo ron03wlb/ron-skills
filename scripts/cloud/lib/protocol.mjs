@@ -2,15 +2,18 @@
 // 總管（github-actions[bot]）寫：
 //   CLOUD_DISPATCH <d-…> role=<refine|work|review|retro> issue=<n> pr=<n|-> sha=<sha|-> mode=<new|fix|update|-> protected=<yes|no>
 //   CLOUD_SETTLED <d-…> <ok|owner|failed|lost|cancelled> <原因代碼>
-//   CLOUD_OWNER_REQUEST <r-…> kind=<merge|decision|stop> sha=<sha|-> options=<a,b> state=<open|void>
+//   CLOUD_OWNER_REQUEST <r-…> kind=<merge|decision|stop> sha=<sha|-> options=<a,b> state=<open|void> [gen=<n>]（作廢後重問時 gen 加 1，代號跟著換）
 //   CLOUD_ANSWERED <r-…> <選項> kind=<…> sha=<…>
 //   CLOUD_RETRO_REQUEST <run 編號> state=<open|empty>（擁有者手動要求回顧；之後有一次回顧完成就算做到，沒有候選時改成 empty）
-//   CLOUD_MERGE pr=<n> sha=<sha>、CLOUD_DONE pr=<n>、CLOUD_MAC issue=<n>、CLOUD_AUDIT_BAD <sha>、CLOUD_MAIN_AUDIT <sha>
+//   CLOUD_MERGE pr=<n> sha=<sha> work=<d-…> work_session=<連結> review=<d-…> review_session=<連結>（留在 PR；合併之前寫，事後核對用）
+//   CLOUD_READY pr=<n> sha=<sha> work=… work_session=… review=… review_session=… by=<auto|owner> state=<open|void>（留在 PR；可以合併，等外部工具）
+//   CLOUD_DONE pr=<n>、CLOUD_MAC issue=<n>、CLOUD_AUDIT_BAD <sha>、CLOUD_MAIN_AUDIT <sha>
 //   認領：cloud／issue-<n>、釋放：cloud／issue-<n>（ADR 0003 的認領格式，整則只有這一行）
 // 雲端工作（用擁有者的帳號）寫：
 //   已接手 <d-…> session=<連結>
 //   CLOUD_RESULT <d-…> <done|owner|blocked> session=<連結> [sha=<sha>]
 //   CLOUD_REVIEW <d-…> <sha> <pass|fix> session=<連結> [code=<代碼>]（留在 PR）
+//   owner_gate: <none|needed|unsure> <理由>、file_gate: <none|loosened|unsure> "<保護檔案>" <理由>（和 CLOUD_REVIEW 同一則；通過時一定要有）
 //   CLOUD_CHECK sha=<sha> result=<pass|…> exit=<n|-> start=<ISO> end=<ISO> log_sha256=<hex|-> line=<CHECK_PASS 原文|->
 // 擁有者回答：CLOUD_ANSWER <r-…> <選項>
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -26,6 +29,8 @@ export const isSession = value => new RegExp(`^${SESSION}$`).test(value ?? '');
 export const isDispatchId = value => new RegExp(`^${DISPATCH_ID}$`).test(value ?? '');
 
 export const newDispatchId = (now, random = randomBytes(4).toString('hex')) => `d-${new Date(now + 8 * 3600_000).toISOString().slice(0, 10).replaceAll('-', '')}-${random}`;
+/** 出處欄位：實作與審查的派工代號和 session。 */
+const origin = o => `work=${o.work} work_session=${o.workSession} review=${o.review} review_session=${o.reviewSession}`;
 export const requestId = parts => `r-${createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 12)}`;
 
 export const isBot = comment => comment.login === BOT_LOGIN && comment.type === 'Bot';
@@ -38,10 +43,16 @@ const orNull = value => (value === '-' ? null : value);
 
 export const format = {
   dispatch: d => `CLOUD_DISPATCH ${d.id} role=${d.role} issue=${d.issue} pr=${d.pr ?? '-'} sha=${d.sha ?? '-'} mode=${d.mode ?? '-'} protected=${d.protected ? 'yes' : 'no'}`,
+  /** 審查派工列出的保護檔案，每檔一行，附在派工留言後面。 */
+  protectedFile: path => `- 保護檔案 \`${JSON.stringify(path)}\``,
   settled: (id, outcome, reason) => `CLOUD_SETTLED ${id} ${outcome} ${reason}`,
-  request: r => `CLOUD_OWNER_REQUEST ${r.id} kind=${r.kind} sha=${r.sha ?? '-'} options=${r.options.join(',')} state=${r.state ?? 'open'}`,
+  request: r => `CLOUD_OWNER_REQUEST ${r.id} kind=${r.kind} sha=${r.sha ?? '-'} options=${r.options.join(',')} state=${r.state ?? 'open'}${r.gen ? ` gen=${r.gen}` : ''}`,
   answered: (r, option) => `CLOUD_ANSWERED ${r.id} ${option} kind=${r.kind} sha=${r.sha ?? '-'}`,
   retroRequest: (run, state = 'open') => `CLOUD_RETRO_REQUEST ${run} state=${state}`,
+  merge: m => `CLOUD_MERGE pr=${m.pr} sha=${m.sha} ${origin(m)}`,
+  ready: m => `CLOUD_READY pr=${m.pr} sha=${m.sha} ${origin(m)} by=${m.by} state=${m.state ?? 'open'}`,
+  ownerGate: (verdict, reason) => `owner_gate: ${verdict} ${reason}`,
+  fileGate: (path, verdict, reason) => `file_gate: ${verdict} ${JSON.stringify(path)} ${reason}`,
   claim: n => `認領：cloud／issue-${n}`,
   release: n => `釋放：cloud／issue-${n}`,
   ack: (id, session) => `已接手 ${id} session=${session}`,
@@ -55,13 +66,14 @@ export const parse = {
     const m = single(body, `CLOUD_DISPATCH (${DISPATCH_ID}) role=(${ROLES.join('|')}) issue=(\\d+) pr=(\\d+|-) sha=(${SHA}|-) mode=(new|fix|update|-) protected=(yes|no)`);
     return m && { id: m[1], role: m[2], issue: Number(m[3]), pr: m[4] === '-' ? null : Number(m[4]), sha: orNull(m[5]), mode: orNull(m[6]), protected: m[7] === 'yes' };
   },
+  protectedFiles: body => lines(body, '- 保護檔案 `("(?:[^"\\\\]|\\\\.)*")`').map(m => JSON.parse(m[1])),
   settled(body) {
     const m = single(body, `CLOUD_SETTLED (${DISPATCH_ID}) (ok|owner|failed|lost|cancelled) ([\\w-]+)`);
     return m && { id: m[1], outcome: m[2], reason: m[3] };
   },
   request(body) {
-    const m = single(body, `CLOUD_OWNER_REQUEST (${REQUEST_ID}) kind=(merge|decision|stop) sha=(${SHA}|-) options=([\\w,-]+) state=(open|void)`);
-    return m && { id: m[1], kind: m[2], sha: orNull(m[3]), options: m[4].split(','), state: m[5] };
+    const m = single(body, `CLOUD_OWNER_REQUEST (${REQUEST_ID}) kind=(merge|decision|stop) sha=(${SHA}|-) options=([\\w,-]+) state=(open|void)(?: gen=(\\d+))?`);
+    return m && { id: m[1], kind: m[2], sha: orNull(m[3]), options: m[4].split(','), state: m[5], gen: Number(m[6] ?? 0) };
   },
   answered(body) {
     const m = single(body, `CLOUD_ANSWERED (${REQUEST_ID}) ([\\w-]+) kind=(merge|decision|stop) sha=(${SHA}|-)`);
@@ -84,13 +96,24 @@ export const parse = {
     const m = single(body, `CLOUD_REVIEW (${DISPATCH_ID}) (${SHA}) (pass|fix) session=(${SESSION})(?: code=([0-9a-f]{64}))?`);
     return m && { id: m[1], sha: m[2], verdict: m[3], session: m[4], code: m[5] ?? null };
   },
+  /** 同一則寫了兩行以上結論時，裡面提到的派工代號；正常的一則是空陣列。那次派工的「通過」都不算。 */
+  reviewClash(body) {
+    const found = (body ?? '').match(/^CLOUD_REVIEW\b.*$/gm) ?? [];
+    return found.length < 2 ? [] : found.flatMap(line => line.match(new RegExp(DISPATCH_ID, 'g')) ?? []);
+  },
   check(body) {
     const m = single(body, `(CLOUD_CHECK sha=(${SHA}) result=([\\w-]+) exit=(\\d+|-) start=(\\S+) end=(\\S+) log_sha256=([0-9a-f]{64}|-) line=(.*\\S))`);
     return m && { raw: m[1], sha: m[2], result: m[3], exit: m[4] === '-' ? null : Number(m[4]), start: Date.parse(m[5]), end: Date.parse(m[6]), log: orNull(m[7]), line: orNull(m[8]) };
   },
   retroRequest(body) { const m = single(body, 'CLOUD_RETRO_REQUEST (\\d+) state=(open|empty)'); return m && { run: m[1], state: m[2] }; },
   marker: (body, name) => single(body, `${name} (${SHA})`)?.[1],
-  merge(body) { const m = single(body, `CLOUD_MERGE pr=(\\d+) sha=(${SHA})`); return m && { pr: Number(m[1]), sha: m[2] }; },
+  merge(body) { const m = single(body, `CLOUD_MERGE pr=(\\d+) sha=(${SHA})(?: .*)?`); return m && { pr: Number(m[1]), sha: m[2] }; },
+  ready(body) {
+    const m = single(body, `CLOUD_READY pr=(\\d+) sha=(${SHA}) work=(${DISPATCH_ID}) work_session=(${SESSION}) review=(${DISPATCH_ID}) review_session=(${SESSION}) by=(auto|owner) state=(open|void)`);
+    return m && { pr: Number(m[1]), sha: m[2], work: m[3], workSession: m[4], review: m[5], reviewSession: m[6], by: m[7], state: m[8] };
+  },
+  ownerGate(body) { const m = single(body, 'owner_gate: (none|needed|unsure) (\\S.*)'); return m && { verdict: m[1], reason: m[2].trimEnd() }; },
+  fileGates: body => lines(body, 'file_gate: (none|loosened|unsure) ("(?:[^"\\\\]|\\\\.)*") (\\S.*)').flatMap(m => { try { return [{ verdict: m[1], path: JSON.parse(m[2]), reason: m[3].trimEnd() }]; } catch { return []; } }),
   done(body) { const m = single(body, 'CLOUD_DONE pr=(\\d+)'); return m && { pr: Number(m[1]) }; },
   mac(body) { const m = single(body, 'CLOUD_MAC issue=(\\d+)'); return m && { issue: Number(m[1]) }; },
   /** commit message 的 Claude-Session trailer，全部列出。 */

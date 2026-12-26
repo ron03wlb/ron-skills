@@ -8,7 +8,7 @@
 //   結果只有 pass 算通過。其他：fail（檢查沒過）、timeout、skipped（有清單外的略過）、no-pass-line、sha-mismatch、dirty、missing-tool、wrong-user、setup-failed。
 //   --out 把那一行另存一份給 session.mjs review --check-file。紀錄檔路徑與略過的名稱印在 stderr。
 // exit：0 只在 pass；1 其他結果；2 用法錯誤。
-// 限制：這能防止漏跑、跑錯版本與看漏略過，不能證明審查 session 沒有說謊；所以 checks_mode reviewer 只搭配 merge_mode human。
+// 限制：這能防止漏跑、跑錯版本與看漏略過，不能證明審查 session 沒有說謊；checks_mode reviewer 加 merge_mode auto 是最弱的組合，見 docs/cloud-flow.md 的已知限制。
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';

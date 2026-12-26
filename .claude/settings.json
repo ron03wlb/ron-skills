@@ -60,6 +60,15 @@
             "command": "node \"$CLAUDE_PROJECT_DIR/scripts/cloud/claude-hook-protected.mjs\""
           }
         ]
+      },
+      {
+        "matcher": "mcp__github__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/scripts/cloud/claude-hook-protected.mjs\""
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [

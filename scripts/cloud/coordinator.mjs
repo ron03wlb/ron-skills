@@ -1,18 +1,23 @@
 #!/usr/bin/env node
 // 雲端流程的總管：讀 GitHub 上的單、PR、標籤與留言，決定並執行下一步。固定程式，不是 Claude session；設計見 docs/cloud-flow.md 與 ADR 0006。
 // 用法：node scripts/cloud/coordinator.mjs run      在 Actions 裡跑一輪：先核對主線，再一直做到沒有事
+//       node scripts/cloud/coordinator.mjs merge    只負責合併的 job 用：自己重讀設定、狀態與最新 SHA，全部條件都過才合併一個 PR；
+//                                                   merge_mode 不是 auto 或 start_mode 不是 label 時什麼都不做。不接受參數指定要合併誰
 //       node scripts/cloud/coordinator.mjs request-retro   記下擁有者手動要求的回顧，由下一輪執行來做；沒有候選時印 `NO_RETRO_CANDIDATES`，不記
-//       node scripts/cloud/coordinator.mjs mode     只印 `start_mode=<label|api|off>`，給流程檔挑 job；設定停用或有錯時是 off
+//       node scripts/cloud/coordinator.mjs mode     只印 `start_mode=<label|api|off>` 與 `merge_mode=<auto|human>`，給流程檔挑 job；設定停用或有錯時是 off
 // 環境變數：GITHUB_TOKEN、GITHUB_REPOSITORY；start_mode 是 api 時另要 CLOUD_FIRE_URL、CLOUD_FIRE_TOKEN、CLOUD_REVIEW_SECRET。
-// stdout：每個動作一行 `ACTION <種類> …`，沒事做時 `IDLE`；`DISABLED`、`CONFIG_ERROR <原因>` 時不啟動也不合併。審查代碼與 secrets 不印。
-// exit：0 正常；1 設定錯誤或 GitHub 讀寫失敗（下一次觸發會重讀狀態接著做）；2 用法錯誤。
-import { realpathSync } from 'node:fs';
+// stdout：每個動作一行 `ACTION <種類> …`，沒事做時 `IDLE`；`DISABLED`、`CONFIG_ERROR <原因>` 時不啟動也不合併。
+//   `READY_REFUSED PR #<n> …`：GitHub 不讓這次執行在 PR 上加標籤或留言，PR 停在可以合併，其他單照做、最後 exit 1。`MERGE_PENDING`：有 PR 等合併 job（GITHUB_OUTPUT 另寫 merge=yes）。
+//   審查代碼與 secrets 不印。
+// exit：0 正常；1 設定錯誤、READY_REFUSED 或 GitHub 讀寫失敗（下一次觸發會重讀狀態接著做）；2 用法錯誤。
+import { appendFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { LABELS, LIMITS, parseConfig } from './lib/config.mjs';
 import { GitHub } from './lib/github.mjs';
 import { cloudHeld, decide, dispatchesToday, history } from './lib/decide.mjs';
 import { format, newDispatchId } from './lib/protocol.mjs';
-import { dispatchBody, questionParts, requestBody, settledBody, voidBody } from './lib/render.mjs';
+import { dispatchBody, questionParts, readyBody, requestBody, settledBody, voidBody } from './lib/render.mjs';
 import { StartError, apiStarter, labelStarter } from './lib/start.mjs';
 import { Store, readConfigText } from './lib/state.mjs';
 import { auditMain } from './lib/audit.mjs';
@@ -24,24 +29,33 @@ export class Coordinator {
   constructor({ gh, config, starter, secret, now = Date.now, log = console.log, random }) {
     Object.assign(this, { gh, config, starter, secret, now, log, random });
     this.store = new Store({ gh, config, now });
+    /** 這次執行裡，加標籤或留言被 GitHub 拒絕的 PR。 */
+    this.refused = new Set();
   }
 
+  async load() {
+    const state = await this.store.load();
+    if (this.config.start_mode === 'label' && state.control.author !== state.owner) throw new Error('總開關 Issue 要由 repo 擁有者開，不然 routine 的作者過濾擋下回顧');
+    return state;
+  }
+
+  /** 做到沒有事為止；回傳有沒有 PR 等合併 job。api 模式的 job 自己有合併權限，label 模式沒有。 */
   async run() {
+    const merger = this.config.start_mode === 'api' ? 'here' : 'job';
     let previous;
     await this.audit();
     for (let i = 0; i < MAX_ACTIONS; i += 1) {
-      const state = await this.store.load();
-      if (this.config.start_mode === 'label' && state.control.author !== state.owner) throw new Error('總開關 Issue 要由 repo 擁有者開，不然 routine 的作者過濾擋下回顧');
-      const { action, notes } = decide(state, { secret: this.secret });
+      const state = await this.load();
+      const { action, notes, merge = false } = decide(state, { secret: this.secret, merger, refused: this.refused });
       if (!action) {
         for (const note of [...(state.ignored.length ? [`略過不是擁有者開的單：${state.ignored.join('、')}`] : []), ...notes]) this.log(note);
-        this.log('IDLE');
-        return;
+        this.log(merge ? 'MERGE_PENDING' : 'IDLE');
+        return merge;
       }
       const key = JSON.stringify([action.type, action.issue, action.id, action.dispatch?.id, action.role, action.sha, action.label, action.option]);
       if (key === previous) throw new Error(`同一個動作連續出現兩次：${action.type} #${action.issue ?? action.dispatch?.issue}`);
       previous = key;
-      if (await this[HANDLERS[action.type]](action, state) === 'stop') return;
+      if (await this[HANDLERS[action.type]](action, state) === 'stop') return false;
     }
     throw new Error(`一輪超過 ${MAX_ACTIONS} 個動作`);
   }
@@ -114,17 +128,17 @@ export class Coordinator {
     if (step.comment) await this.gh.editComment(step.comment, body);
     else await this.gh.comment(step.issue, body);
     await this.labelOwner(step);
-    await this.wake();
+    await this.wake('needs-owner');
     this.log(`ACTION request #${step.issue} ${step.kind} ${step.id} ${step.reason}`);
   }
 
   async labelOwner({ issue }) { await this.gh.addLabel(issue, LABELS.owner); }
 
-  /** 叫醒外部工具用的 Deployment，environment 和放鑰匙的那個分開；只在請求剛寫好時送一次，失敗不影響流程。 */
-  async wake() {
+  /** 叫醒外部工具用的 Deployment，environment 和放鑰匙的那個分開；只在請求或「可以合併」剛寫好時送一次，失敗不影響流程。 */
+  async wake(environment) {
     try {
       const { default_branch: ref } = await this.gh.get('');
-      const deployment = await this.gh.request('POST', '/deployments', { ref, environment: 'needs-owner', description: 'needs-owner', required_contexts: [], auto_merge: false, production_environment: false });
+      const deployment = await this.gh.request('POST', '/deployments', { ref, environment, description: environment, required_contexts: [], auto_merge: false, production_environment: false });
       await this.gh.request('POST', `/deployments/${deployment.id}/statuses`, { state: 'success' });
     } catch (error) { this.log(`WARN wake ${error.message}`); }
   }
@@ -171,6 +185,8 @@ export class Coordinator {
     if (state.issues.some(({ number }) => number === issue)) await this.gh.request('PATCH', `/issues/${issue}`, { state: 'closed', state_reason: 'completed' });
     await this.gh.comment(issue, `CLOUD_DONE pr=${pr}\n\nPR #${pr} 已合併。`);
     this.log(`ACTION done #${issue} PR #${pr}`);
+    const { labels = [] } = await this.gh.get(`/pulls/${pr}`);
+    if (labels.some(({ name }) => name === LABELS.ready)) await this.onPull(pr, () => this.gh.removeLabel(pr, LABELS.ready));
     await this.tidy({ issue }, state);
   }
 
@@ -198,29 +214,97 @@ export class Coordinator {
     this.log('ACTION retro-empty');
   }
 
-  async merge({ issue, pr, sha }, state) {
-    if (this.config.merge_mode !== 'auto') throw new Error('merge_mode 不是 auto，不合併');
-    // 合併前最後再看一次停止標籤；sha 讓 GitHub 拒絕這之後才推上去的內容。
-    const control = await this.gh.get(`/issues/${this.config.control_issue}`);
-    if (control.labels.some(({ name }) => name === LABELS.stop)) return 'stop';
-    await this.gh.comment(issue, `CLOUD_MERGE pr=${pr} sha=${sha}\n\n檢查與獨立審查都通過，合併這一版。`);
+  /** 在 PR 上加標籤或留言；GitHub 說沒有權限時印出來、記下這個 PR，回傳 false。不自己加權限，也不讓其他單跟著停。 */
+  async onPull(pr, write) {
+    try { await write(); return true; } catch (error) {
+      if (error.status !== 403) throw error;
+      this.refused.add(pr);
+      this.log(`READY_REFUSED PR #${pr} GitHub 不讓這次執行在 PR 上加標籤或留言，可能要 pull-requests: write。PR 停在可以合併，增加權限要先問擁有者`);
+      return false;
+    }
+  }
+
+  async ready(step) {
+    const { pr, comment, posted, from } = step;
+    const body = readyBody({ ...step, ...from });
+    const done = await this.onPull(pr, async () => {
+      if (!posted) await (comment ? this.gh.editComment(comment, body) : this.gh.comment(pr, body));
+      await this.gh.addLabel(pr, LABELS.ready);
+    });
+    if (!done) return;
+    if (!posted) await this.wake(LABELS.ready);
+    this.log(`ACTION ready #${step.issue} PR #${pr} ${step.sha}`);
+  }
+
+  async unready({ issue, pr, last }) {
+    const done = await this.onPull(pr, async () => {
+      await this.gh.removeLabel(pr, LABELS.ready);
+      if (last?.state === 'open') await this.gh.editComment(last.comment.id, readyBody({ ...last, state: 'void' }));
+    });
+    if (done) this.log(`ACTION unready #${issue} PR #${pr}`);
+  }
+
+  /** 送出合併前最後再看一次；不合併時回傳原因。設定、停止標籤、PR 的版本與主線都可能在這次執行途中改變。 */
+  async mergeProblem({ pr, sha }) {
+    const { gh } = this;
+    const { config, active } = await loadConfig(gh);
+    if (!active || !isDeepStrictEqual(config, this.config)) return 'config-changed';
+    if (config.merge_mode !== 'auto') return 'not-auto';
+    if ((await gh.get(`/issues/${config.control_issue}`)).labels.some(({ name }) => name === LABELS.stop)) return 'stopped';
+    const { default_branch: base } = await gh.get('');
+    const now = await gh.get(`/pulls/${pr}`);
+    if (now.state !== 'open' || now.head.sha !== sha || now.base.ref !== base) return 'pr-changed';
+    const main = (await gh.get(`/branches/${encodeURIComponent(base)}`)).commit.sha;
+    return (await gh.get(`/compare/${main}...${sha}?per_page=1`)).behind_by === 0 ? null : 'behind';
+  }
+
+  /** 重讀全部狀態再判斷一次，結論還是合併同一個 PR 的同一版：審查留言、檢查、草稿、認領都可能剛剛改變。 */
+  async stillMerges({ pr, sha }) {
+    const { action } = decide(await this.load(), { secret: this.secret, merger: 'here', refused: this.refused });
+    return action?.type === 'merge' && action.pr === pr && action.sha === sha;
+  }
+
+  /** 合併一個 PR：先留紀錄再合併，主線核對靠它認出自動合併。被拒時不重試，下一次判斷會改成交給外部工具。 */
+  async putMerge(step) {
+    const { issue, pr, sha, from } = step;
+    const still = await this.stillMerges(step);
+    const problem = await this.mergeProblem(step) ?? (still ? null : 'state-changed');
+    if (problem) { this.log(`ACTION merge-skipped PR #${pr} ${problem}`); return problem; }
+    await this.gh.comment(pr, `${format.merge({ pr, sha, ...from })}\n\n檢查與獨立審查都通過，合併這一版。`);
     try {
+      // sha 讓 GitHub 拒絕在最後一次核對之後才推上去的內容。
       await this.gh.request('PUT', `/pulls/${pr}/merge`, { sha, merge_method: 'merge' });
     } catch (error) {
       this.log(`ACTION merge-refused PR #${pr} ${error.status ?? 'error'}`);
-      return 'stop';
+      return 'refused';
     }
     this.log(`ACTION merge #${issue} PR #${pr} ${sha}`);
-    await this.done({ issue, pr }, state);
+    return null;
+  }
+
+  async merge(step, state) {
+    const problem = await this.putMerge(step);
+    if (['config-changed', 'not-auto', 'stopped'].includes(problem)) return 'stop';
+    if (problem) return undefined;
+    await this.done(step, state);
     // GITHUB_TOKEN 的合併不會觸發 push 流程，所以在這裡核對主線，再接著派下一張。
     await this.audit();
     return undefined;
+  }
+
+  /** 只負責合併的 job：從頭重讀並重新判斷，不用前一個 job 的結論。收尾、核對主線與派下一張由後面的總管 job 做。 */
+  async mergeOnly() {
+    const { merge_mode: merge, start_mode: start } = this.config;
+    if (merge !== 'auto' || start !== 'label') { this.log(`MERGE_SKIPPED merge_mode=${merge} start_mode=${start}`); return; }
+    const { action } = decide(await this.load(), { merger: 'here' });
+    if (action?.type !== 'merge') { this.log('MERGE_SKIPPED 重新核對後沒有可以合併的 PR'); return; }
+    await this.putMerge(action);
   }
 }
 
 const HANDLERS = {
   settle: 'settle', claim: 'claim', dispatch: 'dispatch', request: 'request', 'label-owner': 'labelOwner', void: 'void', stop: 'stop',
-  answer: 'answer', unlabel: 'unlabel', 'mac-issue': 'macIssue', done: 'done', tidy: 'tidy', 'retro-empty': 'retroEmpty', merge: 'merge',
+  answer: 'answer', unlabel: 'unlabel', 'mac-issue': 'macIssue', done: 'done', tidy: 'tidy', 'retro-empty': 'retroEmpty', merge: 'merge', ready: 'ready', unready: 'unready',
 };
 
 /** 讀 main 上的設定；停用、沒有總開關 Issue 或有錯時 active 是 false。 */
@@ -232,10 +316,10 @@ export async function loadConfig(gh) {
 
 export async function main(argv, env, { fetch = globalThis.fetch, log = console.log, ...options } = {}) {
   const [command] = argv;
-  if (argv.length !== 1 || !['run', 'mode', 'request-retro'].includes(command)) { console.error('用法：node scripts/cloud/coordinator.mjs run | mode | request-retro'); return 2; }
+  if (argv.length !== 1 || !['run', 'merge', 'mode', 'request-retro'].includes(command)) { console.error('用法：node scripts/cloud/coordinator.mjs run | merge | mode | request-retro'); return 2; }
   const gh = new GitHub({ token: env.GITHUB_TOKEN, repo: env.GITHUB_REPOSITORY, fetch, ...(options.sleep ? { sleep: options.sleep } : {}) });
   const { config, errors, active } = await loadConfig(gh);
-  if (command === 'mode') { log(`start_mode=${active ? config.start_mode : 'off'}`); return 0; }
+  if (command === 'mode') { log(`start_mode=${active ? config.start_mode : 'off'}`); log(`merge_mode=${config.merge_mode}`); return 0; }
   if (!config.enabled) { log('DISABLED'); return 0; }
   if (errors.length) { log(`CONFIG_ERROR ${errors.join('；')}`); return 1; }
   if (!active) { log('DISABLED control_issue 是 null'); return 0; }
@@ -246,8 +330,9 @@ export async function main(argv, env, { fetch = globalThis.fetch, log = console.
     : labelStarter(gh);
   const coordinator = new Coordinator({ gh, config, starter, secret, log, now: options.now, random: options.random });
   if (command === 'request-retro') await coordinator.requestRetro(env.GITHUB_RUN_ID);
-  else await coordinator.run();
-  return 0;
+  else if (command === 'merge') await coordinator.mergeOnly();
+  else if (await coordinator.run() && env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, 'merge=yes\n');
+  return coordinator.refused.size ? 1 : 0;
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

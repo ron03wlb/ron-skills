@@ -264,7 +264,7 @@ function fixture(t) {
     copyFileSync(join(root, path), join(repo, path));
   }
   const stub = name => `import { appendFileSync } from 'node:fs';\nappendFileSync(process.env.STEP_LOG, ${JSON.stringify(name)} + '\\n');\n`;
-  for (const [, name] of source.matchAll(/node scripts\/([\w-]+\.mjs)/g)) if (!['check-subset.mjs', 'check-stamp.mjs'].includes(name)) write(`scripts/${name}`, stub(name));
+  for (const [, name] of source.matchAll(/node scripts\/([\w/-]+\.mjs)/g)) if (!['check-subset.mjs', 'check-stamp.mjs'].includes(name)) write(`scripts/${name}`, stub(name));
   write('bin/sync-skills', '#!/bin/sh\necho sync-skills >> "$STEP_LOG"\n', 0o755);
   write('skills/engineering/setup-workflow/templates/node-test-guarded.mjs', "import { appendFileSync } from 'node:fs';\nconst files = process.argv.slice(2).filter(arg => !arg.startsWith('--'));\nappendFileSync(process.env.STEP_LOG, `guarded ${files.join(' ')}\\n`);\nconsole.log(`ℹ tests ${files.length}`);\n");
   const pass = "import { test } from 'node:test';\ntest('ok', () => {});\n";
