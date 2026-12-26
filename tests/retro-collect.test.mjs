@@ -124,3 +124,40 @@ test('#1002 Close 的新留言三選一，沒做完的新候選過 Issue bar 另
 test('#1002 宣告 Close command: 的專案不重讀，仍只跑宣告的指令', () => {
   assert.match(stepText('Close'), /With a declared `Close command:`, run it[^.]*instead of the rereads, comments, closes, and source-tab closing below/);
 });
+
+// #1105：改 10 行的候選各派一個 subagent，它得重讀收集者在 Plan 已讀過的背景。
+// 小改動由收集者自己改；條件缺一項或無法確定就照舊派，證明與審查不因此放寬。
+const selfEditRule = () => {
+  const implement = stepText('Implement');
+  const start = implement.indexOf('Unless `UNIT_CASCADE on` applies (below), edit an independent file set yourself');
+  const end = implement.indexOf('Every other independent file set goes to a fresh `general-purpose` subagent');
+  assert.notEqual(start, -1, '第 3 步沒寫收集者自己改的門檻');
+  assert.ok(end > start, '門檻要寫在派 subagent 那句之前');
+  return implement.slice(start, end);
+};
+
+test('#1105 Implement：四項條件都符合的小檔案組由收集者自己改，不符或無法確定就派 subagent', () => {
+  const rule = selfEditRule();
+  assert.match(rule, /with no subagent, when all four hold/);
+  assert.match(rule, /\(1\) you already read the code or text it changes in step 2/);
+  assert.match(rule, /\(2\) each check, hook, or test candidate in it is already reproduced[^;]*other candidates need no reproduction/);
+  assert.match(rule, /\(3\) the fix is settled, with nothing left to explore or design/);
+  assert.match(rule, /\(4\)[^.]*added plus deleted lines[^.]*at most 10[^.]*test files not counted[^.]*any number of files/);
+  assert.match(rule, /When any of the four fails or you are unsure, dispatch it/);
+  assert.match(rule, /estimate made before editing[^.]*past 10[^.]*finish it yourself/);
+  assert.match(rule, /`self`[^.]*plan line[^.]*`done <file>`[^.]*keep their format/);
+});
+
+test('#1105 Implement：UNIT_CASCADE on 時門檻不適用，每一組仍派 sonnet subagent', () => {
+  assert.match(selfEditRule(), /Unless `UNIT_CASCADE on` applies \(below\)/);
+  const implement = stepText('Implement');
+  const cascade = implement.slice(implement.indexOf('prints `UNIT_CASCADE on`'));
+  assert.match(cascade, /spawn every group with `model: sonnet` instead \(the self-edit rule above does not apply, however small the group[^)]*ADR 0005[^)]*\)/);
+});
+
+test('#1105 Implement：自己改的檔案組照樣要新增檢查的證明、不重疊的檔案與第 4 步的檢查和審查', () => {
+  const rule = selfEditRule();
+  assert.match(rule, /files disjoint from every other set's/);
+  assert.match(rule, /still needs the `retro` skill's proof when it adds a check/);
+  assert.match(rule, /step 4's checks and `code-review`/);
+});
