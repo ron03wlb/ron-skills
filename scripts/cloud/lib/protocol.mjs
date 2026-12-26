@@ -4,6 +4,7 @@
 //   CLOUD_SETTLED <d-…> <ok|owner|failed|lost|cancelled> <原因代碼>
 //   CLOUD_OWNER_REQUEST <r-…> kind=<merge|decision|stop> sha=<sha|-> options=<a,b> state=<open|void>
 //   CLOUD_ANSWERED <r-…> <選項> kind=<…> sha=<…>
+//   CLOUD_RETRO_REQUEST <run 編號> state=<open|empty>（擁有者手動要求回顧；之後有一次回顧完成就算做到，沒有候選時改成 empty）
 //   CLOUD_MERGE pr=<n> sha=<sha>、CLOUD_DONE pr=<n>、CLOUD_MAC issue=<n>、CLOUD_AUDIT_BAD <sha>、CLOUD_MAIN_AUDIT <sha>
 //   認領：cloud／issue-<n>、釋放：cloud／issue-<n>（ADR 0003 的認領格式，整則只有這一行）
 // 雲端工作（用擁有者的帳號）寫：
@@ -40,6 +41,7 @@ export const format = {
   settled: (id, outcome, reason) => `CLOUD_SETTLED ${id} ${outcome} ${reason}`,
   request: r => `CLOUD_OWNER_REQUEST ${r.id} kind=${r.kind} sha=${r.sha ?? '-'} options=${r.options.join(',')} state=${r.state ?? 'open'}`,
   answered: (r, option) => `CLOUD_ANSWERED ${r.id} ${option} kind=${r.kind} sha=${r.sha ?? '-'}`,
+  retroRequest: (run, state = 'open') => `CLOUD_RETRO_REQUEST ${run} state=${state}`,
   claim: n => `認領：cloud／issue-${n}`,
   release: n => `釋放：cloud／issue-${n}`,
   ack: (id, session) => `已接手 ${id} session=${session}`,
@@ -86,6 +88,7 @@ export const parse = {
     const m = single(body, `(CLOUD_CHECK sha=(${SHA}) result=([\\w-]+) exit=(\\d+|-) start=(\\S+) end=(\\S+) log_sha256=([0-9a-f]{64}|-) line=(.*\\S))`);
     return m && { raw: m[1], sha: m[2], result: m[3], exit: m[4] === '-' ? null : Number(m[4]), start: Date.parse(m[5]), end: Date.parse(m[6]), log: orNull(m[7]), line: orNull(m[8]) };
   },
+  retroRequest(body) { const m = single(body, 'CLOUD_RETRO_REQUEST (\\d+) state=(open|empty)'); return m && { run: m[1], state: m[2] }; },
   marker: (body, name) => single(body, `${name} (${SHA})`)?.[1],
   merge(body) { const m = single(body, `CLOUD_MERGE pr=(\\d+) sha=(${SHA})`); return m && { pr: Number(m[1]), sha: m[2] }; },
   done(body) { const m = single(body, 'CLOUD_DONE pr=(\\d+)'); return m && { pr: Number(m[1]) }; },

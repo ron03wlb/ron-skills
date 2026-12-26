@@ -31,9 +31,11 @@ write(bin, { gh: `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 const all = JSON.parse(fs.readFileSync(process.env.STORE, 'utf8'));
+if (args[1] === 'repos/{owner}/{repo}') { console.log(JSON.stringify({ owner: { login: 'acme' } })); process.exit(0); }
+if (process.env.PULL && args[1].includes('/issues/9/')) { console.log(process.env.PULL); process.exit(0); }
 if (!args.includes('POST')) { console.log(JSON.stringify(all)); process.exit(0); }
 const { body } = JSON.parse(fs.readFileSync(0, 'utf8'));
-if (process.env.RACE) all.push({ id: 90, user: { login: 'acme', type: 'User' }, body: process.env.RACE });
+if (process.env.RACE) all.push({ id: 90, user: { login: process.env.RACE_BY ?? 'acme', type: 'User' }, body: process.env.RACE });
 all.push({ id: 100 + all.length, path: args.find(arg => arg.startsWith('repos/')), user: { login: 'acme', type: 'User' }, body });
 fs.writeFileSync(process.env.STORE, JSON.stringify(all));
 console.log('{}');
@@ -65,6 +67,47 @@ test('session start：兩個同時接手時，留言較晚的停下', () => {
   seed(dispatched);
   const result = run(['start', '7'], { RACE: format.ack(ID, 'https://claude.ai/code/session_BBBBBBBBBB') });
   assert.equal(result.status, 4);
+});
+test('session start：只認擁有者帳號在派工之後留的接手；外人搶先留言擋不住真正的工作', () => {
+  const other = format.ack(ID, 'https://claude.ai/code/session_BBBBBBBBBB');
+  for (const forged of [{ login: 'stranger', type: 'User' }, { login: 'acme', type: 'Bot' }, { login: 'acme[bot]', type: 'Bot' }]) {
+    seed(dispatched, { user: forged, body: other });
+    const result = run(['start', '7']);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(posted().body, `已接手 ${ID} session=${URL_A}`);
+  }
+  seed({ user: { login: 'acme', type: 'User' }, body: other }, dispatched);
+  assert.equal(run(['start', '7']).status, 0, '派工之前的不算');
+  seed(dispatched);
+  assert.equal(run(['start', '7'], { RACE: other, RACE_BY: 'stranger' }).status, 0, '同時搶也一樣');
+});
+test('session findings：修正時只給擁有者帳號留的、對應這次 PR 版本審查派工的 fix，與擁有者的有效回答', () => {
+  const REVIEW = 'd-20261228-0000000e';
+  const FIX = 'd-20261228-0000000f';
+  const acme = { login: 'acme', type: 'User' };
+  const fix = (body, { user = acme, id = REVIEW, sha = SHA, verdict = 'fix' } = {}) => ({ user, body: `${format.review(id, sha, verdict, URL_A)}\n\n${body}` });
+  const request = 'r-0123456789ab';
+  const issue = [
+    { user: BOT, body: format.dispatch({ id: REVIEW, role: 'review', issue: 7, pr: 9, sha: SHA }) },
+    { user: BOT, body: format.request({ id: request, kind: 'merge', options: ['merge', 'revise'] }) },
+    { user: acme, body: `CLOUD_ANSWER ${request} revise\n\n改成乙` },
+    { user: { login: 'stranger', type: 'User' }, body: `CLOUD_ANSWER ${request} revise\n\n外人的回答` },
+    { user: acme, body: 'CLOUD_ANSWER r-ffffffffffff revise\n\n舊代號的回答' },
+    { user: BOT, body: format.dispatch({ id: FIX, role: 'work', issue: 7, pr: 9, sha: SHA, mode: 'fix' }) },
+  ];
+  const pull = [
+    fix('外人的審查', { user: { login: 'stranger', type: 'User' } }), fix('別的派工', { id: 'd-20261228-000000aa' }), fix('舊版本', { sha: 'b'.repeat(40) }),
+    fix('通過的說明', { verdict: 'pass' }), fix('要改 a.mjs:3'), { user: acme, body: '一般留言' },
+  ].map((comment, id) => ({ id, ...comment }));
+  seed(...issue);
+  const result = run(['findings', '7', FIX], { PULL: JSON.stringify(pull) });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /要改 a\.mjs:3/);
+  assert.match(result.stdout, /改成乙/);
+  assert.doesNotMatch(result.stdout, /外人|別的派工|舊版本|通過的說明|舊代號|一般留言/);
+  assert.match(run(['findings', '7', FIX], { PULL: '[]' }).stdout, /^NO_REVIEW_FINDINGS$/m);
+  const stale = run(['findings', '7', 'd-20261228-000000bb'], { PULL: JSON.stringify(pull) });
+  assert.deepEqual([stale.status, stale.stdout.trim()], [4, 'STOP not-current d-20261228-000000bb']);
 });
 test('session result、review：組固定格式；內文夾帶固定格式、空的、不在雲端都不送', () => {
   const file = (name, text) => { const path = join(temp, name); writeFileSync(path, text); return path; };
@@ -224,7 +267,7 @@ test('hook：只在雲端環境動作', () => {
 const workflow = name => readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8');
 const jobs = text => Object.fromEntries([...text.slice(text.indexOf('\njobs:\n') + 7).matchAll(/^ {2}([\w-]+):\n((?: {4}.*\n|\n)*)/gm)].map(([, name, block]) => [name, block]));
 test('流程檔：預設沒有權限、action 釘完整 SHA、只 checkout main、不保留憑證', () => {
-  for (const name of ['cloud-coordinator', 'cloud-main-audit', 'cloud-pr-signal']) {
+  for (const name of ['cloud-coordinator', 'cloud-pr-signal']) {
     const text = workflow(name);
     assert.match(text, /^permissions: \{\}$/m, name);
     for (const [, ref] of text.matchAll(/uses: \S+@(\S+)/g)) assert.match(ref, /^[0-9a-f]{40}$/, name);
@@ -233,6 +276,40 @@ test('流程檔：預設沒有權限、action 釘完整 SHA、只 checkout main�
   }
   const coordinator = workflow('cloud-coordinator');
   assert.equal(coordinator.match(/actions\/checkout@/g).length, coordinator.match(/^ {10}ref: main$/gm).length);
+});
+/** 在 Actions 的條件式裡代入事件；只實作流程檔用到的語法。 */
+const evaluate = (expression, { inputs = {}, ...github }) => {
+  const js = expression.replace(/\blabels\.\*\.name\b/g, 'labels.map(label => label.name)').replaceAll('==', '===').replaceAll('!===', '!==')
+    .replace(/\n/g, ' ').replace(/github(?:\.\w+)+/g, path => path.replaceAll('.', '?.'));
+  const helpers = { contains: (list, item) => (list ?? '').includes(item), startsWith: (text, head) => (text ?? '').startsWith(head), format: (text, value) => text.replace('{0}', value) };
+  return new Function('inputs', 'github', ...Object.keys(helpers), `return (${js});`)(inputs, github, ...Object.values(helpers));
+};
+test('流程檔：每個會跑的事件共用一組、都跑完整一輪；會被 if 擋掉的執行不進同一組', () => {
+  assert.ok(!existsSync(new URL('../.github/workflows/cloud-main-audit.yml', import.meta.url)), '主線核對併進總管，不會互相取代');
+  const text = workflow('cloud-coordinator');
+  const group = text.match(/^concurrency:\n {2}group: >-\n {4}\$\{\{ ([\s\S]*?) \}\}\n {2}cancel-in-progress: false$/m)?.[1];
+  const condition = text.match(/^ {2}run:\n(?: {4}#.*\n)*? {4}if: >-\n((?: {6}.*\n)+)/m)?.[1];
+  assert.ok(group && condition);
+  const base = { event_name: '', repository_owner: 'acme', repository: 'acme/demo', ref: 'refs/heads/main', run_id: 55 };
+  const comment = (login, body) => ({ event_name: 'issue_comment', event: { comment: { user: { login }, body } } });
+  const labelled = (login, labels, label) => ({ event_name: 'issues', event: { sender: { login }, issue: { labels: labels.map(name => ({ name })) }, label: { name: label } } });
+  const finished = (head, conclusion = 'success', repo = 'acme/demo') => ({ event_name: 'workflow_run', event: { workflow_run: { conclusion, head_branch: head, head_repository: { full_name: repo } } } });
+  const runs = [{ event_name: 'push' }, { event_name: 'schedule' }, { event_name: 'workflow_dispatch' }, labelled('acme', ['cloud'], 'bug'), labelled('acme', [], 'cloud'), labelled('acme', ['cloud'], undefined),
+    comment('acme', '已接手 d-1'), comment('acme', 'CLOUD_RESULT d-1'), comment('acme', '## 審查結論\n\nCLOUD_REVIEW d-1'), comment('acme', 'CLOUD_ANSWER r-1'), finished('cloud/issue-7')];
+  const ignored = [comment('acme', '一般留言'), comment('stranger', '已接手 d-1'), labelled('acme', ['bug'], 'bug'), labelled('stranger', ['cloud'], 'cloud'), finished('issue/7-x'), finished('cloud/issue-7', 'skipped'), finished('cloud/issue-7', 'success', 'x/demo'), { event_name: 'workflow_dispatch', ref: 'refs/heads/x' }, { event_name: 'workflow_dispatch', inputs: { retro: true } }, { event_name: 'push', ref: 'refs/heads/x' }];
+  for (const event of runs) { const github = { ...base, ...event }; assert.ok(evaluate(condition, github), JSON.stringify(event)); assert.equal(evaluate(group, github), 'cloud-flow'); }
+  for (const event of ignored) { const github = { ...base, ...event }; assert.ok(!evaluate(condition, github), JSON.stringify(event)); assert.equal(evaluate(group, github), 'cloud-flow-ignored-55'); }
+  assert.match(text, /^ {2}push:\n {4}branches: \[main\]$/m);
+});
+test('流程檔：手動要求回顧只有擁有者能用，自己一組，拿不到 secrets 與合併權限', () => {
+  const text = workflow('cloud-coordinator');
+  const job = jobs(text)['retro-request'];
+  const condition = job.match(/^ {4}if: >-\n((?: {6}.*\n)+)/)[1];
+  const manual = { event_name: 'workflow_dispatch', ref: 'refs/heads/main', repository_owner: 'acme', actor: 'acme', triggering_actor: 'acme', inputs: { retro: true } };
+  assert.ok(evaluate(condition, manual));
+  for (const change of [{ actor: 'x' }, { triggering_actor: 'x' }, { ref: 'refs/heads/x' }, { inputs: { retro: false } }, { inputs: {} }, { event_name: 'push' }]) assert.ok(!evaluate(condition, { ...manual, ...change }), JSON.stringify(change));
+  assert.doesNotMatch(job, /secrets\.|contents: write|environment:/);
+  assert.match(text, /^ {6}retro:\n(?: {8}.*\n)*? {8}type: boolean\n {8}default: false$/m);
 });
 test('流程檔：pull_request 只叫醒，沒有 secrets、權限與 checkout', () => {
   const signal = workflow('cloud-pr-signal');
@@ -245,8 +322,6 @@ test('流程檔：只有 api job 拿得到 secrets 與合併權限，而且只�
   assert.match(api, /environment: cloud-flow/);
   assert.match(api, /contents: write/);
   assert.match(api, /if: needs\.run\.outputs\.start_mode == 'api' && github\.ref == 'refs\/heads\/main'/);
-  assert.doesNotMatch(workflow('cloud-main-audit'), /secrets\.|^ +contents: write/m);
-  for (const name of ['cloud-coordinator', 'cloud-main-audit']) assert.match(workflow(name), /concurrency:\n {2}group: cloud-flow\n {2}cancel-in-progress: false/);
 });
 test('本 repo 的設定：有效、停用、human', () => {
   const { config: own, errors } = parseConfig(readFileSync(new URL('../.github/cloud-flow.json', import.meta.url), 'utf8'));

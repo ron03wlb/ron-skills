@@ -1,4 +1,4 @@
-// 每次決定之前重新讀的全部狀態：開著的雲端單、留言、PR、檢查。不依賴觸發這次執行的事件內容，也不留任何本機狀態。
+// 每次決定之前重新讀的全部狀態：開著的雲端單、最近關閉而還沒收尾的、留言、PR、檢查。不依賴觸發這次執行的事件內容，也不留任何本機狀態。
 import { CONFIG_PATH, LABELS, isProtected } from './config.mjs';
 import { protectedHits, matchesAny } from './paths.mjs';
 import { isBot, parse } from './protocol.mjs';
@@ -112,9 +112,10 @@ export class Store {
     const closed = new Map();
     for (const { number } of issues) {
       if (prs.has(number)) continue;
-      const list = await gh.get(`/pulls?state=closed&head=${encodeURIComponent(`${owner}:cloud/issue-${number}`)}&sort=created&direction=desc&per_page=1`);
-      if (list[0]) closed.set(number, { number: list[0].number, merged: Boolean(list[0].merged_at), closedAt: Date.parse(list[0].closed_at) });
+      const last = await this.closedPull(number, owner);
+      if (last) closed.set(number, last);
     }
+    const finished = await this.finished({ owner, slim, control, now });
     for (const pr of prs.values()) await this.comments.loadAll(pr.number);
     const comments = this.comments.all();
     const mac = new Map();
@@ -122,7 +123,31 @@ export class Store {
       const marker = comments.filter(comment => comment.number === number && isBot(comment)).map(comment => parse.mac(comment.body)).findLast(Boolean);
       if (marker) mac.set(number, { number: marker.issue, open: (await gh.get(`/issues/${marker.issue}`)).state === 'open' });
     }
-    return { repo: gh.repo, owner, base, mainSha, now, config, control, issues, ignored, prs, closed, mac, comments };
+    return { repo: gh.repo, owner, base, mainSha, now, config, control, issues, ignored, finished, prs, closed, mac, comments };
+  }
+
+  /** 這張單的雲端分支最近一個已關閉的 PR；沒有時 undefined。 */
+  async closedPull(n, owner) {
+    const [last] = await this.gh.get(`/pulls?state=closed&head=${encodeURIComponent(`${owner}:cloud/issue-${n}`)}&sort=created&direction=desc&per_page=1`);
+    return last && { number: last.number, merged: Boolean(last.merged_at), closedAt: Date.parse(last.closed_at) };
+  }
+
+  /** 最近關閉、可能還沒收尾的雲端單，附已合併的 PR 編號（沒有時 null）；已收好的不必讀全部留言。 */
+  async finished({ owner, slim, control, now }) {
+    const since = new Date(now - FEED_MS).toISOString().replace(/\.\d+Z$/, 'Z');
+    const raws = await this.gh.list(`/issues?state=closed&labels=${LABELS.cloud}&since=${since}`);
+    const mine = raws.filter(raw => !raw.pull_request).map(slim).filter(issue => issue.author === owner && issue.number !== control.number);
+    const finished = [];
+    for (const issue of mine) {
+      const bodies = () => this.comments.all().filter(comment => comment.number === issue.number && isBot(comment)).map(({ body }) => body);
+      const pending = issue.assignees.includes(owner) || [LABELS.run, LABELS.owner].some(label => issue.labels.includes(label))
+        || (bodies().some(parse.dispatch) && !bodies().some(parse.done));
+      if (!pending) continue;
+      await this.comments.loadAll(issue.number);
+      const last = bodies().some(parse.dispatch) ? await this.closedPull(issue.number, owner) : undefined;
+      finished.push({ ...issue, merged: last?.merged ? last.number : null });
+    }
+    return finished;
   }
 
   async pull(number, { base, mainSha }) {

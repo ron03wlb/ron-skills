@@ -29,31 +29,54 @@ export function history(state) {
     answered: pick(bot, parse.answered),
     answers: pick(mine, parse.answer),
     reviews: pick(mine, parse.review),
+    retroRequests: pick(bot, parse.retroRequest).filter(item => item.comment.number === state.control.number),
     done: pick(bot, parse.done),
     merges: pick(bot, parse.merge),
     auditBad: bot.flatMap(comment => { const sha = parse.marker(comment.body, 'CLOUD_AUDIT_BAD'); return sha ? [{ sha, comment }] : []; }),
-    claims: bot.flatMap(comment => { const m = comment.body.trim().match(/^(認領|釋放)：cloud／issue-(\d+)$/); return m && Number(m[2]) === comment.number ? [{ claimed: m[1] === '認領', comment }] : []; }),
+    // 雲端的認領只認總管寫的；擁有者帳號寫的是本機 session 的認領（ADR 0003），整則只有一行。依時間先後，最近一則說了算。
+    claims: comments.flatMap(comment => {
+      const m = comment.body.trim().match(/^(認領|釋放)：([^\n]+)$/);
+      const cloud = isBot(comment);
+      if (!m || (cloud ? m[2] !== `cloud／issue-${comment.number}` : !isOwner(comment, owner))) return [];
+      return [{ claimed: m[1] === '認領', cloud, comment }];
+    }),
   };
 }
 
-/** 雲端認領還有效：最近一則是認領不是釋放，而且負責人還在。 */
-export const cloudClaimed = (issue, h, owner) => Boolean(h.claims.filter(claim => claim.comment.number === issue.number).at(-1)?.claimed) && issue.assignees.includes(owner);
+/** 這張單最近一則認領紀錄是雲端的認領：之後沒有釋放，也沒有本機 session 接走。 */
+export function cloudHeld(h, n) {
+  const last = h.claims.filter(claim => claim.comment.number === n).at(-1);
+  return Boolean(last?.claimed && last.cloud);
+}
+/** 雲端認領還有效：紀錄還在，而且負責人還在。 */
+export const cloudClaimed = (issue, h, owner) => cloudHeld(h, issue.number) && issue.assignees.includes(owner);
 
 const workOf = (h, issue) => h.dispatches.filter(d => d.issue === issue && d.role === 'work');
 
-/** 這一版 PR 最近一次有效的審查：{ verdict, dispatch, session, check }；沒有時 null。secret 只有 api 模式用。 */
+/**
+ * 一次審查派工的結論留言，沒有時 undefined；結案與合併都用這一份判斷。secret 只有 api 模式用。
+ * 有效的留言：在派工的 PR 上、對同一個 SHA、出自接手的 session、在接手之後，api 模式還要代碼正確。
+ * 只要有一則有效的 fix 就是 fix：不論先後，也不論派工結案了沒有。pass 只算結案前的。
+ */
+function verdictOf(state, h, d, secret) {
+  const coded = review => state.config.start_mode !== 'api'
+    || Boolean(secret) && codeMatches(reviewCode(secret, { repo: state.repo, pr: d.pr, sha: d.sha, verdict: review.verdict }), review.code);
+  const valid = h.reviews.filter(review => review.id === d.id && review.comment.number === d.pr && review.sha === d.sha
+    && review.session === d.ack?.session && after(review.comment, d.ack.comment) && coded(review));
+  return valid.find(review => review.verdict === 'fix') ?? valid.find(d.live);
+}
+
+/** 這一版 PR 的審查結論：{ verdict, dispatch, session, check }；沒有時 null。同一版審過多次時，任何一次的 fix 都算，pass 只看最近一次。 */
 export function reviewOf(state, h, issue, pr, secret) {
   const workSessions = new Set(workOf(h, issue).flatMap(d => (d.ack ? [d.ack.session] : [])));
   const work = workOf(h, issue).findLast(d => d.result?.outcome === 'done');
-  const d = h.dispatches.findLast(item => item.issue === issue && item.role === 'review' && item.pr === pr.number && item.sha === pr.sha);
   // 審查代號要在實作結束之後才產生，實作工作才不可能預先寫好結論。
-  if (!d || !work?.settled || !after(d.comment, work.settled.comment)) return null;
-  const verdict = h.reviews.find(review => review.comment.number === pr.number && review.sha === pr.sha && d.live(review));
-  if (!verdict || workSessions.has(verdict.session)) return null;
-  if (state.config.start_mode === 'api') {
-    if (!secret || !codeMatches(reviewCode(secret, { repo: state.repo, pr: pr.number, sha: pr.sha, verdict: verdict.verdict }), verdict.code)) return null;
-  }
-  return { verdict: verdict.verdict, dispatch: d, session: verdict.session, check: parse.check(verdict.comment.body) ?? null, url: verdict.comment.url };
+  const rounds = !work?.settled ? [] : h.dispatches
+    .filter(d => d.issue === issue && d.role === 'review' && d.pr === pr.number && d.sha === pr.sha && after(d.comment, work.settled.comment))
+    .map(dispatch => ({ dispatch, verdict: verdictOf(state, h, dispatch, secret) }));
+  const { dispatch, verdict } = rounds.findLast(round => round.verdict?.verdict === 'fix') ?? rounds.at(-1) ?? {};
+  if (!verdict || (verdict.verdict === 'pass' && workSessions.has(verdict.session))) return null;
+  return { verdict: verdict.verdict, dispatch, session: verdict.session, check: parse.check(verdict.comment.body) ?? null, url: verdict.comment.url };
 }
 
 /** PR 的 commit 是不是都出自這張單的實作工作：head 等於最近一次實作回報的 SHA，每個非合併 commit 的 Claude-Session 是實作工作自己的。 */
@@ -95,8 +118,8 @@ export function evaluate(state, h, d, secret) {
   if (d.role !== 'retro' && !issue) return { outcome: 'cancelled', reason: 'issue-left' };
   const pr = state.prs.get(d.issue);
   if (d.role === 'review') {
-    const verdict = h.reviews.find(review => review.comment.number === d.pr && review.sha === d.sha && d.live(review));
-    if (verdict && (state.config.start_mode !== 'api' || codeMatches(reviewCode(secret, { repo: state.repo, pr: d.pr, sha: d.sha, verdict: verdict.verdict }), verdict.code))) return { outcome: 'ok', reason: verdict.verdict };
+    const verdict = verdictOf(state, h, d, secret);
+    if (verdict) return { outcome: 'ok', reason: verdict.verdict };
     // PR 關掉或換了版本：這次審查的對象已經不在，不占著名額等逾時。
     if (pr?.sha !== d.sha) return { outcome: 'cancelled', reason: 'pr-moved' };
   }
@@ -134,7 +157,7 @@ export function stopReason(state, h) {
 }
 
 /** 該停而停止標籤、請求留言或 needs-owner 還沒到位時的動作；都到位或不必停時 null。 */
-export function stopStep(state, h = history(state)) {
+function stopStep(state, h) {
   const reason = stopReason(state, h);
   if (!reason) return null;
   const { number, labels } = state.control;
@@ -157,7 +180,8 @@ function issueStep(state, h, issue, secret) {
   if (h.dispatches.some(d => d.issue === n && !d.settled)) return wait('running');
 
   const claimed = cloudClaimed(issue, h, state.owner);
-  if (issue.assignees.length && !claimed && !on(h.claims).length) return wait('claimed-elsewhere');
+  // 認領不是雲端的（含雲端放開後由本機接走、之後又加回 cloud 的）：不派工、不合併，也不動它。
+  if (issue.assignees.length && !claimed) return wait('別的 session 認領中，放開後才由雲端接手');
 
   const lastAnswered = on(h.answered).at(-1);
   const round = on(h.answered).length;
@@ -213,6 +237,9 @@ function issueStep(state, h, issue, secret) {
     if (!source.ok) return fix(source.reason);
     if (pr.mergeable === null) return wait('mergeable-unknown');
     if (pr.mergeable === false) return update();
+    const review = reviewOf(state, h, n, pr, secret);
+    // 放在擁有者的同意之前：同意之後才補上的 fix 也要退回修正。
+    if (review?.verdict === 'fix') return fix('review');
     const waitingMerge = lastAnswered?.kind === 'merge' && lastAnswered.sha === pr.sha && lastAnswered.option === 'merge';
     if (waitingMerge) return wait('owner-merge');
     // 已經在等擁有者合併時，main 前進不重來：只有衝突才更新，否則每次合併都會讓其他 PR 再審一次。
@@ -228,8 +255,6 @@ function issueStep(state, h, issue, secret) {
         return state.now - since > LIMITS.timeoutMs ? ask('decision', 'checks-missing', { sha: pr.sha, pr }) : go(wait('checks'));
       }
     }
-    const review = reviewOf(state, h, n, pr, secret);
-    if (review?.verdict === 'fix') return fix('review');
     if (review && state.config.checks_mode === 'reviewer' && review.check?.sha === pr.sha && review.check.result === 'fail') return fix('checks');
     const missing = mergeGate(state, h, issue, settledPr, secret).filter(item => item !== 'unclaimed');
     if (missing.length) {
@@ -245,6 +270,18 @@ function issueStep(state, h, issue, secret) {
   }
 }
 
+/**
+ * 已關閉的單還沒收尾的部分；沒有時 null。總管自己合併的當場就收好，這裡處理擁有者或外部工具合併、單子因 Closes 先關掉、
+ * 以及收尾到一半中斷的。本機認領的只清標籤，不動負責人。
+ */
+function finishedStep(h, { number: n, labels, merged }) {
+  const on = list => list.filter(item => item.comment.number === n);
+  const open = on(h.requests).findLast(request => request.state === 'open' && !h.answered.some(item => item.id === request.id));
+  if (open) return { type: 'void', issue: n, request: open };
+  if (merged && !on(h.done).some(item => item.pr === merged)) return { type: 'done', issue: n, pr: merged };
+  return cloudHeld(h, n) || labels.includes(LABELS.run) || labels.includes(LABELS.owner) ? { type: 'tidy', issue: n } : null;
+}
+
 /** 擁有者對目前那個請求的回答；代號不是目前的、選項不在清單、帶 claude app 標記的都不算。 */
 function acceptedAnswer(h, n) {
   const request = h.requests.filter(item => item.comment.number === n).at(-1);
@@ -253,10 +290,14 @@ function acceptedAnswer(h, n) {
   return answer ? { type: 'answer', issue: n, request, option: answer.option } : null;
 }
 
+/** 擁有者手動要求、還沒做到的回顧，沒有時 undefined。要求之後有一次回顧完成才算做到，名額滿、停止中或啟動失敗時都還記著。 */
+const retroRequested = h => h.retroRequests.findLast(item => item.state === 'open' && !h.dispatches.some(d => d.role === 'retro' && d.settled?.outcome === 'ok' && after(d.comment, item.comment)));
+const retroCandidates = state => state.issues.filter(issue => issue.labels.includes('retro-candidates'));
+
 /** 雲端回顧：上次回顧之後的候選達 5 張，或最舊一張滿 8 小時。 */
 function retroDue(state, h) {
   const last = h.dispatches.findLast(d => d.role === 'retro' && d.settled?.outcome === 'ok');
-  const pending = state.issues.filter(issue => issue.labels.includes('retro-candidates') && (!last || issue.createdAt > last.comment.at));
+  const pending = retroCandidates(state).filter(issue => (!last || issue.createdAt > last.comment.at));
   return pending.length >= LIMITS.retroCount || pending.some(issue => state.now - issue.createdAt >= LIMITS.retroAgeMs);
 }
 
@@ -272,7 +313,7 @@ function rank(state, h, step) {
 
 /**
  * 下一個動作與這一輪的說明。action 是 null 表示這次執行沒有事要做。
- * 順序：收結果 → 清掉已接手的 cloud-run → 擁有者的回答 → 整條停止 → 不占名額的步驟 → 啟動一個工作。
+ * 順序：收結果 → 清掉已接手的 cloud-run → 已關閉的單收尾 → 擁有者的回答 → 整條停止 → 不占名額的步驟 → 啟動一個工作。
  */
 export function decide(state, { secret } = {}) {
   const h = history(state);
@@ -287,6 +328,10 @@ export function decide(state, { secret } = {}) {
     const running = active.find(d => d.issue === issue.number);
     if (issue.labels.includes(LABELS.run) && (!running || running.ack)) return { action: { type: 'unlabel', issue: issue.number, label: LABELS.run }, notes };
   }
+  for (const issue of state.finished) {
+    const step = finishedStep(h, issue);
+    if (step) return { action: step, notes };
+  }
   for (const issue of [state.control, ...state.issues]) {
     const answer = acceptedAnswer(h, issue.number);
     if (answer) return { action: answer, notes };
@@ -297,6 +342,8 @@ export function decide(state, { secret } = {}) {
   const stop = stopStep(state, h);
   if (stop) return { action: stop, notes };
 
+  const requested = retroRequested(h);
+  if (requested) notes.push('擁有者要求的回顧已記下，還沒啟動');
   const steps = state.issues.filter(issue => !issue.labels.includes('retro-candidates')).map(issue => issueStep(state, h, issue, secret));
   for (const step of steps) {
     if (step.type === 'wait') notes.push(`#${step.issue} 等待：${step.reason}`);
@@ -306,7 +353,8 @@ export function decide(state, { secret } = {}) {
   if (active.length >= LIMITS.concurrent) { notes.push(`進行中：${active.map(d => `#${d.issue} ${d.role} ${d.id}`).join('、')}`); return { action: null, notes }; }
 
   const candidates = steps.filter(step => step.type === 'dispatch');
-  if (retroDue(state, h)) candidates.push(dispatch(state.control.number, 'retro'));
+  if (requested && !retroCandidates(state).length) return { action: { type: 'retro-empty', issue: state.control.number, id: requested.comment.id, run: requested.run }, notes };
+  if (requested || retroDue(state, h)) candidates.push(dispatch(state.control.number, 'retro'));
   if (!candidates.length) return { action: null, notes };
   const today = dispatchesToday(state, h);
   if (today >= LIMITS.daily) { notes.push(`今天已啟動 ${today} 個，到每日上限`); return { action: null, notes }; }

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // 雲端流程的總管：讀 GitHub 上的單、PR、標籤與留言，決定並執行下一步。固定程式，不是 Claude session；設計見 docs/cloud-flow.md 與 ADR 0006。
-// 用法：node scripts/cloud/coordinator.mjs run      在 Actions 裡跑一輪
+// 用法：node scripts/cloud/coordinator.mjs run      在 Actions 裡跑一輪：先核對主線，再一直做到沒有事
+//       node scripts/cloud/coordinator.mjs request-retro   記下擁有者手動要求的回顧再叫醒一輪；沒有候選時印 `NO_RETRO_CANDIDATES`，不記
 //       node scripts/cloud/coordinator.mjs mode     只印 `start_mode=<label|api|off>`，給流程檔挑 job；設定停用或有錯時是 off
-//       node scripts/cloud/coordinator.mjs audit    核對主線，不合格就停下整條；不派工、不合併
 // 環境變數：GITHUB_TOKEN、GITHUB_REPOSITORY；start_mode 是 api 時另要 CLOUD_FIRE_URL、CLOUD_FIRE_TOKEN、CLOUD_REVIEW_SECRET。
 // stdout：每個動作一行 `ACTION <種類> …`，沒事做時 `IDLE`；`DISABLED`、`CONFIG_ERROR <原因>` 時不啟動也不合併。審查代碼與 secrets 不印。
 // exit：0 正常；1 設定錯誤或 GitHub 讀寫失敗（下一次觸發會重讀狀態接著做）；2 用法錯誤。
@@ -10,7 +10,7 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { LABELS, LIMITS, parseConfig } from './lib/config.mjs';
 import { GitHub } from './lib/github.mjs';
-import { decide, dispatchesToday, history, stopStep } from './lib/decide.mjs';
+import { cloudHeld, decide, dispatchesToday, history } from './lib/decide.mjs';
 import { format, newDispatchId } from './lib/protocol.mjs';
 import { dispatchBody, questionParts, requestBody, settledBody, voidBody } from './lib/render.mjs';
 import { StartError, apiStarter, labelStarter } from './lib/start.mjs';
@@ -59,27 +59,21 @@ export class Coordinator {
     const body = `CLOUD_MAIN_AUDIT ${head}\n\n主線核對到這個 commit。這則由總管更新，不要刪。`;
     if (marker === null) await gh.comment(config.control_issue, body);
     else if (checked || bad.length) await gh.editComment(marker, body);
-    return bad;
-  }
-
-  /** audit 子命令：核對主線，並把停止請求寫好；其他動作一律不做。 */
-  async auditOnly() {
-    if (!(await this.audit()).length) { this.log('IDLE'); return; }
-    const step = stopStep(await this.store.load());
-    if (step) await this.stop(step);
   }
 
   async settle({ dispatch: d, outcome, reason }, state) {
     // 先拿掉 cloud-run 再做別的：它還在時加其他標籤會再啟動一次。
     await this.gh.removeLabel(d.issue, LABELS.run);
     await this.gh.comment(d.issue, settledBody(d.id, outcome, reason));
-    if ((outcome === 'failed' || outcome === 'cancelled') && d.role !== 'retro') await this.release(d.issue, state.owner);
+    if ((outcome === 'failed' || outcome === 'cancelled') && d.role !== 'retro') await this.release(d.issue, state);
     this.log(`ACTION settle #${d.issue} ${d.role} ${d.id} ${outcome} ${reason}`);
   }
 
-  async release(n, owner) {
+  /** 放開雲端的認領；已經放開或由本機 session 接走的不動。先拿掉負責人再留言：中途失敗時單子不會卡在「有人認領」。 */
+  async release(n, state) {
+    if (!cloudHeld(history(state), n)) return;
+    await this.gh.request('DELETE', `/issues/${n}/assignees`, { assignees: [state.owner] });
     await this.gh.comment(n, format.release(n));
-    await this.gh.request('DELETE', `/issues/${n}/assignees`, { assignees: [owner] });
   }
 
   async claim({ issue }, state) {
@@ -107,7 +101,7 @@ export class Coordinator {
     } catch (error) {
       if (!(error instanceof StartError)) throw error;
       this.log(`ACTION start-failed #${d.issue} ${d.role} ${d.id} ${error.reason}`);
-      if (!error.unknown) await this.settle({ dispatch: d, outcome: 'failed', reason: error.reason }, state);
+      if (!error.unknown) await this.settle({ dispatch: d, outcome: 'failed', reason: error.reason }, await this.store.load());
       // 啟動失敗後這一輪就停：下一次觸發再試，不在同一輪連續撞同一個錯。
       if (!error.reason.startsWith('refused-')) return 'stop';
     }
@@ -153,7 +147,7 @@ export class Coordinator {
     if (request.kind === 'stop') await this.gh.removeLabel(issue, LABELS.stop);
     else if (option === 'drop') {
       await this.gh.removeLabel(issue, LABELS.cloud);
-      await this.release(issue, state.owner);
+      await this.release(issue, state);
     } else if (request.kind === 'decision') for (const label of ['ready-for-human', 'needs-info']) await this.gh.removeLabel(issue, label);
     await this.gh.removeLabel(issue, LABELS.owner);
     this.log(`ACTION answer #${issue} ${request.id} ${option}`);
@@ -173,10 +167,36 @@ export class Coordinator {
   }
 
   async done({ issue, pr }, state) {
+    // 先關單再留完成紀錄：中斷時由已關閉單的收尾接著做，不會把做完的單再派一次。
+    if (state.issues.some(({ number }) => number === issue)) await this.gh.request('PATCH', `/issues/${issue}`, { state: 'closed', state_reason: 'completed' });
     await this.gh.comment(issue, `CLOUD_DONE pr=${pr}\n\nPR #${pr} 已合併。`);
-    await this.gh.request('PATCH', `/issues/${issue}`, { state: 'closed', state_reason: 'completed' });
-    await this.release(issue, state.owner);
     this.log(`ACTION done #${issue} PR #${pr}`);
+    await this.tidy({ issue }, state);
+  }
+
+  /** 做完或關掉的單：放開認領，拿掉流程自己加的標籤。 */
+  async tidy({ issue }, state) {
+    await this.release(issue, state);
+    for (const label of [LABELS.run, LABELS.owner]) await this.gh.removeLabel(issue, label);
+    this.log(`ACTION tidy #${issue}`);
+  }
+
+  /** 手動要求的回顧：寫成總開關上的留言，名額被占用、停止中或這次執行被取代都不會丟。自己不派工，另外叫醒一輪來做。 */
+  async requestRetro(run) {
+    const { gh, config } = this;
+    const [owner] = gh.repo.split('/');
+    const found = (await gh.list(`/issues?state=open&labels=${LABELS.cloud},retro-candidates`)).filter(raw => !raw.pull_request && raw.user.login === owner);
+    if (!found.length) { this.log('NO_RETRO_CANDIDATES 沒有開著的雲端回顧候選，不啟動回顧'); return; }
+    await gh.comment(config.control_issue, `${format.retroRequest(run)}\n\n擁有者要求跑一次回顧（目前 ${found.length} 張候選）。名額空出來就啟動，不看張數與時間門檻。`);
+    this.log(`ACTION retro-request ${found.length} 張候選`);
+    // GITHUB_TOKEN 寫的留言不會觸發流程，workflow_dispatch 可以。
+    const { default_branch: ref } = await gh.get('');
+    try { await gh.request('POST', '/actions/workflows/cloud-coordinator.yml/dispatches', { ref }); } catch (error) { this.log(`WARN 沒叫醒總管，下一次觸發再做：${error.message}`); }
+  }
+
+  async retroEmpty({ id, run }) {
+    await this.gh.editComment(id, `${format.retroRequest(run, 'empty')}\n\n輪到時已經沒有開著的雲端回顧候選，這次不跑回顧。`);
+    this.log('ACTION retro-empty');
   }
 
   async merge({ issue, pr, sha }, state) {
@@ -201,7 +221,7 @@ export class Coordinator {
 
 const HANDLERS = {
   settle: 'settle', claim: 'claim', dispatch: 'dispatch', request: 'request', 'label-owner': 'labelOwner', void: 'void', stop: 'stop',
-  answer: 'answer', unlabel: 'unlabel', 'mac-issue': 'macIssue', done: 'done', merge: 'merge',
+  answer: 'answer', unlabel: 'unlabel', 'mac-issue': 'macIssue', done: 'done', tidy: 'tidy', 'retro-empty': 'retroEmpty', merge: 'merge',
 };
 
 /** 讀 main 上的設定；停用、沒有總開關 Issue 或有錯時 active 是 false。 */
@@ -213,7 +233,7 @@ export async function loadConfig(gh) {
 
 export async function main(argv, env, { fetch = globalThis.fetch, log = console.log, ...options } = {}) {
   const [command] = argv;
-  if (argv.length !== 1 || !['run', 'mode', 'audit'].includes(command)) { console.error('用法：node scripts/cloud/coordinator.mjs run | mode | audit'); return 2; }
+  if (argv.length !== 1 || !['run', 'mode', 'request-retro'].includes(command)) { console.error('用法：node scripts/cloud/coordinator.mjs run | mode | request-retro'); return 2; }
   const gh = new GitHub({ token: env.GITHUB_TOKEN, repo: env.GITHUB_REPOSITORY, fetch, ...(options.sleep ? { sleep: options.sleep } : {}) });
   const { config, errors, active } = await loadConfig(gh);
   if (command === 'mode') { log(`start_mode=${active ? config.start_mode : 'off'}`); return 0; }
@@ -226,7 +246,7 @@ export async function main(argv, env, { fetch = globalThis.fetch, log = console.
     ? apiStarter({ url: env.CLOUD_FIRE_URL, token: env.CLOUD_FIRE_TOKEN, secret, repo: gh.repo, mask, fetch })
     : labelStarter(gh);
   const coordinator = new Coordinator({ gh, config, starter, secret, log, now: options.now, random: options.random });
-  if (command === 'audit') await coordinator.auditOnly();
+  if (command === 'request-retro') await coordinator.requestRetro(env.GITHUB_RUN_ID);
   else await coordinator.run();
   return 0;
 }

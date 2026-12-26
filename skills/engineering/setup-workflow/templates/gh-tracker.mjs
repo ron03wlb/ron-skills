@@ -103,6 +103,20 @@ function restList(target, path) {
   }
 }
 
+/** gh 的 label、assignee 旗標值是一行 CSV：逗號分開多個，雙引號包住的逗號不拆，`""` 是一個引號，空白不去掉。不合 CSV 時丟錯，同 gh。 */
+function csv(value) {
+  if (value === '') return [];
+  const fields = [];
+  const field = /(?:"((?:[^"]|"")*)"|([^",\r\n]*))(,|$)/y;
+  for (let more = true; more;) {
+    const m = field.exec(value);
+    if (!m) throw new Error(`不是有效的 CSV：${value}`);
+    fields.push(m[1]?.replaceAll('""', '"') ?? m[2]);
+    more = m[3] === ',';
+  }
+  return fields;
+}
+
 /** `gh issue <op> [n] <flags>` 的 REST 版；flags 是 parse 或 loadBatch 產生的 `--長名=值`。回傳 { status, stdout }，stdout 是網址，同 gh issue create。遇到失敗就停，不做後面的步驟。 */
 function restIssue(target, op, n, flags, input) {
   const values = name => flags.filter(flag => flag.startsWith(`--${name}=`)).map(flag => flag.slice(name.length + 3));
@@ -111,6 +125,10 @@ function restIssue(target, op, n, flags, input) {
   if (file !== undefined) {
     try { body = file === '-' ? String(input) : readFileSync(file, 'utf8'); } catch (error) { console.error(`gh-tracker: 讀不到 --body-file ${file}：${error.message}`); return { status: 1, stdout: '' }; }
   }
+  const names = {};
+  try {
+    for (const name of ['label', 'assignee', 'add-label', 'remove-label', 'add-assignee', 'remove-assignee']) names[name] = values(name).flatMap(csv);
+  } catch (error) { console.error(`gh-tracker: ${error.message}`); return { status: 1, stdout: '' }; }
   let failed = 0;
   let url;
   const send = (method, path, data) => {
@@ -120,7 +138,7 @@ function restIssue(target, op, n, flags, input) {
     url ??= result.data?.html_url;
   };
   // gh 的 @me 是目前登入的帳號，REST 要真的登入名。
-  const people = names => names.map(name => {
+  const people = logins => logins.map(name => {
     if (name !== '@me' || failed) return name;
     const me = rest(target, 'GET', 'user');
     failed = me.status;
@@ -128,8 +146,8 @@ function restIssue(target, op, n, flags, input) {
   });
   const issue = `/issues/${n}`;
   if (op === 'create') {
-    const assignees = people(values('assignee'));
-    send('POST', '/issues', { title: values('title').at(-1), body: body ?? '', labels: values('label'), assignees });
+    const assignees = people(names.assignee);
+    send('POST', '/issues', { title: values('title').at(-1), body: body ?? '', labels: names.label, assignees });
   } else {
     const comment = op === 'comment' ? body ?? '' : values('comment').at(-1);
     if (comment !== undefined) send('POST', `${issue}/comments`, { body: comment });
@@ -139,10 +157,10 @@ function restIssue(target, op, n, flags, input) {
       const title = values('title').at(-1);
       const fields = { ...(title !== undefined ? { title } : {}), ...(body !== undefined ? { body } : {}) };
       if (Object.keys(fields).length) send('PATCH', issue, fields);
-      const [add, remove] = [values('add-label'), values('remove-label')];
+      const [add, remove] = [names['add-label'], names['remove-label']];
       if (add.length) send('POST', `${issue}/labels`, { labels: add });
       for (const label of remove) send('DELETE', `${issue}/labels/${encodeURIComponent(label)}`);
-      const [assign, unassign] = [people(values('add-assignee')), people(values('remove-assignee'))];
+      const [assign, unassign] = [people(names['add-assignee']), people(names['remove-assignee'])];
       if (assign.length) send('POST', `${issue}/assignees`, { assignees: assign });
       if (unassign.length) send('DELETE', `${issue}/assignees`, { assignees: unassign });
     }
@@ -191,7 +209,8 @@ function read(command, args) {
   const target = trackerTarget();
   const slim = issue => ({ number: issue.number, title: issue.title, state: issue.state, labels: issue.labels.map(({ name }) => name), createdAt: issue.created_at, url: issue.html_url });
   if (command === 'list') {
-    const labels = values('label');
+    let labels;
+    try { labels = values('label').flatMap(csv); } catch (error) { fail(error.message); }
     const issues = restList(target, `/issues?state=${state}${labels.length ? `&labels=${encodeURIComponent(labels.join(','))}` : ''}`);
     console.log(JSON.stringify(issues.filter(issue => !issue.pull_request).map(slim), null, 2));
     return;

@@ -3,6 +3,9 @@
 // 用法：node scripts/cloud/session.mjs start <issue> [--id <d-…>]
 //         讀總管最新的派工留言，留「已接手」；別的 session 先接手、派工已結束或沒有派工時印 `STOP <原因>`、exit 4：立刻結束，什麼都不要做。
 //         成功印一行 `CLOUD_SESSION <d-…> role=… issue=… pr=… sha=… mode=… protected=…`。
+//       node scripts/cloud/session.mjs findings <issue> <d-…>
+//         修正時要處理的內容：這個派工那一版 PR 的審查意見，加上擁有者的回答。只印擁有者帳號留的、代號與 SHA 都對得上總管派工的留言；
+//         沒有審查意見時印 `NO_REVIEW_FINDINGS`；派工不是目前的印 `STOP <原因>`、exit 4。
 //       node scripts/cloud/session.mjs result <issue> <d-…> <done|owner|blocked> --body-file <檔> [--sha <PR head>]
 //       node scripts/cloud/session.mjs review <pr> <d-…> <sha> <pass|fix> --body-file <檔> [--check-file <verify.mjs 的輸出>] [--code-file <檔>]
 //       node scripts/cloud/session.mjs trailer     印這個 session 的 commit trailer（Claude-Session: <連結>）
@@ -11,7 +14,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { format, isBot, isDispatchId, isSession, isSha, parse } from './lib/protocol.mjs';
+import { format, isBot, isDispatchId, isOwner, isSession, isSha, parse } from './lib/protocol.mjs';
 
 class Usage extends Error {}
 
@@ -48,19 +51,44 @@ export function currentDispatch(comments, wanted) {
   if (bot.some(comment => parse.settled(comment.body)?.id === d.id)) return { stop: `settled ${d.id}` };
   return { dispatch: d };
 }
-const ackers = (comments, id) => comments.map(comment => parse.ack(comment.body)).filter(ack => ack?.id === id).map(ack => ack.session);
+const ownerLogin = () => gh(['repos/{owner}/{repo}']).owner.login;
+/** 接手了這個派工的 session，依先後。和總管同一套規則：擁有者帳號留的、在派工留言之後；別人搶先留言不算。 */
+function ackers(comments, id, owner) {
+  const from = comments.findIndex(comment => isBot(comment) && parse.dispatch(comment.body)?.id === id);
+  return comments.slice(from + 1).filter(comment => isOwner(comment, owner)).map(comment => parse.ack(comment.body)).filter(ack => ack?.id === id).map(ack => ack.session);
+}
 
 async function start(n, wanted, session) {
   const comments = commentsOf(n);
   const { dispatch: d, stop } = currentDispatch(comments, wanted);
   if (stop) return { stop };
-  const taken = ackers(comments, d.id);
+  const owner = ownerLogin();
+  const taken = ackers(comments, d.id, owner);
   if (taken.length) return { stop: `taken ${d.id}` };
   post(n, format.ack(d.id, session));
   // 同時啟動兩個時，留言較早的繼續、另一個停下。
   await sleep(Number(process.env.CLOUD_ACK_SETTLE_MS || 5000));
-  if (ackers(commentsOf(n), d.id)[0] !== session) return { stop: `taken ${d.id}` };
+  if (ackers(commentsOf(n), d.id, owner)[0] !== session) return { stop: `taken ${d.id}` };
   return { line: `CLOUD_SESSION ${d.id} role=${d.role} issue=${d.issue} pr=${d.pr ?? '-'} sha=${d.sha ?? '-'} mode=${d.mode ?? '-'} protected=${d.protected ? 'yes' : 'no'}` };
+}
+
+/** 修正派工要處理的留言內文。PR 與 Issue 上誰都能留言，所以只挑身分、代號、SHA 都對的。 */
+function findings(n, id) {
+  const comments = commentsOf(n);
+  const { dispatch: d, stop } = currentDispatch(comments, id);
+  if (stop) return { stop };
+  const owner = ownerLogin();
+  const bot = comments.filter(isBot);
+  const rounds = new Set(bot.map(comment => parse.dispatch(comment.body)).filter(item => item?.role === 'review' && item.pr === d.pr && item.sha === d.sha).map(item => item.id));
+  const requests = new Set(bot.map(comment => parse.request(comment.body)?.id).filter(Boolean));
+  const mine = list => list.filter(comment => isOwner(comment, owner));
+  const reviews = d.pr === null ? [] : mine(commentsOf(d.pr)).filter(comment => {
+    const review = parse.review(comment.body);
+    return review?.verdict === 'fix' && review.sha === d.sha && rounds.has(review.id);
+  });
+  const answers = mine(comments).filter(comment => requests.has(parse.answer(comment.body)?.id));
+  const show = (title, list) => list.map(({ body }) => `# ${title}\n\n${body}`);
+  return { text: [...(reviews.length ? show('審查意見', reviews) : ['NO_REVIEW_FINDINGS']), ...show('擁有者的回答', answers)].join('\n\n') };
 }
 
 /** 內文自己寫了固定格式行時不送：那會讓總管讀到兩行而整則作廢，或冒充別的訊息。 */
@@ -95,6 +123,11 @@ export async function main(argv, env = process.env) {
     return stop ? 4 : 0;
   }
   if (!isDispatchId(id)) throw new Usage('要派工代號');
+  if (command === 'findings' && !rest.length) {
+    const { stop, text } = findings(Number(n), id);
+    console.log(stop ? `STOP ${stop}` : text);
+    return stop ? 4 : 0;
+  }
   if (command === 'result' && rest.length === 1 && ['done', 'owner', 'blocked'].includes(rest[0]) && (flags.sha === undefined || isSha(flags.sha))) {
     post(Number(n), `${format.result(id, rest[0], session, flags.sha)}\n\n${bodyFrom(flags['body-file'])}`);
     console.log(`REPORTED ${id} ${rest[0]}`);

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 把雲端流程（docs/cloud-flow.md）要用的檔案產生到一個 repo：流程程式與角色檔、三個流程檔、固定版本的 skill（上游 skill 套好 overlay，附上游授權文字），
+// 把雲端流程（docs/cloud-flow.md）要用的檔案產生到一個 repo：流程程式與角色檔、兩個流程檔、固定版本的 skill（上游 skill 套好 overlay，附上游授權文字），
 // 並寫清單 .claude/cloud-flow-sync.json（來源 commit、套用的 overlay 與每個檔的 SHA-256）。雲端 session 沒有使用者層的 skill，只讀得到 repo 裡的 .claude/skills。
 // 用法：node scripts/cloud-sync.mjs <目標 repo 的 checkout> [--signal <完成後要叫醒總管的流程名稱>]...
 //   目標是 ron-skills 自己時：流程程式本來就在這裡、不複製；自家 skill 以 symlink 指到 skills/，改了不必重跑；只有上游 skill 是複製的。
@@ -21,7 +21,7 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '');
 /** 流程用到的 skill：角色檔直接用的，加上 issue-run 與 retro-collect 會用到的；其他不放，免得每個 session 多讀。 */
 const OWN = ['issue-run', 'retro-collect'];
 const UPSTREAM = ['code-review', 'codebase-design', 'diagnosing-bugs', 'domain-modeling', 'implement', 'pr', 'retro', 'tdd', 'triage', 'writing-for-agents'];
-const WORKFLOWS = ['cloud-coordinator', 'cloud-main-audit', 'cloud-pr-signal'].map(name => `.github/workflows/${name}.yml`);
+const WORKFLOWS = ['cloud-coordinator', 'cloud-pr-signal'].map(name => `.github/workflows/${name}.yml`);
 const LICENSE = '.claude/cloud-skills-LICENSE.txt';
 const SIGNALS = /^( {4}workflows: \[Cloud PR signal).*\]$/m;
 

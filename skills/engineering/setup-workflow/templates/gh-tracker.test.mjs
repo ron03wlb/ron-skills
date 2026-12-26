@@ -573,6 +573,16 @@ test('REST：雲端 session 或 GH_TRACKER_REST=1 時寫入都走 gh api，不�
   assert.deepEqual(runRest(t, ['comment', '7', '--body-file', '-'], { input: '標準輸入' }).calls, [['POST', '/issues/7/comments', { body: '標準輸入' }]]);
 });
 
+test('REST：label 與 assignee 的逗號寫法和 gh 相同（CSV：引號裡的逗號不拆，不去空白）', t => {
+  assert.deepEqual(runRest(t, ['edit', '7', '--add-label', 'a,b', '--add-label', 'c', '--remove-label', 'x y,z', '--add-assignee', '@me,bob', '--remove-assignee', 'eve,mal']).calls, [
+    ['POST', '/issues/7/labels', { labels: ['a', 'b', 'c'] }], ['DELETE', '/issues/7/labels/x%20y'], ['DELETE', '/issues/7/labels/z'],
+    ['GET', 'user'], ['POST', '/issues/7/assignees', { assignees: ['me', 'bob'] }], ['DELETE', '/issues/7/assignees', { assignees: ['eve', 'mal'] }],
+  ]);
+  assert.deepEqual(runRest(t, ['edit', '7', '--add-label', '"a,b",c ""d""']).calls.length, 0, '引號不合 CSV 時不送');
+  assert.deepEqual(runRest(t, ['edit', '7', '--add-label', '"a,b","say ""hi"""']).calls, [['POST', '/issues/7/labels', { labels: ['a,b', 'say "hi"'] }]]);
+  assert.deepEqual(runRest(t, ['create', '--title', 'T, U', '--body', 'x,y', '--label', 'a,b', '--assignee', 'bob,eve']).calls, [['POST', '/issues', { title: 'T, U', body: 'x,y', labels: ['a', 'b'], assignees: ['bob', 'eve'] }]]);
+  assert.equal(runRest(t, ['list', '--label', 'cloud,bug']).calls[0][1], '/issues?state=open&labels=cloud%2Cbug&per_page=100&page=1');
+});
 test('REST：某一步失敗就停、帶 gh 的 exit code；白名單與空白內文的檢查照舊', t => {
   const failed = runRest(t, ['close', '7', '--comment', 'x'], { fail: 'POST' });
   assert.equal(failed.status, 4);

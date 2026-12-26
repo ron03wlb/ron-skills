@@ -39,7 +39,7 @@ test('同步到別的 repo：檔案齊全、重跑沿用 --signal、走樣抓得
   assert.equal(lines(first).filter(line => line.startsWith('NEXT ')).length, 2, '沒有設定檔、沒掛 hook 各提醒一次');
   const flow = () => readFileSync(join(target, '.github/workflows/cloud-coordinator.yml'), 'utf8');
   assert.match(flow(), /^ {4}workflows: \[Cloud PR signal, My checks\]$/m);
-  for (const path of ['.github/workflows/cloud-main-audit.yml', '.github/workflows/cloud-pr-signal.yml', 'scripts/cloud/coordinator.mjs', 'scripts/cloud/roles/work.md', '.claude/skills/issue-run/SKILL.md', '.claude/skills/code-review/SKILL.md', '.claude/cloud-skills-LICENSE.txt']) assert.ok(existsSync(join(target, path)), path);
+  for (const path of ['.github/workflows/cloud-coordinator.yml', '.github/workflows/cloud-pr-signal.yml', 'scripts/cloud/coordinator.mjs', 'scripts/cloud/roles/work.md', '.claude/skills/issue-run/SKILL.md', '.claude/skills/code-review/SKILL.md', '.claude/cloud-skills-LICENSE.txt']) assert.ok(existsSync(join(target, path)), path);
   assert.ok(!existsSync(join(target, '.github/cloud-flow.json')), '設定檔由目標自己寫');
 
   const check = () => spawnSync(process.execPath, ['scripts/cloud/check-sync.mjs'], { cwd: target, encoding: 'utf8' });

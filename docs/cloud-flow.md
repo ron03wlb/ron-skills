@@ -10,13 +10,15 @@ Issue 加上 `cloud` 標籤後，不需要開著電腦，GitHub Actions 裡的�
 
 1. 擁有者開單，加 `cloud`。
 2. 還沒有 `ready-for-agent` 時，總管啟動「整理」；有了就啟動「實作」，實作會推到 `cloud/issue-<單號>` 並開 PR。
-3. PR 的檢查通過後，總管啟動「獨立審查」：新的 session，只對那一個 commit 有效。要修正就再啟動一次實作，最多 2 次。
+3. PR 的檢查通過後，總管啟動「獨立審查」：新的 session，只對那一個 commit 有效。同一個 commit 只要有一則有效的「要修正」就不算通過，合併前才補上的也算。要修正就再啟動一次實作，最多 2 次。
 4. 檢查與審查都通過：`merge_mode` 是 `auto` 而且沒碰保護檔案時，總管自動合併；其他情況加 `needs-owner` 並停在這張，等擁有者合併。
-5. 合併後關單，在同一次執行接著派下一張。累積 5 張回顧候選，或最舊的一張滿 8 小時，就啟動「回顧」，採用的做法會變成一張新的 `cloud` 單。
+5. 合併後關單，在同一次執行接著派下一張。累積 5 張回顧候選，或最舊的一張滿 8 小時，就啟動「回顧」，採用的做法會變成一張新的 `cloud` 單。不想等，可以[手動要求一次](#手動要求一次回顧)。
+
+擁有者自己按合併、單子因 PR 的 `Closes` 先關掉時，總管照樣留完成紀錄，並拿掉負責人、`cloud-run` 和 `needs-owner`。
 
 每個角色的規則在 [`scripts/cloud/roles/`](../scripts/cloud/roles/common.md)。驗收、檢查、審查標準不另抄一份，都引用 repo 原本的文件與 skill。
 
-只處理擁有者開的單，只收同一個 repo 裡 `cloud/issue-<單號>` 分支的 PR（不收 fork），其他人的留言一律忽略。
+只處理擁有者開的單，只收同一個 repo 裡 `cloud/issue-<單號>` 分支的 PR（不收 fork），其他人的留言一律忽略。加了 `cloud` 但本機 session 正認領著的單，總管不派工也不動它，執行紀錄會寫明在等；本機放開後才接手。
 
 ## 上限
 
@@ -49,6 +51,17 @@ Issue 加上 `cloud` 標籤後，不需要開著電腦，GitHub Actions 裡的�
 ## 停止開關
 
 在總開關 Issue 加 `cloud-stop`：不再啟動工作，也不合併。已經在跑的工作會做完，但結果只會記下來。擁有者自己加的，拿掉就恢復。
+
+## 手動要求一次回顧
+
+不想等滿 5 張或 8 小時時：**Actions** → **Cloud coordinator** → **Run workflow** → 分支選 `main`，勾 **跑一次回顧** → **Run workflow**。只有擁有者能用，別人按了整個工作會略過。
+
+- 沒有開著的雲端回顧候選時，紀錄印出 `NO_RETRO_CANDIDATES` 就結束。
+- 有候選時，要求會記成總開關 Issue 上的一則留言，再另外叫醒一輪來啟動。同時 1 個、每日上限、停止開關都照舊；當下不能啟動就一直記著，等能啟動時再跑，順序排在收尾中的單之後、新的實作之前。
+- 要有一次回顧完成才算做到，失敗會再試。輪到時候選已經都關了，那則留言會改寫成「這次不跑」。
+- 停用時（`enabled` 是 `false`）不記，也不跑。
+
+平常的門檻不受影響。
 
 ## 標籤
 
@@ -179,7 +192,7 @@ node scripts/cloud-sync.mjs <目標 repo 的 checkout> --signal "<目標的檢�
 | 檔案 | 來源 |
 | --- | --- |
 | `scripts/cloud/**` | 總管、角色檔、檢查工具 |
-| `.github/workflows/cloud-coordinator.yml`、`cloud-main-audit.yml`、`cloud-pr-signal.yml` | 三個流程檔 |
+| `.github/workflows/cloud-coordinator.yml`、`cloud-pr-signal.yml` | 兩個流程檔 |
 | `.claude/skills/*`、`.claude/cloud-skills-LICENSE.txt` | 流程會用到的 skill（固定版本、套好 `overlays/`）與上游授權 |
 | `.claude/cloud-flow-sync.json` | 來源版本與每個檔的雜湊 |
 
@@ -200,7 +213,7 @@ node scripts/cloud-sync.mjs <目標 repo 的 checkout> --signal "<目標的檢�
 - **session 連結是自己報的。** 總管只核對格式、先後，以及實作與審查的連結不同。`label` 模式沒有秘密代碼，所以一定由人合併；請求留言會列出兩個 session、commit 與檢查紀錄的雜湊，供另外核對。
 - **`verify.mjs` 防得了漏跑和對錯版本，防不了說謊。** 它不能證明審查工作真的執行過，所以 `checks_mode: reviewer` 只能搭配 `human`。
 - **分支上的流程檔可以假造同名檢查。** 總管會核對檢查來自主線已有的流程檔，PR 改了 `.github/**` 時不採信檢查結果，一定由擁有者合併。防不了的是：流程檔沒變，但它呼叫的程式被 PR 改成永遠通過；這要靠獨立審查，以及把檢查入口放進 `protected_paths`。
-- **擋保護檔案的 hook 只防誤用。** 雲端工作有心就繞得過，真正的關卡是總管在審查前與合併前各查一次。
+- **擋保護檔案的 hook 只防誤用。** 它看得懂常見的寫入指令，只讀的放行；repo 裡的腳本會寫什麼它看不到，要到提交和推送時才從差異擋下。雲端工作有心就繞得過，真正的關卡是總管在審查前與合併前各查一次。
 - **雲端工作用的是擁有者的帳號**，技術上寫得出 `CLOUD_ANSWER`。角色檔禁止、總管也不收帶 Claude App 標記的回答，但這同樣只防誤用。所以保護檔案一定要擁有者親自合併。
 - **總管自動合併後，`push` 觸發的流程不會跑**，例如部署文件網站。這是 GitHub 對內建 token 的限制，要靠定時或手動補跑。
 - **逾時和沒人接手，要等下一次觸發才會發現。** 沒有其他事件時，最晚等到每天 4 次的定時執行。

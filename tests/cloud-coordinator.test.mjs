@@ -276,6 +276,57 @@ test('只處理擁有者開的、帶 cloud 的單；別人已認領的不碰', a
   assert.ok(w.log.some(line => line.includes('略過不是擁有者開的單：7')));
 });
 
+test('雲端放開後由本機認領、又加回 cloud 的單不派工；本機放開後才派', async () => {
+  const w = new World();
+  w.issue(7);
+  await w.run();
+  w.issues.get(7).labels.delete('cloud');
+  await w.run();
+  assert.ok(!w.issues.get(7).assignees.has(OWNER), '雲端已放開');
+  w.claimLocally(7);
+  w.issues.get(7).labels.add('cloud');
+  await w.run();
+  assert.equal(w.active().length, 0);
+  assert.equal(w.dispatches().length, 1);
+  assert.ok(w.log.some(line => /^#7 等待：.*別的 session 認領/.test(line)), w.log.join());
+  assert.ok(w.issues.get(7).assignees.has(OWNER), '不動本機的認領');
+  w.issues.get(7).assignees.clear();
+  await w.run();
+  assert.equal(w.active().length, 1);
+});
+
+test('雲端認領沒放開、之後本機又認領的單，也當成本機的：不派工、不合併', async () => {
+  const { w, d, pr } = await ready(auto);
+  w.review(d, 2, 'pass');
+  w.claimLocally(7);
+  await w.run();
+  assert.equal(w.merges().length, 0);
+  assert.ok(!pr.merged);
+  assert.equal(w.active().length, 0);
+  assert.ok(w.issues.get(7).assignees.has(OWNER));
+});
+
+test('別人留的認領不影響雲端', async () => {
+  const { w, d } = await ready(auto);
+  w.review(d, 2, 'pass');
+  w.comment(7, '認領：x／y', 'stranger');
+  await w.run();
+  assert.equal(w.merges().length, 1);
+});
+
+test('放開到一半中斷時，下一次照樣接得下去', async () => {
+  const w = new World();
+  w.issue(7);
+  await w.run();
+  const [d] = w.active();
+  w.ack(d, 1); w.result(d, 1, 'blocked');
+  w.failures = [{ method: 'DELETE', path: /assignees$/, status: 500 }];
+  await assert.rejects(w.run());
+  w.failures = [];
+  await w.run();
+  assert.equal(w.active().length, 1, '沒有卡在已認領');
+});
+
 test('被擋住的單與有子單的母單不派', async () => {
   const w = new World();
   w.issue(7, { blocked: 1 }); w.issue(8, { children: 2 });
@@ -356,6 +407,78 @@ for (const [name, act] of Object.entries(BAD_REVIEWS)) test(`審查不成立就�
   await w.run();
   assert.equal(w.merges().length, 0);
   assert.deepEqual(w.active().map(({ id }) => id), [d.id], '派工還在等真正的結論');
+});
+
+// ── 互相矛盾的結論：同一版只要有一則有效的 fix 就不算通過 ──
+for (const [name, config] of [['api＋auto', auto], ['label＋human', {}]]) test(`同一次審查留下 pass 和 fix 時不算通過，先後都一樣：${name}`, async () => {
+  for (const verdicts of [['pass', 'fix'], ['fix', 'pass']]) {
+    const { w, d } = await ready(config);
+    for (const verdict of verdicts) w.review(d, 2, verdict);
+    await w.run();
+    assert.equal(w.merges().length, 0, verdicts.join());
+    assert.equal(w.request(7), undefined, '也不請擁有者合併');
+    assert.ok(w.outcomes().includes('ok fix'));
+    assert.deepEqual(w.active().map(({ role, mode }) => [role, mode]), [['work', 'fix']]);
+  }
+});
+
+test('結案後、合併前才補上的 fix 也算：停止期間補的不合併，結案後才補的 pass 不算', async () => {
+  const { w, d } = await ready(auto);
+  w.review(d, 2, 'pass');
+  w.issues.get(CONTROL).labels.add('cloud-stop');
+  await w.run();
+  assert.ok(w.outcomes().includes('ok pass'), '已結案');
+  w.review(d, 2, 'fix');
+  w.issues.get(CONTROL).labels.delete('cloud-stop');
+  await w.run();
+  assert.equal(w.merges().length, 0);
+  assert.deepEqual(w.active().map(({ role, mode }) => [role, mode]), [['work', 'fix']]);
+
+  const late = await ready(auto);
+  late.w.tick(4 * HOUR);
+  late.w.issues.get(CONTROL).labels.add('cloud-stop');
+  await late.w.run();
+  assert.ok(late.w.outcomes().includes('failed timeout'));
+  late.w.review(late.d, 2, 'pass');
+  late.w.issues.get(CONTROL).labels.delete('cloud-stop');
+  await late.w.run();
+  assert.equal(late.w.merges().length, 0);
+});
+
+test('結案後補的 fix：等擁有者合併的請求作廢，擁有者已同意也退回修正', async () => {
+  for (const answered of [false, true]) {
+    const { w, d } = await ready({});
+    w.review(d, 2, 'pass');
+    await w.run();
+    assert.equal(w.request(7).kind, 'merge');
+    if (answered) { w.answer(7, 'merge'); await w.run(); }
+    w.review(d, 2, 'fix');
+    await w.run();
+    if (!answered) assert.equal(w.request(7).state, 'void');
+    assert.deepEqual(w.active().map(({ role, mode }) => [role, mode]), [['work', 'fix']]);
+    assert.ok(!w.labelsOf(7).includes('needs-owner'));
+  }
+});
+
+test('無效的 fix 擋不了合併：外人留的、代碼錯、別的 session', async () => {
+  for (const [who, fields] of [[2, { login: 'stranger' }], [2, { code: 'b'.repeat(64) }], [3, {}]]) {
+    const { w, d } = await ready(auto);
+    w.review(d, who, 'fix', fields);
+    w.review(d, 2, 'pass');
+    await w.run();
+    assert.equal(w.merges().length, 1, JSON.stringify([who, fields]));
+  }
+});
+
+test('同一版重新審查時，前一次審查留下的 fix 仍然算', async () => {
+  const { w, d } = await ready(auto);
+  w.tick(4 * HOUR);
+  const again = await w.startReview(7, 3);
+  assert.notEqual(again.id, d.id);
+  w.review(d, 2, 'fix');
+  w.review(again, 3, 'pass');
+  await w.run();
+  assert.equal(w.merges().length, 0);
 });
 
 test('審查 session 和實作是同一個時不算獨立審查', async () => {
@@ -787,14 +910,14 @@ test('主線核對：人合併的 PR 合格；直接推、機器人合併、head
     unsigned: ['not-merged-by-github', (w, pr) => w.land(pr, { verified: false })],
     rewritten: ['history-rewritten', w => { w.main = [w.commit({ message: 'x', login: 'web-flow', verified: true })]; }],
   };
-  for (const [name, [reason, act]] of Object.entries(cases)) for (const command of ['run', 'audit']) {
+  for (const [name, [reason, act]] of Object.entries(cases)) {
     const { w, pr } = base();
     act(w, pr);
     w.issue(7);
-    await w.run(command);
-    assert.equal(w.labelsOf(CONTROL).includes('cloud-stop'), name !== 'ok', `${name} ${command}`);
+    await w.run();
+    assert.equal(w.labelsOf(CONTROL).includes('cloud-stop'), name !== 'ok', name);
     if (name !== 'ok') { assert.ok(w.log.includes(`ACTION audit-bad ${w.mainSha} ${reason}`), w.log.join()); assert.equal(w.request(CONTROL).kind, 'stop'); assert.equal(w.active().length, 0); }
-    else assert.equal(w.active().length, command === 'run' ? 1 : 0, 'audit 不派工');
+    else assert.equal(w.active().length, 1, '核對完接著跑一輪');
   }
 });
 
@@ -803,7 +926,7 @@ test('auto 模式下沒有合併紀錄的機器人合併也不合格', async () 
   w.issue(7);
   const pr = await w.implement(7);
   w.land(pr, { by: BOT_LOGIN });
-  await w.run('audit');
+  await w.run();
   assert.ok(w.labelsOf(CONTROL).includes('cloud-stop'));
 });
 
@@ -971,6 +1094,146 @@ test('做到一半被拿掉 cloud 或關閉：派工取消並釋放', async () =
   await w.run();
   assert.deepEqual(w.outcomes(), ['cancelled issue-left']);
   assert.ok(!w.issues.get(7).assignees.has(OWNER) && !w.labelsOf(7).includes('cloud-run'));
+});
+const settledClean = w => {
+  assert.equal(w.issues.get(7).state, 'closed');
+  assert.ok(!w.issues.get(7).assignees.has(OWNER), '拿掉負責人');
+  assert.deepEqual(w.labelsOf(7).filter(label => ['cloud-run', 'needs-owner'].includes(label)), []);
+  assert.equal(w.bodies(7).filter(body => body === format.release(7)).length, 1, '釋放一次');
+};
+test('擁有者直接合併、單子因 Closes 先關閉：仍留完成紀錄並清乾淨，再跑一次不重複', async () => {
+  for (const config of [{}, auto]) {
+    const { w, d, pr } = await ready(config);
+    w.review(d, 2, 'pass');
+    w.issues.get(CONTROL).labels.add('cloud-stop');
+    await w.run();
+    w.landAndClose(pr);
+    await w.run(); await w.run();
+    assert.equal(w.bodies(7).filter(body => body.startsWith(`CLOUD_DONE pr=${pr.number}`)).length, 1);
+    settledClean(w);
+    if (config !== auto) assert.equal(w.request(7).state, 'void');
+  }
+});
+test('工作進行中時擁有者就合併並關單：派工取消，留完成紀錄，cloud-run 也拿掉', async () => {
+  const w = new World();
+  w.issue(7);
+  const pr = await w.implement(7);
+  await w.run();
+  assert.ok(w.labelsOf(7).includes('cloud-run'));
+  w.landAndClose(pr);
+  await w.run();
+  assert.equal(w.active().length, 0);
+  assert.equal(w.bodies(7).filter(body => body.startsWith('CLOUD_DONE ')).length, 1);
+  settledClean(w);
+});
+test('收尾到一半中斷：已有完成紀錄的關閉單，剩下的標籤與負責人照樣拿掉', async () => {
+  const { w, d, pr } = await ready({});
+  w.review(d, 2, 'pass');
+  await w.run();
+  w.landAndClose(pr);
+  w.failures = [{ method: 'DELETE', path: /assignees$/, status: 500 }];
+  await assert.rejects(w.run());
+  w.failures = [];
+  for (const label of ['cloud-run', 'needs-owner']) w.issues.get(7).labels.add(label);
+  await w.run();
+  assert.equal(w.bodies(7).filter(body => body.startsWith('CLOUD_DONE ')).length, 1);
+  settledClean(w);
+});
+test('沒有合併就關掉的單：清乾淨，不留完成紀錄；本機認領的關閉單不碰', async () => {
+  const { w, d } = await ready({});
+  w.review(d, 2, 'pass');
+  await w.run();
+  w.issues.get(7).state = 'closed';
+  w.issue(8, { assignees: [OWNER] });
+  w.comment(8, '認領：m-0a1b2c／5e55');
+  w.issues.get(8).state = 'closed';
+  await w.run(); await w.run();
+  assert.equal(w.bodies(7).filter(body => body.startsWith('CLOUD_DONE ')).length, 0);
+  settledClean(w);
+  assert.ok(w.issues.get(8).assignees.has(OWNER));
+  assert.equal(w.bodies(8).length, 1);
+});
+test('手動要求回顧：不到門檻也跑，做完就算數；門檻本身不變', async () => {
+  const w = new World();
+  w.issue(20, { labels: ['cloud', 'retro-candidates'] });
+  await w.run();
+  assert.equal(w.active().length, 0);
+  assert.equal(await w.run('request-retro'), 0);
+  assert.equal(w.woken, 1, '叫醒一輪');
+  assert.equal(w.active().length, 0, '記下要求的那次自己不派工');
+  await w.run();
+  const [d] = w.active();
+  assert.deepEqual([d.role, d.issue], ['retro', CONTROL]);
+  w.ack(d, 1); w.result(d, 1, 'done');
+  await w.run(); await w.run();
+  assert.equal(w.dispatches().length, 1, '候選還開著也不再跑');
+});
+test('手動要求回顧：名額占用、停止中、每日上限都不啟動也不丟掉，空出來才跑；沒做成會再試', async () => {
+  const w = new World();
+  w.issue(20, { labels: ['cloud', 'retro-candidates'] });
+  w.issue(7);
+  await w.run();
+  const [work] = w.active();
+  w.ack(work, 1);
+  await w.run('request-retro');
+  await w.run(); await w.run();
+  assert.deepEqual(w.active().map(({ role }) => role), ['work'], '同時只有 1 個');
+  assert.ok(w.log.includes('擁有者要求的回顧已記下，還沒啟動'));
+  w.issues.get(CONTROL).labels.add('cloud-stop');
+  w.issues.get(7).state = 'closed';
+  await w.run();
+  assert.equal(w.active().length, 0, '停止中不啟動');
+  w.issues.get(CONTROL).labels.delete('cloud-stop');
+  await w.run();
+  const [first] = w.active();
+  assert.equal(first.role, 'retro');
+  w.ack(first, 2); w.result(first, 2, 'blocked');
+  await w.run();
+  assert.deepEqual(w.active().map(({ role }) => role), ['retro'], '失敗的不算做到');
+
+  const full = new World();
+  full.issue(20, { labels: ['cloud', 'retro-candidates'] });
+  for (let i = 0; i < 10; i += 1) {
+    const id = `d-20261228-${String(i).padStart(8, '0')}`;
+    full.comment(900, format.dispatch({ id, role: 'work', issue: 900, mode: 'new' }), BOT_LOGIN);
+    full.comment(900, format.settled(id, 'ok', 'done'), BOT_LOGIN);
+  }
+  await full.run('request-retro');
+  await full.run();
+  assert.equal(full.active().length, 0, '每日上限照舊');
+  full.tick(24 * HOUR);
+  await full.run();
+  assert.deepEqual(full.active().map(({ role }) => role), ['retro']);
+});
+test('手動要求回顧：沒有候選就說明並結束；停用時不記；輪到時候選已關掉也說明', async () => {
+  const w = new World();
+  w.issue(20, { labels: ['cloud', 'retro-candidates'], author: 'stranger' });
+  w.issue(21, { labels: ['retro-candidates'] });
+  const before = w.comments.length;
+  assert.equal(await w.run('request-retro'), 0);
+  assert.ok(w.log.some(line => line.startsWith('NO_RETRO_CANDIDATES ')));
+  const off = new World({ enabled: false });
+  off.issue(20, { labels: ['cloud', 'retro-candidates'] });
+  await off.run('request-retro');
+  assert.deepEqual([w.comments.length, w.woken, off.comments.length, off.woken], [before, undefined, before, undefined]);
+
+  w.issue(22, { labels: ['cloud', 'retro-candidates'] });
+  await w.run('request-retro');
+  w.issues.get(22).state = 'closed';
+  await w.run();
+  assert.equal(w.active().length, 0);
+  assert.match(w.bodies(CONTROL).at(-1), /^CLOUD_RETRO_REQUEST 4242 state=empty\n\n.*沒有/);
+  w.issue(23, { labels: ['cloud', 'retro-candidates'] });
+  await w.run();
+  assert.equal(w.active().length, 0, '已結束的要求不會被後來的候選喚醒');
+});
+test('手動要求回顧：只認總管寫的紀錄', async () => {
+  const w = new World();
+  w.issue(20, { labels: ['cloud', 'retro-candidates'] });
+  w.comment(CONTROL, format.retroRequest(1), 'stranger');
+  w.comment(CONTROL, format.retroRequest(1));
+  await w.run();
+  assert.equal(w.active().length, 0);
 });
 test('回顧做完後，舊候選不會再觸發一次', async () => {
   const w = new World();

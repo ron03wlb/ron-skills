@@ -105,6 +105,10 @@ export class World {
     return format.check({ sha, result: 'pass', exit: 0, start: at, end: at, log: 'a'.repeat(64), line: 'CHECK_PASS abc 1s', ...fields });
   }
   answer(n, option, { id = this.request(n).id, login = OWNER, app } = {}) { this.comment(n, `CLOUD_ANSWER ${id} ${option}\n\n說明`, login, { app }); }
+  /** 擁有者直接按合併：PR 內文的 `Closes #<n>` 讓 GitHub 當場關單。 */
+  landAndClose(pr) { this.land(pr); this.issues.get(pr.issue).state = 'closed'; }
+  /** 本機的 issue-pool.mjs claim：擁有者帳號留認領，再指派給自己。 */
+  claimLocally(n) { this.comment(n, '認領：m-0a1b2c／5e55'); this.issues.get(n).assignees.add(OWNER); }
   /** 擁有者（或別人）在 main 上放一個 commit。merged：true 時是合格的 PR 合併。 */
   land(pr, { by = OWNER, login = 'web-flow', verified = true, merged = true, second = pr?.sha } = {}) {
     const commit = this.commit({ message: 'merge', login, verified, parents: [this.mainSha, ...(second ? [second] : [])] });
@@ -114,7 +118,7 @@ export class World {
   }
 
   // ── 總管 ──
-  env() { return { GITHUB_TOKEN: 'gh-token-value', GITHUB_REPOSITORY: REPO, ...(this.config.start_mode === 'api' ? { CLOUD_FIRE_URL: FIRE_URL, CLOUD_FIRE_TOKEN: FIRE_TOKEN, CLOUD_REVIEW_SECRET: SECRET } : {}), ...this.extraEnv }; }
+  env() { return { GITHUB_TOKEN: 'gh-token-value', GITHUB_REPOSITORY: REPO, GITHUB_RUN_ID: '4242', ...(this.config.start_mode === 'api' ? { CLOUD_FIRE_URL: FIRE_URL, CLOUD_FIRE_TOKEN: FIRE_TOKEN, CLOUD_REVIEW_SECRET: SECRET } : {}), ...this.extraEnv }; }
   async run(command = 'run') {
     this.tick();
     return main([command], this.env(), { fetch: (url, init) => this.fetch(url, init), log: line => this.log.push(line), now: () => this.now, random: () => this.random(), sleep: async () => {} });
@@ -157,7 +161,7 @@ export class World {
       if (path === `/contents/${CONFIG_PATH}`) return this.configText === null ? undefined : encode(this.configText ?? JSON.stringify(this.config));
       if ((m = at(/^\/contents\/(.+)$/))) return this.workflows.has(m[1]) ? encode('x') : undefined;
       if (path === '/branches/main') return { commit: { sha: this.mainSha }, protection: { required_status_checks: { contexts: this.required } } };
-      if (path === '/issues') return page([...this.issues.keys()].map(issueOf).filter(issue => issue.state === 'open' && issue.labels.some(({ name }) => name === query.get('labels'))));
+      if (path === '/issues') return page([...this.issues.keys()].map(issueOf).filter(issue => issue.state === query.get('state') && query.get('labels').split(',').every(wanted => issue.labels.some(({ name }) => name === wanted))));
       if (path === '/issues/comments') return page(this.comments.filter(({ at: time }) => time >= Date.parse(query.get('since'))).map(commentOf));
       if ((m = at(/^\/issues\/(\d+)\/comments$/))) return page(this.comments.filter(({ issue }) => issue === Number(m[1])).map(commentOf));
       if ((m = at(/^\/issues\/(\d+)$/))) return issueOf(m[1]);
@@ -188,6 +192,7 @@ export class World {
       if ((m = at(/^\/actions\/runs\/(\d+)$/))) { const run = this.runs.find(({ id }) => id === Number(m[1])); return { path: run.path, event: run.event, head_sha: run.runSha, head_repository: { full_name: REPO } }; }
     }
     if (method === 'POST') {
+      if (path === '/actions/workflows/cloud-coordinator.yml/dispatches') { this.woken = (this.woken ?? 0) + 1; return {}; }
       if (path === '/labels') { this.labels.add(data.name); return {}; }
       if (path === '/issues') { const n = 500 + this.issues.size; this.issue(n, { labels: data.labels, title: data.title, author: BOT_LOGIN }); return { number: n }; }
       if (path === '/deployments') { this.deployments.push({ ...data, labels: [...this.issues.values()].filter(issue => issue.labels.has('needs-owner')).map(({ number }) => number) }); return { id: this.deployments.length }; }
