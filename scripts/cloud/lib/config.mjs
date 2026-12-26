@@ -1,6 +1,6 @@
 // 雲端流程的設定與常數。設定檔 .github/cloud-flow.json 一律讀 main 上的版本；欄位說明見 docs/cloud-flow.md。
 // 讀不到、缺欄位或值不認得時往安全側：enabled 當 false、merge_mode 當 human、start_mode 當 label。
-import { matchesAny, validGlob } from './paths.mjs';
+import { linkedGlobs, matchesAny, validGlob } from './paths.mjs';
 
 export const CONFIG_PATH = '.github/cloud-flow.json';
 export const BOT_LOGIN = 'github-actions[bot]';
@@ -21,6 +21,9 @@ export const LIMITS = {
 export const LABELS = { cloud: 'cloud', run: 'cloud-run', stop: 'cloud-stop', owner: 'needs-owner', mac: 'needs-mac', ready: 'ready-to-merge' };
 /** 不論設定檔怎麼寫都受保護：設定檔、流程檔、權限與總管自己。 */
 const PROTECTED_FLOOR = ['.github/**', '.claude/settings*.json', 'scripts/cloud/**', 'bin/check'];
+
+/** 第二級只能是這個資料夾底下的檔；設了第二級時，這裡沒有列到的檔（含新檔）都算第一級。 */
+const TIERED = 'docs/agents/**';
 
 const strings = value => Array.isArray(value) && value.every(item => typeof item === 'string' && item.length > 0);
 
@@ -56,10 +59,13 @@ export function parseConfig(text) {
     check_requires: list('check_requires'),
     allowed_skips: raw.allowed_skips,
     protected_paths: [...new Set([...PROTECTED_FLOOR, ...list('protected_paths')])],
+    review_paths: raw.review_paths === undefined ? [] : list('review_paths'),
     needs_mac_paths: list('needs_mac_paths'),
     control_issue: Number.isSafeInteger(raw.control_issue) && raw.control_issue > 0 ? raw.control_issue : null,
   };
   for (const name of ['protected_paths', 'needs_mac_paths']) for (const glob of config[name]) if (!validGlob(glob)) errors.push(`${name} 的樣式無效：${glob}`);
+  // 一個檔寫一行，不用萬用字元：新檔不會不知不覺變成第二級。
+  for (const path of config.review_paths) if (!validGlob(path) || /[*?]|(?:^|\/)\.\.?\//.test(path) || !matchesAny(path, [TIERED])) errors.push(`review_paths 只能逐檔列 docs/agents/ 底下的檔：${path}`);
   if (!config.check_command.length) errors.push('check_command 不能是空的');
   if (!Number.isFinite(config.check_timeout_minutes) || config.check_timeout_minutes <= 0) errors.push('check_timeout_minutes 要是正數');
   if (!Array.isArray(config.allowed_skips) || !config.allowed_skips.every(skip => typeof skip?.name === 'string' && typeof skip?.reason === 'string' && skip.name && skip.reason)) {
@@ -76,4 +82,21 @@ export function taipeiMidnight(now) {
   return Math.floor((now + offset) / 86400_000) * 86400_000 - offset;
 }
 
-export const isProtected = (path, config) => matchesAny(path, config.protected_paths);
+/** 兩級保護檔案合起來的樣式：審查要逐檔說明的範圍。 */
+export const guardedPaths = config => [...config.protected_paths, ...(config.review_paths.length ? [TIERED] : [])];
+/** 加上主線的 symlink [{ path, target }]：保護路徑實際指到的檔，tierOf 才認得。 */
+export const withLinks = (config, links) => ({ ...config, via: linkedGlobs(links, guardedPaths(config)).via });
+/** repo 自己的 skill 是從 .claude/skills 連過去的：本文可以讓雲端改，合併仍要擁有者同意；同一個資料夾裡的程式照第一級。 */
+const isSkillText = (path, from) => /^\.claude\/skills\//.test(from) && /\.md$/i.test(path);
+/**
+ * 保護檔案是哪一級：'owner'（雲端不能改）、'skill'（雲端可以改，合併要擁有者同意）、'review'（雲端可以改，審查逐檔說明）、null（不受保護）。
+ * hook、審查前與合併前都用這一支。兩份清單都列到時算第一級；第二級要逐字相同，大小寫不同也算第一級。config 要先經過 withLinks 才看得到 symlink 指到的檔。
+ */
+export function tierOf(path, config) {
+  if (!matchesAny(path, guardedPaths(config))) {
+    const from = (config.via ?? []).filter(({ glob }) => matchesAny(path, [glob]));
+    return !from.length ? null : from.every(item => isSkillText(path, item.from)) ? 'skill' : 'owner';
+  }
+  return !matchesAny(path, config.protected_paths) && config.review_paths.some(item => item.normalize('NFC') === path.normalize('NFC')) ? 'review' : 'owner';
+}
+export const isProtected = (path, config) => tierOf(path, config) === 'owner';

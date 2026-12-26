@@ -5,7 +5,9 @@ import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
-import { matchesAny } from '../scripts/cloud/lib/paths.mjs';
+import { linksOf } from '../scripts/cloud/claude-hook-protected.mjs';
+import { guardedPaths, isProtected, parseConfig, tierOf, withLinks } from '../scripts/cloud/lib/config.mjs';
+import { classifyHits, matchesAny } from '../scripts/cloud/lib/paths.mjs';
 import { write } from './helpers/git-fixture.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
 
@@ -15,9 +17,9 @@ const temp = mkdtempSync(join(realTmpdir(), 'cloud-protected-'));
 after(() => rmSync(temp, { recursive: true, force: true }));
 const run = root => { const { status, stdout, stderr } = spawnSync(process.execPath, [SCRIPT, root], { encoding: 'utf8' }); return { status, stdout, stderr }; };
 let count = 0;
-const repo = (files, protectedPaths, command = 'node "$CLAUDE_PROJECT_DIR/tools/hook.mjs"') => {
+const repo = (files, protectedPaths, command = 'node "$CLAUDE_PROJECT_DIR/tools/hook.mjs"', reviewPaths = undefined) => {
   const root = join(temp, `r${count += 1}`);
-  write(root, { '.claude/settings.json': JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), '.github/cloud-flow.json': JSON.stringify({ protected_paths: protectedPaths }), ...files });
+  write(root, { '.claude/settings.json': JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), '.github/cloud-flow.json': JSON.stringify({ protected_paths: protectedPaths, review_paths: reviewPaths }), ...files });
   return root;
 };
 
@@ -52,4 +54,61 @@ test('hook 指到的檔不存在、設定讀不到時 exit 2，不當成通過',
   const broken = repo({ 'tools/hook.mjs': '' }, []);
   rmSync(join(broken, '.github'), { recursive: true });
   assert.equal(run(broken).status, 2);
+});
+
+// ── 兩級 ──
+const FULL = { check_command: ['x'], check_timeout_minutes: 1, check_requires: [], allowed_skips: [], needs_mac_paths: [], control_issue: null };
+const parsed = fields => parseConfig(JSON.stringify({ ...FULL, ...fields }));
+test('兩級：第二級逐檔列；兩份都列、大小寫不同、docs/agents/ 底下沒列到的都算第一級', () => {
+  const { config, errors } = parsed({ protected_paths: ['hooks/**', 'docs/agents/both.md'], review_paths: ['docs/agents/a.md', 'docs/agents/both.md', 'docs/agents/甲.md'] });
+  assert.deepEqual(errors, []);
+  const tiers = { 'docs/agents/a.md': 'review', ['docs/agents/甲.md'.normalize('NFD')]: 'review', 'docs/agents/both.md': 'owner', 'docs/agents/A.md': 'owner', 'docs/agents/new.md': 'owner', 'docs/agents/sub/x.md': 'owner', 'hooks/a.sh': 'owner', '.github/x.yml': 'owner', 'bin/check': 'owner', 'src/a.mjs': null, 'docs/guide.md': null };
+  for (const [path, tier] of Object.entries(tiers)) {
+    assert.equal(tierOf(path, config), tier, path);
+    assert.equal(isProtected(path, config), tier === 'owner', path);
+    assert.equal(matchesAny(path, guardedPaths(config)), tier !== null, path);
+  }
+});
+test('兩級：沒寫 review_paths 或是空的時和以前一樣；萬用字元、docs/agents/ 以外、不是陣列都是設定錯誤', () => {
+  for (const fields of [{}, { review_paths: [] }]) {
+    const { config, errors } = parsed({ protected_paths: ['hooks/**'], ...fields });
+    assert.deepEqual(errors, []);
+    assert.deepEqual(guardedPaths(config), config.protected_paths);
+    assert.equal(tierOf('docs/agents/a.md', config), null);
+    assert.equal(tierOf('hooks/a.sh', config), 'owner');
+  }
+  for (const review of [['docs/agents/**'], ['docs/agents/?.md'], ['bin/check'], ['scripts/x.mjs'], ['docs/agents/../../bin/check'], 'docs/agents/a.md', [1]]) assert.ok(parsed({ protected_paths: [], review_paths: review }).errors.length, JSON.stringify(review));
+});
+test('本 repo 的分級：只有這三個檔在第二級，其他 docs/agents/ 與重要的檔都在第一級', () => {
+  const { config, errors } = parseConfig(readFileSync(join(ROOT, '.github/cloud-flow.json'), 'utf8'));
+  assert.deepEqual(errors, []);
+  // 第二級一定逐檔列在設定檔裡，所以看清單就夠，不必掃資料夾。
+  assert.deepEqual(config.review_paths.filter(path => tierOf(path, config) === 'review').sort(), ['docs/agents/domain.md', 'docs/agents/issue-run-tab-state.md', 'docs/agents/workflow-templates.json']);
+  const templates = 'skills/engineering/setup-workflow/templates';
+  for (const path of ['.github/workflows/checks.yml', '.githooks/pre-commit', '.claude/settings.json', 'CLAUDE.md', 'bin/check', 'hooks/x.sh', 'docs/adr/0006-cloud-flow.md', 'scripts/cloud/coordinator.mjs', 'scripts/cloud-sync.mjs', 'scripts/land.mjs', 'scripts/gh-tracker.mjs', `${templates}/land.mjs`, `${templates}/gh-tracker.mjs`, `${templates}/claude-hook-main-checkout.mjs`]) assert.equal(tierOf(path, config), 'owner', path);
+});
+test('第二級的檔寫著擁有者決定範圍、或不存在時檢查失敗', () => {
+  const files = { 'tools/hook.mjs': '', 'docs/agents/a.md': '一般說明\n' };
+  assert.equal(run(repo(files, ['tools/**'], undefined, ['docs/agents/a.md'])).status, 0);
+  const rule = run(repo({ ...files, 'docs/agents/a.md': 'x\n要不要合併只有擁有者能決定\n' }, ['tools/**'], undefined, ['docs/agents/a.md']));
+  assert.equal(rule.status, 1);
+  assert.match(rule.stdout, /^CLOUD_TIER docs\/agents\/a\.md：寫著擁有者決定範圍/);
+  assert.match(run(repo(files, ['tools/**'], undefined, ['docs/agents/none.md'])).stdout, /^CLOUD_TIER docs\/agents\/none\.md：檔案不存在/);
+});
+
+test('symlink 指到的檔：skill 本文是「可以改、合併要問」，同資料夾的程式與其他連結是第一級；和總管的判斷一致', () => {
+  const links = [{ path: '.claude/skills/run', target: '../../skills/run' }, { path: 'hooks/a.sh', target: '../tools/a.sh' }, { path: 'hooks/doc.md', target: '../notes/doc.md' }, { path: '.claude/skills/listed', target: '../../skills/listed' }, { path: 'src/link', target: '../lib' }];
+  const base = parsed({ protected_paths: ['hooks/**', '.claude/**', 'skills/listed/**'], review_paths: ['docs/agents/a.md'] }).config;
+  const config = withLinks(base, links);
+  const tiers = { 'skills/run/SKILL.md': 'skill', 'skills/run/deep/B.md': 'skill', 'skills/run/templates/x.py': 'owner', 'skills/run/x.sh': 'owner', 'tools/a.sh': 'owner', 'notes/doc.md': 'owner', 'skills/listed/SKILL.md': 'owner', '.claude/skills/run': 'owner', 'docs/agents/a.md': 'review', 'lib/x.md': null, 'skills/other/SKILL.md': null };
+  for (const [path, tier] of Object.entries(tiers)) {
+    assert.equal(tierOf(path, config), tier, path);
+    const { files } = classifyHits({ files: [{ filename: path }], complete: true, headModes: new Map(), mainLinks: links }, guardedPaths(base));
+    assert.equal(files.length > 0, tier !== null, `總管對 ${path}`);
+  }
+});
+test('本 repo 的 skill symlink：hook 從主線讀到，本文可以改、程式不行', () => {
+  const config = withLinks(parseConfig(readFileSync(join(ROOT, '.github/cloud-flow.json'), 'utf8')).config, linksOf(ROOT));
+  assert.equal(tierOf('skills/engineering/retro-collect/SKILL.md', config), 'skill');
+  assert.equal(tierOf('skills/engineering/issue-run/templates/pilot_git.py', config), 'owner');
 });

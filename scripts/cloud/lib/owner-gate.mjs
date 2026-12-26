@@ -1,7 +1,9 @@
 // 哪些改動不論審查怎麼說都要問擁有者：決定「檢查、權限、合併」的檔案、鑰匙、測試的刪除與搬移、合併規則本身。
 // 改了就問，連只加註解也一樣：程式分不出一行註解會不會改變執行的內容，也不列舉放寬的寫法來猜。唯一的例外是 Claude 設定檔只差 JSON 排版。
 // 其他保護檔案由審查工作逐檔寫「沒有放寬」；規則見 docs/cloud-flow.md 的「誰決定合併」。
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { guardedPaths, tierOf, withLinks } from './config.mjs';
 import { matchesAny, namesOf } from './paths.mjs';
 
 /** 合併判斷、保護清單比對、主線核對、角色鎖，以及產生它們的工具與設定。 */
@@ -60,10 +62,38 @@ export function testReason(base, head) {
   return all ? null : '認不出這個測試檔的案例，無法確定沒有少測';
 }
 const DECIDES = /只有.{0,12}(?:擁有者|使用者|owner)|(?:擁有者|使用者|owner).{0,16}(?:決定|同意|核准|授權|批准)|(?:ask|only).{0,16}\b(?:owner|human)\b|\b(?:owner|human)\b.{0,16}(?:only|decid|approv|consent)/i;
+/** 寫著「誰能決定」的行。 */
+export const decisions = text => lines(text).filter(line => DECIDES.test(line)).map(line => line.trim());
 /** 改到「誰能決定」的規則。 */
 export function decisionReason(base, head) {
-  const pick = text => lines(text).filter(line => DECIDES.test(line)).map(line => line.trim());
-  return isDeepStrictEqual(pick(base), pick(head)) ? null : '改到「只有擁有者能決定」的規則';
+  return isDeepStrictEqual(decisions(base), decisions(head)) ? null : '改到「只有擁有者能決定」的規則';
+}
+
+/** 範本副本清單：每一項記正本路徑、ron-skills commit 與副本的 sha256（ADR 0001）。 */
+export const MANIFEST = 'docs/agents/workflow-templates.json';
+const TEMPLATES = /^skills\/engineering\/setup-workflow\/templates\/(?!(?:.*\/)?\.\.?\/)[\w./-]+$/;
+/**
+ * 範本副本清單的改動為什麼要問：改到的每一項，副本、正本與記下的 sha256 要一致；不能拿掉還在的副本、換正本，或改清單的其他欄位。
+ * touched 是這個 PR 改到的路徑：清單那一項沒動、但副本或正本動了也要核對。
+ */
+export async function manifestReason(base, head, { touched, read }) {
+  let before, after;
+  try { [before, after] = [JSON.parse(base), JSON.parse(head)]; } catch { return '讀不懂範本副本清單'; }
+  if (![before, after].every(item => item?.copies && typeof item.copies === 'object')) return '讀不懂範本副本清單';
+  const { copies: was, ...rest } = before;
+  const { copies: now, ...others } = after;
+  if (!isDeepStrictEqual(rest, others)) return '改到範本副本清單的其他欄位';
+  for (const path of Object.keys(was)) if (!Object.hasOwn(now, path) && await read(path, 'head') !== null) return `從範本副本清單拿掉還在的 ${path}`;
+  for (const [path, entry] of Object.entries(now)) {
+    const old = Object.hasOwn(was, path) ? was[path] : undefined;
+    if (isDeepStrictEqual(old, entry) && !touched.has(path) && !touched.has(entry?.template)) continue;
+    const { template, commit, sha256, ...extra } = entry ?? {};
+    if (Object.keys(extra).length || !TEMPLATES.test(template ?? '') || !/^[0-9a-f]{40}$/.test(commit ?? '')) return `範本副本清單的 ${path} 格式不對`;
+    if (old && old.template !== template) return `範本副本清單的 ${path} 換了正本`;
+    const [copy, source] = [await read(path, 'head'), await read(template, 'head')];
+    if (typeof copy !== 'string' || copy !== source || createHash('sha256').update(copy).digest('hex') !== sha256) return `範本副本清單的 ${path} 和正本或雜湊對不上`;
+  }
+  return null;
 }
 
 /**
@@ -74,6 +104,9 @@ export function decisionReason(base, head) {
 export async function ownerReasons({ files, opaque, config, links = [], read }) {
   const reasons = opaque.map(path => ({ path, why: '判斷不了改了什麼' }));
   const decisive = [...DECISIVE, ...checkEntries(config)];
+  const guarded = guardedPaths(config);
+  const tiers = withLinks(config, links);
+  const touched = new Set(files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean)));
   for (const file of files) {
     const paths = [file.previous_filename, file.filename].filter(Boolean);
     const [from, to] = [paths[0], file.filename];
@@ -81,21 +114,25 @@ export async function ownerReasons({ files, opaque, config, links = [], read }) 
     const add = why => { if (why) reasons.push({ path: to, why }); };
     const removed = file.status === 'removed';
     const isTest = any(TESTS);
-    const isDecisive = any(decisive) || (!isTest && (any(NAMED) || any(config.protected_paths, paths.filter(path => !/\.md$/i.test(path)))));
+    // 第二級的範本副本清單由程式核對雜湊與正本。
+    const isManifest = paths.length === 1 && to === MANIFEST && tierOf(to, tiers) === 'review';
+    const isDecisive = any(decisive) || (!isTest && !isManifest && (any(NAMED) || any(guarded, paths.filter(path => !/\.md$/i.test(path)))));
+    if (paths.some(path => tierOf(path, tiers) === 'skill')) add('雲端流程會載入的 skill 本文，合併要擁有者同意');
     if (any(RULES)) add('合併規則、總管、角色鎖或它們的設定');
     else if (any(KEYS)) add('看起來和鑰匙有關');
     else if ((removed || paths.length > 1) && (isDecisive || isTest || any(TEST_DIRS))) add('刪除、搬移或改名檢查、hook 或測試');
     else {
       const settings = any(SETTINGS);
       if (isDecisive && !settings) { add('決定檢查、權限或合併的檔案'); continue; }
-      const rule = settings ? settingsReason : isTest ? testReason : any(config.protected_paths) ? decisionReason : null;
+      const rule = settings ? settingsReason : isManifest ? manifestReason : isTest ? testReason : any(guarded) ? decisionReason : null;
       if (!rule) continue;
       const [base, head] = [file.status === 'added' ? null : await read(from, 'base'), removed ? null : await read(to, 'head')];
       if (base === undefined || head === undefined) add('讀不到改動前後的內容');
       else if (settings) add(rule(base, head));
+      else if (isManifest) add(await manifestReason(base, head, { touched, read }));
       else if (base === null) continue;
       else if (isTest && base === head) add('測試檔只改了檔案權限，可能不再執行');
-      else add(rule(base, any(isTest ? TESTS : config.protected_paths, [to]) ? head ?? '' : ''));
+      else add(rule(base, any(isTest ? TESTS : guarded, [to]) ? head ?? '' : ''));
     }
   }
   return reasons;

@@ -10,6 +10,7 @@
 //   --repo、--owner 與 --project（後兩者一起給）只在 dry-run 改讀別的 repo 或 Project；和 --apply 一起給時 exit 2、不呼叫 gh。
 //   --setup-status-field：Status 選項不是 COLUMNS 那七個（依序）時改成那七個（GitHub 會清空每張卡的值，同一次同步補回）；沒帶而選項不符時印
 //   `STATUS_FIELD_MISMATCH <現有選項,…>`、exit 3。
+// 雲端流程的總開關 Issue（.github/cloud-flow.json 的 control_issue）不是要做的單：不加卡、不改既有的卡，也不算進數字。
 // 分欄（columnOf）：已關閉 → 完成；開著的照 bucketOf 的桶對 BUCKET_COLUMN；parent 桶加卡但不設 Status（已設的清掉）；
 //   處理中的單，若它的分支（最後一段以 `<n>-` 開頭的本機或 origin 分支）自己的 commit（不在 main 的）都已在整合分支、至少一個 → 已合入·待上 main。
 //   main 是 origin/main 與本機 main 中存在的，整合分支是本機與 origin 的 pilot/integration 中存在的（任一個含有就算）；兩者可用 --main、--integration 覆寫。
@@ -25,9 +26,10 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { bucketOf, POOL_FIELDS } from './issue-pool.mjs';
+import { bucketOf, controlIssue, POOL_FIELDS } from './issue-pool.mjs';
 import { hostKind, remoteHostname } from './lib/hosts.mjs';
 
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const ADAPTER = fileURLToPath(new URL('../docs/agents/issue-run.md', import.meta.url));
 
 export const COLUMNS = ['Retro 候選', '待討論', '被擋', '可開工', '處理中', '已合入·待上 main', '完成'];
@@ -259,7 +261,9 @@ function main(argv) {
     console.log(`STATUS_FIELD_MISMATCH ${current.join(',')}`);
     throw new ConfigError(`Project ${label} 的 Status 選項不是 ${COLUMNS.join(',')}：先跑 --setup-status-field --apply`);
   }
-  let cards = loadCards(project, repo);
+  const control = repo === tracker.repo ? controlIssue(ROOT) : undefined;
+  const real = ({ number }) => number !== control;
+  let cards = loadCards(project, repo).filter(real);
   if (options.setup) {
     console.log(fieldOk ? 'STATUS_FIELD ok' : `STATUS_FIELD ${current.join(',')} → ${COLUMNS.join(',')}`);
     if (!fieldOk) {
@@ -267,14 +271,14 @@ function main(argv) {
         graphql('mutation($field:ID!,$options:[ProjectV2SingleSelectFieldOptionInput!]){updateProjectV2Field(input:{fieldId:$field,singleSelectOptions:$options}){projectV2Field{... on ProjectV2SingleSelectField{id}}}}',
           { field: project.field.id, options: COLUMNS.map((name, i) => ({ name, color: COLORS[i], description: '' })) });
         project = loadProject(target);
-        cards = loadCards(project, repo);
+        cards = loadCards(project, repo).filter(real);
       } else {
         cards = cards.map(card => ({ ...card, status: null }));
       }
     }
   }
 
-  const openIssues = paginate(cursor => graphql(ISSUES_QUERY, { owner: repoOwner, name: repoName, cursor }).repository.issues);
+  const openIssues = paginate(cursor => graphql(ISSUES_QUERY, { owner: repoOwner, name: repoName, cursor }).repository.issues).filter(real);
   const git = (...args) => run('git', args);
   const refs = git('for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes/origin').split('\n').filter(Boolean);
   const mains = existingRefs(options.mains ?? ['origin/main', 'main']);

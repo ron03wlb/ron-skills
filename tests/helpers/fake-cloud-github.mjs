@@ -2,7 +2,7 @@
 // 每次寫入時鐘前進 1 秒，留言先後因此固定。requests 記下總管送出的每個請求，沒實作的路徑直接丟錯。
 import { createHash } from 'node:crypto';
 import { main } from '../../scripts/cloud/coordinator.mjs';
-import { BOT_LOGIN, CONFIG_PATH, parseConfig } from '../../scripts/cloud/lib/config.mjs';
+import { BOT_LOGIN, CONFIG_PATH, parseConfig, guardedPaths } from '../../scripts/cloud/lib/config.mjs';
 import { GitHub } from '../../scripts/cloud/lib/github.mjs';
 import { format, parse, reviewCode } from '../../scripts/cloud/lib/protocol.mjs';
 import { matchesAny } from '../../scripts/cloud/lib/paths.mjs';
@@ -118,7 +118,7 @@ export class World {
   }
   /** 審查的固定欄位：預設都是「沒有放寬」；files 蓋掉個別檔案的判定。 */
   gates(pr, { owner = 'none', files = {} } = {}) {
-    const globs = parseConfig(JSON.stringify(this.config)).config.protected_paths;
+    const globs = guardedPaths(parseConfig(JSON.stringify(this.config)).config);
     const paths = [...new Set((this.pulls.get(pr)?.files ?? []).flatMap(file => [file.previous_filename, file.filename]).filter(path => path && matchesAny(path, globs)))];
     return [format.ownerGate(owner, '看過整個差異'), ...paths.map(path => format.fileGate(path, files[path] ?? 'none', '條件不變'))].join('\n');
   }

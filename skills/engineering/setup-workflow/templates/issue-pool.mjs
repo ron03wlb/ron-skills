@@ -83,7 +83,7 @@ import { linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, write
 import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { codeHost, projectInDoc, trackerKind } from './lib/hosts.mjs';
+import { codeHost, projectInDoc, remoteHostname, trackerKind } from './lib/hosts.mjs';
 import { worktreeOverlaps } from './worktree-overlap.mjs';
 
 const USAGE = '用法：node scripts/issue-pool.mjs [--repo <專案>] [--stale-hours <h>] [--stale] [--categories <label>,...] [--skip-labels <label>,...] [--integration <分支>] [--pickable-blocked] | claim <n> [--repo <專案>] [--session <id>] [--take-stale] [--integration <分支>] | children <母單> [--repo <專案>] [--ask-prefix <前綴>]... | open-work <n> [--repo <專案>] | view <n> [--repo <專案>] | machine';
@@ -127,10 +127,15 @@ export function controlIssue(dir) {
 }
 /** 總開關 Issue 沒有 `cloud` label（掛了會被當成要做的單），在本機看成有：分桶、分類與相依檢查都和雲端單一樣略過。 */
 export const asCloud = (issues, control) => issues.map(issue => (issue.number === control ? { ...issue, labels: { ...issue.labels, nodes: [...issue.labels.nodes, { name: 'cloud' }] } } : issue));
+/** repoArg（<路徑> 或 <主機>/<路徑>）就是 remote 網址指的專案：整段相同才算，`me/tools` 不是 `acme/tools`；不分大小寫。 */
+export function sameProject(url, repoArg) {
+  const path = url.replace(/^\w+:\/\/[^/]+\//, '').replace(/^(?:[^@/:]+@)?[^/:]+:\/?/, '').replace(/\/$/, '').replace(/\.git$/, '').toLowerCase();
+  return [path, `${remoteHostname(url)}/${path}`].includes(repoArg.toLowerCase());
+}
 /** 目前 checkout 的總開關 Issue；--repo 指到別的 repo 時不適用。 */
 function controlHere(repoArg) {
-  const origin = gitOut('remote', 'get-url', 'origin')?.replace(/\.git$/, '');
-  return repoArg && origin && !origin.endsWith(repoArg) ? undefined : controlIssue(gitOut('rev-parse', '--show-toplevel') ?? '.');
+  const origin = gitOut('remote', 'get-url', 'origin');
+  return repoArg && origin && !sameProject(origin, repoArg) ? undefined : controlIssue(gitOut('rev-parse', '--show-toplevel') ?? '.');
 }
 
 /** GitLab work item 轉成 GitHub 列表的形狀，分桶與排序共用同一套：子項目算 sub-issue，`is_blocked_by`、`blocks` 連結算相依，

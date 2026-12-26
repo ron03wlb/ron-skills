@@ -157,6 +157,22 @@ test('dry-run 依桶分欄：每個桶、母單不設值、已合入／未合入
   assert.equal(r.lines.at(-1), 'PROJECT_SYNC dry-run ron03wlb/7 changes 15');
 });
 
+test('雲端流程的總開關 Issue 略過：不加卡、不改既有的卡，也不算進數字', t => {
+  const control = JSON.parse(readFileSync(new URL('../.github/cloud-flow.json', import.meta.url), 'utf8')).control_issue;
+  assert.ok(control);
+  const plain = fixture(t).sync();
+  for (const card of [false, true]) {
+    const state = baseState();
+    state.issues[control] = { labels: ['cloud-stop'] };
+    if (card) state.project.items.push({ id: `PVTI_${control}`, n: control, status: '被擋' });
+    const f = fixture(t, state);
+    const r = f.sync(['--apply']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.lines.filter(line => /^(?:#|COLUMN|STATUS_LINE)/.test(line)), plain.lines.filter(line => /^(?:#|COLUMN|STATUS_LINE)/.test(line)));
+    assert.equal(f.read().project.items.find(({ n }) => n === control)?.status, card ? '被擋' : undefined);
+  }
+});
+
 test('掛 cloud 的單由雲端流程做，看板放在處理中', () => {
   assert.equal(BUCKET_COLUMN.cloud, '處理中');
   const issue = { number: 1, state: 'OPEN', labels: { nodes: [{ name: 'cloud' }, { name: 'needs-triage' }] } };

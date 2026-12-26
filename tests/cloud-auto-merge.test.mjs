@@ -1,8 +1,9 @@
 // 自動合併（docs/cloud-flow.md 的「誰決定合併」）：合併 job、「可以合併」標籤、逐檔的放寬判定、合併前的重新核對。
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { BOT_LOGIN } from '../scripts/cloud/lib/config.mjs';
-import { decisionReason, ownerReasons, settingsReason, testReason } from '../scripts/cloud/lib/owner-gate.mjs';
+import { MANIFEST, decisionReason, manifestReason, ownerReasons, settingsReason, testReason } from '../scripts/cloud/lib/owner-gate.mjs';
 import { classifyHits, namesOf } from '../scripts/cloud/lib/paths.mjs';
 import { format, parse } from '../scripts/cloud/lib/protocol.mjs';
 import { CONTROL, HOUR, World, auto, session } from './helpers/fake-cloud-github.mjs';
@@ -342,7 +343,7 @@ for (const [name, { main = {}, ...push }] of Object.entries(ASKED)) test(`一定
 });
 
 test('決定檢查、權限或合併的每一種檔案，改了就問；一般檔與保護的 .md 不問', async () => {
-  const config = { check_command: ['node', 'tools/run-checks.mjs'], protected_paths: ['docs/agents/**', 'lib/shared/**'] };
+  const config = { check_command: ['node', 'tools/run-checks.mjs'], protected_paths: ['docs/agents/**', 'lib/shared/**'], review_paths: [] };
   const why = async (path, more = {}) => (await ownerReasons({ files: [{ filename: path, ...more }], opaque: [], config, read: async (p, side) => (side === 'base' ? 'a\n' : 'a\nb\n') })).length;
   for (const path of ['.github/CODEOWNERS', '.github/workflows/a.yml', 'x/action.yaml', 'action.yml', '.claude/settings.json', '.claude/settings.local.json', 'hooks/a', '.githooks/pre-commit', 'bin/check', 'tools/run-checks.mjs', 'a/check-b.py', 'a/claude-hook-b.mjs', 'lib/shared/x.mjs', 'docs/agents/x.json', 'scripts/cloud-sync.mjs', 'a/.env', 'b/secret.txt']) assert.equal(await why(path), 1, path);
   for (const path of ['src/a.mjs', 'docs/agents/a.md', 'docs/a.md', 'tests/helpers/a.mjs', 'bin/other', 'a/check-b.test.mjs']) assert.equal(await why(path), 0, path);
@@ -472,6 +473,95 @@ test('擁有者同意後審查作廢而重審：新的審查沒有疑慮就照�
     assert.equal(pr.labels.has('ready-to-merge'), owner === 'none');
     assert.equal(w.request(7).id === first, owner === 'none');
   }
+});
+
+// ── 第二級保護檔案 ──
+const TIERS = { merge_mode: 'auto', protected_paths: ['hooks/**'], review_paths: ['docs/agents/guide.md', MANIFEST] };
+const guide = { files: [{ filename: 'docs/agents/guide.md' }] };
+const guided = async (options, push = guide, main = { 'docs/agents/guide.md': 'a\n' }) => {
+  const w = new World(TIERS);
+  for (const [path, text] of Object.entries(main)) w.files.set(path, text);
+  w.issue(7);
+  const pr = await w.implement(7, push);
+  const d = await w.startReview(7);
+  w.review(d, 2, 'pass', { gates: w.gates(pr.number, options) });
+  await w.cycle();
+  return { w, pr, d };
+};
+test('第二級：派工列出要逐檔說明的檔；寫「沒有放寬」就自動合併', async () => {
+  const { w, pr } = await guided({}, { ...guide, texts: { 'docs/agents/guide.md': 'b\n' } });
+  assert.ok([...w.bodies(7), ...w.bodies(pr.number)].some(body => parse.dispatch(body) && body.includes('docs/agents/guide.md')));
+  assert.equal(w.merges().length, 1);
+});
+test('第二級：放寬、不確定，或改到擁有者決定的規則就問擁有者', async () => {
+  for (const verdict of ['loosened', 'unsure']) {
+    const { w } = await guided({ files: { 'docs/agents/guide.md': verdict } }, { ...guide, texts: { 'docs/agents/guide.md': 'b\n' } });
+    assert.equal(w.merges().length, 0, verdict);
+    assert.equal(w.request(7).kind, 'merge', verdict);
+  }
+  const { w } = await guided({}, { ...guide, texts: { 'docs/agents/guide.md': 'a\n合併只有擁有者能決定\n' } });
+  assert.equal(w.merges().length, 0);
+});
+test('第二級：漏寫那一行審查就無效；沒列到的 docs/agents/ 檔也要寫', async () => {
+  for (const filename of ['docs/agents/guide.md', 'docs/agents/new.md']) {
+    const w = new World(TIERS);
+    w.issue(7);
+    await w.implement(7, { files: [{ filename, status: 'added' }], texts: { [filename]: 'x\n' } });
+    w.review(await w.startReview(7), 2, 'pass', { gates: format.ownerGate('none', '看過') });
+    await w.cycle();
+    assert.equal(w.merges().length, 0, filename);
+    assert.equal(w.active().filter(({ role }) => role === 'review').length, 1, `${filename} 重審一次`);
+  }
+});
+
+const TEMPLATE = 'skills/engineering/setup-workflow/templates/x.mjs';
+const sha256 = text => createHash('sha256').update(text).digest('hex');
+const entry = (text, fields = {}) => ({ template: TEMPLATE, commit: 'a'.repeat(40), sha256: sha256(text), ...fields });
+const manifest = (copies, fields = {}) => JSON.stringify({ copies, source: 'o/r', ...fields });
+const OLD = { 'scripts/x.mjs': entry('舊') };
+test('範本副本清單：副本、正本與雜湊一致時通過；對不上、拿掉、換正本、改別的欄位都要問', async () => {
+  const reason = (head, tree = { 'scripts/x.mjs': '新', [TEMPLATE]: '新' }, touched = Object.keys(tree)) => manifestReason(manifest(OLD), head, { touched: new Set(touched), read: async path => tree[path] ?? null });
+  assert.equal(await reason(manifest({ 'scripts/x.mjs': entry('新') })), null);
+  assert.equal(await reason(manifest({ ...OLD, 'scripts/y.mjs': entry('新') }), { 'scripts/y.mjs': '新', [TEMPLATE]: '新' }, ['scripts/y.mjs']), null, '新增一項；沒動到的項目不重查');
+  assert.equal(await reason(manifest({}), {}), null, '副本一起刪掉');
+  const asked = {
+    雜湊不對: [manifest({ 'scripts/x.mjs': entry('別的') })],
+    副本和正本不同: [manifest({ 'scripts/x.mjs': entry('新') }), { 'scripts/x.mjs': '新', [TEMPLATE]: '改過' }],
+    副本不存在: [manifest({ 'scripts/x.mjs': entry('新') }), { [TEMPLATE]: '新' }],
+    清單那一項沒跟著改: [manifest({ ...OLD, 'scripts/y.mjs': entry('新') }), { 'scripts/x.mjs': '新', 'scripts/y.mjs': '新', [TEMPLATE]: '新' }],
+    拿掉還在的副本: [manifest({})],
+    換正本: [manifest({ 'scripts/x.mjs': entry('新', { template: TEMPLATE.replace('x.mjs', 'y.mjs') }) }), { 'scripts/x.mjs': '新', [TEMPLATE.replace('x.mjs', 'y.mjs')]: '新' }],
+    正本在別的地方: [manifest({ ...OLD, 'scripts/y.mjs': entry('新', { template: 'src/y.mjs' }) }), { 'scripts/y.mjs': '新', 'src/y.mjs': '新' }],
+    正本路徑往上跳: [manifest({ ...OLD, 'scripts/y.mjs': entry('新', { template: `${TEMPLATE}/../../y.mjs` }) }), { 'scripts/y.mjs': '新', [`${TEMPLATE}/../../y.mjs`]: '新' }],
+    多出欄位: [manifest({ 'scripts/x.mjs': entry('新', { skip: true }) })],
+    commit格式: [manifest({ 'scripts/x.mjs': entry('新', { commit: 'HEAD' }) })],
+    其他欄位: [manifest(OLD, { source: 'x/y' }), {}],
+    空項目: [manifest({ ...OLD, 'scripts/y.mjs': null }), {}],
+    不是JSON: ['{'], 沒有copies: ['{}'],
+  };
+  for (const [name, args] of Object.entries(asked)) assert.ok(await reason(...args), name);
+});
+test('範本副本清單：整條流程裡一致就自動合併，對不上就問擁有者並寫明是哪一項', async () => {
+  const files = [MANIFEST, 'scripts/x.mjs', TEMPLATE].map(filename => ({ filename }));
+  const main = { [MANIFEST]: manifest(OLD), 'scripts/x.mjs': '舊', [TEMPLATE]: '舊' };
+  const texts = { [MANIFEST]: manifest({ 'scripts/x.mjs': entry('新') }), 'scripts/x.mjs': '新', [TEMPLATE]: '新' };
+  assert.equal((await guided({}, { files, texts }, main)).w.merges().length, 1);
+  const { w } = await guided({}, { files, texts: { ...texts, 'scripts/x.mjs': '偷改' } }, main);
+  assert.equal(w.merges().length, 0);
+  assert.ok(w.bodies(7).join('\n').includes('scripts/x.mjs 和正本或雜湊對不上'));
+});
+
+test('.claude/skills 以 symlink 指到的 skill 本文：審查寫沒有放寬，合併仍問擁有者', async () => {
+  const w = new World({ merge_mode: 'auto', protected_paths: ['.claude/**'] });
+  w.mainTree.set('.claude/skills/run', { mode: '120000', target: '../../skills/run' });
+  w.files.set('skills/run/SKILL.md', 'a\n');
+  w.issue(7);
+  const pr = await w.implement(7, { files: [{ filename: 'skills/run/SKILL.md' }], texts: { 'skills/run/SKILL.md': 'b\n' } });
+  w.review(await w.startReview(7), 2, 'pass', { gates: `${w.gates(pr.number)}\n${format.fileGate('skills/run/SKILL.md', 'none', '只改措辭')}` });
+  await w.cycle();
+  assert.equal(w.merges().length, 0);
+  assert.equal(w.request(7).kind, 'merge');
+  assert.ok(w.bodies(7).join('\n').includes('skills/run/SKILL.md：雲端流程會載入的 skill 本文'));
 });
 
 // ── 是誰做的 ──

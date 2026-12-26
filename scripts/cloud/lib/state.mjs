@@ -1,5 +1,5 @@
 // 每次決定之前重新讀的全部狀態：開著的雲端單、最近關閉而還沒收尾的、留言、PR、檢查。不依賴觸發這次執行的事件內容，也不留任何本機狀態。
-import { CONFIG_PATH, LABELS } from './config.mjs';
+import { CONFIG_PATH, LABELS, guardedPaths } from './config.mjs';
 import { checkPaths, ownerReasons } from './owner-gate.mjs';
 import { classifyHits, matchesAny, namesOf } from './paths.mjs';
 import { isBot, parse } from './protocol.mjs';
@@ -175,7 +175,7 @@ export class Store {
     const { files: protectedFiles, opaque } = classifyHits({
       files, complete: complete && main !== null, mainLinks: main ?? [],
       headModes: head && new Map([...head].map(([path, { mode }]) => [path, mode])),
-    }, config.protected_paths);
+    }, guardedPaths(config));
     // 改名的檔新舊路徑都算，symlink 指到的檔用每個名稱比對；清單不完整時當成什麼都可能改到。
     const touches = globs => globs.length > 0 && (!complete || files.some(file => [file.filename, file.previous_filename].some(path => path && namesOf(path, main ?? []).some(name => matchesAny(name, globs)))));
     const checks = config.checks_mode === 'github' ? await githubChecks(gh, { sha, base, workflowOnMain: path => this.onMain(path, mainSha) }) : null;

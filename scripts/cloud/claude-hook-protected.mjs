@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Claude Code PreToolUse hook（Edit|Write|Bash 與 mcp__github__.*）：雲端 session 不能改、也不能提交或推送保護檔案（.github/cloud-flow.json 的 protected_paths）；
+// Claude Code PreToolUse hook（Edit|Write|Bash 與 mcp__github__.*）：雲端 session 不能改、也不能提交或推送第一級保護檔案（.github/cloud-flow.json 的 protected_paths）；第二級（review_paths）可以改，由審查逐檔說明；
 // 接手派工之後另依角色擋下越界的動作（lib/role-lock.mjs）：合併、推 main、手寫固定格式，審查等角色另外不能改檔、提交、推送。
 // 只在 CLAUDE_CODE_REMOTE=true 時動作，本機行為不變。擋下時 exit 2，stderr 說明；其他 exit 0。
 // Bash 分兩層：從指令找出真正會寫入的路徑（lib/shell-writes.mjs），碰到保護檔案就擋，只讀的放行；
@@ -11,7 +11,7 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CONFIG_PATH, isProtected, parseConfig } from './lib/config.mjs';
+import { CONFIG_PATH, isProtected, parseConfig, withLinks } from './lib/config.mjs';
 import { readRole, roleReason } from './lib/role-lock.mjs';
 import { ANY, shellWrites } from './lib/shell-writes.mjs';
 
@@ -147,6 +147,13 @@ export function blocked({ tool_name: tool, tool_input: input = {}, cwd = process
   return roleReason({ tool, role, commands, writes }, roleTools);
 }
 
+/** 主線上的 symlink [{ path, target }]，和總管讀的是同一份；沒有 origin/HEAD 時看目前的 commit。 */
+export function linksOf(root) {
+  const ref = ['origin/HEAD', 'origin/main', 'HEAD'].find(name => git(root, 'rev-parse', '--verify', '--quiet', `${name}^{commit}`));
+  const tree = ref && git(root, 'ls-tree', '-r', '-z', '--full-tree', ref);
+  return (tree ?? '').split('\0').flatMap(line => { const m = line.match(/^120000 blob (\w+)\t([\s\S]+)$/); return m ? [{ path: m[2], target: git(root, 'cat-file', 'blob', m[1]) ?? '' }] : []; });
+}
+
 /** 角色鎖要用的查詢。 */
 const roleTools = {
   repoPath(path, dir) {
@@ -163,6 +170,6 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
   try { input = JSON.parse(readFileSync(0, 'utf8')); } catch { input = {}; }
   const root = fileURLToPath(new URL('../..', import.meta.url));
   const text = git(root, 'show', `origin/HEAD:${CONFIG_PATH}`) ?? (() => { try { return readFileSync(join(root, CONFIG_PATH), 'utf8'); } catch { return ''; } })();
-  const reason = blocked(input, parseConfig(text).config, readRole());
+  const reason = blocked(input, withLinks(parseConfig(text).config, linksOf(root)), readRole());
   if (reason) { console.error(reason); process.exitCode = 2; }
 }
