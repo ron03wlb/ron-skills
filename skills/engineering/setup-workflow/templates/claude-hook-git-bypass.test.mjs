@@ -1879,15 +1879,14 @@ test('heredocBacktickReason：#498 的案例（從 zsh-equals 搬來）：未加
   ]) assert.equal(heredocBacktickReason(command), null, command);
 });
 
-// #939 讓 zsh-equals 不再報這類 here-doc；底線把它帶回來，兩支都會拒絕，這是接受的代價。
-test('hook：F499 由 git-bypass 拒絕並給改法，zsh-equals 的底線也會拒絕', () => {
+// #939 讓 zsh-equals 不再報這類 here-doc，它的底線也已解除（#1088、#1089），只剩 git-bypass 拒絕。
+test('hook：F499 由 git-bypass 拒絕並給改法，zsh-equals 放行', () => {
   const denied = hook(JSON.stringify({ tool_input: { command: F499 } }), ARGS);
   assert.equal(denied.status, 2);
   assert.ok(denied.stderr.includes("here-doc 分隔字沒加引號（<<EOF）"), denied.stderr);
   const zsh = spawnHook('node', [fileURLToPath(new URL('./claude-hook-zsh-equals.mjs', import.meta.url))],
     { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: F499 } }), encoding: 'utf8', env: { ...process.env, SHELL: '/bin/zsh' } });
-  assert.equal(zsh.status, 2, zsh.stderr);
-  assert.match(zsh.stderr, /底線的舊版判定/);
+  assert.equal(zsh.status, 0, zsh.stderr);
 });
 
 // #939 review 第 1 輪：zsh-equals 原本對 `<<-END` 提示 `<<-'END'`；搬過來後改法要保留 `-`，否則 tab 縮排的結尾對不上。
@@ -2388,9 +2387,14 @@ for (const [label, change, message] of [
   });
 }
 
-// 長度要遠超過 3 秒跑得完的量：100 KB 在舊版約 3 秒，機器快一點就跑完、照判定放行（2.9 秒時失敗過）。
-test('底線跑不完的 200 KB 指令在上限內拒絕，不等到 hook 逾時', () => {
-  const { status, stderr } = hook(JSON.stringify({ tool_input: { command: `x ${'-e "a" '.repeat(28_000)}` } }));
+// 真正的底線跑這條 100 KB 指令約 3 秒，拿正式的 3 秒上限來比就時過時不過（#1100）：只在複製品把上限改成 10 毫秒，差三百倍，結果不看電腦快慢。
+// 正式的 3 秒由上面「底線不停止時拒絕」守住。
+test('底線跑不完的 100 KB 指令在上限內拒絕，不等到 hook 逾時', () => {
+  const copy = hookCopy('floor-short-limit', floor => {
+    const file = join(floor, 'run.mjs');
+    writeFileSync(file, readFileSync(file, 'utf8').replace('FLOOR_TIMEOUT_MS = 3000;', 'FLOOR_TIMEOUT_MS = 10;'));
+  });
+  const { status, stderr } = spawnHook('node', [copy], { input: JSON.stringify({ tool_input: { command: `x ${'-e "a" '.repeat(14_000)}` } }), encoding: 'utf8', cwd: outsideRepo });
   assert.equal(status, 2);
-  assert.match(stderr, /3 秒內沒有跑完.*Write/);
+  assert.match(stderr, /0\.01 秒內沒有跑完.*Write/);
 });

@@ -2,9 +2,9 @@
 // Bash hook 的底線判定：新版判定放行後，再把同一份輸入原封不動交給凍結的舊版主程式跑一次，舊版會擋的就擋。
 // 「舊版擋的新版一定擋」靠這個結構成立，不靠逐類比對；新版只能多擋，不能少擋。
 //
-// 凍結：git-bypass.mjs、zsh-equals.mjs、lib/shell-quote.mjs 是 ron-skills 歷史裡的原檔，一個位元組都不改（格式化、改註解也不行）。
-// 以後改新版判定時不要動它們，也不要為了誤擋去改：舊版的誤擋是接受的代價。claude-hook-git-bypass.test.mjs 與 claude-hook-zsh-equals.test.mjs
-// 比對 git blob 雜湊（`git hash-object <檔>` 可手動核對）。它們自帶 lib/shell-quote.mjs，新版改 templates/lib/ 不影響底線。
+// 凍結：git-bypass.mjs 是 ron-skills 歷史裡的原檔，一個位元組都不改（格式化、改註解也不行）。
+// 以後改新版判定時不要動它，也不要為了誤擋去改：舊版的誤擋是接受的代價。claude-hook-git-bypass.test.mjs
+// 比對 git blob 雜湊（`git hash-object <檔>` 可手動核對）。claude-hook-zsh-equals.mjs 原本也有一份，使用者決定解除（#1088、#1089）。
 //
 // 在同一個行程執行（多約 5 ms；另開行程或 worker 要多 20～40 ms）。舊版主程式自己讀 fd 0、寫 stderr、process.exit(2)，
 // 這裡只換掉 fd 0 的內容與 argv[1]。丟例外、缺檔、逾時、沒讀到輸入都 exit 2：Claude Code 只在 exit 2 才拒絕，其他非零等於放行。
