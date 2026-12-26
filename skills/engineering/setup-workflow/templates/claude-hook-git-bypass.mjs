@@ -85,6 +85,9 @@
 // 用法：node scripts/claude-hook-git-bypass.mjs [--long-wait <spec>]… [--whole-output <spec>]… [--exit-gate <script 名稱>]… [--background-only <spec>]…
 //   spec 是「script 名稱[ 旗標]」，例如 `watch.mjs` 或 `queue.mjs --wait`：帶旗標時同段指令要有該旗標才算。不帶時只攔 git 繞過。
 // stdin 是 hook JSON（tool_input.command、tool_input.run_in_background）；命中時 exit 2，stderr 交回 agent；其他情況 exit 0 不輸出。
+// 底線（hook-floor/）：這裡的判定放行後，主程式再跑一次凍結的舊版 hook，舊版會擋的照樣擋；所以改這裡的判定只會影響「多擋」，不會少擋。
+//   不要改 hook-floor/ 的檔（原因與核對方式見 hook-floor/run.mjs）。各 export 只是新版判定，整支 hook 的結果要以行程的 exit code 為準。
+// copy-templates: requires hook-floor/run.mjs hook-floor/git-bypass.mjs
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -2765,11 +2768,17 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   let command = '';
   let runInBackground;
   let hookInput;
+  let raw;
   try {
-    hookInput = JSON.parse(readFileSync(0, 'utf8'));
+    raw = readFileSync(0, 'utf8');
+    hookInput = JSON.parse(raw);
     command = hookInput?.tool_input?.command ?? '';
     runInBackground = hookInput?.tool_input?.run_in_background;
-  } catch { process.exit(0); }
+    if (typeof command !== 'string') throw new TypeError('command 不是字串');
+  } catch (err) {
+    process.stderr.write(`拒絕：hook 讀不懂輸入（${err?.name ?? 'Error'}），判斷不了要執行什麼。\n`);
+    process.exit(2);
+  }
   // 分析丟例外（遞迴 parser 遇到極深的巢狀引號會 RangeError）時，行程會 exit 1；Claude Code 只在 exit 2 才拒絕，exit 1 等於放行。
   // 所以分析的任何例外都改成拒絕（#959）。deny 的 process.exit(2) 不是例外，照舊結束。
   try {
@@ -2863,6 +2872,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     }
   } catch (err) {
     process.stderr.write(`拒絕：指令形狀超出 hook 能解析的範圍（${err?.name ?? 'Error'}）；拆成較短的指令或改寫巢狀引號後重送。（#959）\n`);
+    process.exit(2);
+  }
+  // 底線：放行之前一定要跑到這裡；上面不可以有 process.exit(0)。
+  try {
+    const { runFloor } = await import('./hook-floor/run.mjs');
+    runFloor(new URL('./hook-floor/git-bypass.mjs', import.meta.url), raw);
+  } catch (err) {
+    process.stderr.write(`拒絕：底線判定載入失敗（${err?.code ?? err?.name ?? 'Error'}），以 copy-templates.mjs 重新複製這支 hook，連同 hook-floor/ 一起帶入。\n`);
     process.exit(2);
   }
 }

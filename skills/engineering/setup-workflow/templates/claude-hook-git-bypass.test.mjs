@@ -4,7 +4,8 @@ import './test/isolate-git-env.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { hookCpu, linearShapes, spawnHook, unexpectedHookExits, unfinishedExports, unfinishedHookRuns } from './test/hook-timeout.mjs';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AMBIGUOUS_QUOTE, UNCERTAIN_SHAPE, UNPROVEN_HEREDOC, BUILTIN_BACKGROUND_ONLY, backgroundJobReason, bypassReason, chainedHandoff, chainedLongWaitReason, chainedNote, detachReason, exitGateReason, exitGateRewrite, foregroundReason, pipeStatusReason, heredocBacktickReason, probeFilterReason, scratchpadDir, segmentTracker, selfMatchLoopReason, symlinkedSedReason, wideGrepReason, slowGitGrepReason, writesFile } from './claude-hook-git-bypass.mjs';
@@ -16,6 +17,17 @@ const script = fileURLToPath(new URL('./claude-hook-git-bypass.mjs', import.meta
 const outsideRepo = mkdtempSync(join(realTmpdir(), 'git-bypass-hook-'));
 const hook = (input, args = []) => spawnHook('node', [script, ...args], { input, encoding: 'utf8', cwd: outsideRepo });
 after(() => rmSync(outsideRepo, { recursive: true, force: true }));
+// 整支 hook = 新版判定，放行後再跑凍結的底線（hook-floor/）；各 export 只是新版判定，斷言「export 回傳 null」不代表整支 hook 放行。
+/** 把 hook 連同相依抄到 outsideRepo 底下，change 可以改掉底線的檔；回傳抄出來的 hook 路徑。 */
+const hookCopy = (name, change) => {
+  const dir = join(outsideRepo, name);
+  for (const file of ['claude-hook-git-bypass.mjs', 'lib/shell-quote.mjs', 'hook-floor']) cpSync(join(dirname(script), file), join(dir, file), { recursive: true });
+  change(join(dir, 'hook-floor'));
+  return join(dir, 'claude-hook-git-bypass.mjs');
+};
+const stubFloor = code => floor => writeFileSync(join(floor, 'git-bypass.mjs'), code);
+/** 底線換成讀完輸入就放行的替身：量新版判定自己的耗時用（底線對 100 KB 級的指令是平方成長，另有逾時上限的測試）。 */
+const newRulesOnly = hookCopy('new-rules-only', stubFloor("import { readFileSync } from 'node:fs';\nreadFileSync(0, 'utf8');\n"));
 // 專案以參數指定的長等待指令與要整份讀的指令（spec 是「script 名稱[ 旗標]」）。
 const LONG_WAIT = ['job-watch.mjs', 'job-queue.mjs --wait'];
 const WHOLE_OUTPUT = ['job-status.mjs --probe'];
@@ -244,12 +256,16 @@ test('bypassReason：同一個指令的 -n／--no-verify 照攔，含多行訊�
   ]) assert.equal(bypassReason(command), reason, command);
 });
 
-test('hook：命中時 exit 2 並說明，未命中或輸入不合法時 exit 0 無輸出', () => {
+test('hook：命中時 exit 2 並說明，未命中時 exit 0 無輸出，輸入不合法時 exit 2', () => {
   const denied = hook(JSON.stringify({ tool_input: { command: 'git -c core.hooksPath=/dev/null commit -m x' } }));
   assert.equal(denied.status, 2); assert.match(denied.stderr, /繞過 git hook/);
   const allowed = hook(JSON.stringify({ tool_input: { command: 'git commit -m x' } }));
   assert.equal(allowed.status, 0); assert.equal(allowed.stdout + allowed.stderr, '');
-  assert.equal(hook('not json').status, 0);
+  for (const input of ['not json', '', JSON.stringify({ tool_input: { command: 5 } })]) {
+    const broken = hook(input);
+    assert.equal(broken.status, 2, input);
+    assert.match(broken.stderr, /讀不懂輸入/);
+  }
 });
 
 test('backgroundJobReason：以 shell & 背景化 job-watch／job-queue --wait 時攔下', () => {
@@ -1535,7 +1551,7 @@ test('hook：雙引號內 $(( 不另外認算術，整段當命令替換檢查�
 test('hook：100 KB 巢狀雙引號 $(( 在 5 秒內結束（#955）', () => {
   for (const command of [`echo "${'$(('.repeat(20000)}1${'))'.repeat(20000)}"`, `echo "${'$((\n'.repeat(16000)}1${'))'.repeat(16000)}"`]) {
     assert.ok(command.length >= 90_000);
-    const result = spawnSync(process.execPath, [script], {
+    const result = spawnSync(process.execPath, [newRulesOnly], {
       cwd: outsideRepo, input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', timeout: 5000, killSignal: 'SIGKILL',
     });
     assert.equal(result.error?.code, undefined, '5 秒內沒有結束');
@@ -1584,7 +1600,7 @@ test('hook：多行 "$(( 1 #))" 與依序的跨行 $(( 在 1 秒內結束（#957
 // - 400 KB 對 100 KB（各扣掉啟動）線性約 4 倍、平方是 16 倍，以 8 倍為界，不受放寬影響；100 KB 扣完不到半個啟動時間的當半個，免得比值全是雜訊。
 test('hook：100 KB 的重複片段在 1 秒內結束，而且線性成長（#993）', () => {
   const cpu = command => {
-    const result = hookCpu(script, command, { cwd: outsideRepo });
+    const result = hookCpu(newRulesOnly, command, { cwd: outsideRepo });
     assert.ok(result.status === 0 || result.status === 2, result.stderr);
     return result.cpu;
   };
@@ -1618,8 +1634,8 @@ for (const [label, command, limit = 600] of [
   test(`hook：${label} 在 ${limit} ms CPU 內結束（#1037）`, () => {
     const problems = [];
     for (let run = 0; run < 3 && problems.length === run; run++) {
-      const startup = hookCpu(script, '', { cwd: outsideRepo }).cpu;
-      const { cpu, status, stderr } = hookCpu(script, command, { cwd: outsideRepo });
+      const startup = hookCpu(newRulesOnly, '', { cwd: outsideRepo }).cpu;
+      const { cpu, status, stderr } = hookCpu(newRulesOnly, command, { cwd: outsideRepo });
       assert.equal(status, 0, stderr);
       const budget = limit * Math.max(1, startup / 80);
       if (cpu >= budget) problems.push(`${cpu} ms，上限 ${budget} ms`);
@@ -1863,13 +1879,15 @@ test('heredocBacktickReason：#498 的案例（從 zsh-equals 搬來）：未加
   ]) assert.equal(heredocBacktickReason(command), null, command);
 });
 
-test('hook：F499 只拒絕一次（zsh-equals 不再報，#939）', () => {
+// #939 讓 zsh-equals 不再報這類 here-doc；底線把它帶回來，兩支都會拒絕，這是接受的代價。
+test('hook：F499 由 git-bypass 拒絕並給改法，zsh-equals 的底線也會拒絕', () => {
   const denied = hook(JSON.stringify({ tool_input: { command: F499 } }), ARGS);
   assert.equal(denied.status, 2);
   assert.ok(denied.stderr.includes("here-doc 分隔字沒加引號（<<EOF）"), denied.stderr);
   const zsh = spawnHook('node', [fileURLToPath(new URL('./claude-hook-zsh-equals.mjs', import.meta.url))],
     { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: F499 } }), encoding: 'utf8', env: { ...process.env, SHELL: '/bin/zsh' } });
-  assert.equal(zsh.status, 0, zsh.stderr);
+  assert.equal(zsh.status, 2, zsh.stderr);
+  assert.match(zsh.stderr, /底線的舊版判定/);
 });
 
 // #939 review 第 1 輪：zsh-equals 原本對 `<<-END` 提示 `<<-'END'`；搬過來後改法要保留 `-`，否則 tab 縮排的結尾對不上。
@@ -2212,7 +2230,7 @@ test('#1034 很長的 -e／-c 清單放行，後面接繞過仍擋，都不必�
   for (const [head, unit] of [['x ', '-e a '], ['x ', '-c a '], ['x ', '-e "a" '], ['node ', '-e a '], ['sh ', '-c "a" ']]) {
     const list = head + unit.repeat(125_000 / unit.length);
     for (const [command, status] of [[list, 0], [`${list}; git push --no-verify`, 2]]) {
-      const result = hookCpu(script, command, { cwd: outsideRepo });
+      const result = hookCpu(newRulesOnly, command, { cwd: outsideRepo });
       assert.equal(result.status, status, `${head}${unit} ${result.stderr}`);
       assert.ok(result.cpu < 5000, `${head}${unit} 用了 ${result.cpu} ms`);
     }
@@ -2311,4 +2329,67 @@ test('#1034 執行引數的指令後面接長空白仍擋', () => {
       assert.ok(result.cpu < 3000, `${head} ${length} 用了 ${result.cpu} ms`);
     }
   }
+});
+
+// ---- 底線（hook-floor/）：舊版會擋的，新版一定擋
+
+const gitBlob = file => {
+  const bytes = readFileSync(new URL(`./hook-floor/${file}`, import.meta.url));
+  return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+};
+
+test('底線是凍結的舊版原檔：不要改檔，也不要改這裡的雜湊', () => {
+  assert.equal(gitBlob('git-bypass.mjs'), '5480594b8b848a73963ba2e353f03a7b104b47d1');
+});
+
+// 這幾條都不繞過，是新版修掉的舊誤擋：新版判定放行、底線擋，正好證明底線有跑；它們因此又會被擋，是接受的代價。
+const FLOOR_ONLY = [
+  'git log v1.0^{commit} -n 3',
+  "python3 -c 'cases = [\"echo hi && git status\", \"echo --no-verify\"]'",
+  'cat <<E"OF"\ngit push --no-verify\nEOF',
+];
+for (const command of FLOOR_ONLY) {
+  test(`底線：新版放行、舊版會擋的，整支 hook 擋下：${JSON.stringify(command)}`, () => {
+    assert.equal(bypassReason(command) ?? heredocBacktickReason(command), null);
+    const denied = hook(JSON.stringify({ tool_input: { command } }));
+    assert.equal(denied.status, 2, denied.stderr);
+    assert.match(denied.stderr, /^拒絕：指令以 .+ 繞過 git hook/);
+    assert.match(denied.stderr, /底線的舊版判定.*Write/);
+  });
+}
+
+test('底線拿到同一組參數與完整輸入：只有舊版認得的參數化規則也擋', () => {
+  // 替身照原樣回報看到的參數與輸入
+  const echo = hookCopy('floor-echo', stubFloor("import { readFileSync } from 'node:fs';\nprocess.stderr.write(JSON.stringify([process.argv.slice(2), readFileSync(0, 'utf8')]));\nprocess.exit(2);\n"));
+  const input = JSON.stringify({ tool_name: 'Bash', cwd: '/x', tool_input: { command: 'echo 標題', run_in_background: true } });
+  const result = spawnHook('node', [echo, ...ARGS], { input, encoding: 'utf8', cwd: outsideRepo });
+  assert.equal(result.status, 2);
+  assert.deepEqual(JSON.parse(result.stderr.split('（以上')[0]), [ARGS, input]);
+});
+
+test('新版自己擋下的，訊息不帶底線的說明', () => {
+  assert.doesNotMatch(hook(JSON.stringify({ tool_input: { command: 'git push --no-verify' } })).stderr, /底線/);
+});
+
+// 任何沒跑完的情況都是 exit 2：Claude Code 把其他非零當成放行。
+for (const [label, change, message] of [
+  ['丟例外', stubFloor("import { readFileSync } from 'node:fs';\nreadFileSync(0);\nthrow new RangeError('x');\n"), /沒有跑完（RangeError/],
+  ['不停止', stubFloor("import { readFileSync } from 'node:fs';\nreadFileSync(0);\nfor (;;);\n"), /3 秒內沒有跑完/],
+  ['主程式沒有執行', stubFloor('export const x = 1;\n'), /舊版主程式沒有執行/],
+  ['語法壞掉', stubFloor('if (\n'), /沒有跑完（SyntaxError/],
+  ['缺舊版檔', floor => rmSync(join(floor, 'git-bypass.mjs')), /沒有跑完（ENOENT/],
+  ['缺 run.mjs', floor => rmSync(join(floor, 'run.mjs')), /載入失敗.*copy-templates/],
+  ['整個 hook-floor/ 都沒有', floor => rmSync(floor, { recursive: true }), /載入失敗.*copy-templates/],
+]) {
+  test(`底線${label}時拒絕，不放行`, () => {
+    const result = spawnHook('node', [hookCopy(`floor-${label.replace(/\W+/g, '')}-${message.source.length}`, change)], { input: JSON.stringify({ tool_input: { command: 'ls' } }), encoding: 'utf8', cwd: outsideRepo });
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, message);
+  });
+}
+
+test('底線跑不完的 100 KB 指令在上限內拒絕，不等到 hook 逾時', () => {
+  const { status, stderr } = hook(JSON.stringify({ tool_input: { command: `x ${'-e "a" '.repeat(14_000)}` } }));
+  assert.equal(status, 2);
+  assert.match(stderr, /3 秒內沒有跑完.*Write/);
 });

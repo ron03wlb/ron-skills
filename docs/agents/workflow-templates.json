@@ -97,8 +97,8 @@
     },
     "scripts/claude-hook-zsh-equals.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-zsh-equals.mjs",
-      "commit": "ccb6caaeadec4b2957ac7a0503498af897751a99",
-      "sha256": "6b99125ded53b2733953a9a21bd56500b0c267c9d904a5b7b3f9dcb7ca937fec"
+      "commit": "4c51b377d1b38e5a2d7e0f80fa3e736d78bc39f3",
+      "sha256": "f8f781b2c8432db40ce8c47025a56d948aacc19284b03b3eb69b6b8200d630c0"
     },
     "scripts/doc-excerpt.mjs": {
       "template": "skills/engineering/setup-workflow/templates/doc-excerpt.mjs",
@@ -124,6 +124,21 @@
       "template": "skills/engineering/setup-workflow/templates/hook-acceptance.mjs",
       "commit": "7481d67665425094ea1ae085f1f631120c7ccbe1",
       "sha256": "731781104b163f3815e4982f80fe7eca366dc96859d192ca92289836d165d60d"
+    },
+    "scripts/hook-floor/lib/shell-quote.mjs": {
+      "template": "skills/engineering/setup-workflow/templates/hook-floor/lib/shell-quote.mjs",
+      "commit": "4c51b377d1b38e5a2d7e0f80fa3e736d78bc39f3",
+      "sha256": "d5700b2ff787cc9f8a7e040da0835c574a4d8936eef4909673a31077501ca687"
+    },
+    "scripts/hook-floor/run.mjs": {
+      "template": "skills/engineering/setup-workflow/templates/hook-floor/run.mjs",
+      "commit": "4c51b377d1b38e5a2d7e0f80fa3e736d78bc39f3",
+      "sha256": "e22ce43b7fb1fb16780757f6dfac984203a1fa426401ed1f2b99a94054bb5ca7"
+    },
+    "scripts/hook-floor/zsh-equals.mjs": {
+      "template": "skills/engineering/setup-workflow/templates/hook-floor/zsh-equals.mjs",
+      "commit": "4c51b377d1b38e5a2d7e0f80fa3e736d78bc39f3",
+      "sha256": "217cbdd62ece4cc6bc7f2f56121167ff7ea07c0530fa08adf42834fc98246688"
     },
     "scripts/issue-pool.mjs": {
       "template": "skills/engineering/setup-workflow/templates/issue-pool.mjs",
