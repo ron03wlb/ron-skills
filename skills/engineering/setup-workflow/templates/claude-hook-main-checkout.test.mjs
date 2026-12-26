@@ -151,6 +151,37 @@ test('Bash：[[ … ]]、(( … ))、$(( … )) 裡的 < 與 > 不是重導向�
   ]) assert.equal(bash(command).status, 2, command);
 });
 
+// #1112：括號藏在引號、跳脫、註解裡時 zsh（部分 bash 也是）把 `((` 當子 shell 執行，真的會寫檔；以前整段當算式略過。
+test('Bash：(( … )) 與 $(( … )) 不確定是算式時照子 shell 解析，裡面的重導向照擋；算式照常放行（#1112）', () => {
+  const { main } = fixture();
+  const bash = command => hook(JSON.stringify({ tool_name: 'Bash', cwd: main, tool_input: { command } }));
+  for (const command of [
+    "((echo '(' > new.md))",
+    "((echo ')(' > new.md))",
+    "((echo ')' ; echo hi > new.md))",
+    '((echo "(" > new.md))',
+    '((echo \\( > new.md))',
+    "((echo `echo '('` > new.md))",
+    '((echo ${x:-(} > new.md))',
+    '((echo hi > new.md # (\n))',
+    '((cat <<X > new.md\n(\nX\n))',
+    "echo $((echo '(' > new.md))",
+    'echo $((echo hi > new.md # )\n))',
+  ]) assert.equal(bash(command).status, 2, command);
+  for (const command of [
+    '(( "$x" > 3 ))',
+    "(( $(echo ')' | wc -l) > 3 ))",
+    '(( "$(wc -l < f)" > 3 ))',
+    '(( `echo 3` > 2 ))',
+    '(( ${#a} > 3 && 16#ff > $# ))',
+    'echo $(( ((a >> 1) + (b << 2)) > b ))',
+    '(( a > 1 ||\n b > 2 ))',
+  ]) {
+    const allowed = bash(command);
+    assert.equal(allowed.status, 0, `${command}\n${allowed.stderr}`);
+  }
+});
+
 test("Bash：sed -i '' 的空字串是備份後綴，sed script 不算寫入目標；目標檔照常判斷", () => {
   const { main } = fixture();
   const bash = (command, cwd = main) => hook(JSON.stringify({ tool_name: 'Bash', cwd, tool_input: { command } }));

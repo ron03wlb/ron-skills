@@ -10,7 +10,7 @@
  * @param {string} command
  * @param {number} start `"` 的位置
  * @returns {{end: number, commands: string[]}} end 是閉合 `"` 的位置（未閉合時為 command.length）；
- *   commands 是直接出現在這段雙引號裡的命令替換內容（`$( … )` 與反引號，不含 `$(( … ))` 算式），依出現順序
+ *   commands 是直接出現在這段雙引號裡的命令替換內容（`$( … )` 與反引號，不含確定是算式的 `$(( … ))`），依出現順序
  */
 export function doubleQuoteEnd(command, start) {
   const commands = [];
@@ -19,7 +19,7 @@ export function doubleQuoteEnd(command, start) {
     if (command[i] === '\\') { i += 2; continue; }
     if (command[i] === '$' && command[i + 1] === '(') {
       const end = substitutionEnd(command, i);
-      if (command[i + 2] !== '(') commands.push(command.slice(i + 2, end));
+      if (command[i + 2] !== '(' || !isArithmetic(command, i + 3, substitutionEnd(command, i + 1))) commands.push(command.slice(i + 2, end));
       i = end + 1;
       continue;
     }
@@ -52,6 +52,45 @@ export function substitutionEnd(command, start) {
     else if (c === ')' && --depth === 0) return i;
   }
   return command.length;
+}
+
+/**
+ * `(( … ))`、`$(( … ))` 的內容確定是算式（#1112）。zsh 只在括號數得成對時才當算式，否則整段改當子 shell 執行，
+ * `((echo '(' > new.md))` 真的會寫檔；bash 遇到註解與 `${ … }` 裡的括號也一樣。引號、跳脫、反引號、`${ … }` 裡的括號不成對，
+ * 或有註解、heredoc 時判斷不了，回傳 false，呼叫端照子 shell 解析。`$( … )` 兩種 shell 都自己配對，不看裡面。
+ * @param {string} command
+ * @param {number} from 內容的開頭（第二個 `(` 之後）
+ * @param {number} end 內容的結尾（第二個 `(` 的閉合位置）；下一個字不是 `)` 就是巢狀子 shell
+ */
+export function isArithmetic(command, from, end) {
+  if (command[end + 1] !== ')') return false;
+  for (let i = from; i < end; i += 1) {
+    const c = command[i];
+    let close = -1;
+    if (c === '\\') close = i + 1;
+    else if (c === "'") close = command.indexOf("'", i + 1);
+    else if (c === '"') close = doubleQuoteEnd(command, i).end;
+    else if (c === '`') close = backtickEnd(command, i);
+    else if (c === '$' && command[i + 1] === '(') { i = substitutionEnd(command, i); continue; }
+    else if (c === '$' && command[i + 1] === '{') close = command.indexOf('}', i);
+    else if (c === '#' && /[\s;&|(]/.test(command[i - 1])) return false;
+    else if (c === '<' && command[i + 1] === '<' && command.slice(i, end).includes('\n')) return false;
+    if (close < 0) { if (c === '$' && command[i + 1] === '{') return false; continue; }
+    if (close >= end || !pairedParens(command, i, close)) return false;
+    i = close;
+  }
+  return true;
+}
+
+/** command[from..to] 裡的括號成對（不看 `$( … )`）。 */
+function pairedParens(command, from, to) {
+  let depth = 0;
+  for (let i = from; i <= to; i += 1) {
+    if (command[from] !== "'" && command[i] === '$' && command[i + 1] === '(') i = substitutionEnd(command, i);
+    else if (command[i] === '(') depth += 1;
+    else if (command[i] === ')' && --depth < 0) return false;
+  }
+  return depth === 0;
 }
 
 /** 反引號命令替換的閉合反引號位置（未閉合時為 command.length）。 */

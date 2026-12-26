@@ -20,7 +20,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { doubleQuoteEnd, substitutionEnd } from './lib/shell-quote.mjs';
+import { doubleQuoteEnd, isArithmetic, substitutionEnd } from './lib/shell-quote.mjs';
 
 const git = (cwd, ...args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
 
@@ -115,9 +115,9 @@ function tokenize(command) {
       plainEnd = conditionalEnd(command, i + 2);
       conditionals = plainEnd >= 0;
     } else if (!plain && arithmetics && command.startsWith('((', i) && (word === null ? atCommand : word.endsWith('$'))) {
-      const end = substitutionEnd(command, i); // 第二個 `(` 的閉合；下一個字不是 `)` 就是巢狀子 shell（`((a); b)`）
+      const end = substitutionEnd(command, i); // 第二個 `(` 的閉合；不確定是算式就照巢狀子 shell 解析（`((a); b)`、`((echo '(' > x))`，#1112）
       arithmetics = end < command.length;
-      if (command[end + 1] === ')') plainEnd = end;
+      if (isArithmetic(command, i + 2, end)) plainEnd = end;
       else if (++nested > 100) arithmetics = false;
     }
     if (i < plainEnd && i > substitutedUntil && (c === '<' || c === '>')) { word = (word ?? '') + c; continue; }

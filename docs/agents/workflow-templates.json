@@ -72,8 +72,8 @@
     },
     "scripts/claude-hook-bash-pitfalls.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-bash-pitfalls.mjs",
-      "commit": "ccb6caaeadec4b2957ac7a0503498af897751a99",
-      "sha256": "bdd0d4f830d7313042e8990033c39593456570c88c2cc3c055df821645c3aa88"
+      "commit": "76abd76954eb2b0545a1969bc176f03f58c0b2cd",
+      "sha256": "4efd4054ae7d7ab8f17d06fa18311c3f446a0b305747b0741dbd710c8b740630"
     },
     "scripts/claude-hook-language.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-language.mjs",
@@ -82,8 +82,8 @@
     },
     "scripts/claude-hook-main-checkout.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-main-checkout.mjs",
-      "commit": "ccb6caaeadec4b2957ac7a0503498af897751a99",
-      "sha256": "d56d0871c6f07035f1ab316687143c87fbc7accb255d622688e93f78e55312b3"
+      "commit": "76abd76954eb2b0545a1969bc176f03f58c0b2cd",
+      "sha256": "2ce235bcb64309395577da6838721ea4b1bdbd72b44028ae354db7f79f9e40ab"
     },
     "scripts/claude-hook-tab-state.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-tab-state.mjs",
@@ -97,8 +97,8 @@
     },
     "scripts/claude-hook-zsh-equals.mjs": {
       "template": "skills/engineering/setup-workflow/templates/claude-hook-zsh-equals.mjs",
-      "commit": "a981e7679c8139ed6a152ed767da40e7ae393579",
-      "sha256": "d8e396b823413efbed455963ebab397c6b56ce8a042fe73a2113ac37be15f04a"
+      "commit": "76abd76954eb2b0545a1969bc176f03f58c0b2cd",
+      "sha256": "30bdcf03c835a5304d264e1a42a9441c68efa40760a8250b066579531c55af90"
     },
     "scripts/doc-excerpt.mjs": {
       "template": "skills/engineering/setup-workflow/templates/doc-excerpt.mjs",
@@ -167,8 +167,8 @@
     },
     "scripts/lib/shell-quote.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/shell-quote.mjs",
-      "commit": "b1c404b10ec1f458988bd55c5e57dfe0f32e7021",
-      "sha256": "d5700b2ff787cc9f8a7e040da0835c574a4d8936eef4909673a31077501ca687"
+      "commit": "76abd76954eb2b0545a1969bc176f03f58c0b2cd",
+      "sha256": "02ef615e5a5a093ad486ecbac33418caa7141f9acbab7b7e1ae03a6a33afdf47"
     },
     "scripts/lib/template-refs.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/template-refs.mjs",

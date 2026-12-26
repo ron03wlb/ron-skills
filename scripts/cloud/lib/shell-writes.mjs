@@ -18,6 +18,7 @@ function tokenize(source) {
   const heredocs = [];
   let i = 0;
   let word = null;
+  let unsure = false;
   const unclosed = () => { throw new SyntaxError('引號或括號沒有結束'); };
   const add = part => { word ??= []; const last = word.at(-1); if (part.text !== undefined && last?.text !== undefined) last.text += part.text; else word.push({ ...part }); };
   const flush = () => { if (word) tokens.push({ word }); word = null; };
@@ -62,6 +63,20 @@ function tokenize(source) {
     }
     return unclosed();
   }
+  /**
+   * from 是 `((` 之後；確定是算式就把 i 移到 `))` 之後並回傳 true，否則 i 不動、照子 shell 解析（#1112）。
+   * 括號藏在引號、跳脫、註解裡時 zsh 會當子 shell 執行，`((a); b)` 本來就是子 shell。
+   */
+  function arithmetic(from) {
+    if (unsure) return false;
+    const start = i;
+    i = from;
+    const inner = balanced('(', ')');
+    if (source[i] === ')' && !/['"`\\\n]|(?:^|\s)#|\$\{[^{}]*[()]/.test(inner)) { i += 1; return true; }
+    unsure = true; // 後面都不再試，維持線性；多解析一段算式只會多看到沒受保護的檔名
+    i = start;
+    return false;
+  }
   /** i 停在 $ 或反引號；認得就讀完並回傳片段。 */
   function expansion() {
     if (source[i] === '`') {
@@ -70,7 +85,12 @@ function tokenize(source) {
       i += 1;
       return { code: source.slice(from, i - 1).replaceAll('\\`', '`') };
     }
-    if (source.startsWith('$((', i)) { i += 2; balanced('(', ')'); return { text: '0' }; }
+    if (source.startsWith('$((', i)) {
+      if (arithmetic(i + 3)) return { text: '0' };
+      i += 2;
+      add({ code: balanced('(', ')'), silent: true });
+      return { text: '0' };
+    }
     if (source.startsWith('$(', i)) { i += 2; return { code: balanced('(', ')') }; }
     if (source.startsWith('${', i)) {
       i += 2;
@@ -111,7 +131,7 @@ function tokenize(source) {
     if (c === '#' && !word) { while (i < source.length && source[i] !== '\n') i += 1; continue; }
     if (c === ' ' || c === '\t' || c === '\r') { flush(); i += 1; continue; }
     if (/[<>]/.test(c) && source[i + 1] === '(') { i += 2; add({ text: '/dev/fd/0' }); add({ code: balanced('(', ')'), silent: true }); continue; }
-    if (source.startsWith('((', i) && !word && !tokens.at(-1)?.word) { i += 1; balanced('(', ')'); i += source[i] === ')' ? 1 : 0; continue; }
+    if (source.startsWith('((', i) && !word && !tokens.at(-1)?.word && arithmetic(i + 2)) continue;
     const op = OPERATORS.find(item => source.startsWith(item, i));
     if (!op) { add({ text: c }); i += 1; continue; }
     // `2>`、`{fd}>`：緊貼著的檔案代號不是參數。

@@ -33,7 +33,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { doubleQuoteEnd, substitutionEnd } from './lib/shell-quote.mjs';
+import { doubleQuoteEnd, isArithmetic, substitutionEnd } from './lib/shell-quote.mjs';
 
 const BREAK = new Set([' ', '\t', ';', '|', '&', '(', ')', '<', '>', '\n']);
 const SEPARATORS = new Set([';', '|', '&', '(', ')', '\n']);
@@ -68,6 +68,7 @@ function scan(command) {
     } else if (simple.at(-1)?.after === ')') simple.at(-1).after = after; // `(…);`：子 shell 後面的分隔字
     words = [];
   };
+  let unsure = 0;
   let i = 0;
   while (i < command.length) {
     const c = command[i];
@@ -116,7 +117,8 @@ function scan(command) {
       i = next < 0 ? command.length : next;
       continue;
     }
-    if (c === '$' && command.startsWith('$((', i)) {
+    // 不確定是算式就照子 shell 掃（#1112）；太多就不再找，維持線性。
+    if (c === '$' && command.startsWith('$((', i) && unsure <= 100 && (isArithmetic(command, i + 3, substitutionEnd(command, i + 1)) || !(unsure += 1))) {
       const end = substitutionEnd(command, i);
       word += command.slice(i, end + 1);
       inWord = true;

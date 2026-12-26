@@ -40,7 +40,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { doubleQuoteEnd } from './lib/shell-quote.mjs';
+import { doubleQuoteEnd, isArithmetic, substitutionEnd } from './lib/shell-quote.mjs';
 
 /** 萬用字元出現在這些字裡會被 zsh 當檔名展開而 NOMATCH：`--opt=` 的值，或像分支名稱的字。 */
 const GLOB_WORD = /^(--[\w-]+=|(issue|pilot|retro|origin)\/)/;
@@ -316,6 +316,16 @@ function scan(command, writes = []) {
     word = '';
     wordStart = true;
   };
+  // `((`、`$((` 不確定是算式就照子 shell 掃（#1112）；太多就不再找，維持線性。
+  let unsure = 0;
+  const arithmetic = at => {
+    if (depth > 0) return true;
+    if (unsure > 100) return false;
+    const open = command[at] === '$' ? at + 1 : at;
+    const sure = isArithmetic(command, open + 2, substitutionEnd(command, open));
+    if (!sure) unsure += 1;
+    return sure;
+  };
   while (i < command.length) {
     const c = command[i];
     if (c === '\n') {
@@ -379,7 +389,7 @@ function scan(command, writes = []) {
       i += 2;
       continue;
     }
-    if (wordStart && (command.startsWith('[[', i) || command.startsWith('((', i) || command.startsWith('$((', i))) {
+    if (wordStart && (command.startsWith('[[', i) || ((command.startsWith('((', i) || command.startsWith('$((', i)) && arithmetic(i)))) {
       end();
       depth++;
       i += command[i] === '$' ? 3 : 2;

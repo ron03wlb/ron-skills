@@ -46,6 +46,12 @@ test('分隔字有任何引號、內文只有 $VAR、here-string、引號或註�
   ]) assert.equal(bash(command).status, 0, command);
 });
 
+// #1112：括號藏在引號裡時 zsh 把 `$((` 當命令替換執行。
+test('$(( … )) 不確定是算式時照命令替換檢查；算式照常放行（#1112）', () => {
+  for (const command of ["echo $((echo '('; gh issue view 1 --comments))", "echo \"$((echo '('; gh issue view 1 --comments))\""]) assert.equal(bash(command).status, 2, command);
+  for (const command of ['echo $(( "$a" + 1 ))', 'echo $(( (a << 2) > b ))']) assert.equal(bash(command).status, 0, command);
+});
+
 test('gh issue view／pr view 帶 --comments 沒有 --json：exit 2（#428）', () => {
   const result = bash('gh issue view 399 --comments');
   assert.equal(result.status, 2);

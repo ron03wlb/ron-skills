@@ -42,6 +42,16 @@ test('未加引號、以 = 開頭的字放行；同一串裡其他會中止的�
   }
 });
 
+// #1112：括號藏在引號裡時 zsh 把 `((` 當子 shell 執行，裡面沒加引號的 glob 照樣中止整串。
+test('(( … )) 與 $(( … )) 不確定是算式時照子 shell 檢查；算式裡的 * 照常放行（#1112）', () => {
+  for (const command of ["((echo '('; grep -rn x --include=*.zzz .))", "echo $((echo '('; grep -rn x --include=*.zzz .))", "echo \"$((echo '('; grep -rn x --include=*.zzz .))\""]) {
+    const result = bash(command);
+    assert.equal(result.status, 2, command);
+    assert.match(result.stderr, /NOMATCH/, command);
+  }
+  for (const command of ['(( "$a" * b ))', 'echo $(( ((a + 1) * b) << 2 ))', 'for ((i = 1; i < 9; i *= 2)); do :; done']) assert.equal(bash(command).status, 0, command);
+});
+
 test('不是 Bash 或沒有 command 時 exit 0 不輸出', () => {
   for (const input of [{ tool_name: 'Edit', tool_input: { command: 'grep --include=*.md x .' } }, { tool_name: 'Bash', tool_input: {} }]) {
     const result = run(input);
