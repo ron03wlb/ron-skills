@@ -2,10 +2,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BOT_LOGIN } from '../scripts/cloud/lib/config.mjs';
-import { decisionReason, ownerReasons, settingsReason, testReason, workflowReason } from '../scripts/cloud/lib/owner-gate.mjs';
+import { decisionReason, ownerReasons, settingsReason, testReason } from '../scripts/cloud/lib/owner-gate.mjs';
 import { classifyHits, namesOf } from '../scripts/cloud/lib/paths.mjs';
 import { format, parse } from '../scripts/cloud/lib/protocol.mjs';
-import { CONTROL, World, auto, session } from './helpers/fake-cloud-github.mjs';
+import { CONTROL, HOUR, World, auto, session } from './helpers/fake-cloud-github.mjs';
 
 const LABEL = { merge_mode: 'auto' };
 const ready = async (config = LABEL, push) => {
@@ -215,13 +215,13 @@ test('沒碰保護檔案，審查寫要問或不確定時一樣問擁有者', as
 // ── 改到流程檔或檢查入口 ──
 const FLOW = '.github/workflows/checks.yml';
 const touched = { files: [{ filename: FLOW }], texts: { [FLOW]: '# 說明\non: pull_request\n' } };
-test('只改流程檔註解：要有主線版 verify.mjs 的檢查行才自動合併，GitHub 檢查單獨不算', async () => {
-  for (const [line, merged] of [[() => undefined, 0], [(w, sha) => w.passLine('c'.repeat(40), { sha: 'c'.repeat(40) }), 0], [(w, sha) => w.passLine(sha), 1]]) {
+test('改到流程檔：沒有主線版 verify.mjs 的檢查行時，請求裡寫明 GitHub 檢查單獨不算', async () => {
+  for (const [line, checked] of [[() => undefined, false], [w => w.passLine('c'.repeat(40), { sha: 'c'.repeat(40) }), false], [(w, sha) => w.passLine(sha), true]]) {
     const { w, d, pr } = await ready(LABEL, touched);
     w.review(d, 2, 'pass', { check: line(w, pr.sha) });
     await w.cycle();
-    assert.equal(w.merges().length, merged);
-    if (!merged) assert.match(w.bodies(7).join('\n'), /沒有附上用主線版 verify\.mjs/);
+    assert.equal(w.merges().length, 0);
+    assert.equal(/沒有附上用主線版 verify\.mjs/.test(w.bodies(7).join('\n')), !checked);
   }
 });
 test('改到流程檔而 GitHub 檢查沒過時，有檢查行也不合併', async () => {
@@ -231,14 +231,6 @@ test('改到流程檔而 GitHub 檢查沒過時，有檢查行也不合併', asy
   w.check(pr, 'failure');
   await w.run();
   assert.equal(w.active()[0].mode, 'fix');
-});
-
-test('放寬流程檔權限：審查寫沒有放寬也要問擁有者', async () => {
-  const { w, d, pr } = await ready(LABEL, { ...touched, texts: { [FLOW]: 'on: pull_request\npermissions: write-all\n' } });
-  w.review(d, 2, 'pass', { check: w.passLine(pr.sha) });
-  await w.cycle();
-  assert.equal(w.merges().length, 0);
-  assert.match(w.bodies(7).join('\n'), /checks\.yml：流程檔的改動不只是/);
 });
 
 test('分支跑過主線沒有或內容不同的流程檔時問擁有者，之後改回去也算', async () => {
@@ -277,15 +269,16 @@ jobs:
     steps:
       - run: npm test
 `;
-test('流程檔：只有整行註解與空行的改動不用問，其他一律問', () => {
-  const block = YAML.replace('- run: npm test', '- run: |\n          cat <<X\n          # 內容\n          X\n          npm test');
-  for (const [base, head] of [[YAML, YAML], [YAML, `# 說明\n${YAML}`], [YAML, YAML.replace('jobs:', '\n# 說明\njobs:')], [`# 舊\n${YAML}`, `# 新\n${YAML}`], [block, block.replace('jobs:', '# 說明\njobs:')]]) assert.equal(workflowReason(base, head), null, head);
-  for (const head of [YAML.replace('permissions: {}', 'permissions: # x\n  contents: write'), YAML.replace('ubuntu-latest', 'self-hosted'), YAML.replace('      - run: npm test\n', ''), YAML.replace('npm test', 'true'), YAML.replace('npm test', 'npm test # 說明'),
-    `${YAML}      - run: npm run lint\n`, YAML.replace('      - run', '      - run: echo true > bin/check\n      - run'), `${YAML}        shell: "true {0}"\n`, YAML.replace('- run: npm test', '- run:\n          npm test\n          # x\n          && true'), null]) assert.ok(workflowReason(YAML, head), head);
-  assert.ok(workflowReason(null, YAML), '新增流程檔');
-  assert.ok(workflowReason(block, block.replace('# 內容', '# 別的')), '多行區塊裡的 # 是內容');
-  const quoted = YAML.replace('npm test', '"npm test\n          # x\n          "');
-  assert.ok(workflowReason(quoted, quoted.replace('# x', '# y')), '看不懂的寫法不猜');
+test('流程檔任何改動都問，只加註解也一樣；用特殊空白偽裝成註解的那一行也不會放行', async () => {
+  // YAML 不把 U+00A0、U+3000 當空白：看起來像註解的一行其實接在 npm test 後面，指令變成 `npm test … || true`。
+  const disguised = ['\u00a0', '\u3000'].map(space => YAML.replace('npm test', `npm test\n          ${space}# || true`));
+  for (const head of [...disguised, `# 說明\n${YAML}`, `${YAML}\n`, `${YAML}      - run: npm run lint\n`, YAML.replace('permissions: {}', 'permissions: write-all')]) {
+    const { w, d, pr } = await ready(LABEL, { files: [{ filename: FLOW }], texts: { [FLOW]: head } });
+    w.review(d, 2, 'pass', { check: w.passLine(pr.sha) });
+    await w.cycle();
+    assert.equal(w.merges().length, 0, JSON.stringify(head));
+    assert.match(w.bodies(7).join('\n'), /checks\.yml：決定檢查、權限或合併的檔案/);
+  }
 });
 test('Claude 設定：只有排版不同才不用問，多掛 hook 也要問', () => {
   const hook = command => ({ matcher: 'Bash', hooks: [{ type: 'command', command }] });
@@ -306,14 +299,6 @@ test('測試：少了案例、多了略過或只跑一部分、認不出案例�
   for (const head of [`const never = () => {\n${base}};\n`, `describe('x', () => {\n${base}});\n`]) assert.ok(testReason(base, head), `案例被包起來：${head}`);
   assert.equal(decisionReason('只有擁有者能合併\nx', '只有擁有者能合併\ny'), null);
   assert.ok(decisionReason('只有擁有者能合併\nx', 'x'));
-});
-
-test('流程檔：看不懂的 YAML 寫法不猜，會影響工具的註解也算內容', () => {
-  const step = text => YAML.replace('- run: npm test', text);
-  const pairs = [['- run: npm\n          - x', '- run: npm\n\n          - x'], ['- run: "a\n\n          b: c"', '- run: "a\n          b: c"'], ['- run: |\n          a\n          b: c', '- run: |\n          a\n# x\n          b: c'],
-    ['- run: |\n          a\n          b: c\n      - run: z', '- run: |\n          a\n# x\n          b: c\n      - run: z'], ['- run: a # 甲', '- run: a # 乙'], ['- run: a', '# zizmor: ignore\n      - run: a'], ['- run: a', '- run: a\r'], ['- run: a\n        with: { a: b,\n          c: d }', '- run: a\n        with: { a: b,\n          # x\n          c: d }']];
-  for (const [base, head] of pairs) assert.ok(workflowReason(step(base), step(head)), head);
-  for (const hidden of ['\r', '\u0085', '\u2028']) assert.ok(workflowReason(YAML, `# x${hidden}permissions: write-all\n${YAML}`), '註解後面藏了一行');
 });
 
 const CHECKER = 'scripts/check-x.mjs';
@@ -428,6 +413,48 @@ test('擁有者同意後，檢查重跑失敗或還沒跑完、審查變了：�
     assert.ok(pr.labels.has('ready-to-merge'), '重跑通過後不必再問一次');
     assert.deepEqual(readies(w).map(({ state }) => state), ['open']);
   }
+});
+
+test('可以合併之後轉成草稿或改了目標分支：收回標記，不另派工作；改回來再標', async () => {
+  for (const [change, undo] of [[pr => { pr.draft = true; }, pr => { pr.draft = false; }], [pr => { pr.target = 'other'; }, pr => { pr.target = 'main'; }]]) {
+    const { w, d, pr } = await ready({});
+    w.review(d, 2, 'pass');
+    await w.run();
+    w.answer(7, 'merge');
+    await w.run();
+    change(pr);
+    await w.run();
+    assert.ok(!pr.labels.has('ready-to-merge'));
+    assert.deepEqual(readies(w).map(({ state }) => state), ['void']);
+    assert.equal(w.active().length, 0);
+    undo(pr);
+    await w.run();
+    assert.ok(pr.labels.has('ready-to-merge'));
+  }
+});
+test('擁有者同意後檢查重跑超過期限：重新請擁有者看一次；跑完通過就收回請求、標回可以合併', async () => {
+  const { w, d, pr } = await ready({});
+  w.review(d, 2, 'pass');
+  await w.run();
+  w.answer(7, 'merge');
+  await w.run();
+  w.tick(10 * HOUR);
+  pr.checks = [];
+  w.check(pr, null);
+  await w.run();
+  assert.equal(w.request(7).kind, 'merge', '剛開始重跑，不急著問');
+  w.tick(4 * HOUR);
+  w.deployments = [];
+  for (let i = 0; i < 3; i += 1) { await w.run(); w.tick(HOUR); }
+  assert.equal(w.request(7).kind, 'decision');
+  assert.match(w.bodies(7).join('\n'), /必要檢查超過 3 小時/);
+  assert.deepEqual(w.deployments.map(({ environment }) => environment), ['needs-owner'], '只通知一次');
+  pr.checks = [];
+  w.check(pr);
+  await w.run();
+  assert.ok(pr.labels.has('ready-to-merge'));
+  assert.equal(w.request(7).state, 'void');
+  assert.ok(!w.labelsOf(7).includes('needs-owner'));
 });
 
 test('擁有者同意後審查作廢而重審：新的審查沒有疑慮就照原本的同意，有疑慮再問一次', async () => {

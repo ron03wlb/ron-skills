@@ -109,7 +109,7 @@ export class World {
   /** 檢查結果；預設是主線流程檔跑出來的 pull_request job。 */
   check(pr, conclusion = 'success', { name = 'checks', path = '.github/workflows/checks.yml', event = 'pull_request', sha = pr.sha, runSha = sha, job = true } = {}) {
     const id = this.ids += 1;
-    pr.checks.push({ id, name, status: conclusion ? 'completed' : 'in_progress', conclusion: conclusion ?? null, html_url: `https://github.com/${REPO}/runs/${id}` });
+    pr.checks.push({ id, name, status: conclusion ? 'completed' : 'in_progress', conclusion: conclusion ?? null, started_at: new Date(this.now).toISOString(), html_url: `https://github.com/${REPO}/runs/${id}` });
     this.runs.push({ id, sha, runSha, conclusion, path, event, job, branch: pr.ref });
   }
   review(d, who, verdict, { code, check, sha = d.sha, login = OWNER, on = d.pr, gates = this.gates(d.pr) } = {}) {
@@ -191,7 +191,7 @@ export class World {
       if ((m = at(/^\/contents\/(.+)$/))) { const text = this.textAt(m[1], query.get('ref')); return text === undefined ? undefined : encode(text); }
       if (path === '/branches/main') return { commit: { sha: this.mainSha }, protection: { required_status_checks: { contexts: this.required } } };
       if (path === '/issues') return page([...this.issues.keys()].map(issueOf).filter(issue => issue.state === query.get('state') && query.get('labels').split(',').every(wanted => issue.labels.some(({ name }) => name === wanted))));
-      if (path === '/issues/comments') return page(this.comments.filter(({ at: time }) => time >= Date.parse(query.get('since'))).map(commentOf));
+      if (path === '/issues/comments') return page(this.comments.filter(({ at: time, edited }) => (edited ?? time) >= Date.parse(query.get('since'))).map(commentOf));
       if ((m = at(/^\/issues\/(\d+)\/comments$/))) return page(this.comments.filter(({ issue }) => issue === Number(m[1])).map(commentOf));
       if ((m = at(/^\/issues\/(\d+)$/))) return issueOf(m[1]);
       if ((m = at(/^\/labels\/(.+)$/))) return this.labels.has(m[1]) ? {} : undefined;

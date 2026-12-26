@@ -1,5 +1,5 @@
 // 哪些改動不論審查怎麼說都要問擁有者：決定「檢查、權限、合併」的檔案、鑰匙、測試的刪除與搬移、合併規則本身。
-// 預設要問：只有程式能確定改動純粹是註解、空白或排版時才不問，不靠列舉放寬的寫法來猜。
+// 改了就問，連只加註解也一樣：程式分不出一行註解會不會改變執行的內容，也不列舉放寬的寫法來猜。唯一的例外是 Claude 設定檔只差 JSON 排版。
 // 其他保護檔案由審查工作逐檔寫「沒有放寬」；規則見 docs/cloud-flow.md 的「誰決定合併」。
 import { isDeepStrictEqual } from 'node:util';
 import { matchesAny, namesOf } from './paths.mjs';
@@ -22,48 +22,6 @@ export const checkPaths = config => ['.github/**', ...checkEntries(config)];
 
 const lines = text => text.replaceAll('\r', '').split('\n');
 const indent = line => line.match(/^[ \t]*/)[0].length;
-
-/** 註解裡會影響檢查工具的指令字（`# zizmor: ignore`、`# yamllint disable`）；含這些字的註解當成內容。 */
-const DIRECTIVE = /ignore|disable|enable|skip|noqa|nosec|nolint|shellcheck|allow/i;
-/**
- * YAML 裡有意義的每一行，去掉整行註解與空行；看不出某一行是不是註解時 null。
- * 只認得 `key: 值`、`- 值` 與多行區塊（`|`、`>`，裡面逐字保留）；跨行的字串、括號與其他寫法都算看不懂。
- */
-function yamlLines(text) {
-  // YAML 把單獨的 \r 與這幾個 Unicode 字元也當換行，註解後面可以藏一行真的內容。
-  if (/[\t\r\u0085\u2028\u2029]/.test(text)) return null;
-  const found = [];
-  let block = null;
-  let deepest = Infinity;
-  for (const line of text.split('\n')) {
-    if (block !== null) {
-      if (!line.trim() || indent(line) > block) { found.push(`|${line}`); continue; }
-      block = null;
-    }
-    const body = line.trim();
-    if (!body || (body.startsWith('#') && !DIRECTIVE.test(body))) continue;
-    if (body.startsWith('#')) { found.push(line); continue; }
-    const dashes = body.match(/^(?:- +)*/)[0];
-    const pair = body.slice(dashes.length).match(/^(?:[\w.$/-]+|"[^"\\]*"|'[^']*') *:(?: +(.*))?$/);
-    const value = pair ? pair[1] ?? '' : dashes ? body.slice(dashes.length) : body === '-' ? '' : null;
-    // 上一行的值還沒結束（同一個值接著寫在更裡面的下一行）時，中間的 # 與空行會改變它的意思。
-    if (value === null || indent(line) > deepest) return null;
-    const plain = value.replace(/ +#.*$/, '');
-    if (/^(?:[&!]\S+ +)*[|>]/.test(value)) block = indent(line);
-    else if (/^["'[{]/.test(value) && !/^(?:"[^"\\]*"|'[^']*'|\[[^[\]{}"'#]*\]|\{[^[\]{}"'#]*\})$/.test(plain)) return null;
-    deepest = plain && block === null ? indent(line) + (pair ? dashes.length : 0) : Infinity;
-    found.push(line);
-  }
-  return found;
-}
-/** 流程檔的改動為什麼要問；確定只動到整行註解或空行時 null。 */
-export function workflowReason(base, head) {
-  if (head === null) return '刪除流程檔';
-  if (base === null) return '新增流程檔';
-  if (base === head) return null;
-  const [before, after] = [yamlLines(base), yamlLines(head)];
-  return before && after && isDeepStrictEqual(before, after) ? null : '流程檔的改動不只是整行註解或空行';
-}
 
 /** settings 的改動為什麼要問；內容相同、只差排版時 null。 */
 export function settingsReason(base, head) {
@@ -129,12 +87,12 @@ export async function ownerReasons({ files, opaque, config, links = [], read }) 
     else if ((removed || paths.length > 1) && (isDecisive || isTest || any(TEST_DIRS))) add('刪除、搬移或改名檢查、hook 或測試');
     else {
       const settings = any(SETTINGS);
-      if (isDecisive && !settings && !/\.ya?ml$/i.test(to)) { add('決定檢查、權限或合併的檔案，程式無法確定只改了註解'); continue; }
-      const rule = settings ? settingsReason : isDecisive ? workflowReason : isTest ? testReason : any(config.protected_paths) ? decisionReason : null;
+      if (isDecisive && !settings) { add('決定檢查、權限或合併的檔案'); continue; }
+      const rule = settings ? settingsReason : isTest ? testReason : any(config.protected_paths) ? decisionReason : null;
       if (!rule) continue;
       const [base, head] = [file.status === 'added' ? null : await read(from, 'base'), removed ? null : await read(to, 'head')];
       if (base === undefined || head === undefined) add('讀不到改動前後的內容');
-      else if (isDecisive) add(rule(base, head));
+      else if (settings) add(rule(base, head));
       else if (base === null) continue;
       else if (isTest && base === head) add('測試檔只改了檔案權限，可能不再執行');
       else add(rule(base, any(isTest ? TESTS : config.protected_paths, [to]) ? head ?? '' : ''));

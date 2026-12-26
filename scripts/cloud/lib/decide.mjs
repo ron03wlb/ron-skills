@@ -255,6 +255,9 @@ function issueStep(state, h, issue, { secret, merger }) {
   const pr = state.prs.get(n);
   if (pr) return prStep();
 
+  // 標過可以合併之後才變成草稿或改了目標分支：等它改回來，不重做。
+  if (state.parked.some(item => item.issue === n && readyOf(h, item))) return go(wait('PR 是草稿或目標不是主線'));
+
   const closed = state.closed.get(n);
   if (closed?.merged && !on(h.done).some(item => item.pr === closed.number)) return go({ type: 'done', issue: n, pr: closed.number });
   if (closed && !closed.merged && (!lastAnswered || closed.closedAt > lastAnswered.comment.at)) return ask('decision', `pr-closed-${closed.number}`);
@@ -294,8 +297,9 @@ function issueStep(state, h, issue, { secret, merger }) {
     if (state.config.checks_mode === 'github') {
       if (checks === 'fail') return fix('checks');
       if (checks === 'pending') {
-        const since = workOf(h, n).findLast(d => d.settled)?.settled.comment.at ?? state.now;
-        return !approved && state.now - since > LIMITS.timeoutMs ? ask('decision', 'checks-missing', { sha: pr.sha, pr }) : go(wait('checks'));
+        // 從實作結束、擁有者上次回答、這次檢查開始之中最晚的算起：剛重跑的不急著問。
+        const since = Math.max(workOf(h, n).findLast(d => d.settled)?.settled.comment.at ?? state.now, lastAnswered?.comment.at ?? 0, pr.checks.since ?? 0);
+        return state.now - since > LIMITS.timeoutMs ? ask('decision', 'checks-missing', { sha: pr.sha, pr }) : go(wait('checks'));
       }
     }
     if (review && state.config.checks_mode === 'reviewer' && review.check?.sha === pr.sha && review.check.result === 'fail') return fix('checks');
@@ -406,7 +410,11 @@ export function decide(state, { secret, merger = 'job', refused = new Set() } = 
   const requested = retroRequested(h);
   if (requested) notes.push('擁有者要求的回顧已記下，還沒啟動');
   const steps = state.issues.filter(issue => !issue.labels.includes('retro-candidates')).map(issue => issueStep(state, h, issue, { secret, merger }));
-  // 有新版本、審查作廢、重新在做、或整條停下：先收回「可以合併」，再做別的。
+  // 有新版本、審查作廢、重新在做、變成草稿、改了目標、或整條停下：先收回「可以合併」，再做別的。
+  for (const pr of state.parked) {
+    const last = readyOf(h, pr);
+    if (!refused.has(pr.number) && (last?.state === 'open' || pr.labels.includes(LABELS.ready))) return { action: { type: 'unready', issue: pr.issue, pr: pr.number, sha: last?.sha ?? pr.sha, last }, notes };
+  }
   for (const step of steps) {
     const pr = state.prs.get(step.issue);
     if (!pr || refused.has(pr.number)) continue;

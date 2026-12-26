@@ -30,7 +30,7 @@ async function treeOf(gh, sha) {
 /**
  * GitHub 檢查的結果：pass｜fail｜pending。每個必要檢查至少要有一筆成功，而且那一筆是 Actions 的 job、
  * 來自這個 repo 的 pull_request 或 push run、流程檔路徑在 main 上已經有；只看名稱會被分支上的假流程檔騙過。
- * 沒有必要檢查清單時不算通過。
+ * 沒有必要檢查清單時不算通過。since 是還在跑的檢查最晚的開始時間，沒有時 0。
  */
 export async function githubChecks(gh, { sha, base, workflowOnMain }) {
   const branch = await gh.get(`/branches/${encodeURIComponent(base)}`);
@@ -39,10 +39,12 @@ export async function githubChecks(gh, { sha, base, workflowOnMain }) {
   const runs = await gh.list(`/commits/${sha}/check-runs?filter=latest`, 'check_runs');
   const evidence = [];
   let state = 'pass';
+  let since = 0;
   for (const name of required) {
     const mine = runs.filter(run => run.name === name);
     if (mine.some(run => run.status === 'completed' && !['success', 'skipped', 'neutral'].includes(run.conclusion))) return { state: 'fail', reason: name, evidence };
-    if (mine.some(run => run.status !== 'completed')) { state = 'pending'; continue; }
+    const running = mine.filter(run => run.status !== 'completed');
+    if (running.length) { state = 'pending'; since = Math.max(since, ...running.map(run => Date.parse(run.started_at) || 0)); continue; }
     let trusted = null;
     for (const run of mine.filter(({ conclusion }) => conclusion === 'success')) {
       const job = await gh.find(`/actions/jobs/${run.id}`);
@@ -55,7 +57,7 @@ export async function githubChecks(gh, { sha, base, workflowOnMain }) {
     if (trusted) evidence.push(`${name}：${trusted.html_url ?? trusted.id}`);
     else state = 'pending';
   }
-  return { state, reason: state === 'pass' ? 'ok' : 'waiting', evidence };
+  return { state, reason: state === 'pass' ? 'ok' : 'waiting', evidence, since };
 }
 
 /** 決定要用的留言：最近一段時間整個 repo 的，加上開著的單各自的全部；同一次執行裡只補抓新的。 */
@@ -107,11 +109,14 @@ export class Store {
 
     const pulls = await gh.list('/pulls?state=open');
     const prs = new Map();
+    /** 草稿或目標不是主線的雲端 PR：不處理，只收回先前標的「可以合併」。 */
+    const parked = [];
     for (const raw of pulls) {
       const n = Number(raw.head.ref.match(/^cloud\/issue-(\d+)$/)?.[1]);
       // 不收 fork：分支名稱誰都能取，要看 head 在不在同一個 repo。
-      if (!n || raw.head.repo?.full_name !== gh.repo || raw.base.ref !== base || raw.user.login !== owner || raw.draft) continue;
-      if (issues.some(issue => issue.number === n)) prs.set(n, await this.pull(raw.number, { base, mainSha }));
+      if (!n || raw.head.repo?.full_name !== gh.repo || raw.user.login !== owner || !issues.some(issue => issue.number === n)) continue;
+      if (raw.base.ref !== base || raw.draft) parked.push({ issue: n, number: raw.number, sha: raw.head.sha, labels: (raw.labels ?? []).map(({ name }) => name) });
+      else prs.set(n, await this.pull(raw.number, { base, mainSha }));
     }
     const closed = new Map();
     for (const { number } of issues) {
@@ -120,14 +125,14 @@ export class Store {
       if (last) closed.set(number, last);
     }
     const finished = await this.finished({ owner, base, slim, control, now });
-    for (const pr of prs.values()) await this.comments.loadAll(pr.number);
+    for (const pr of [...prs.values(), ...parked]) await this.comments.loadAll(pr.number);
     const comments = this.comments.all();
     const mac = new Map();
     for (const { number } of issues) {
       const marker = comments.filter(comment => comment.number === number && isBot(comment)).map(comment => parse.mac(comment.body)).findLast(Boolean);
       if (marker) mac.set(number, { number: marker.issue, open: (await gh.get(`/issues/${marker.issue}`)).state === 'open' });
     }
-    return { repo: gh.repo, owner, base, mainSha, now, config, control, issues, ignored, finished, prs, closed, mac, comments };
+    return { repo: gh.repo, owner, base, mainSha, now, config, control, issues, ignored, finished, prs, parked, closed, mac, comments };
   }
 
   /** 這張單的雲端分支最近一個已關閉、目標是主線的 PR；沒有時 undefined。合進別的分支不算做完。 */

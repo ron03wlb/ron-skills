@@ -26,7 +26,7 @@ Issue 加上 `cloud` 標籤後，不需要開著電腦，GitHub Actions 裡的�
 
 | 層 | 改到什麼 | 怎麼處理 |
 | --- | --- | --- |
-| 一定問擁有者 | 決定檢查、權限或合併的檔案：`.github/**`、`.claude/settings*.json`、hook、`check-*`、檢查入口，以及 `protected_paths` 裡 `.md` 以外的檔。雲端流程的設定檔與程式（`.github/cloud-flow.json`、`scripts/cloud/**`、`scripts/cloud-sync.mjs`）。看起來和鑰匙有關的檔。測試的刪除、搬移、改名，以及既有案例不見或被包起來。「只有擁有者能決定」的規則 | 預設就問，審查寫什麼都不影響。只有程式能確定改動純粹是流程檔的整行註解或空行、設定檔的排版時才不問 |
+| 一定問擁有者 | 決定檢查、權限或合併的檔案：`.github/**`、`.claude/settings*.json`、hook、`check-*`、檢查入口，以及 `protected_paths` 裡 `.md` 以外的檔。雲端流程的設定檔與程式（`.github/cloud-flow.json`、`scripts/cloud/**`、`scripts/cloud-sync.mjs`）。看起來和鑰匙有關的檔。測試的刪除、搬移、改名，以及既有案例不見或被包起來。「只有擁有者能決定」的規則 | 預設就問，審查寫什麼都不影響。只加註解也問。唯一的例外是 `.claude/settings*.json` 只差 JSON 排版 |
 | 逐檔說明 | 其他保護檔案（`.md`） | 審查逐檔寫「沒有放寬」和理由，全部都是才自動合併；任一檔寫「放寬」或「不確定」就問 |
 | 一般 | 沒碰保護檔案 | 審查對整個差異寫 `owner_gate: none` 才自動合併；`needed`、`unsure` 就問 |
 
@@ -46,15 +46,16 @@ Issue 加上 `cloud` 標籤後，不需要開著電腦，GitHub Actions 裡的�
 | `auto` 加 `api` | `run-api` job，用同一套核對 |
 | `human` 而且擁有者同意、`auto` 但有問過擁有者、GitHub 拒絕合併 | 外部工具或擁有者。總管只標成「可以合併」 |
 
-標成「可以合併」時，總管在 PR 上加 `ready-to-merge` 標籤、留一則 `CLOUD_READY` 留言，並送一筆名叫 `ready-to-merge` 的 Deployment 叫醒外部工具。擁有者同意之後，PR 有新 commit、檢查重跑或失敗、審查作廢或補了要修正、`cloud-stop` 掛上時，總管會拿掉標籤，把留言改成作廢。檢查重跑通過後會自己標回來，不必再問一次。
+標成「可以合併」時，總管在 PR 上加 `ready-to-merge` 標籤、留一則 `CLOUD_READY` 留言，並送一筆名叫 `ready-to-merge` 的 Deployment 叫醒外部工具。擁有者同意之後，PR 有新 commit、檢查重跑或失敗、審查作廢或補了要修正、PR 轉成草稿或改了目標分支、`cloud-stop` 掛上時，總管會拿掉標籤，把留言改成作廢。條件恢復後會自己標回來，不必再問一次。檢查重跑超過 3 小時還沒跑完，會加 `needs-owner` 再請你看一次。
 
-外部工具用標籤找 PR，但總管下一次執行才會收回標籤，所以合併前一定要重新核對，五項都成立才合併，並帶上 `sha`：
+外部工具用標籤找 PR，但總管下一次執行才會收回標籤，所以合併前一定要重新核對，六項都成立才合併，並帶上 `sha`：
 
 1. `CLOUD_READY` 是 `github-actions[bot]` 寫的，`state=open`，`sha` 等於 PR 最新的 commit。
 2. 總開關 Issue 沒有 `cloud-stop`。
 3. 主線的設定檔 `enabled` 是 `true`。
 4. 這個 `sha` 的必要檢查目前全部通過，沒有正在重跑的。`checks_mode` 是 `reviewer` 時，看 `review` 那次審查留言的 `CLOUD_CHECK`：`sha` 相同、`result=pass`。
 5. `CLOUD_READY` 之後，PR 上沒有擁有者帳號新留的 `CLOUD_REVIEW … fix`，`review` 那則審查留言也沒有被編輯。
+6. PR 不是草稿，目標分支是 `main`。
 
 這一段靠外部工具，還不是全雲端：外部工具沒開時，PR 就停在「可以合併」。
 
@@ -191,7 +192,7 @@ GitHub 讀不到 Claude 的執行紀錄，所以「審查真的是另一個 sess
 **6. 打開。** 用一個一般的 PR 把 `.github/cloud-flow.json` 的 `control_issue` 改成第 2 步的 `<n>`，`enabled` 改成 `true`，照本機流程合併。
 確認：**Actions** → **Cloud coordinator** → **Run workflow**（分支選 `main`）→ 執行紀錄有 `停止中：總開關有 cloud-stop 標籤`。接著拿掉總開關的 `cloud-stop`，挑一張小單加 `cloud` 試跑；約一分鐘內應該出現派工留言，再來是「已接手」留言。
 
-**7. 打開自動合併。** 先讓幾張單以 `human` 跑完，再用一個 PR 把 `merge_mode` 改成 `auto`。第一張先用「只改流程檔註解」的 PR 試：GitHub 沒有保證內建 token 能合併改到流程檔的 PR。
+**7. 打開自動合併。** 先讓幾張單以 `human` 跑完，再用一個 PR 把 `merge_mode` 改成 `auto`。第一張先用一般的小改動試。改到流程檔的 PR 一定會問擁有者，不會自動合併。
 確認：執行紀錄的 `merge` job 有 `ACTION merge`，下一輪關單；若是 `ACTION merge-refused`，PR 會改標 `ready-to-merge`，由外部工具合併。
 
 #### 拿掉「管理員可跳過」會不會影響本機合併
