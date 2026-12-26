@@ -5,11 +5,15 @@
 // 存檔格式照 issue-pilot 的 PILOT-STORE.md；專案不同的值由參數傳入。
 //
 // 用法：node scripts/pilot-probe.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--apply] [--status] [--capacity <repo> [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]]] [--skip-labels <label>,...] [--handoff-after <n>] [--worker-state <路徑>] [--retro-collect-in <checkout>]
+//       node scripts/pilot-probe.mjs <主 checkout> --triage-start <n>[,<n>...]｜--triage-clear <n>[,<n>...]
+//   --triage-start（#1098）：派細化子代理前先跑，把每張的次數記進 `.scratch/pilot/triage.json`（`{"<n>":{"tries":<次數>,"at":<ISO 時間>}}`），印 TRIAGE_STARTED <n>...：
+//            只有這些單交給子代理。24 小時內已開始過，或已試過 2 次的不記，印 TRIAGE_SKIPPED <n>...；暫停中（hold 是 pause，或 main 暫停旗標有效）不記，只印 PAUSED <原因> 或 MAIN_PAUSED <原因> until <日期>。--triage-clear 刪掉記錄（人要它重試時），印 TRIAGE_CLEARED <n>...。
+//            兩者都只動這個檔，不跑 probe、不查 tracker。
 //   --integration 整合分支，預設 pilot/integration；--main 主分支，預設 main。讀 running 成員要 ORCA_CLI_COMMAND，沒有時其他檢查照跑。
 //   --skip-labels：adapter 宣告的「不進分級的 label」（逗號分隔，同 issue-pool.mjs 的 --skip-labels，#326）：掛著的單與 retro-candidates 一樣，
 //            不進 POOL_READY／POOL_TRIAGE／COUNTERPART_BARE 的 ready 桶，也不算 DEPS_PROSE「最後做」的新單。沒帶時只有內建的 retro-candidates、parent。
 //   --apply：把這一輪讀到的 `WORKER <n> DONE <sha>`、`STOP <cause>` 寫回 batch checkpoint 的成員列（state `done` 與 candidate SHA、
-//            state `stop`），只改那一列的這兩欄；`merged` 的 batch 印 IN_MAIN 時把 `current: merged` 改成 `pushed`（SHA 與附註不動）。
+//            state `stop`），只改那一列的這兩欄；也刪掉 triage.json 裡已不是開著的 `needs-triage` 的單（tracker 查得到時）；`merged` 的 batch 印 IN_MAIN 時把 `current: merged` 改成 `pushed`（SHA 與附註不動）。
 //            對不到唯一一列 running 的成員列時不寫檔，印 APPLY_MISS <key> <n> rows <列數>；寫回後再讀一次沒對上時印 APPLY_MISS <key> <n|current> verify
 //            （檔案已經寫了，不還原）；有 APPLY_MISS 就 exit 1。
 //            母單：PARENT_LABEL 補上 `parent` label、移除它掛著的 triage label，PARENT_REOPEN 重開母單；同目錄有 setup-workflow 的 gh-tracker.mjs 副本
@@ -47,7 +51,7 @@
 // stdout 每行一項，沒事的項目不印（全部正常且沒有 batch 時只印池子那一行）：
 //   主 checkout：UNBARE <checkout>（Bare guard 剛還原 core.bare）｜NOT_MAIN <分支>｜HOLD｜DIRTY <git status --short 的一行>
 //            ｜PAUSED <原因>（#724：hold 檔是 pilot-hold pause 寫的 `kind: "pause"`，緊接在 HOLD 之後；這一輪整份輸出不印 Pick／Dispatch 行
-//            POOL_READY／POOL_TRIAGE／POOL_EMPTY、REPO_CAP_FULL、UNPARK、UNPARK_FRESH、UNBLOCKED，也不印 HANDOFF_DUE；其他行照印）
+//            POOL_READY／POOL_TRIAGE／POOL_EMPTY、TRIAGE_STUCK、REPO_CAP_FULL、UNPARK、UNPARK_FRESH、UNBLOCKED，也不印 HANDOFF_DUE；其他行照印）
 //            ｜SETTINGS_INVALID <.claude/settings[.local].json> json <錯誤>｜SETTINGS_INVALID <檔案> <allow|ask|deny>[<index>] <規則的 JSON>
 //            （#537：格式錯的權限規則讓主 checkout 新開的 Claude 停在 Settings Warning 對話框；規則格式同 check-claude-settings.mjs）
 //   adapter：ADAPTER_AHEAD <檔案> [<名稱>[,<名稱>…]] ｜ mkdir -p <主 checkout>/.scratch/pilot/adapter && [git -C <主 checkout> fetch <remote> <分支> && ]
@@ -83,7 +87,10 @@
 //               DEPS_PROSE_FAILED <錯誤>（在主 checkout 跑 gh 失敗，其他檢查照跑；同一次查詢的 PARENT_* 也不印）
 //   池子（#240，每次都印一行）：POOL_READY <n>...（ready 桶的單，照同目錄 issue-pool.mjs 的 pool() 分桶與排序，
 //               略過已在開著的 batch checkpoint（current 不是 closed）成員列裡的 Issue）｜POOL_TRIAGE <n>...（沒有 ready 單、但有 needs-triage 桶的單，
-//               同樣略過 batch 成員、照 pool() 的順序；#357：coordinator 要先 triage，不是閒置）｜POOL_EMPTY（兩者都沒有）｜
+//               同樣略過 batch 成員、照 pool() 的順序；#357：coordinator 要先 triage，不是閒置）｜POOL_EMPTY（兩者都沒有要列的）｜
+//               有 ready 單時，要細化的單有 5 張以上，或最舊一張開了 24 小時以上，才在 POOL_READY 之後多印一行 POOL_TRIAGE <n>...（#1098）。
+//               --triage-start 記過的單 24 小時內不列（子代理還在做，或剛失敗）；試過 2 次、又過了 24 小時仍在 needs-triage 桶的不再列，
+//               改在池子行之後印 TRIAGE_STUCK <n>...（回報人）；main 暫停旗標有效時 POOL_TRIAGE、TRIAGE_STUCK 都不印｜
 //               POOL_FAILED <錯誤>（同一次查詢 gh 失敗，與 DEPS_PROSE_FAILED 同一個錯誤）
 //   裸對應單（#304）：COUNTERPART_BARE <n> <owner>/<repo>#<m>（主分支的 adapter 有 `Counterpart projects:` 行時，ready 桶與開著的 batch 成員裡
 //               本文以 github.com 寫法（裸 ref 或 github.com 網址）寫了宣告專案的對應單：那個專案不在 github.com，Close 會 STOP counterpart；
@@ -235,7 +242,7 @@ const TRACKER_QUERY = `query($owner:String!,$name:String!,$cursor:String){reposi
 export const ORCA_UNAVAILABLE = /Unable to locate Orca\.exe/i;
 export const ALWAYS_LINES = /^(POOL_|HANDOFF_COUNT |HANDOFF_CONTEXT )/;
 
-const USAGE = '用法：node scripts/pilot-probe.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--apply] [--status] [--capacity <repo> [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]]] [--skip-labels <label>,...] [--handoff-after <n>] [--worker-state <路徑>] [--retro-collect-in <checkout>]｜node scripts/pilot-probe.mjs --tail <handle> [--lines <n>]';
+const USAGE = '用法：node scripts/pilot-probe.mjs <主 checkout> [--integration <分支>] [--main <分支>] [--apply] [--status] [--capacity <repo> [--repo-cap <n> [--repo-cap-sessions <kind>[,<kind>]]]] [--skip-labels <label>,...] [--handoff-after <n>] [--worker-state <路徑>] [--retro-collect-in <checkout>]｜node scripts/pilot-probe.mjs --tail <handle> [--lines <n>]｜node scripts/pilot-probe.mjs <主 checkout> --triage-start <n>[,<n>...]｜node scripts/pilot-probe.mjs <主 checkout> --triage-clear <n>[,<n>...]';
 const GUARD = join(dirname(fileURLToPath(import.meta.url)), 'pilot-unbare.sh');
 const TRACKER = join(dirname(fileURLToPath(import.meta.url)), 'gh-tracker.mjs');
 
@@ -264,7 +271,7 @@ export function pauseHold(checkout) {
 }
 
 /** 暫停中（#724）不印的 Pick／Dispatch 行與 HANDOFF_DUE。 */
-const PAUSED_OMITS = /^(POOL_(READY|TRIAGE|EMPTY)\b|REPO_CAP_FULL |UNPARK(_FRESH)? |UNBLOCKED |HANDOFF_DUE\b)/;
+const PAUSED_OMITS = /^(POOL_(READY|TRIAGE|EMPTY)\b|TRIAGE_STUCK |REPO_CAP_FULL |UNPARK(_FRESH)? |UNBLOCKED |HANDOFF_DUE\b)/;
 
 /** 主 checkout 的狀態行：Bare guard（時機 probe）、不在主分支、hold 檔、`git status --short` 的每一行。 */
 export function checkoutState(checkout, main = 'main') {
@@ -944,16 +951,79 @@ function applyParentFixes(checkout, fixes) {
   });
 }
 
+/** 有 ready 單時，要細化的單到這個張數，或最舊一張開了這麼久，才多印 POOL_TRIAGE（#1098）。 */
+const TRIAGE_MIN = 5;
+const TRIAGE_AGE_MS = 24 * 3600_000;
+/** 同一張單細化一次後隔這麼久才再列，最多這麼多次：失敗的細化不會每輪重派，也不會無限重試（#1098）。 */
+const TRIAGE_RETRY_MS = 24 * 3600_000;
+const TRIAGE_TRIES = 2;
+const triageFile = checkout => join(checkout, '.scratch/pilot/triage.json');
+
+/** 細化記錄：Map 號碼 → { tries, at（毫秒） }；檔案缺、壞掉或欄位不合的當成沒有記錄。 */
+export function triageLog(checkout) {
+  let value;
+  try { value = JSON.parse(readFileSync(triageFile(checkout), 'utf8')); } catch { return new Map(); }
+  return new Map(Object.entries(value ?? {}).map(([n, row]) => [Number(n), { tries: row?.tries, at: Date.parse(row?.at) }])
+    .filter(([n, { tries, at }]) => Number.isInteger(n) && Number.isInteger(tries) && Number.isFinite(at)));
+}
+
+function saveTriageLog(checkout, log) {
+  const file = triageFile(checkout);
+  mkdirSync(dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(temp, `${JSON.stringify(Object.fromEntries([...log].map(([n, { tries, at }]) => [n, { tries, at: new Date(at).toISOString() }])))}\n`);
+  renameSync(temp, file);
+}
+
+const triageWaiting = (row, now) => row !== undefined && now - row.at < TRIAGE_RETRY_MS;
+const triageSpent = row => row !== undefined && row.tries >= TRIAGE_TRIES;
+
+/** `--triage-start`：能細化的記一次並列在 TRIAGE_STARTED，其餘列在 TRIAGE_SKIPPED；暫停中什麼都不記，只印暫停的行。 */
+export function triageStart(checkout, numbers, now = Date.now()) {
+  const [pause, mainPaused] = [pauseHold(checkout), mainPause(checkout)];
+  if (pause) return [`PAUSED ${pause.reason}`];
+  if (mainPaused) return [`MAIN_PAUSED ${mainPaused.reason} until ${mainPaused.until}`];
+  const log = triageLog(checkout);
+  const skipped = numbers.filter(n => triageWaiting(log.get(n), now) || triageSpent(log.get(n)));
+  const started = numbers.filter(n => !skipped.includes(n));
+  for (const n of started) log.set(n, { tries: (log.get(n)?.tries ?? 0) + 1, at: now });
+  if (started.length) saveTriageLog(checkout, log);
+  return [...(started.length ? [`TRIAGE_STARTED ${started.join(' ')}`] : []), ...(skipped.length ? [`TRIAGE_SKIPPED ${skipped.join(' ')}`] : [])];
+}
+
+/** `--triage-clear`：刪掉這些單的記錄，之後照新單處理。 */
+export function triageClear(checkout, numbers) {
+  const log = triageLog(checkout);
+  for (const n of numbers) log.delete(n);
+  saveTriageLog(checkout, log);
+  return [`TRIAGE_CLEARED ${numbers.join(' ')}`];
+}
+
+/** `--apply`：離開 needs-triage 的單刪掉記錄，之後又回來時重新算次數。 */
+function pruneTriageLog(checkout, issues) {
+  const log = triageLog(checkout);
+  const open = new Set(issues.filter(({ labels }) => labels.nodes.some(({ name }) => name === 'needs-triage')).map(({ number }) => number));
+  const kept = new Map([...log].filter(([n]) => open.has(n)));
+  if (kept.size < log.size) saveTriageLog(checkout, kept);
+}
+
 /**
  * 池子摘要（#240）：ready 桶裡不在 `batched`（開著的 batch checkpoint 的成員）的 Issue，照 issue-pool 的排序印 `POOL_READY <n>...`；
- * 一張都沒有時印 needs-triage 桶的 `POOL_TRIAGE <n>...`（#357），也沒有才 `POOL_EMPTY`。分桶與排序只用 issue-pool.mjs 的 pool()，不另寫一份。
+ * 一張都沒有時印 needs-triage 桶的 `POOL_TRIAGE <n>...`（#357），也沒有才 `POOL_EMPTY`。有 ready 單而 needs-triage 達到門檻時兩行都印（#1098：
+ * 一直有 ready 單時，27 張 needs-triage 放到過時都沒有提示）。分桶與排序只用 issue-pool.mjs 的 pool()，不另寫一份。
+ * `log` 是 triageLog 的結果；`paused`（main 暫停）時不印細化的行。
  */
-export function poolLine(issues, repo, batched = new Set(), skipLabels = []) {
+export function poolSummary(issues, repo, { batched = new Set(), skipLabels = [], log = new Map(), paused = false, now = Date.now() } = {}) {
   const rows = pool(issues, { repo, skipLabels }).filter(({ issue }) => !batched.has(String(issue.number)));
-  const bucket = name => rows.filter(row => row.bucket === name).map(({ issue }) => issue.number);
-  const [ready, triage] = [bucket('ready'), bucket('needs-triage')];
-  if (ready.length) return `POOL_READY ${ready.join(' ')}`;
-  return triage.length ? `POOL_TRIAGE ${triage.join(' ')}` : 'POOL_EMPTY';
+  const bucket = name => rows.filter(row => row.bucket === name).map(({ issue }) => issue);
+  const line = (name, list) => (list.length ? [`${name} ${list.map(({ number }) => number).join(' ')}`] : []);
+  const ready = bucket('ready');
+  const idle = paused ? [] : bucket('needs-triage').filter(({ number }) => !triageWaiting(log.get(number), now));
+  const triage = idle.filter(({ number }) => !triageSpent(log.get(number)));
+  const stuck = idle.filter(({ number }) => triageSpent(log.get(number)));
+  const due = !ready.length || triage.length >= TRIAGE_MIN || triage.some(({ createdAt }) => now - Date.parse(createdAt) >= TRIAGE_AGE_MS);
+  const out = [...line('POOL_READY', ready), ...(due ? line('POOL_TRIAGE', triage) : [])];
+  return [...(out.length ? out : ['POOL_EMPTY']), ...line('TRIAGE_STUCK', stuck)];
 }
 
 /**
@@ -1092,7 +1162,7 @@ export function trackerLines(checkout, batched = new Set(), projects = new Set()
       ({ hasNextPage: more, endCursor: cursor } = page.pageInfo);
     }
     const { lines, fixes } = parentFixes(issues, repo);
-    return { lines: [...depsProse(issues, repo, skipLabels), ...counterpartLines(issues, repo, batched, projects, skipLabels), ...humanNoGateLines(issues, repo, gates, resolved), ...humanLandedLines(issues, repo, landed), ...blockerOpenScopeLines(issues, repo, landed, skipLabels), ...externalFixLines(issues, repo, { batched, skipLabels, manifest, gh: (...args) => gh(checkout, ...args) }), ...lines, poolLine(issues, repo, batched, skipLabels)], fixes, issues };
+    return { lines: [...depsProse(issues, repo, skipLabels), ...counterpartLines(issues, repo, batched, projects, skipLabels), ...humanNoGateLines(issues, repo, gates, resolved), ...humanLandedLines(issues, repo, landed), ...blockerOpenScopeLines(issues, repo, landed, skipLabels), ...externalFixLines(issues, repo, { batched, skipLabels, manifest, gh: (...args) => gh(checkout, ...args) }), ...lines, ...poolSummary(issues, repo, { batched, skipLabels, log: triageLog(checkout), paused: mainPause(checkout) !== undefined })], fixes, issues };
   } catch (error) {
     return { lines: [`DEPS_PROSE_FAILED ${error.message}`, `POOL_FAILED ${error.message}`], fixes: [], issues: [] };
   }
@@ -2168,6 +2238,7 @@ export async function probe(ctx, checkout, { integration = 'pilot/integration', 
   const ahead = adapterAhead(checkout, { integration, main, source });
   const out = [...checkoutState(checkout, main), ...(source.fetchError ? [`FETCH_FAILED adapter-ref ${source.fetchError}`] : []), ...ahead, ...scriptsAhead(checkout, ahead, { integration, main }), ...hookBehind(checkout, { integration, main }), ...templates, ...openRows(pilot), ...tracker.lines];
   if (apply) out.push(...applyParentFixes(checkout, tracker.fixes));
+  if (apply && !tracker.lines.some(line => line.startsWith('POOL_FAILED '))) pruneTriageLog(checkout, tracker.issues);
   // session 列（#622）在數成員之前維護：它要等 Orca，放在數完與寫帳本之間會拉長兩者的間隔（Wait then act）。
   if (capacity) await maintainSessions(ctx, capacity, undefined, undefined, { collectIn: retroCollectIn ?? checkout });
   const landing = [];
@@ -2328,6 +2399,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.error(error.message);
       process.exit(1);
     }
+    process.exit(0);
+  }
+  if (args[1] === '--triage-start' || args[1] === '--triage-clear') {
+    if (args.length !== 3 || !/^[1-9]\d*(,[1-9]\d*)*$/.test(args[2]) || !existsSync(args[0])) {
+      console.error(USAGE);
+      process.exit(2);
+    }
+    const numbers = [...new Set(args[2].split(',').map(Number))];
+    for (const line of (args[1] === '--triage-start' ? triageStart : triageClear)(args[0], numbers)) console.log(line);
     process.exit(0);
   }
   const positional = [];

@@ -28,7 +28,7 @@ L3 讓一個常駐的 **coordinator** 接手 L2 裡由你下指令的部分：�
 3. **Project hooks**：跑 adapter 列的專案檢查（見下方 tick hooks）；沒列就略過這些腳本。
 4. **Retro trigger**：adapter 有 **Retro trigger** 條目時每輪都做，不論有沒有 tick hooks：照 Probe 印的 `RETRO_` 行（或自己跑 due 指令），到期就開分頁跑 `/retro-collect`（見下方 Retro）。被 watcher、落地或 push gate 的通知叫醒的那一輪，與 Entry、交接後的第一輪，都要跑這一步：先收下已完成任務的結果，再從第 1 步照順序跑完整輪，結果在它所屬的步驟處理（落地、push gate 在第 7 步）；不從通知所屬的步驟開始跑，否則第 7 步的通知會跳過這一步（#660），也不把被通知叫醒的一輪當成只處理那個事件（#646）。
    接著，adapter 有 **Tab sweep** 條目時（選用，沒有就跳過）跑 `tab-sweep.mjs`：主 checkout 裡閒置 10 分鐘以上、畫面也閒置的分頁，`待 Retro｜` 送一次 `/retro`、`待關閉｜` 關掉；自己、現任 coordinator 與其他 worktree 的分頁不動，看不清楚就跳過並記進 `decisions.md`；每輪也記一列 `SUMMARY`（全是 `TAB_SKIP` 也記；`TAB_SWEEP_OFF`、`TAB_SWEEP_FAILED` 那一列也算該輪有跑），`decisions.md` 沒有 Tab sweep 列就表示那一輪沒跑；某一列寫不進去時腳本最後印 `TAB_RECORD_FAILED`，由 coordinator 當輪自己補記那一輪的結果列。
-5. **Pick 挑單**：worker 數低於上限時，依 adapter 的 Pool 規則挑下一批；`needs-triage` 的單先照 Readiness 補齊，交給子代理補齊時 prompt 從 adapter 的 Triage brief 條目起頭。
+5. **Pick 挑單**：Probe 印 `POOL_TRIAGE` 時，這一輪先派一個子代理細化整批 `needs-triage` 的單，不等 worker 名額，也不管有沒有 `ready` 的單（有 `ready` 單時，滿 5 張或最舊一張滿 24 小時才印；`PAUSED` 或 main 暫停時不做）；prompt 從 adapter 的 Triage brief 條目起頭。同一張 24 小時內只派一次、最多兩次，之後印 `TRIAGE_STUCK` 回報人。接著 worker 數低於上限時，依 adapter 的 Pool 規則挑下一批。
 6. **Dispatch 派工**：每張開一個 worktree 與 terminal，執行 `/issue-run <n> --worker <batch checkpoint>`。
 7. **Land 落地**：整批成員都 `DONE` 或 `STOP` 後，在批次分支依號碼合入、在 staged SHA 跑回歸、通過才合進整合分支，然後照 Push gate 交出 push 指令；adapter 允許時自己 push、開 PR／MR、合併，接著結案。
 8. **Report and sleep**：重產 `status.md`，有需要人做的事才通知；這一輪還有可做的事（可 stage 的批次、可挑的單、待收的 worker 結果）時不用會阻塞的 `AskUserQuestion` 問 gate，交接也一樣：未回覆的 gate 寫在交接訊息第一行（`OPEN_GATES <G…> → <新 coordinator 分頁>`），由下一任通知、在它的 session 回答；adapter 的 Pilot 設了 **Ask** `notify-only` 時不論哪一輪都只通知、不提問；任何提問的答案回來後，先重讀 coordinator 檔（是否已被接手）與 `gates.md`（gate 是否已在別處結案）再套用，已結案的不重複留言或推送；排下一次喚醒（有 worker 在跑時 2400 秒，閒置時 1800 秒；probe 列出的 worker 全都是 `WORKER <n> WAITING until <時間>`（照決策等排程時點），沒有讀不到的 worker（`ORCA_UNAVAILABLE`），又沒有待落地的批次、沒有回歸在跑時也算閒置，但等待時點在 1800 秒內時只排 1800 秒、不起 Idle wait，watcher 照舊在背景、worker 回報仍會喚醒；連續閒置兩次以上時，adapter 有 **Idle wait** 就改在背景跑它、不排 `ScheduleWakeup`，probe、gate 檔或整合分支有變化或到上限時間才結束並喚醒，被它喚醒的那一輪照 `/loop` 一輪處理、需要定時喚醒時以同一個 `/loop` 指令排 `ScheduleWakeup`，它出錯時排 1800 秒；adapter 沒有這一條時排 3600 秒；池子有可派的單就回到 1800 秒，但常設指示（`preferences.md`、開著的 gate）不准派其中任何一張時算閒置（#1014）；交接時一起停掉）。
@@ -69,7 +69,7 @@ L3 的專案事實全寫在 adapter 的 `## Pilot` 段，每一條一個項目�
 | Pool | 挑單的查詢與排序；被擋住或已在其他批次的單怎麼濾掉 |
 | Batch | 批次 checkpoint 由哪個步驟建立；檔名、欄位與狀態值照 [`PILOT-STORE.md`](../../skills/engineering/issue-pilot/PILOT-STORE.md) |
 | Brief check | 拒絕缺欄位 brief 的指令（goal、scope、acceptance、verify、timebox、forbidden、report、standing orders 路徑）；有 setup-workflow 正本時用 `brief-check`，`--skeleton` 印可直接填的骨架；`--paths <Issue 本文>` 在標 ready 前列出不存在的 repo 路徑（advisory），本文有啟發式判斷字眼卻沒列支援子集時另印 `BRIEF_SUBSET_MISSING` |
-| Triage brief | 選用：Pick 時交給子代理細化 `needs-triage` 單的 prompt 範本；repo 事實（限時寫法、tracker 寫入指令、踩過的坑）setup 時填好，主 checkout 與 `ADAPTER_AHEAD` 時的 stage worktree 由 coordinator 每輪代入；有 setup-workflow 正本時照 PILOT-ROUND-TEMPLATE 的同名條目 |
+| Triage brief | 選用：交給子代理細化 `needs-triage` 單的 prompt 範本；repo 事實（限時寫法、tracker 寫入指令、踩過的坑）setup 時填好，主 checkout 與 `ADAPTER_AHEAD` 時的 stage worktree 由 coordinator 每輪代入；有 setup-workflow 正本時照 PILOT-ROUND-TEMPLATE 的同名條目 |
 | Dispatch | 開 worktree 與 terminal 並送出 `/issue-run <n> --worker …` 的指令 |
 | Watch | 唯讀讀取 worker 畫面的指令；最後一行 `DONE`／`STOP` 就是做完 |
 | Agent rows | 每個派出的 agent 記在哪 |
