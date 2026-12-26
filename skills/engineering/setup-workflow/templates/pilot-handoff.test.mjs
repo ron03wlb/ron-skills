@@ -337,9 +337,10 @@ test('重開前重拍主 checkout 的分頁快照：關掉 exited 分頁之後�
 });
 
 // 審查 r1 P2：查 status 卡到步驟上限時，等待不能被拉長到撞上總預算（原本印 pid-timeout，不能變成 timeout）。
+// 預算要留給假 orca 的啟動時間（#1087：電腦忙時每次啟動慢 400 ms，4 秒在走到這個分支前就用完）；POLL_MS 跟著不小於預算，等待被拉長時才會撞上它。
 test('查 status 卡住、總預算接近：仍印 STOP pid-timeout，不變成 STOP timeout', t => {
   const { coordinator, original, handoff } = fixture(t, { takeover: false, statusHangs: true });
-  const result = handoff('42', { PILOT_HANDOFF_STEP_MS: '1000', PILOT_HANDOFF_WAIT_MS: '1500', PILOT_HANDOFF_BUDGET_MS: '4000', PILOT_HANDOFF_POLL_MS: '3000' });
+  const result = handoff('42', { PILOT_HANDOFF_STEP_MS: '1000', PILOT_HANDOFF_WAIT_MS: '1500', PILOT_HANDOFF_BUDGET_MS: '8000', PILOT_HANDOFF_POLL_MS: '8000' });
   assert.equal(result.status, 4, result.stdout + result.stderr);
   assert.match(result.stdout.trim().split('\n').pop(), /^STOP pid-timeout term_pilot screen /);
   assert.equal(readFileSync(coordinator, 'utf8'), original);
@@ -444,7 +445,7 @@ test('重開前 held-check 沒擋：先跑 held-check 再重拍快照，之後�
 // 審查 r5 P2：held-check 很慢時，關 exited 分頁期間已完成的登記要在 held-check 之前接住，不被拖成 STOP timeout。
 test('關 exited 分頁時已有人登記、held-check 很慢：不等 held-check，照常 HANDED_OFF', t => {
   const { repo, log, handoff } = fixture(t, { exitedTabs: ['term_pilot'], closeTakeover: true });
-  const result = handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000', PILOT_HANDOFF_CREATE_MS: '1000', PILOT_HANDOFF_STEP_MS: '1000', PILOT_HANDOFF_BUDGET_MS: '6000' }, ['--held-check', 'if [ -e held-once ]; then sleep 20; exit 1; fi; touch held-once; exit 1']);
+  const result = handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000', PILOT_HANDOFF_CREATE_MS: '1000', PILOT_HANDOFF_STEP_MS: '1000', PILOT_HANDOFF_BUDGET_MS: '12000' }, ['--held-check', 'if [ -e held-once ]; then sleep 20; exit 1; fi; touch held-once; exit 1']);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout.trim(), /^HANDED_OFF term_pilot name ron-skills-late$/);
   assert.equal((readFileSync(log, 'utf8').match(/^terminal create /gm) || []).length, 1);
@@ -454,7 +455,7 @@ test('關 exited 分頁時已有人登記、held-check 很慢：不等 held-chec
 // 審查 r4 P2：重開的 create 與送達吃掉預留、重新等的時間算成 0，第二個分頁 exited 時也要先查過 status，印 tab-exited 而不是 pid-timeout。
 test('重開吃掉預留、重新等的時間是 0：第二個分頁 exited 仍印 STOP tab-exited <第二個 handle>', t => {
   const { coordinator, original, log, handoff } = fixture(t, { exitedTabs: ['term_pilot', 'term_pilot2'] });
-  const budget = 10000, step = 2000;
+  const budget = 14000, step = 2000;
   const result = handoff('42', { PILOT_HANDOFF_WAIT_MS: '60000', PILOT_HANDOFF_CREATE_MS: '2000', PILOT_HANDOFF_STEP_MS: String(step), PILOT_HANDOFF_BUDGET_MS: String(budget),
     FAKE_REOPEN_WAIT_UNTIL: String(Date.now() + budget - 2 * step + 1000) });
   assert.equal(result.status, 4, result.stdout + result.stderr);
@@ -622,7 +623,7 @@ for (const [name, options] of [['失敗', { readFails: true }], ['逾時', { rea
 // 審查 r2 P2：逾時時離總預算不遠，讀畫面若照步驟上限卡住，預算先到、原因被蓋成 STOP timeout，pid-timeout 的診斷就丟了；讀畫面以剩餘預算為上限。
 test('等滿 WAIT_MS 時剩餘預算不夠讀完畫面：仍印 STOP pid-timeout <handle> screen unavailable，不變成 STOP timeout', t => {
   const { coordinator, original, log, handoff } = fixture(t, { takeover: false, readHangs: true });
-  const result = handoff('42', { PILOT_HANDOFF_STEP_MS: '60000', PILOT_HANDOFF_BUDGET_MS: '4000', PILOT_HANDOFF_WAIT_MS: '1500' });
+  const result = handoff('42', { PILOT_HANDOFF_STEP_MS: '60000', PILOT_HANDOFF_BUDGET_MS: '8000', PILOT_HANDOFF_WAIT_MS: '1500' });
   assert.equal(result.status, 4, result.stderr);
   assert.equal(result.stdout.trim().split('\n').pop(), 'STOP pid-timeout term_pilot screen unavailable');
   assert.equal(readFileSync(coordinator, 'utf8'), original);

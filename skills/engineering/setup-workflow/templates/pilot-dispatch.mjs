@@ -69,7 +69,7 @@
 //   每檔另附一行 worker 可逐檔取用 prior 改動的指令（#484：整批 diff 撞輸出上限）：`.md` 是 `git diff <merge-base> <prior> --word-diff=porcelain -- <檔> | grep '^+[^+]'`（只取新增字詞），
 //   其他檔是 `git diff <merge-base> <prior> -- <檔>`；非 `.md` 的共同檔另列兩邊 `git diff -U0` 的 hunk 標頭（`@@ … @@ <所在函式>`）都出現的函式行
 //   （`- 兩邊都改過的函式：…`，沒有交集時不印；#551：#502 與 #537 都改 pilot-watch 的 watch()，機械式兩邊都留、測試全綠，交會路徑卻漏記 POSTLAND）；
-//   「沿用 prior 的 patch」一行整份套用指令 `git diff <merge-base> <prior> -- . ':!<路徑>'… | git apply -3`（#572），排除 prior 改過的戳記檔（STAMP_FILES 與副本清單本身）、
+//   「沿用 prior 的 patch」一行整份套用指令 `git diff --binary <merge-base> <prior> -- . ':!<路徑>'… | git apply -3`（#572），排除 prior 改過的戳記檔（STAMP_FILES 與副本清單本身）、
 //   主 checkout 有 scripts/build-workflow-site.mjs 時的 docs/workflow/site（重產的流程站），與副本清單 docs/agents/workflow-templates.json 登記的副本：
 //   副本只由 copy-templates 從正本產生，worker 不必判斷 copy-templates 的 CONFIRM_OVERWRITE 該不該加 --yes（fresh-502 套了 prior 的副本改動，exit 3 重跑）；
 //   worker checkpoint（`<worktree>/.scratch/issue-run-<n>/state.md`）最後一個含 `review-only` 的行（如 `final review-only round`）到結果行（`DONE|STOP <n>`）的原文，
@@ -1038,7 +1038,7 @@ function freshDraft(main, key, integration, { n, branch }, allowOverlap) {
   } catch (error) {
     return { stop: `${n} git ${error.message}` };
   }
-  const patch = `git diff ${base} ${prior} -- . ${patchExcludes(main, [...member.keys()]).map(path => `':!${path}'`).join(' ')} | git apply -3`.replace('.  |', '. |');
+  const patch = `git diff --binary ${base} ${prior} -- . ${patchExcludes(main, [...member.keys()]).map(path => `':!${path}'`).join(' ')} | git apply -3`.replace('.  |', '. |');
   const worktree = worktreeOf(main, branch);
   const state = worktree && join(worktree, `.scratch/issue-run-${n}/state.md`);
   const lines = state && existsSync(state) ? readFileSync(state, 'utf8').split('\n') : [];

@@ -561,14 +561,26 @@ export function poolLines(issues, { repo, categories = DEFAULT_CATEGORIES, lande
 /** PICK_OVERLAP 只比 ready 桶的前這麼多張：一批派出的 worker 遠少於此（#591）。 */
 export const PICK_TOP = 5;
 // 本文裡的檔名：帶常見副檔名、可帶目錄；前面緊接 `/`、`.` 或字元的不算（URL 裡的路徑、`a.b.md` 的中段）。
-const MENTIONED_FILE = /(?<![\w./-])((?:[\w.-]+\/)*[\w-][\w.-]*\.(?:mjs|cjs|js|jsx|ts|tsx|md|json|ya?ml|sh|py|java|kt|sql|patch|toml|txt|html|css|go|rb|xml|gradle|properties))(?![\w-])/g;
+const FILE_EXT = '(?:mjs|cjs|js|jsx|ts|tsx|md|json|ya?ml|sh|py|java|kt|sql|patch|toml|txt|html|css|go|rb|xml|gradle|properties)';
+const MENTIONED_FILE = new RegExp(String.raw`(?<![\w./-])((?:[\w.-]+\/)*[\w-][\w.-]*\.${FILE_EXT})(?![\w-])`, 'g');
+// 含非 ASCII 字元的檔名（#1086）；純英數的只由上面那條認。中文內文和檔名之間常沒有空格，所以沒有引號時只認英數開頭的：
+// 英數的目錄加 `/` 起頭（`README與docs/設計.md` 取 docs/設計.md），或沒有目錄的檔名；前面是反引號、引號、括號時整個照收；`/` 之後（URL 除外）也認中文開頭的。
+// 目錄與檔名都取最短比對，`a.mjs和b.md` 才會分成兩個；每段 80 字、目錄 8 層為限，很長又沒有標點的本文才不會愈比愈慢。
+const NAME_PART = String.raw`[\p{L}\p{M}\p{N}_.-]{1,80}`;
+const UNICODE_NAME = String.raw`${NAME_PART}?\.${FILE_EXT}(?![\w-]|\.\w)`;
+const UNICODE_DIRS = String.raw`(?:${NAME_PART}\/){0,8}?`;
+const MENTIONED_UNICODE_FILE = new RegExp([
+  String.raw`(?<![\w./-])(?=\w)(?:[\w.-]{1,80}\/${UNICODE_DIRS})?${UNICODE_NAME}`,
+  String.raw`(?<=[\x60'"“‘「『《【（(\[<])${UNICODE_DIRS}${UNICODE_NAME}`,
+  String.raw`(?<=(?<!:\/\/[^\s\x60]{0,200})\/)(?=[^\x00-\x7f])${UNICODE_DIRS}${UNICODE_NAME}`,
+].join('|'), 'gu');
 const MENTIONED_ENTRY = /\*\*([^*\n]+?)\.\*\*/g;
 
 /** 本文提到的檔名（去掉開頭的 `./`）與 `**<條目>.**` 的條目名，各自去重。 */
 export function mentions(body) {
   const text = body ?? '';
   return {
-    files: [...new Set([...text.matchAll(MENTIONED_FILE)].map(([, path]) => path.replace(/^\.\//, '')))],
+    files: [...new Set([...[...text.matchAll(MENTIONED_FILE)].map(([, path]) => path), ...(text.match(MENTIONED_UNICODE_FILE) ?? []).filter(path => /[^\x00-\x7f]/.test(path))].map(path => path.replace(/^\.\//, '')))],
     entries: [...new Set([...text.matchAll(MENTIONED_ENTRY)].map(([, name]) => name.trim()))],
   };
 }

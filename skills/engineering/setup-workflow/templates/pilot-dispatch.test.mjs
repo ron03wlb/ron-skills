@@ -1834,7 +1834,7 @@ test('--fresh 不帶 --note：印 NOTE_DRAFT，草稿有原 Issue、prior、merg
   assert.equal(common.match(/兩邊都改過的函式/g).length, 1);
   // #551：固定的整併注意段：只 merge prior、測試改到 prior 的新簽章、交會路徑補測試。
   const notice = draft.slice(draft.indexOf('## 整併注意'), draft.indexOf('## 怎麼整併'));
-  // 帶入 prior 的路徑只有一條：整份草稿恰一行 `git diff <base> <prior> … | git apply -3`，沒有任何 `git merge` 指令點名 prior。
+  // 帶入 prior 的路徑只有一條：整份草稿恰一行 `git diff --binary <base> <prior> … | git apply -3`，沒有任何 `git merge` 指令點名 prior。
   assert.equal([...draft.matchAll(/`git diff [^`]*\| git apply -3`/g)].length, 1, draft);
   assert.doesNotMatch(draft, new RegExp(`git merge[^\\n]*(${fx.candidate}|issue/46-pilot-dispatch)`), draft);
   assert.ok(notice.includes('已從 pilot/integration 的 tip 開出：用上面「沿用 prior 的 patch」那行指令帶入 prior 的改動，不要 merge prior 的 commit，也不要再 merge pilot/integration（'), notice);
@@ -1964,14 +1964,39 @@ test('--fresh 不帶 --note：草稿附沿用 prior 的 patch 指令，排除 pr
   const result = fx.dispatch(['46', '--fresh', '46:pilot-dispatch'], { ORCA_CLI_COMMAND: '' });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const draft = readFileSync(join(fx.repo, '.scratch/pilot/fresh-46.md'), 'utf8');
-  const patch = `git diff ${base} ${prior} -- . ':!${manifest}' ':!docs/workflow/site' ':!scripts/tool.mjs' ':!scripts/workflow-doc-sync.json' | git apply -3`;
+  const patch = `git diff --binary ${base} ${prior} -- . ':!${manifest}' ':!docs/workflow/site' ':!scripts/tool.mjs' ':!scripts/workflow-doc-sync.json' | git apply -3`;
   assert.ok(draft.includes(`\`${patch}\``), draft);
   // 沒改的副本（scripts/other.mjs）不列；正本照套。
   assert.doesNotMatch(draft, /:!scripts\/other\.mjs|:!templates\//);
   assert.match(draft, /## 怎麼整併\n+$/);
-  const applied = spawnSync(...noDesktop('sh', ['-c', patch.replace('git diff ', 'git diff --name-only ').replace(' | git apply -3', '')]), { cwd: fx.repo, encoding: 'utf8', env });
+  const applied = spawnSync(...noDesktop('sh', ['-c', patch.replace('git diff --binary ', 'git diff --name-only ').replace(' | git apply -3', '')]), { cwd: fx.repo, encoding: 'utf8', env });
   assert.equal(applied.status, 0, applied.stderr);
   assert.deepEqual(applied.stdout.trim().split('\n'), ['plain.txt', 'templates/tool.mjs']);
+});
+
+// #1090：prior 改過圖片時，草稿的指令沒有 --binary，git apply 印 `cannot apply binary patch to '<檔>' without full index line`，三次重派都要手寫提醒。
+test('--fresh 不帶 --note：prior 改過二進位檔時，照跑草稿的 patch 指令能套用，內容和 prior 完全相同', t => {
+  const fx = fixture(t);
+  const bytes = (...tail) => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0xff, 0xfe, 0, ...tail]);
+  writeFileSync(join(fx.repo, '.gitignore'), '.scratch/\n');
+  writeFileSync(join(fx.repo, 'a.png'), bytes(1));
+  git(fx.repo, 'add', '.');
+  git(fx.repo, 'commit', '-qm', 'base');
+  git(fx.repo, 'branch', '-f', 'pilot/integration', 'main');
+  assert.equal(fx.dispatch(['46', '46:pilot-dispatch']).status, 0);
+  const tree = join(fx.root, 'issue-46');
+  writeFileSync(join(tree, 'a.png'), bytes(2, 0, 3));
+  writeFileSync(join(tree, 'new.png'), bytes(4));
+  git(tree, 'add', '.');
+  git(tree, 'commit', '-qm', 'worker 46');
+  const result = fx.dispatch(['46', '--fresh', '46:pilot-dispatch'], { ORCA_CLI_COMMAND: '' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const patch = readFileSync(join(fx.repo, '.scratch/pilot/fresh-46.md'), 'utf8').match(/`(git diff [^`]*\| git apply -3)`/)[1];
+  const fresh = join(fx.root, 'fresh-46');
+  git(fx.repo, 'worktree', 'add', '-q', '--detach', fresh, 'pilot/integration');
+  const applied = spawnSync(...noDesktop('sh', ['-c', patch]), { cwd: fresh, encoding: 'utf8', env });
+  assert.equal(applied.status, 0, applied.stderr);
+  for (const file of ['a.png', 'new.png']) assert.deepEqual(readFileSync(join(fresh, file)), readFileSync(join(tree, file)), file);
 });
 
 // #903：patch 排除副本清單，prior 新登記的副本（prior 清單有、主 checkout 清單沒有）要在草稿裡多一行 --register，否則 copy-templates 只印 SKIP_UNLISTED。
