@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # Senior Interview Loop
 
-One session = one question practised to a confirmed close. **Routing, not mirroring**: each fact has one home. The raw attempt goes to one Growth **Practice Attempt Note** (private Markdown); the 生活總控 `kind: "practice"` record is an overview projection of it; current mastery lives only in the Growth validation ledger. Talk to the user in Traditional Chinese; coaching language follows `learn-professional-topics`.
+One session = one question practised to a confirmed close. **Routing, not mirroring**: each fact has one home. The raw attempt goes to one Growth **Practice Attempt Note** (private Markdown); the 生活總控 `kind: "practice"` record is an overview projection of it; current mastery lives only in the Growth validation ledger. Talk to the user in Traditional Chinese; coaching language follows the language levels in [COACHING.md](COACHING.md).
 
 ## 0. Preflight
 
@@ -37,7 +37,7 @@ State the goal, the time box and the success criteria before any question. Time 
 
 ## 4. Coach and score
 
-Invoke `learn-professional-topics` and run its method on this one topic: follow-ups, hint ladder, five-dimension scores with evidence, model answer only after two failed attempts plus a teach-back, Loss Function Loop. Track the **hint level** for the whole unit as the highest reached: `獨立` / `一般方向提示` / `關鍵提示或示範`. When explaining, link the existing Formal Notes; the session produces exactly one Practice Attempt Note.
+Read [COACHING.md](COACHING.md) and run its method on this one topic: follow-ups, hint ladder, five-dimension scores with evidence, model answer only after two failed attempts plus a teach-back, Loss Function Loop. Track the **hint level** for the whole unit as the highest reached: `獨立` / `一般方向提示` / `關鍵提示或示範`. When explaining, link the existing Formal Notes; the session produces exactly one Practice Attempt Note.
 
 **Time gate**: after each scoring checkpoint, state the elapsed time since the start. When the next checkpoint would cross the Current View daily cap, offer 暫存 before starting it.
 
@@ -65,7 +65,7 @@ On any failure, stop and report which steps landed and which did not; steps alre
 
 ## Status rules
 
-- `passed`: Level 3 promotion gate of `learn-professional-topics` met **and** hint level `獨立`, **and** the Current View threshold met (algorithms: unfamiliar Medium inside its stated minutes; system design: independent design inside its time box).
+- `passed`: Level 3 **Promotion gate** of [COACHING.md](COACHING.md) met **and** hint level `獨立`, **and** the Current View threshold met (algorithms: unfamiliar Medium inside its stated minutes; system design: independent design inside its time box).
 - `retrain`: attempted without meeting `passed`.
 - Pass streak: +1 on `passed`, reset to 0 on `retrain`.
 - Next review: `retrain` +3 days; streak 1 +7, streak 2 +21, streak 3 or more +60.
