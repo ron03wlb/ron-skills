@@ -1,7 +1,7 @@
 // 由 setup-workflow 範本同步，勿在此改：改正本後以 copy-templates.mjs 複製（副本清單 docs/agents/workflow-templates.json）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +26,7 @@ Code host https://github.com/other/elsewhere (not the tracker).
  * `api … --method …` 回一大段 issue JSON（同真的 REST 回應，ron-skills #140）；`issue create` 依序回 #500、#501…的網址（計數存在 temp），
  * 其他 `issue …` 回該 Issue 的網址；參數串含 `fail` 時 exit 4。`temp` 可沿用上一次的暫存 repo（續跑），`files` 先寫進暫存 repo 根目錄。
  */
-function run(t, args, { adapter = ADAPTER('https://github.com/acme/app'), cwd, temp = mkdtempSync(join(realTmpdir(), 'gh-tracker-')), files = {}, fail, env = {} } = {}) {
+function run(t, args, { adapter = ADAPTER('https://github.com/acme/app'), cwd, temp = mkdtempSync(join(realTmpdir(), 'gh-tracker-')), files = {}, fail, env = {}, input } = {}) {
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   for (const [name, content] of Object.entries(files)) writeFileSync(join(temp, name), typeof content === 'string' ? content : JSON.stringify(content));
   mkdirSync(join(temp, 'scripts', 'lib'), { recursive: true });
@@ -47,6 +47,7 @@ if (process.env.GH_HOST || process.env.GH_REPO) require('fs').appendFileSync(${J
 const fail = process.env.FAKE_GH_FAIL;
 if (fail && args.join(' ').includes(fail)) { console.error('fake gh: fail'); process.exit(4); }
 const fs = require('fs');
+if (args.includes('--body-file=-')) fs.writeFileSync(${JSON.stringify(join(temp, 'stdin.txt'))}, fs.readFileSync(0));
 const issuesFile = ${JSON.stringify(join(temp, 'issues.json'))};
 const stored = () => (fs.existsSync(issuesFile) ? JSON.parse(fs.readFileSync(issuesFile, 'utf8')) : []);
 if (args[0] === 'issue' && args[1] === 'list') {
@@ -77,7 +78,7 @@ if (args.includes('--method')) console.log(JSON.stringify({ number: 1, user: { l
 `);
   chmodSync(join(bin, 'gh'), 0o755);
   const result = spawnSync('node', ['scripts/gh-tracker.mjs', ...args], {
-    cwd: cwd ?? temp, encoding: 'utf8',
+    cwd: cwd ?? temp, encoding: 'utf8', input,
     env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GH_REPO: 'other/repo', GH_HOST: 'other.example', FAKE_GH_FAIL: fail ?? '', ...env },
   });
   let calls = [];
@@ -405,4 +406,113 @@ test('batch：create 失敗且沒查到 -> 照舊停在該步', t => {
   assert.equal(result.status, 4);
   assert.equal(result.stdout, '');
   assert.match(result.stderr, /batch 停在「0 create a」，重跑同一份檔會從這裡接著做/);
+});
+
+// 空白內文（#1097）：前一步讀 Issue 失敗留下 0 byte 的檔，edit --body-file 照送就把 Issue 清空；body 只有空白時 exit 2、不呼叫 gh。
+const REPO = ['--repo', 'github.com/acme/app'];
+const BLANK_FILES = { 'empty.md': '', 'newline.md': '\n', 'spaces.md': ' \t\r\n\u3000\n', 'body.md': '內文\n' };
+
+test('edit、create、comment：body 只有空白（0 byte 檔、只有換行的檔、--body ""）時 exit 2、不呼叫 gh', t => {
+  for (const command of [['edit', '7'], ['create', '--title', 'T'], ['comment', '7']]) {
+    for (const body of [
+      ['--body-file', 'empty.md'], ['--body-file', 'newline.md'], ['--body-file=spaces.md'], ['-F', 'empty.md'],
+      ['--body', ''], ['--body='], ['-b', ' \n\t'],
+      ['--body', 'x', '--body', ''],
+    ]) {
+      const args = [...command, ...body];
+      const result = run(t, args, { files: BLANK_FILES });
+      assert.equal(result.status, 2, `${JSON.stringify(args)}：${result.stderr}`);
+      assert.match(result.stderr, /只有空白/, JSON.stringify(args));
+      assert.deepEqual(result.calls, [], JSON.stringify(args));
+    }
+  }
+});
+
+test('非空的 body 照常送出；edit 只改標題或 label、沒帶 body 時照常', t => {
+  for (const [args, sent] of [
+    [['edit', '7', '--body-file', 'body.md'], ['edit', '7', '--body-file=body.md']],
+    [['create', '-t', 'T', '-F', 'body.md'], ['create', '--title=T', '--body-file=body.md']],
+    [['comment', '7', '--body-file', 'body.md'], ['comment', '7', '--body-file=body.md']],
+    [['edit', '7', '--body', ' x\n'], ['edit', '7', '--body= x\n']],
+    [['edit', '7', '--title', 'T'], ['edit', '7', '--title=T']],
+    [['edit', '7', '--add-label', 'bug'], ['edit', '7', '--add-label=bug']],
+  ]) {
+    const result = run(t, args, { files: BLANK_FILES });
+    assert.equal(result.status, 0, `${args.join(' ')}：${result.stderr}`);
+    assert.deepEqual(result.calls, [['issue', ...sent, ...REPO]], args.join(' '));
+  }
+});
+
+test('--body-file 是 stdin 或 pipe：只能讀一次，檢查後把同一份內容交給 gh；空白時 exit 2、不呼叫 gh', t => {
+  for (const file of ['-', '/dev/stdin']) {
+    const sent = run(t, ['edit', '7', '--body-file', file], { input: '內文\n' });
+    assert.equal(sent.status, 0, `${file}：${sent.stderr}`);
+    assert.deepEqual(sent.calls, [['issue', 'edit', '7', '--body-file=-', ...REPO]], file);
+    assert.equal(readFileSync(join(sent.temp, 'stdin.txt'), 'utf8'), '內文\n', file);
+    const blank = run(t, ['edit', '7', '--body-file', file], { input: '\n' });
+    assert.equal(blank.status, 2, `${file}：${blank.stderr}`);
+    assert.deepEqual(blank.calls, [], file);
+  }
+  for (const [source, status] of [['body.md', 0], ['newline.md', 2]]) {
+    const temp = mkdtempSync(join(realTmpdir(), 'gh-tracker-'));
+    const pipe = join(temp, 'pipe');
+    assert.equal(spawnSync('mkfifo', [pipe]).status, 0);
+    writeFileSync(join(temp, source), BLANK_FILES[source]);
+    const writer = spawn('cp', [join(temp, source), pipe], { stdio: 'ignore' });
+    t.after(() => writer.kill());
+    const result = run(t, ['comment', '7', '--body-file', 'pipe'], { temp });
+    assert.equal(result.status, status, `${source}：${result.stderr}`);
+    assert.deepEqual(result.calls, status ? [] : [['issue', 'comment', '7', '--body-file=-', ...REPO]], source);
+    if (!status) assert.equal(readFileSync(join(temp, 'stdin.txt'), 'utf8'), BLANK_FILES[source]);
+  }
+});
+
+test('edit --clear-body：明確清空內文；不收值、不能和 body 並用，其他子命令不接受；--body-file 是目錄也 exit 2', t => {
+  const result = run(t, ['edit', '7', '--clear-body', '--add-label', 'bug']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.calls, [['issue', 'edit', '7', '--body=', '--add-label=bug', ...REPO]]);
+  for (const args of [
+    ['edit', '7', '--clear-body', '--body', 'x'],
+    ['edit', '7', '--body-file', 'empty.md', '--clear-body'],
+    ['edit', '7', '--clear-body=true'],
+    ['edit', '7', '--body-file', 'bin'],
+    ['comment', '7', '--clear-body'],
+    ['create', '--title', 'T', '--clear-body'],
+  ]) {
+    const refused = run(t, args, { files: BLANK_FILES });
+    assert.equal(refused.status, 2, `${args.join(' ')}：${refused.stderr}`);
+    assert.deepEqual(refused.calls, [], args.join(' '));
+  }
+});
+
+test('batch：後面某步的 body 只有空白時 exit 2，前面的步驟也不執行', t => {
+  const first = { op: 'comment', issue: '#1', body: 'x' };
+  for (const blank of [{ body: '' }, { body: ' \n' }, { bodyFile: 'empty.md' }, { bodyFile: 'newline.md' }]) {
+    for (const step of [{ op: 'edit', issue: '#2' }, { op: 'create', title: 'T' }, { op: 'comment', issue: '#2' }]) {
+      const label = JSON.stringify({ ...step, ...blank });
+      const result = run(t, ['batch', 'tickets.json'], { files: { ...BLANK_FILES, 'tickets.json': [first, { ...step, ...blank }] } });
+      assert.equal(result.status, 2, `${label}：${result.stderr}`);
+      assert.match(result.stderr, /第 2 步：.*只有空白/, label);
+      assert.deepEqual(result.calls, [], label);
+    }
+  }
+});
+
+test('batch：edit 的 clearBody: true 清空內文；其他值、和 body 並用、其他 op 都 exit 2、不呼叫 gh', t => {
+  const result = run(t, ['batch', 'tickets.json'], { files: { 'tickets.json': [{ op: 'edit', issue: '#2', clearBody: true }] } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'EDITED 2\nBATCH_DONE 1\n');
+  assert.deepEqual(result.calls, [['issue', 'edit', '2', '--body=', ...REPO]]);
+  for (const step of [
+    { op: 'edit', issue: '#2', title: 'T', clearBody: false },
+    { op: 'edit', issue: '#2', clearBody: 'true' },
+    { op: 'edit', issue: '#2', clearBody: true, body: 'x' },
+    { op: 'edit', issue: '#2', clearBody: true, bodyFile: 'body.md' },
+    { op: 'comment', issue: '#2', clearBody: true },
+    { op: 'create', title: 'T', clearBody: true },
+  ]) {
+    const refused = run(t, ['batch', 'tickets.json'], { files: { ...BLANK_FILES, 'tickets.json': [step] } });
+    assert.equal(refused.status, 2, `${JSON.stringify(step)}：${refused.stderr}`);
+    assert.deepEqual(refused.calls, [], JSON.stringify(step));
+  }
 });

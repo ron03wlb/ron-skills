@@ -107,8 +107,8 @@
     },
     "scripts/gh-tracker.mjs": {
       "template": "skills/engineering/setup-workflow/templates/gh-tracker.mjs",
-      "commit": "3cea90d8f9367ac8486cee5f97fd016a9e483518",
-      "sha256": "0e073b42a882c1f73cc57a3fd8ab51d1aee49222f8365952adf19bd2cddc34ac"
+      "commit": "918588293a2ddc69ddf01170ab94de5982ec303d",
+      "sha256": "17445681684bf4ef91a427955b20f6ef6ffe7f60a491d0a8b0bb2ac21924de9d"
     },
     "scripts/git-env.mjs": {
       "template": "skills/engineering/setup-workflow/templates/git-env.mjs",
