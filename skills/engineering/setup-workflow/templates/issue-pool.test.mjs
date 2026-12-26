@@ -1669,6 +1669,22 @@ test('掛 cloud 的單不論其他 label、指派或子單都歸到 cloud 桶，
   for (const flags of [[], ['--stale'], ['--skip-labels', 'retro-candidates']]) assert.equal(run(...flags).stdout, 'ready #13 標題 13\nCLOUD_SKIPPED 6 #7 #8 #9 #10 #11 #12\nneeds-triage #14 標題 14\n');
 });
 
+test('雲端流程的總開關 Issue 和掛 cloud 的單一樣略過，不落到 unlabeled，也不能 claim；設定檔沒有或讀不懂時照舊', () => {
+  const issues = [issue(7, { labels: ['bug', 'ready-for-agent'] }), issue(9, { labels: ['cloud-stop'] })];
+  const { run, repo } = fakeGh({ issues });
+  const plain = run().stdout;
+  assert.match(plain, /^unlabeled/m);
+  mkdirSync(join(repo, '.github'));
+  const config = text => writeFileSync(join(repo, '.github/cloud-flow.json'), text);
+  for (const text of ['{', '{}', '{"control_issue":null}', '{"control_issue":8}']) { config(text); assert.equal(run().stdout, plain, text); }
+  config('{"control_issue":9}');
+  assert.equal(run().stdout, 'ready #7 標題 7\nCLOUD_SKIPPED 1 #9\n');
+  const stop = run('claim', '9', '--session', 'sess-a');
+  assert.deepEqual([stop.status, stop.stdout], [4, 'STOP 9 cloud\n']);
+  git(repo, 'remote', 'add', 'origin', 'https://github.com/acme/other.git');
+  assert.equal(run().stdout, plain, '--repo 是別的 repo');
+});
+
 test('claim 掛 cloud 的單：STOP <n> cloud、exit 4，不改 Issue', () => {
   const { run, calls } = fakeGh({ views: [view({ labels: ['enhancement', 'cloud'] })] });
   const result = run('claim', '7', '--session', 'sess-a');

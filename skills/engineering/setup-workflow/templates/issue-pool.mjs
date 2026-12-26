@@ -19,7 +19,7 @@
 // 兩者同種時 CLI 從 checkout 推得主機與專案；不同種時取文件裡第一個該種主機的專案網址（GitLab 寫到 `/-/` 之前）。<專案> 是 GitHub 的 <owner>/<name>
 // 或 GitLab 的 group/…/project，覆寫推得的專案。GitLab 的子項目（Issue 底下是 Task）算 sub-issue，所以掛了 Task 的單歸 parent 桶，`is_blocked_by`／`blocks` 連結算相依，系統紀錄裡的「assigned to」算指派
 // （最近 100 則系統紀錄內）；`blocks` 連結是 GitLab Premium 以上才有，Free 版沒有 blocked 桶。
-// 一張只歸一個桶，依序取第一個符合的：cloud（掛 `cloud` label：交給雲端自動流程做的單，本機一律跳過，不論其他 label、指派或子單）、parent（有 sub-issue；GitLab 是有子項目）、human（`ready-for-human`，指派給人不算認領）、
+// 一張只歸一個桶，依序取第一個符合的：cloud（掛 `cloud` label，或 `.github/cloud-flow.json` 的 `control_issue`（雲端流程的總開關 Issue）：交給雲端自動流程的單，本機一律跳過，不論其他 label、指派或子單）、parent（有 sub-issue；GitLab 是有子項目）、human（`ready-for-human`，指派給人不算認領）、
 // retro-candidates（`retro-candidates` label：retro 的候選清單，等 `/retro-collect`；被 `/retro-collect` 認領、指派之後也歸這裡，不混進 claimed、stale，#270）、
 // `--skip-labels` 帶的每個 label（逗號分隔，adapter 宣告的「不進分級的 label」，例如 investing 的 `ci-report` 報告單）：歸到以該 label 命名的桶，與 retro-candidates 同樣處理，排在它之後，
 // 多個時取 --skip-labels 裡第一個掛著的（#326；沒帶時沒有這些桶）、
@@ -64,7 +64,7 @@
 // - 擋下的認領者是這台機器上的 session、它的 transcript（`$CLAUDE_CONFIG_DIR` 或 `~/.claude` 底下 `projects/*/<session>.jsonl`）超過 1 小時沒有寫入：
 //   STOP 之前先印 `STALE_CLAIM <n> <機器>／<session> <最後寫入的 ISO 時間>`；帶 `--take-stale` 時改以這個 session 認領，成功印 `CLAIMED <n> stale <session>`。
 //   transcript 沒寫入不代表 session 結束（可能在等人回覆），所以只有不等人的流程（/retro-collect）才帶 --take-stale（#212：#201 的認領者認領一分鐘後被中斷）。
-// 掛 `cloud` label 的單印 `STOP <n> cloud`、exit 4，不改 Issue：它由雲端做，要改回本機先拿掉 label。
+// 掛 `cloud` label 的單與雲端流程的總開關 Issue 印 `STOP <n> cloud`、exit 4，不改 Issue：前者由雲端做，要改回本機先拿掉 label；後者不是要做的工作。
 // 被擋時印 `STOP <n> claimed <機器>／<session>`（沒有認領留言、或最近一則認領的作者已不在指派名單時，是指派者登入名），exit 4。
 // 帶 --integration 時先看是否已落地：整合分支有這張的落地 commit（landedOn），或已指派且最近一則認領留言之後有 `DONE <n> <sha>` 而且那個 sha 是整合分支的祖先，就印 `LANDED <n> <sha>`、
 // exit 4，不留言也不指派（#352：#145 的 commit 早已在 develop，claim 照樣認領，worker 白跑），交給收尾。
@@ -120,6 +120,18 @@ const gitOut = (...args) => {
   const result = spawnSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   return result.status === 0 ? result.stdout.trim() : undefined;
 };
+
+/** dir 那個 repo 的雲端流程總開關 Issue 號碼（`.github/cloud-flow.json` 的 control_issue）；沒有設定檔、讀不懂或是 null 時 undefined。 */
+export function controlIssue(dir) {
+  try { return JSON.parse(readFileSync(join(dir, '.github/cloud-flow.json'), 'utf8')).control_issue ?? undefined; } catch { return undefined; }
+}
+/** 總開關 Issue 沒有 `cloud` label（掛了會被當成要做的單），在本機看成有：分桶、分類與相依檢查都和雲端單一樣略過。 */
+export const asCloud = (issues, control) => issues.map(issue => (issue.number === control ? { ...issue, labels: { ...issue.labels, nodes: [...issue.labels.nodes, { name: 'cloud' }] } } : issue));
+/** 目前 checkout 的總開關 Issue；--repo 指到別的 repo 時不適用。 */
+function controlHere(repoArg) {
+  const origin = gitOut('remote', 'get-url', 'origin')?.replace(/\.git$/, '');
+  return repoArg && origin && !origin.endsWith(repoArg) ? undefined : controlIssue(gitOut('rev-parse', '--show-toplevel') ?? '.');
+}
 
 /** GitLab work item 轉成 GitHub 列表的形狀，分桶與排序共用同一套：子項目算 sub-issue，`is_blocked_by`、`blocks` 連結算相依，
  * 系統紀錄裡只有「assigned to」算指派。 */
@@ -767,13 +779,13 @@ function reworked(n, sha, comments, tracker, landed) {
   return open && Number.isFinite(at) && changedAt > at;
 }
 
-function claim(n, tracker, session, takeStale, landed) {
+function claim(n, tracker, session, takeStale, landed, control) {
   // 先取機器代號：設定檔有問題時在讀寫 tracker 之前就停。
   const mine = claimerName(session);
   const read = () => tracker.view(n);
   const stop = claimer => { console.log(`STOP ${n} claimed ${claimer}`); return 4; };
   const before = read();
-  if (before.labels?.some(({ name }) => name === 'cloud')) { console.log(`STOP ${n} cloud`); return 4; }
+  if (Number(n) === control || before.labels?.some(({ name }) => name === 'cloud')) { console.log(`STOP ${n} cloud`); return 4; }
   const sha = landed && landedSha(n, { assigned: before.assignees.length > 0, comments: before.comments }, landed);
   if (sha && !reworked(n, sha, before.comments, tracker, landed)) { console.log(`LANDED ${n} ${sha}`); return 4; }
   if (sha) console.log(`LANDED_STALE ${n} ${sha}`);
@@ -939,12 +951,13 @@ function main(argv) {
     const tracker = trackerOf(repo);
     // --pickable-blocked 沒帶 --integration 時以目前分支（HEAD）當整合分支。
     const landed = pickable ? landedOn(integration ?? 'HEAD') : integration && ['claim', undefined].includes(command) ? landedOn(integration) : undefined;
-    if (command === 'claim') return claim(n, tracker, session, takeStale, landed);
+    if (command === 'claim') return claim(n, tracker, session, takeStale, landed, controlHere(repo));
     if (command === 'children') return children(n, tracker, askPrefixes);
     if (command === 'open-work') return openWork(n, tracker);
     if (command === 'view') return viewIssue(n, tracker);
+    const control = controlHere(repo);
     repo = tracker.repo();
-    const issues = tracker.issues(repo);
+    const issues = asCloud(tracker.issues(repo), control);
     if (pickable) {
       for (const line of pickableBlocked(issues, { repo, staleHours, skipLabels, landed })) console.log(line);
       return 0;

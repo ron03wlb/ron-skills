@@ -24,7 +24,7 @@
 - `gh` 只能用 REST：讀寫走 `node scripts/gh-tracker.mjs`（`view`、`list`、`comment`、`edit`、`create`），其他用 `gh api repos/…`。`gh issue`、`gh pr` 走 GraphQL，會失敗。
 - Node 24 在 `/opt/node24/bin`，先確認 `node --version`；Chrome 是 `CHROMIUM_PATH=/usr/bin/google-chrome`。
 - 完整檢查用 `ubuntu` 帳號跑，不用 root。缺 `zsh` 時先 `apt-get update` 再 `apt-get install -y zsh`；裝不起來就是檢查沒跑，照實回報。
-- git hook 沒有安裝：commit 前自己跑 repo 對應的檢查（有 `bin/check` 時是 `bin/check --changed`），結果行寫進回報。
+- git hook 沒有安裝：commit 前自己跑檢查，結果行寫進回報。指令照 `.github/cloud-flow.json` 的 `check_command`；repo 的 adapter 寫明 commit 前可以跑較快的子集時才改用那一條，不要自己加參數。
 - 這個 clone 會被主 checkout 防護當成主 checkout。改檔一律在固定路徑的 worktree（各角色檔有寫），指令裡寫實際路徑，不用變數。
 - commit 訊息結尾要有 `node scripts/cloud/session.mjs trailer` 印的那一行；沒有這一行的 commit 不會被接受。
 
