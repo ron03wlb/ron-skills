@@ -28,7 +28,7 @@ node scripts/project-sync.mjs --apply    # 寫入
 | 待討論 | `needs-triage`、`needs-info`、`unlabeled` |
 | 被擋 | `blocked` |
 | 可開工 | `ready`、`human` |
-| 處理中 | `claimed`、`stale`、`in-review`，且不符合下一欄 |
+| 處理中 | `claimed`、`stale`、`in-review`、`cloud`（交給雲端流程做的單，不論做到哪一步），且不符合下一欄 |
 | 已合入·待上 main | 處理中的單，而且它的分支（最後一段以 `<n>-` 開頭）自己的 commit 已全部在 `pilot/integration`、還不在 `main` |
 | 完成 | 已關閉 |
 

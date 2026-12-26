@@ -148,12 +148,13 @@ const PRINTS = /\b(?:process\.|sys\.)?(?:stdout|stderr)(?:\.buffer)?\.write/g;
 const CODE_WRITES = /write|\bopen\w*\(.*?,\s*(?:mode\s*=\s*)?['"][rbt]*[wax+]|['"]\s*\+?>|unlink|rename|\bos\.(?:replace|remove|system|exec|spawn|popen|link|chmod|truncate|mkfifo)|\bremove(?:Sync|_file|dirs)?\(|\brm(?:Sync|tree|_rf|_f|_r)?\(|\brm\s|shutil|FileUtils|copyFile|cpSync|copy_file|\bcp\(|truncate|appendFile|append_text|chmod|touch|symlink|link(?:Sync|_to)?\(|File\.(?:delete|open\([^)]*['"][wa])|child_process|execSync|execFile|spawn|subprocess|\bsystem\b|popen|`[^`]*\s>|inplace|\$\^I|put_contents|\bcp\s|\bmv\s|\btee\s|sed\s+-i/is;
 
 /**
- * 回傳 { writes: [{ path, dir, tree }], git: [{ action, dir, adds }] }。path 可能含 ANY 與 glob；dir 是當時的目錄，不知道時是 null；
+ * 回傳 { writes: [{ path, dir, tree }], git: [{ action, dir, adds }], commands: [{ name, args, dir, body }] }。commands 是每個會執行的指令與大致的參數，body 是它的 heredoc。path 可能含 ANY 與 glob；dir 是當時的目錄，不知道時是 null；
  * tree 表示整個資料夾都受影響；root 表示目標剛好是整個 repo 時不算（刪掉一個 worktree、對整個 repo 跑格式化），由 commit 的差異檢查。top(dir) 是 repo 根；read(path) 讀腳本內容，在 repo 裡時回 null，讀不到時回 undefined。
  */
 export function shellWrites(command, { cwd, env = {}, read = () => undefined, isDir = () => false, top = () => undefined }) {
   const writes = [];
   const git = [];
+  const commands = [];
   const vars = new Map();
   /** 這條指令自己寫出來的檔案內容（`cat > /tmp/x.py <<EOF`），接著執行它時用。 */
   const created = new Map();
@@ -266,6 +267,7 @@ export function shellWrites(command, { cwd, env = {}, read = () => undefined, is
         args = list;
         list = list.slice(1);
       }
+      commands.push({ name, args: list.map(raw), dir, body: io.body ?? (io.here ? raw(io.here) : io.upstream ? stdin(io) : undefined) });
       const flags = list.map(textOf);
       const plain = list.filter((word, at) => !/^-./.test(flags[at]) || word[0]?.text === undefined);
       const flagged = pattern => flags.some(flag => pattern.test(flag));
@@ -431,7 +433,7 @@ export function shellWrites(command, { cwd, env = {}, read = () => undefined, is
       const rest = list.slice(k + 1);
       const flags = rest.map(textOf);
       if (action === 'add' || action === 'stage') adds = true;
-      if (action === 'commit' || action === 'push') { git.push({ action, dir: where }); return; }
+      if (action === 'commit' || action === 'push') { git.push({ action, dir: where }); commands.at(-1).dir = where; return; }
       flags.forEach((flag, index) => { if (/^--output(?:=|$)/.test(flag)) write(flag.includes('=') ? values(rest[index])[0].replace(/^[^=]*=/, '') : rest[index + 1] ?? '', { dir: where }); });
       if (action === 'archive') { const o = flags.findIndex(flag => flag === '-o'); if (o >= 0) write(rest[o + 1], { dir: where }); return; }
       if (!GIT_WRITES.has(action) || (action === 'apply' && flags.some(flag => ['--check', '--stat', '--numstat', '--summary'].includes(flag)))) return;
@@ -509,10 +511,10 @@ export function shellWrites(command, { cwd, env = {}, read = () => undefined, is
 
   // 先看一遍收集出現過的參數：變數解不開時，候選可能寫在後面。
   run(command, cwd, 0);
-  writes.length = 0; git.length = 0;
+  writes.length = 0; git.length = 0; commands.length = 0;
   vars.clear();
   run(command, cwd, 0);
-  return { writes, git: git.map(item => ({ ...item, adds })) };
+  return { writes, git: git.map(item => ({ ...item, adds })), commands };
 }
 
 /** `{a,b}` 展開；沒有就原樣。 */

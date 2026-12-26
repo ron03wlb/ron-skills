@@ -68,6 +68,8 @@ jobs:
       deployments: write
     outputs:
       start_mode: ${{ steps.mode.outputs.start_mode }}
+      merge_mode: ${{ steps.mode.outputs.merge_mode }}
+      merge: ${{ steps.run.outputs.merge }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -81,7 +83,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/cloud/coordinator.mjs mode | tee -a "$GITHUB_OUTPUT"
       # off 也跑：停用時印 DISABLED，設定有錯時印原因並失敗。
-      - if: steps.mode.outputs.start_mode != 'api'
+      - id: run
+        if: steps.mode.outputs.start_mode != 'api'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/cloud/coordinator.mjs run
@@ -108,7 +111,59 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/cloud/coordinator.mjs request-retro
 
-  # start_mode 是 api 時才跑：只有它拿得到 cloud-flow 這個 environment 的 secrets，也只有它能合併。environment 只允許 main。
+  # 只負責合併：merge_mode 是 auto、start_mode 是 label 而且前一個 job 說有 PR 可以合併時才開。
+  # 前一個 job 的輸出只用來省 runner；程式自己重讀設定、狀態與最新 SHA，全部條件都過才合併。沒有鑰匙，也不能改 Issue。
+  merge:
+    needs: run
+    if: >-
+      !cancelled() && needs.run.outputs.start_mode == 'label' && needs.run.outputs.merge_mode == 'auto' &&
+      needs.run.outputs.merge == 'yes' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: read
+      pull-requests: write
+      checks: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.21.0'
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/cloud/coordinator.mjs merge
+
+  # GITHUB_TOKEN 的合併不會觸發新的執行，所以合併 job 之後再跑一輪：關單、核對主線、派下一張；被拒時改標「可以合併」。權限和 run 相同。
+  after-merge:
+    needs: merge
+    if: ${{ !cancelled() && needs.merge.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      checks: read
+      actions: read
+      deployments: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.21.0'
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/cloud/coordinator.mjs run
+
+  # start_mode 是 api 時才跑：只有它拿得到 cloud-flow 這個 environment 的 secrets；這個模式由它自己合併。environment 只允許 main。
   run-api:
     needs: run
     if: needs.run.outputs.start_mode == 'api' && github.ref == 'refs/heads/main'

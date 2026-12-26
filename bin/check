@@ -243,6 +243,8 @@ if want settings; then
 node scripts/check-claude-settings.mjs
 # coordinator 自己跑、會寫外部系統的腳本都要有放行規則，缺了就只能交給人跑（#131）；本 repo 讓 coordinator 自己 push，所以帶 --push（#244）。
 node scripts/check-coordinator-permissions.mjs --push
+# 掛著的 hook 和它匯入的檔都要在雲端流程的保護清單裡，否則雲端 PR 改得到擋它的程式又不必逐檔說明（ADR 0006）。
+node scripts/cloud/check-protected.mjs
 fi
 if want workflow-site; then
 node scripts/build-workflow-site.mjs --check ${index_tree:+--tree=$index_tree}

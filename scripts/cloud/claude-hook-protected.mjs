@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Claude Code PreToolUse hook（Edit|Write|Bash）：雲端 session 不能改、也不能提交或推送保護檔案（.github/cloud-flow.json 的 protected_paths）。
+// Claude Code PreToolUse hook（Edit|Write|Bash 與 mcp__github__.*）：雲端 session 不能改、也不能提交或推送保護檔案（.github/cloud-flow.json 的 protected_paths）；
+// 接手派工之後另依角色擋下越界的動作（lib/role-lock.mjs）：合併、推 main、手寫固定格式，審查等角色另外不能改檔、提交、推送。
 // 只在 CLAUDE_CODE_REMOTE=true 時動作，本機行為不變。擋下時 exit 2，stderr 說明；其他 exit 0。
 // Bash 分兩層：從指令找出真正會寫入的路徑（lib/shell-writes.mjs），碰到保護檔案就擋，只讀的放行；
 // `git commit`、`git push` 看這個分支相對於主線自己改了什麼，前一層漏掉的寫法在這裡擋，合併主線帶進來的不算。
@@ -11,6 +12,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CONFIG_PATH, isProtected, parseConfig } from './lib/config.mjs';
+import { readRole, roleReason } from './lib/role-lock.mjs';
 import { ANY, shellWrites } from './lib/shell-writes.mjs';
 
 const git = (cwd, ...args) => {
@@ -109,18 +111,20 @@ function parsed(command, options) {
   try { return shellWrites(command, options); } catch {
     const words = COARSE.test(command) ? command.match(/[^\s'"`;&|<>()=]+/g) ?? [] : [];
     const action = command.match(/\bgit\b[^\n;&|]*?\s(commit|push)\b/)?.[1];
-    return { writes: words.filter(word => word.includes('/')).map(path => ({ path, dir: options.cwd, tree: false })), git: action ? [{ action, dir: options.cwd, adds: true }] : [] };
+    return { writes: words.filter(word => word.includes('/')).map(path => ({ path, dir: options.cwd, tree: false })), git: action ? [{ action, dir: options.cwd, adds: true }] : [],
+      commands: command.split(/[\n;&|]+/).map(line => line.trim().split(/\s+/)).map(([name, ...args]) => ({ name, args, dir: options.cwd })) };
   }
 }
 
-/** 擋下的原因；放行時 null。 */
-export function blocked({ tool_name: tool, tool_input: input = {}, cwd = process.cwd() }, config) {
-  const deny = path => `CLOUD_PROTECTED ${path}：這是保護檔案，雲端工作不能改。需要改它時以 owner 結果回報，由擁有者決定。`;
+/** 擋下的原因；放行時 null。role 是 session.mjs 接手時記下的派工，沒接手過時 null。 */
+export function blocked({ tool_name: tool, tool_input: input = {}, cwd = process.cwd() }, config, role = null) {
+  const deny = path => `CLOUD_PROTECTED ${path}：這是保護檔案，雲端工作不能改。需要改它時以 owner 結果回報，由擁有者決定；沒有要改這個檔就換個寫法再試。`;
   if (tool === 'Edit' || tool === 'Write' || tool === 'NotebookEdit') {
     const target = input.file_path ?? input.notebook_path;
     const path = target && inRepo(resolve(cwd, target));
-    return path && isProtected(path, config) ? deny(path) : null;
+    return path && isProtected(path, config) ? deny(path) : roleReason({ tool, role, editing: target && resolve(cwd, target) }, roleTools);
   }
+  if (tool?.startsWith('mcp__')) return roleReason({ tool, input, role }, roleTools);
   if (tool !== 'Bash' || typeof input.command !== 'string') return null;
   const cache = new Map();
   const top = dir => repoAt(dir, config, cache)?.top;
@@ -129,7 +133,7 @@ export function blocked({ tool_name: tool, tool_input: input = {}, cwd = process
     if (top(dirname(path))) return null;
     try { return statSync(path).size < 1024 * 1024 ? readFileSync(path, 'utf8') : undefined; } catch { return undefined; }
   };
-  const { writes, git: actions } = parsed(input.command, { cwd, env: { TMPDIR: '/tmp', ...process.env, HOME: homedir() }, read, isDir, top });
+  const { writes, git: actions, commands } = parsed(input.command, { cwd, env: { TMPDIR: '/tmp', ...process.env, HOME: homedir() }, read, isDir, top });
   for (const item of writes) {
     const hit = protectedTarget(item, { cwd, config, cache });
     if (hit) return deny(hit);
@@ -140,14 +144,25 @@ export function blocked({ tool_name: tool, tool_input: input = {}, cwd = process
     const hit = files.find(path => isProtected(path, config));
     if (hit) return deny(hit);
   }
-  return null;
+  return roleReason({ tool, role, commands, writes }, roleTools);
 }
+
+/** 角色鎖要用的查詢。 */
+const roleTools = {
+  repoPath(path, dir) {
+    // 不知道是哪個檔時不猜；/dev/null 這類不在 repo 裡。
+    if (path.includes(ANY) || (dir === null && !isAbsolute(path) && !path.startsWith('~'))) return undefined;
+    return inRepo(resolve(dir ?? '/', path.replace(/^~(?=\/|$)/, homedir()))) || undefined;
+  },
+  readText(path) { try { const { size } = statSync(path); return size < 1024 * 1024 ? readFileSync(path, 'utf8') : null; } catch { return null; } },
+  branch: dir => (dir === null ? undefined : git(dir, 'symbolic-ref', '--short', '--quiet', 'HEAD')),
+};
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url) && process.env.CLAUDE_CODE_REMOTE === 'true') {
   let input;
   try { input = JSON.parse(readFileSync(0, 'utf8')); } catch { input = {}; }
   const root = fileURLToPath(new URL('../..', import.meta.url));
   const text = git(root, 'show', `origin/HEAD:${CONFIG_PATH}`) ?? (() => { try { return readFileSync(join(root, CONFIG_PATH), 'utf8'); } catch { return ''; } })();
-  const reason = blocked(input, parseConfig(text).config);
+  const reason = blocked(input, parseConfig(text).config, readRole());
   if (reason) { console.error(reason); process.exitCode = 2; }
 }

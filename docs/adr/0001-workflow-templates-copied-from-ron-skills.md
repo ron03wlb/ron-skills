@@ -9,4 +9,6 @@
 
 ## 後果
 
+`scripts/cloud/**` 是例外：雲端工作只讀得到 repo 裡的檔案，所以正本就在 `scripts/cloud/`，由 `scripts/cloud-sync.mjs` 連同流程檔和 skill 一起複製到其他專案，另記一份清單（ADR 0006）。`land.mjs`、`gh-tracker.mjs` 這些共用 script 的正本仍在 `templates/`。
+
 專案本地改過的副本，要先把改動回饋到正本，再從正本同步回專案；不能只留在專案裡。
