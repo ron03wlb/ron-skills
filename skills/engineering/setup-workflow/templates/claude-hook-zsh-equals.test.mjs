@@ -2,11 +2,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnHook, unfinishedExports, unfinishedHookRuns } from './test/hook-timeout.mjs';
-import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { argGlobWords, bareLogWords, equalsWords, forGlobWords, modifierWords, nomatchWords, splitWords, unmatchedArgGlobs, unmatchedForGlobs, usesPipestatus } from './claude-hook-zsh-equals.mjs';
+import { argGlobWords, bareLogWords, forGlobWords, modifierWords, nomatchWords, splitWords, unmatchedArgGlobs, unmatchedForGlobs, usesPipestatus } from './claude-hook-zsh-equals.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const HOOK = fileURLToPath(new URL('./claude-hook-zsh-equals.mjs', import.meta.url));
@@ -14,45 +13,37 @@ const HOOK = fileURLToPath(new URL('./claude-hook-zsh-equals.mjs', import.meta.u
 const run = (input, shell = '/bin/zsh') => spawnHook('node', [HOOK], { input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8', env: { ...process.env, SHELL: shell } });
 const bash = command => run({ tool_name: 'Bash', tool_input: { command } });
 
-// session 2ebf77bf 的原指令形狀：`echo ===` 當分隔線，zsh 印 `(eval):1: == not found`，後面的 pilot-probe 沒跑（#203）。
-test('未加引號、以 = 開頭的字被擋下，exit 2 並說明 EQUALS 展開與改法', () => {
-  const result = bash('node scripts/pilot-register.mjs . ; echo ===; node scripts/pilot-probe.mjs . --apply --status');
-  assert.equal(result.status, 2);
-  assert.match(result.stderr, /EQUALS/);
-  assert.match(result.stderr, /`===`/);
-  assert.match(result.stderr, /echo '==='/);
-  assert.deepEqual(equalsWords('cat a.md; echo === ; grep x b'), ['===']);
-  assert.deepEqual(equalsWords('for f in a b; do echo "$f"; echo ==; done'), ['==']);
-  assert.deepEqual(equalsWords('ls =node'), ['=node']);
-  assert.deepEqual(equalsWords('[ "$a" == b ]'), ['==']);
-});
-
-test('引號、heredoc、註解、[[ ]]、(( )) 裡的 == 與 VAR=x、--opt=x、單獨的 = 放行', () => {
+// #1088：Bash 工具的 zsh 帶 NO_EQUALS，以 = 開頭的字原樣傳給指令；#203 以來的 EQUALS 判定拿掉。
+test('未加引號、以 = 開頭的字放行；同一串裡其他會中止的寫法照擋（#1088）', () => {
   for (const command of [
-    "echo '==='",
-    'echo "==="',
-    'echo ---',
-    '[[ $a == b ]] && echo ok',
-    'if [[ "$x" == y ]]; then echo ok; fi',
-    'echo $((1 == 1)); (( a == b ))',
-    'A=1 node x.mjs --opt=x a==b',
-    '[ "$a" = b ]',
-    "python3 - <<'EOF'\nif a == b:\n    print('===')\nEOF\necho done",
-    'cat <<-END\n\t== x\n\tEND\necho ok',
-    'echo ok # === 註解',
-    'echo \\=\\=\\=',
+    'echo =====; echo after',
+    'node scripts/pilot-register.mjs . ; echo ===; node scripts/pilot-probe.mjs . --apply --status',
+    'for f in a b; do echo "$f"; echo ==; done',
+    '[ "$a" == b ]',
+    'echo "$(echo ===)"',
+    'echo $((2 * 3)); (( a * b ))',
+    "cat <<'EOF'\n==\nEOF\necho ===",
   ]) {
-    assert.deepEqual(equalsWords(command), [], command);
-    assert.equal(bash(command).status, 0, command);
+    const result = bash(command);
+    assert.equal(result.status, 0, `${command}\n${result.stderr}`);
+    assert.equal(result.stderr, '', command);
+  }
+  for (const [command, message] of [
+    ['echo ===; grep -rn x --include=*.zzz .', /NOMATCH/],
+    ['echo ===; false | true; echo "${PIPESTATUS[0]}"', /pipestatus/],
+    ['echo ===; git show $c:engine/x.py', /\$\{c\}:/],
+    ['echo ===; F="a b"; ls $F', /#413/],
+    ['echo ===; log show --last 1m', /\/usr\/bin\/log/],
+  ]) {
+    const result = bash(command);
+    assert.equal(result.status, 2, command);
+    assert.match(result.stderr, message, command);
+    assert.doesNotMatch(result.stderr, /EQUALS|`===`/, command);
   }
 });
 
-test('heredoc 結束之後的字照樣檢查', () => {
-  assert.deepEqual(equalsWords("cat <<'EOF'\n==\nEOF\necho ==="), ['===']);
-});
-
 test('不是 Bash 或沒有 command 時 exit 0 不輸出', () => {
-  for (const input of [{ tool_name: 'Edit', tool_input: { command: 'echo ===' } }, { tool_name: 'Bash', tool_input: {} }]) {
+  for (const input of [{ tool_name: 'Edit', tool_input: { command: 'grep --include=*.md x .' } }, { tool_name: 'Bash', tool_input: {} }]) {
     const result = run(input);
     assert.equal(result.status, 0);
     assert.equal(result.stderr, '');
@@ -175,7 +166,7 @@ test('帶 (N) 且沒有相符檔案的 glob 照擋（exit 2），建議 find、�
 });
 
 // #1060：檔案由同一串指令前面的步驟寫出，此刻沒有、執行到 glob 時就有了；四個 session 整串被擋下重送。
-test('glob 之前的指令會寫出相符的檔案時新版判定放行；沒寫、寫在之後、寫到別處的照擋（#1060）', t => {
+test('glob 之前的指令會寫出相符的檔案時放行；沒寫、寫在之後、寫到別處的照擋（#1060）', t => {
   const home = forFixture(t);
   for (const dir of ['d', 'src']) mkdirSync(join(home, dir));
   writeFileSync(join(home, 'src/a.mjs'), '');
@@ -217,7 +208,28 @@ test('glob 之前的指令會寫出相符的檔案時新版判定放行；沒寫
     ['cp src/a.mjs other/; for f in out/*.mjs; do node --check $f; done', 'out/*.mjs'],
     ['echo cp src/a.mjs out/; ls out/*.mjs', 'out/*.mjs'],
   ]) assert.deepEqual(missing(command), [glob], command);
-  assert.equal(run({ tool_name: 'Bash', cwd: home, tool_input: { command: 'cp src/a.mjs out/; for f in out/*.mjs; do node --check $f; done' } }).status, 2, '#1060 之前的舊版會擋，底線照擋：接受的代價');
+  // 整支 hook 的結果（#1089）：凍結的底線解除之前，這裡放行的仍會被它擋下。最後一條的檔名是固定的，來源在這條指令之前就有。
+  const hook = command => run({ tool_name: 'Bash', cwd: home, tool_input: { command } });
+  for (const command of [
+    'cp src/a.mjs out/; for f in out/*.mjs; do node --check $f; done',
+    `for i in 1 2; do echo x > ${d}/run-$i.log; done; cat ${d}/run-*.log`,
+    `echo x | tee ${d}/run-1.log; cat ${d}/run-*.log`,
+    `touch ${d}/run-1.log; cat ${d}/run-*.log`,
+    'mkdir -p fx; cp src/a.mjs fx/; ls fx/*.mjs',
+    'mkdir -p mvd; mv src/a.mjs mvd/; ls mvd/*.mjs',
+  ]) {
+    const result = hook(command);
+    assert.equal(result.status, 0, `${command}\n${result.stderr}`);
+  }
+  for (const command of [
+    `cat ${d}/run-*.log`,
+    `echo x > ${d}/other.log; cat ${d}/run-*.log`,
+    `cat ${d}/run-*.log; echo x > ${d}/run-1.log`,
+    `touch $X; cat ${d}/run-*.log`,
+    `echo x > $X/run-1.log; cat ${d}/run-*.log`,
+    `echo x > $(mktemp); cat ${d}/run-*.log`,
+    `echo "> ${d}/run-1.log"; cat ${d}/run-*.log`,
+  ]) assert.equal(hook(command).status, 2, command);
 });
 
 // session 8d8ec702 jsonl 第 183 行的原指令：zsh 裡 `${PIPESTATUS[0]}` 展開成空字串，印 `exit=`（#238）。
@@ -283,26 +295,23 @@ test('雙引號或未加引號的 PIPESTATUS 被擋下，提示改用 zsh 的 pi
   ]) assert.equal(usesPipestatus(command), false, command);
 });
 
-// #301：本機是 bash，`echo ====` 被擋三次；`echo "exit=${PIPESTATUS[0]}"` 被擋且建議改 `${pipestatus[1]}`，在 bash 只拿到空字串，正好是 #238 要避免的結果。
-for (const [name, command] of [['EQUALS', 'echo ===='], ['NOMATCH', 'grep --include=*.md x .'], ['分支 pattern', 'git merge-base issue/193-* main'], ['PIPESTATUS', 'false | true; echo "exit=${PIPESTATUS[0]}"'], ['for 清單', 'for f in /no/such/dir-*/x; do echo $f; done']]) {
+// #301：本機是 bash，`echo "exit=${PIPESTATUS[0]}"` 被擋且建議改 `${pipestatus[1]}`，在 bash 只拿到空字串，正好是 #238 要避免的結果。
+for (const [name, command] of [['NOMATCH', 'grep --include=*.md x .'], ['分支 pattern', 'git merge-base issue/193-* main'], ['PIPESTATUS', 'false | true; echo "exit=${PIPESTATUS[0]}"'], ['for 清單', 'for f in /no/such/dir-*/x; do echo $f; done']]) {
   test(`$SHELL 是 bash 時 ${name} 放行，是 zsh 時才擋`, () => {
     assert.equal(run({ tool_name: 'Bash', tool_input: { command } }, '/bin/bash').status, 0);
     assert.equal(run({ tool_name: 'Bash', tool_input: { command } }, '/bin/zsh').status, 2);
   });
 }
 
-// #360（#324 第 3 項）：雙引號裡的 `$( … )` 重設引號狀態，jq 程式字串裡的 `"` 不再被當成外層雙引號的結尾，`=\(.bucket)` 不算 EQUALS 字。
-test('雙引號裡的 $( … ) 依 shell 規則重設引號狀態；命令替換裡沒加引號的 = 字照擋', () => {
+// #360（#324 第 3 項）：雙引號裡的 `$( … )` 重設引號狀態，jq 程式字串裡的 `"` 不再被當成外層雙引號的結尾。
+test('雙引號裡的 $( … ) 依 shell 規則重設引號狀態；命令替換裡沒加引號的 pattern 照擋', () => {
   const jq = `echo "PR: $(jq -r '[.[]|"\\(.name)=\\(.bucket)"]|join(" ")' <<<"$s")"`;
-  assert.deepEqual(equalsWords(jq), []);
   const allowed = bash(jq);
   assert.equal(allowed.status, 0, allowed.stderr);
   assert.equal(allowed.stderr, '');
-  assert.deepEqual(equalsWords('echo "a $(echo "b $(printf "%s" "=x")") c"'), []);
-  assert.deepEqual(equalsWords('echo "n=$((1 + 2))" ===='), ['====']);
-  assert.deepEqual(equalsWords('echo "$(echo ===)"'), ['===']);
-  assert.deepEqual(equalsWords('echo "`echo ==`"'), ['==']);
-  assert.equal(bash('echo ====').status, 2);
+  assert.deepEqual(nomatchWords('echo "a $(echo "b $(printf "%s" "--x=*")") c"'), []);
+  assert.deepEqual(nomatchWords('echo "$(grep x --include=*.md)"'), ['--include=*.md']);
+  assert.deepEqual(nomatchWords('echo "`grep x --include=*.md`"'), ['--include=*.md']);
 });
 
 // #408（investing#502 第 1 項，session 3b67e742 第 386、402 行）：zsh 把 `$c:e` 當成取副檔名修飾字，`git show $c:engine/…` 每圈印
@@ -378,38 +387,17 @@ test('值沒有空白、雙引號裡、陣列、${=VAR}、[[ ]]、echo 的參數
 
 // #498 的 heredoc 反引號改由 claude-hook-git-bypass.mjs 的 heredocBacktickReason 攔（#939：兩支 hook 都攔，同一指令被拒兩次、改法不同）；
 // 原本的案例搬到 claude-hook-git-bypass.test.mjs。這裡只確認 zsh-equals 不再報，heredoc 內容照舊放行。
-// 新版判定把這類交給 git-bypass（#939）；底線是 #939 之前的版本，兩支都會擋，這是接受的代價。
-test('未加引號的 heredoc 本文含反引號由底線擋下，其他 heredoc 內容照舊放行', () => {
+test('heredoc 本文放行，含反引號的也不在這裡擋', () => {
   for (const command of [
     'cat > $S/axes-brief-r1.md <<EOF\n# 審查 brief\n\n- 沒有 session 時回 `_no_session`，不呼叫 `send`。\n- 判斷式是 `_taipei_day(asked_at) <= session`。\nEOF\necho ok',
     'cat <<-END\n\tsee `x`\n\tEND\necho ok',
   ]) {
     const result = bash(command);
-    assert.equal(result.status, 2, command);
-    assert.match(result.stderr, /反引號[\s\S]*底線的舊版判定/);
+    assert.equal(result.status, 0, `${command}\n${result.stderr}`);
   }
   const plain = bash('cat <<EOF\necho ===\nls *.nomatch\nEOF');
   assert.equal(plain.status, 0, plain.stderr);
   assert.equal(plain.stderr, '');
-});
-
-test('底線是凍結的舊版原檔：不要改檔，也不要改這裡的雜湊', () => {
-  for (const [file, blob] of [['zsh-equals.mjs', '28b857d2eb166e4f8f65a63ebdfcdad2ec8956d8'], ['lib/shell-quote.mjs', 'ea319a912fc6da653b7850a7303f98f52d20be2d']]) {
-    const bytes = readFileSync(new URL(`./hook-floor/${file}`, import.meta.url));
-    assert.equal(createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'), blob, file);
-  }
-});
-
-test('底線缺檔時拒絕，不放行', t => {
-  const dir = mkdtempSync(join(realTmpdir(), 'zsh-equals-floor-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (const missing of ['zsh-equals.mjs', 'lib/shell-quote.mjs', 'run.mjs']) {
-    for (const file of ['claude-hook-zsh-equals.mjs', 'lib/shell-quote.mjs', 'hook-floor']) cpSync(join(dirname(HOOK), file), join(dir, file), { recursive: true });
-    rmSync(join(dir, 'hook-floor', missing));
-    const result = spawnHook('node', [join(dir, 'claude-hook-zsh-equals.mjs')], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'ls' } }), encoding: 'utf8', env: { ...process.env, SHELL: '/bin/zsh' } });
-    assert.equal(result.status, 2, missing);
-    assert.match(result.stderr, /copy-templates/, missing);
-  }
 });
 
 // investing retro 1206a（sessions 5d60f71c、c7bf20a3）：zsh 內建 `log` 蓋掉 /usr/bin/log，`log show … 2>/dev/null` 印空白，被當成「沒有相關紀錄」（#830）。
@@ -459,7 +447,7 @@ test('shell 形狀語料：每個解析指令的 export 與整支 hook 都在逾
   const dir = mkdtempSync(join(realTmpdir(), 'zsh-equals-shapes-'));
   try {
     assert.deepEqual(unfinishedExports(new URL('./claude-hook-zsh-equals.mjs', import.meta.url), {
-      equalsWords: [], nomatchWords: [], forGlobWords: [], argGlobWords: [], unmatchedForGlobs: [{ cwd: dir, home: dir }],
+      nomatchWords: [], forGlobWords: [], argGlobWords: [], unmatchedForGlobs: [{ cwd: dir, home: dir }],
       unmatchedArgGlobs: [{ cwd: dir, home: dir }], modifierWords: [], splitWords: [], usesPipestatus: [], bareLogWords: [],
     }, { cwd: dir }), []);
     assert.deepEqual(await unfinishedHookRuns(HOOK, { cwd: dir, env: { ...process.env, SHELL: '/bin/zsh' } }), []);
