@@ -86,18 +86,16 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/cloud/coordinator.mjs run
 
-  # 手動勾選「跑一次回顧」：只把要求記在總開關 Issue，再叫醒一輪一般的執行。它自己一組，不會在排隊時被取代而丟掉。
+  # 手動勾選「跑一次回顧」：只把要求記在總開關 Issue，由下一輪一般的執行來做。它自己一組，不會在排隊時被取代而丟掉。
   retro-request:
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.retro && github.ref == 'refs/heads/main' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # actions: write 只用來叫醒這支流程。
     permissions:
       contents: read
       issues: write
-      actions: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

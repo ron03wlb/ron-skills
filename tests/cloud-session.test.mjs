@@ -311,6 +311,9 @@ test('流程檔：手動要求回顧只有擁有者能用，自己一組，拿�
   assert.doesNotMatch(job, /secrets\.|contents: write|environment:/);
   assert.match(text, /^ {6}retro:\n(?: {8}.*\n)*? {8}type: boolean\n {8}default: false$/m);
 });
+test('流程檔：所有 job 都沒有 actions: write', () => {
+  for (const name of ['cloud-coordinator', 'cloud-pr-signal']) assert.doesNotMatch(workflow(name), /\bactions:\s*['"]?write|write-all/, name);
+});
 test('流程檔：pull_request 只叫醒，沒有 secrets、權限與 checkout', () => {
   const signal = workflow('cloud-pr-signal');
   assert.doesNotMatch(signal, /uses:|\$\{\{ secrets\.|\n {4}permissions:/);

@@ -192,7 +192,6 @@ export class World {
       if ((m = at(/^\/actions\/runs\/(\d+)$/))) { const run = this.runs.find(({ id }) => id === Number(m[1])); return { path: run.path, event: run.event, head_sha: run.runSha, head_repository: { full_name: REPO } }; }
     }
     if (method === 'POST') {
-      if (path === '/actions/workflows/cloud-coordinator.yml/dispatches') { this.woken = (this.woken ?? 0) + 1; return {}; }
       if (path === '/labels') { this.labels.add(data.name); return {}; }
       if (path === '/issues') { const n = 500 + this.issues.size; this.issue(n, { labels: data.labels, title: data.title, author: BOT_LOGIN }); return { number: n }; }
       if (path === '/deployments') { this.deployments.push({ ...data, labels: [...this.issues.values()].filter(issue => issue.labels.has('needs-owner')).map(({ number }) => number) }); return { id: this.deployments.length }; }

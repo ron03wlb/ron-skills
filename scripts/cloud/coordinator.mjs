@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 雲端流程的總管：讀 GitHub 上的單、PR、標籤與留言，決定並執行下一步。固定程式，不是 Claude session；設計見 docs/cloud-flow.md 與 ADR 0006。
 // 用法：node scripts/cloud/coordinator.mjs run      在 Actions 裡跑一輪：先核對主線，再一直做到沒有事
-//       node scripts/cloud/coordinator.mjs request-retro   記下擁有者手動要求的回顧再叫醒一輪；沒有候選時印 `NO_RETRO_CANDIDATES`，不記
+//       node scripts/cloud/coordinator.mjs request-retro   記下擁有者手動要求的回顧，由下一輪執行來做；沒有候選時印 `NO_RETRO_CANDIDATES`，不記
 //       node scripts/cloud/coordinator.mjs mode     只印 `start_mode=<label|api|off>`，給流程檔挑 job；設定停用或有錯時是 off
 // 環境變數：GITHUB_TOKEN、GITHUB_REPOSITORY；start_mode 是 api 時另要 CLOUD_FIRE_URL、CLOUD_FIRE_TOKEN、CLOUD_REVIEW_SECRET。
 // stdout：每個動作一行 `ACTION <種類> …`，沒事做時 `IDLE`；`DISABLED`、`CONFIG_ERROR <原因>` 時不啟動也不合併。審查代碼與 secrets 不印。
@@ -181,7 +181,7 @@ export class Coordinator {
     this.log(`ACTION tidy #${issue}`);
   }
 
-  /** 手動要求的回顧：寫成總開關上的留言，名額被占用、停止中或這次執行被取代都不會丟。自己不派工，另外叫醒一輪來做。 */
+  /** 手動要求的回顧：寫成總開關上的留言，名額被占用、停止中或這次執行被取代都不會丟。自己不派工，由下一輪執行來做。 */
   async requestRetro(run) {
     const { gh, config } = this;
     const [owner] = gh.repo.split('/');
@@ -189,9 +189,8 @@ export class Coordinator {
     if (!found.length) { this.log('NO_RETRO_CANDIDATES 沒有開著的雲端回顧候選，不啟動回顧'); return; }
     await gh.comment(config.control_issue, `${format.retroRequest(run)}\n\n擁有者要求跑一次回顧（目前 ${found.length} 張候選）。名額空出來就啟動，不看張數與時間門檻。`);
     this.log(`ACTION retro-request ${found.length} 張候選`);
-    // GITHUB_TOKEN 寫的留言不會觸發流程，workflow_dispatch 可以。
-    const { default_branch: ref } = await gh.get('');
-    try { await gh.request('POST', '/actions/workflows/cloud-coordinator.yml/dispatches', { ref }); } catch (error) { this.log(`WARN 沒叫醒總管，下一次觸發再做：${error.message}`); }
+    // GITHUB_TOKEN 寫的留言不會觸發流程；自己叫醒要多一個 actions 的寫入權限，所以交給下一輪。
+    this.log('已記下，下一輪執行會做；要馬上做就再手動執行一次、不勾選回顧');
   }
 
   async retroEmpty({ id, run }) {

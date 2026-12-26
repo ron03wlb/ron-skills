@@ -1159,7 +1159,8 @@ test('手動要求回顧：不到門檻也跑，做完就算數；門檻本身�
   await w.run();
   assert.equal(w.active().length, 0);
   assert.equal(await w.run('request-retro'), 0);
-  assert.equal(w.woken, 1, '叫醒一輪');
+  assert.ok(w.log.includes('已記下，下一輪執行會做；要馬上做就再手動執行一次、不勾選回顧'));
+  assert.ok(!w.requests.some(({ method, path }) => method !== 'GET' && path.startsWith('/actions/')), '不自己叫醒流程');
   assert.equal(w.active().length, 0, '記下要求的那次自己不派工');
   await w.run();
   const [d] = w.active();
@@ -1215,7 +1216,7 @@ test('手動要求回顧：沒有候選就說明並結束；停用時不記；�
   const off = new World({ enabled: false });
   off.issue(20, { labels: ['cloud', 'retro-candidates'] });
   await off.run('request-retro');
-  assert.deepEqual([w.comments.length, w.woken, off.comments.length, off.woken], [before, undefined, before, undefined]);
+  assert.deepEqual([w.comments.length, off.comments.length], [before, before]);
 
   w.issue(22, { labels: ['cloud', 'retro-candidates'] });
   await w.run('request-retro');
