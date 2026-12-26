@@ -1685,3 +1685,30 @@ test('push 被規則拒絕（不是伺服器端暫時失敗）：不重試，STO
   assert.doesNotMatch(result.stdout, /PUSH_RETRY/);
   assert.equal(attempts(), 1);
 });
+
+test('checksVerdict：必要檢查清單是空的時，只有略過不算通過，至少要有一筆真的通過', () => {
+  const skip = { name: 'a', bucket: 'skipping' };
+  assert.equal(checksVerdict([skip], []), 'pending');
+  assert.equal(checksVerdict([skip]), 'pending');
+  assert.equal(checksVerdict([skip, { name: 'b', bucket: 'pass' }], []), 'pass');
+});
+
+test('沒有主線保護（必要檢查清單是空的）而檢查全部略過：不合併，逾時行寫出是哪個檢查', t => {
+  const { body, land, calls, last } = fixture(t, { checks: [[{ name: 'checks', status: 'COMPLETED', conclusion: 'SKIPPED' }]], required: [] });
+  const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.match(last(result), /^STOP checks-timeout 40 .*（pending：checks）/);
+  assert.doesNotMatch(calls(), /^gh pr merge/m);
+});
+
+test('cloud/ 開頭的分支：檢查是綠的也 STOP cloud-branch，不 push、不開 PR、不合併', t => {
+  const { body, land, calls, sh, main, wt, last } = fixture(t, { checks: [PASS] });
+  sh(wt, 'branch', '-m', 'feature', 'cloud/issue-7');
+  for (const flags of [[], ['--keep-branch'], ['--local-checks', sh(wt, 'rev-parse', 'HEAD')]]) {
+    const result = land(['cloud/issue-7', '--body-file', body, ...flags]);
+    assert.equal(result.status, 4, result.stdout + result.stderr);
+    assert.match(last(result), /^STOP cloud-branch cloud\/issue-7 /);
+  }
+  assert.equal(calls(), '');
+  assert.equal(sh(main, 'ls-remote', '--heads', 'origin', 'cloud/issue-7'), '');
+});

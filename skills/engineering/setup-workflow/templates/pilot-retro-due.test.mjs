@@ -808,3 +808,11 @@ syncBuiltinESMExports();
   assert.equal(existsSync(join(root, '.scratch/retro/collector')), false);
   assert.doesNotMatch(readFileSync(ledger, 'utf8'), /pending:/);
 });
+
+test('CLI：掛 cloud 的候選由雲端收，不算進則數與年齡，stderr 印出跳過的單號', t => {
+  const cloud = (number, hours) => ({ ...issue(number, hours), labels: [{ name: 'retro-candidates' }, { name: 'cloud' }] });
+  const { run } = fixture(t, { issues: [cloud(1, 30), cloud(2, 1), issue(3, 1)] });
+  const result = run();
+  assert.match(result.stdout, /^RETRO_IDLE 1 oldest=1\.0h /);
+  assert.equal(result.stderr, 'CLOUD_SKIPPED 2 #1 #2\n');
+});

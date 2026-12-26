@@ -4,6 +4,8 @@
 
 兩份 ADR 分工：ADR 0002 管單機的 pilot 存檔格式（批次 checkpoint、`decisions.md`、`hold`、`sessions.md`），本 ADR 管跨機器的狀態。認領以 session 為單位，同一台機器的兩個 session 也靠它分開；batch checkpoint 只是 coordinator 自己不重派的單機記錄。
 
+雲端自動流程（ADR 0006）用同一個認領格式，代號固定：機器是 `cloud`、session 是 `issue-<n>`，由總管（`github-actions[bot]`）留言並指派給 repo 擁有者；結束時留「釋放：cloud／issue-<n>」並拿掉指派。掛 `cloud` label 的單本機不認領，沒掛的單雲端不認領，兩邊不搶同一張。
+
 ## 被否決的做法
 
 - **本機收集模式**：各機器把認領與 retro 候選記在自己的 `.scratch/` 或 auto-memory，再定期彙整。彙整之前另一台機器看不到，兩台照樣會撿到同一張單。

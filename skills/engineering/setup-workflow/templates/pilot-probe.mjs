@@ -865,13 +865,13 @@ export function proseLast(body) {
 }
 
 // 不算「最後做」要考慮的新單的 label：retro 候選與母單本身不會被實作（#228）；adapter 以 --skip-labels 再加（#326）。
-const NOT_NEW_LABELS = ['retro-candidates', 'parent'];
+const NOT_NEW_LABELS = ['retro-candidates', 'parent', 'cloud'];
 const hasLabel = (issue, names) => issue.labels.nodes.some(({ name }) => names.includes(name));
 
 /**
  * 依賴只寫在內文、沒建 blocked_by 的 ready Issue（`issues` 是本 repo 開著的 Issue，GraphQL 節點）：每個還開著、
  * 卻不在 blocked_by（同一個 repo）裡的依賴印一行 `DEPS_PROSE <n> #<m>`。寫「最後做」卻沒號碼時再印一行：比 blocked_by（同一個 repo）
- * 最新（createdAt 最晚）一張還新、開著、不在 blocked_by 的其他單（不含 retro-candidates、母單與 blocked_by 已有 #n 的單，後者再加會成環；
+ * 最新（createdAt 最晚）一張還新、開著、不在 blocked_by 的其他單（不含 retro-candidates、母單、交給雲端的（`cloud`）與 blocked_by 已有 #n 的單，後者再加會成環；
  * blocked_by 空時以自己的 createdAt 為基準）
  * 依號碼印 `DEPS_PROSE <n> last new #<m> [#<k>…]`，沒有就印 `DEPS_PROSE <n> last ok`（#228：判斷過之後又開的新單沒人發現）。
  */

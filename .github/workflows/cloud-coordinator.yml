@@ -1,0 +1,138 @@
+name: Cloud coordinator
+
+# 雲端自動流程的總管（docs/cloud-flow.md、ADR 0006）。每次都重讀全部狀態再決定，不看事件內容；事件只用來叫醒它。
+# 這裡列的事件都跑 main 上的流程檔。pull_request 事件跑的是 PR 自己的版本，所以不放在這裡，由 cloud-pr-signal.yml 轉成 workflow_run。
+# 總管自己（GITHUB_TOKEN）造成的事件不會再觸發流程，所以一次執行會一直做到沒有事為止。
+on:
+  # main 前進就核對主線並跑一輪（每輪一開始都會核對）。
+  push:
+    branches: [main]
+  issues:
+    types: [labeled, unlabeled, closed]
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: [Cloud PR signal, Overlay and link checks, Privacy]
+    types: [completed]
+  schedule:
+    # 每天 4 次補漏：掉了的事件、逾時的工作、該做的回顧（台北 02:23、08:23、14:23、20:23）。
+    - cron: '23 0,6,12,18 * * *'
+  workflow_dispatch:
+    inputs:
+      retro:
+        description: 跑一次回顧，不看 5 張或 8 小時的門檻（只有擁有者有效）
+        type: boolean
+        default: false
+
+permissions: {}
+
+# 同時只有一個在改狀態。GitHub 每組只留一個等待中的執行，較新的會取代它，所以這一組只放會跑完整一輪的執行：誰被取代都一樣會做完。
+# job 的 if 擋掉的執行也會占等待位置，所以這裡放同一段條件，不相干的各自一組。兩段要一起改（tests/cloud-session.test.mjs 會核對）。
+concurrency:
+  group: >-
+    ${{ (
+      github.event_name == 'schedule' || ((github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.retro)) && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'issues' && github.event.sender.login == github.repository_owner &&
+        (contains(github.event.issue.labels.*.name, 'cloud') || startsWith(github.event.label.name, 'cloud') || github.event.label.name == 'needs-owner')) ||
+      (github.event_name == 'issue_comment' && github.event.comment.user.login == github.repository_owner &&
+        (startsWith(github.event.comment.body, '已接手 d-') || contains(github.event.comment.body, 'CLOUD_RESULT d-') ||
+         contains(github.event.comment.body, 'CLOUD_REVIEW d-') || contains(github.event.comment.body, 'CLOUD_ANSWER r-'))) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped' &&
+        startsWith(github.event.workflow_run.head_branch, 'cloud/') &&
+        github.event.workflow_run.head_repository.full_name == github.repository)
+    ) && 'cloud-flow' || format('cloud-flow-ignored-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  run:
+    # 不相干的事件在這裡擋掉，不開 runner。留言只收擁有者寫的固定格式；雲端工作也用擁有者的帳號。
+    if: >-
+      github.event_name == 'schedule' || ((github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.retro)) && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'issues' && github.event.sender.login == github.repository_owner &&
+        (contains(github.event.issue.labels.*.name, 'cloud') || startsWith(github.event.label.name, 'cloud') || github.event.label.name == 'needs-owner')) ||
+      (github.event_name == 'issue_comment' && github.event.comment.user.login == github.repository_owner &&
+        (startsWith(github.event.comment.body, '已接手 d-') || contains(github.event.comment.body, 'CLOUD_RESULT d-') ||
+         contains(github.event.comment.body, 'CLOUD_REVIEW d-') || contains(github.event.comment.body, 'CLOUD_ANSWER r-'))) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped' &&
+        startsWith(github.event.workflow_run.head_branch, 'cloud/') &&
+        github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # 沒有 contents: write：這個 job 合併不了任何 PR。
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      checks: read
+      actions: read
+      deployments: write
+    outputs:
+      start_mode: ${{ steps.mode.outputs.start_mode }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.21.0'
+      - id: mode
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/cloud/coordinator.mjs mode | tee -a "$GITHUB_OUTPUT"
+      # off 也跑：停用時印 DISABLED，設定有錯時印原因並失敗。
+      - if: steps.mode.outputs.start_mode != 'api'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/cloud/coordinator.mjs run
+
+  # 手動勾選「跑一次回顧」：只把要求記在總開關 Issue，由下一輪一般的執行來做。它自己一組，不會在排隊時被取代而丟掉。
+  retro-request:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.retro && github.ref == 'refs/heads/main' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.21.0'
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/cloud/coordinator.mjs request-retro
+
+  # start_mode 是 api 時才跑：只有它拿得到 cloud-flow 這個 environment 的 secrets，也只有它能合併。environment 只允許 main。
+  run-api:
+    needs: run
+    if: needs.run.outputs.start_mode == 'api' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: cloud-flow
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      checks: read
+      actions: read
+      deployments: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.21.0'
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUD_FIRE_URL: ${{ secrets.CLOUD_FIRE_URL }}
+          CLOUD_FIRE_TOKEN: ${{ secrets.CLOUD_FIRE_TOKEN }}
+          CLOUD_REVIEW_SECRET: ${{ secrets.CLOUD_REVIEW_SECRET }}
+        run: node scripts/cloud/coordinator.mjs run

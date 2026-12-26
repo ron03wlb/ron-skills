@@ -72,6 +72,28 @@ _Avoid_: board、kanban、進度表
 `/retro` 在收集模式開的候選單，等 `/retro-collect` 一起實作；不進池子，在看板上獨立一欄。
 _Avoid_: retro 單、retro backlog
 
+## 雲端流程
+
+**雲端流程**:
+帶 `cloud` 標籤的單由 GitHub Actions 啟動雲端工作完成的流程，和本機的 pilot 互不依賴（ADR 0006）。
+_Avoid_: 雲端 pilot、自動化
+
+**總管**:
+雲端流程裡決定下一步的固定程式（`scripts/cloud/coordinator.mjs`），不是 Claude session。
+_Avoid_: 雲端 coordinator、調度 agent
+
+**派工**:
+總管啟動一次雲端工作的紀錄，有自己的代號；從派工留言開始，到「已結束」留言為止。
+_Avoid_: 任務、job
+
+**總開關 Issue**:
+掛 `cloud-stop` 就停下整條雲端流程的那張單，號碼寫在設定檔的 `control_issue`。
+_Avoid_: 控制單
+
+**保護檔案**:
+設定檔 `protected_paths` 列的檔案；雲端 PR 碰到就一定由擁有者親自合併。
+_Avoid_: 敏感檔案
+
 ## 分頁狀態
 
 **分頁狀態**:

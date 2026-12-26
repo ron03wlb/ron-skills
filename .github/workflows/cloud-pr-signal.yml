@@ -1,0 +1,17 @@
+name: Cloud PR signal
+
+# 只用來叫醒總管：雲端 PR 開啟、更新或關閉時跑一個什麼都不做的 job，完成後由 workflow_run 在 main 的版本執行 cloud-coordinator.yml。
+# pull_request 跑的是 PR 自己那份流程檔，所以這裡沒有任何權限、不 checkout、不碰 secrets。
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+permissions: {}
+
+jobs:
+  signal:
+    if: startsWith(github.head_ref, 'cloud/') && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: 'true'

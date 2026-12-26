@@ -359,6 +359,9 @@ const manifests = matching(/(^|\/)(package\.json|pom\.xml|build\.gradle(\.kts)?|
 const manifestDirs = new Set(manifests.map(file => file.replace(/\/?[^/]+$/, '')));
 const testcontainers = manifests.filter(file => /testcontainers/i.test(read(file) ?? ''));
 
+// 雲端流程複製進來的 skill（.claude/cloud-flow-sync.json 的 managed）是共用版，不算專案自己的。
+const cloudCopies = (() => { try { return new Set(JSON.parse(read('.claude/cloud-flow-sync.json')).managed); } catch { return new Set(); } })();
+
 // tracker 與程式碼 host 不在這裡：由 Host 站（--host）判定。
 const extensions = {
   gated: extension([
@@ -367,7 +370,7 @@ const extensions = {
   ], 'Gated tickets', []),
   externalEnv: extension([...matching(/(^|\/)(docker-)?compose[^/]*\.ya?ml$/), ...testcontainers], 'Checks, Stops', []),
   multiModule: extension(manifestDirs.size >= 2 ? manifests : [], 'Checks', []),
-  customTriage: extension([...new Set(matching(/^\.claude\/skills\/[^/]*(triage|grade|refine|分級)[^/]*\//i).map(file => file.split('/').slice(0, 3).join('/')))], 'Readiness', []),
+  customTriage: extension([...new Set(matching(/^\.claude\/skills\/[^/]*(triage|grade|refine|分級)[^/]*\//i).map(file => file.split('/').slice(0, 3).join('/')))].filter(dir => !cloudCopies.has(dir)), 'Readiness', []),
   codex: extension([
     ...matching(/^\.codex\//).slice(0, 1),
     ...(/\bcodex\b/i.test(read('AGENTS.md') ?? '') ? ['AGENTS.md'] : []),

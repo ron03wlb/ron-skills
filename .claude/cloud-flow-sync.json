@@ -1,0 +1,63 @@
+{
+  "comment": "由 ron-skills 的 scripts/cloud-sync.mjs 產生，不要手改；用 scripts/cloud/check-sync.mjs 比對。",
+  "source": {
+    "Matt": "6634aff3416b6cd9cc6ac825ab68349096ff35eb"
+  },
+  "overlays": {
+    "code-review": "042e93f19b99daa67106d69976c8c60b7e46ec61b936ddef0b15380a23b5e622",
+    "diagnosing-bugs": "fef2e4906306fd4d308dd371d154e1979416787e3590fce7e79500871d3a3e0d",
+    "domain-modeling": "8fd2867f82bfe33ab4c70c2894dc99fe7388679475290aab6e584a7de55d3eb0",
+    "retro": "25b3631abcc54a59ef0d845d3aa232361f26d129ad4ec761077e14bc317f49a2"
+  },
+  "signals": [],
+  "managed": [
+    ".claude/skills/issue-run",
+    ".claude/skills/retro-collect",
+    ".claude/skills/code-review",
+    ".claude/skills/codebase-design",
+    ".claude/skills/diagnosing-bugs",
+    ".claude/skills/domain-modeling",
+    ".claude/skills/implement",
+    ".claude/skills/pr",
+    ".claude/skills/retro",
+    ".claude/skills/tdd",
+    ".claude/skills/triage",
+    ".claude/skills/writing-for-agents"
+  ],
+  "files": {
+    ".claude/cloud-skills-LICENSE.txt": "d50189efb5a50a8812a16f0b36db892c117e5843a07915e8d21db73f24066744",
+    ".claude/skills/code-review/SKILL.md": "de8f887736a61e90f91018240c2b0199f5d27606f00ef241a1d87779970e672c",
+    ".claude/skills/code-review/agents/openai.yaml": "8229ca854e11dc8e6aef2131ee03f31fb1561cf905fab9ccc325180cf3331352",
+    ".claude/skills/codebase-design/DEEPENING.md": "f3dd099ce99289bd213914d8ee3e2429b78309c3957ca4583f7659551b1d53c1",
+    ".claude/skills/codebase-design/DESIGN-IT-TWICE.md": "c222ab5a82e0405672eb9062d62496139a08828e45d07fc5f18e4952c10fac1a",
+    ".claude/skills/codebase-design/SKILL.md": "2c20617f87ec8af6a434859f381b2f061a69b530444e74eb39e78bb016a6d1e2",
+    ".claude/skills/codebase-design/agents/openai.yaml": "edebc9e4fcfe102114012575eaa9600b9b5fd08c311664f389c36e7bc717740f",
+    ".claude/skills/diagnosing-bugs/SKILL.md": "bca0316376e2de2052011b86efa0ceafff5e9e69f677e805a6a2d1de31897386",
+    ".claude/skills/diagnosing-bugs/agents/openai.yaml": "3e430dbe4334a87597488c060cb3dc3786bb00c9182877d6f5ec41f62490e90b",
+    ".claude/skills/diagnosing-bugs/scripts/hitl-loop.template.sh": "35103539fc36873eea36074769ad454f9379d6fc8b2dc0e26ce987fd3bfe5503",
+    ".claude/skills/domain-modeling/ADR-FORMAT.md": "8d572480558211019dd5db0a0d2556dbbf91e59b980c4bae159ab84968fea039",
+    ".claude/skills/domain-modeling/GLOSSARY-FORMAT.md": "479bb4d9cae0ef5cca8fa23ffb5ed5b1b93b41490878315551ceb0c727146cb6",
+    ".claude/skills/domain-modeling/SKILL.md": "5de5f5feb6d3461c8504584af9264d2ea4dbaa5d3e71e47ade28b3059bec1ed8",
+    ".claude/skills/domain-modeling/agents/openai.yaml": "f6bf2aa996c6e6f53fdd0708e18a0d16a56aed8322cca59fedbe3c0d2c75f06b",
+    ".claude/skills/implement/SKILL.md": "8985000d99a4634448f5c82000ef67e65aee9502355a9b90d0b4bc45207b3edb",
+    ".claude/skills/implement/agents/openai.yaml": "8970a8596ade0c28ab427f41a4ea242d6bdf6186c59ebf55e1238dbecaab79dc",
+    ".claude/skills/issue-run": "link:06f66928a9a1cacf2970ff6eca67c6b3057f995baade2bce00e8f69eff3f2bed",
+    ".claude/skills/pr/CREDITS.md": "a7a087127665d7298a72280ef6e19c41ad8404523712a788c8dc3ab414bc2497",
+    ".claude/skills/pr/SKILL.md": "ab63f1cf78647389edcd386c9427c5dfca27ed2836930c24773ffee834c19bcd",
+    ".claude/skills/pr/agents/openai.yaml": "2295b586624db4ef546f3fd4695492f039d941a46d8a1593a702ce3ca511b8ad",
+    ".claude/skills/retro-collect": "link:26f41cff8196099891cb0c39e159d0f24448b76898f1497d85de9e2f60519cb2",
+    ".claude/skills/retro/SKILL.md": "5a78949739e520adfbe6cf73eadba5e541fd24a49a25d77dbb53eb20a6a345fd",
+    ".claude/skills/retro/agents/openai.yaml": "cb6fb9d7e6b4be5975f41f6def1dd00a1255bad5d9b02696b124c924a8b8745c",
+    ".claude/skills/tdd/SKILL.md": "b180fc844c93498d5b159496f6b6a8c70c91fcf758119b3a1d3137d67c3c55de",
+    ".claude/skills/tdd/agents/openai.yaml": "ea6f01cf1b8c06a4b0f5b649d74b1b8ce8685e72af1b38d70d877693e092af0b",
+    ".claude/skills/tdd/mocking.md": "3ceb807fdf4a47d6a93d4d9a891e5ba6d362a6247bd08adc451feebfc17361ef",
+    ".claude/skills/tdd/tests.md": "859f9e592c188fda4fc7277dd180e4ce9c7a2e13f6efe1f6f29eccc9d28c106a",
+    ".claude/skills/triage/AGENT-BRIEF.md": "7f5f87fed3033df1b06e083c480f3e847b1fbb0647746b8a4c6a50f9f26ef44f",
+    ".claude/skills/triage/OUT-OF-SCOPE.md": "1fbf9b432130c6380aa65813b55553cfda150309b27c595e183f8e335b8a190d",
+    ".claude/skills/triage/SKILL.md": "917b0baf74be583e74f110857ed45df2766617f75c00baf61fd136d7af515edf",
+    ".claude/skills/triage/agents/openai.yaml": "2e683717720cf456d165d0bb1a68bb600d0b6a8ccb61841c172e50d26f95351c",
+    ".claude/skills/writing-for-agents/SKILL-MECHANICS.md": "c768e6307c7c10728c401c213f2c4ba71c542127eeb7ad2956aabd15a0fa0059",
+    ".claude/skills/writing-for-agents/SKILL.md": "551adca942227b44192edba88acd4e8db911f0121ce58ad16944ccf6a896a74a",
+    ".claude/skills/writing-for-agents/agents/openai.yaml": "eacb24b2a618cfb81dacb0416f4fdd75ddf3a8060f8ddb99aae1b1e301907e4b"
+  }
+}

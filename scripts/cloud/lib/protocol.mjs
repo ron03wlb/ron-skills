@@ -1,0 +1,114 @@
+// 總管與雲端工作在 GitHub 留言裡交換的固定格式。只認整行開頭的格式：引用（`> `）與散文裡提到的不算。
+// 總管（github-actions[bot]）寫：
+//   CLOUD_DISPATCH <d-…> role=<refine|work|review|retro> issue=<n> pr=<n|-> sha=<sha|-> mode=<new|fix|update|-> protected=<yes|no>
+//   CLOUD_SETTLED <d-…> <ok|owner|failed|lost|cancelled> <原因代碼>
+//   CLOUD_OWNER_REQUEST <r-…> kind=<merge|decision|stop> sha=<sha|-> options=<a,b> state=<open|void>
+//   CLOUD_ANSWERED <r-…> <選項> kind=<…> sha=<…>
+//   CLOUD_RETRO_REQUEST <run 編號> state=<open|empty>（擁有者手動要求回顧；之後有一次回顧完成就算做到，沒有候選時改成 empty）
+//   CLOUD_MERGE pr=<n> sha=<sha>、CLOUD_DONE pr=<n>、CLOUD_MAC issue=<n>、CLOUD_AUDIT_BAD <sha>、CLOUD_MAIN_AUDIT <sha>
+//   認領：cloud／issue-<n>、釋放：cloud／issue-<n>（ADR 0003 的認領格式，整則只有這一行）
+// 雲端工作（用擁有者的帳號）寫：
+//   已接手 <d-…> session=<連結>
+//   CLOUD_RESULT <d-…> <done|owner|blocked> session=<連結> [sha=<sha>]
+//   CLOUD_REVIEW <d-…> <sha> <pass|fix> session=<連結> [code=<代碼>]（留在 PR）
+//   CLOUD_CHECK sha=<sha> result=<pass|…> exit=<n|-> start=<ISO> end=<ISO> log_sha256=<hex|-> line=<CHECK_PASS 原文|->
+// 擁有者回答：CLOUD_ANSWER <r-…> <選項>
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { BOT_LOGIN } from './config.mjs';
+
+export const ROLES = ['refine', 'work', 'review', 'retro'];
+const DISPATCH_ID = 'd-\\d{8}-[0-9a-f]{8}';
+const REQUEST_ID = 'r-[0-9a-f]{12}';
+const SHA = '[0-9a-f]{40}';
+const SESSION = 'https://claude\\.ai/code/session_[A-Za-z0-9]{8,64}';
+export const isSha = value => new RegExp(`^${SHA}$`).test(value ?? '');
+export const isSession = value => new RegExp(`^${SESSION}$`).test(value ?? '');
+export const isDispatchId = value => new RegExp(`^${DISPATCH_ID}$`).test(value ?? '');
+
+export const newDispatchId = (now, random = randomBytes(4).toString('hex')) => `d-${new Date(now + 8 * 3600_000).toISOString().slice(0, 10).replaceAll('-', '')}-${random}`;
+export const requestId = parts => `r-${createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 12)}`;
+
+export const isBot = comment => comment.login === BOT_LOGIN && comment.type === 'Bot';
+export const isOwner = (comment, owner) => comment.login === owner && comment.type === 'User';
+
+/** body 裡符合的整行（容許行尾空白）；回傳每個 match。 */
+const lines = (body, source) => [...(body ?? '').replaceAll('\r', '').matchAll(new RegExp(`^${source}[ \\t]*$`, 'gm'))];
+const single = (body, source) => { const found = lines(body, source); return found.length === 1 ? found[0] : undefined; };
+const orNull = value => (value === '-' ? null : value);
+
+export const format = {
+  dispatch: d => `CLOUD_DISPATCH ${d.id} role=${d.role} issue=${d.issue} pr=${d.pr ?? '-'} sha=${d.sha ?? '-'} mode=${d.mode ?? '-'} protected=${d.protected ? 'yes' : 'no'}`,
+  settled: (id, outcome, reason) => `CLOUD_SETTLED ${id} ${outcome} ${reason}`,
+  request: r => `CLOUD_OWNER_REQUEST ${r.id} kind=${r.kind} sha=${r.sha ?? '-'} options=${r.options.join(',')} state=${r.state ?? 'open'}`,
+  answered: (r, option) => `CLOUD_ANSWERED ${r.id} ${option} kind=${r.kind} sha=${r.sha ?? '-'}`,
+  retroRequest: (run, state = 'open') => `CLOUD_RETRO_REQUEST ${run} state=${state}`,
+  claim: n => `認領：cloud／issue-${n}`,
+  release: n => `釋放：cloud／issue-${n}`,
+  ack: (id, session) => `已接手 ${id} session=${session}`,
+  result: (id, outcome, session, sha) => `CLOUD_RESULT ${id} ${outcome} session=${session}${sha ? ` sha=${sha}` : ''}`,
+  review: (id, sha, verdict, session, code) => `CLOUD_REVIEW ${id} ${sha} ${verdict} session=${session}${code ? ` code=${code}` : ''}`,
+  check: c => `CLOUD_CHECK sha=${c.sha} result=${c.result} exit=${c.exit ?? '-'} start=${c.start} end=${c.end} log_sha256=${c.log ?? '-'} line=${c.line ?? '-'}`,
+};
+
+export const parse = {
+  dispatch(body) {
+    const m = single(body, `CLOUD_DISPATCH (${DISPATCH_ID}) role=(${ROLES.join('|')}) issue=(\\d+) pr=(\\d+|-) sha=(${SHA}|-) mode=(new|fix|update|-) protected=(yes|no)`);
+    return m && { id: m[1], role: m[2], issue: Number(m[3]), pr: m[4] === '-' ? null : Number(m[4]), sha: orNull(m[5]), mode: orNull(m[6]), protected: m[7] === 'yes' };
+  },
+  settled(body) {
+    const m = single(body, `CLOUD_SETTLED (${DISPATCH_ID}) (ok|owner|failed|lost|cancelled) ([\\w-]+)`);
+    return m && { id: m[1], outcome: m[2], reason: m[3] };
+  },
+  request(body) {
+    const m = single(body, `CLOUD_OWNER_REQUEST (${REQUEST_ID}) kind=(merge|decision|stop) sha=(${SHA}|-) options=([\\w,-]+) state=(open|void)`);
+    return m && { id: m[1], kind: m[2], sha: orNull(m[3]), options: m[4].split(','), state: m[5] };
+  },
+  answered(body) {
+    const m = single(body, `CLOUD_ANSWERED (${REQUEST_ID}) ([\\w-]+) kind=(merge|decision|stop) sha=(${SHA}|-)`);
+    return m && { id: m[1], option: m[2], kind: m[3], sha: orNull(m[4]) };
+  },
+  answer(body) {
+    const m = single(body, `CLOUD_ANSWER (${REQUEST_ID}) ([\\w-]+)`);
+    return m && { id: m[1], option: m[2] };
+  },
+  ack(body) {
+    const m = single(body, `已接手 (${DISPATCH_ID}) session=(${SESSION})`);
+    return m && { id: m[1], session: m[2] };
+  },
+  result(body) {
+    const m = single(body, `CLOUD_RESULT (${DISPATCH_ID}) (done|owner|blocked) session=(${SESSION})(?: sha=(${SHA}))?`);
+    return m && { id: m[1], outcome: m[2], session: m[3], sha: m[4] ?? null };
+  },
+  /** 一則留言裡有兩行以上的結論（例如同時寫通過與要修正）就不成立。 */
+  review(body) {
+    const m = single(body, `CLOUD_REVIEW (${DISPATCH_ID}) (${SHA}) (pass|fix) session=(${SESSION})(?: code=([0-9a-f]{64}))?`);
+    return m && { id: m[1], sha: m[2], verdict: m[3], session: m[4], code: m[5] ?? null };
+  },
+  check(body) {
+    const m = single(body, `(CLOUD_CHECK sha=(${SHA}) result=([\\w-]+) exit=(\\d+|-) start=(\\S+) end=(\\S+) log_sha256=([0-9a-f]{64}|-) line=(.*\\S))`);
+    return m && { raw: m[1], sha: m[2], result: m[3], exit: m[4] === '-' ? null : Number(m[4]), start: Date.parse(m[5]), end: Date.parse(m[6]), log: orNull(m[7]), line: orNull(m[8]) };
+  },
+  retroRequest(body) { const m = single(body, 'CLOUD_RETRO_REQUEST (\\d+) state=(open|empty)'); return m && { run: m[1], state: m[2] }; },
+  marker: (body, name) => single(body, `${name} (${SHA})`)?.[1],
+  merge(body) { const m = single(body, `CLOUD_MERGE pr=(\\d+) sha=(${SHA})`); return m && { pr: Number(m[1]), sha: m[2] }; },
+  done(body) { const m = single(body, 'CLOUD_DONE pr=(\\d+)'); return m && { pr: Number(m[1]) }; },
+  mac(body) { const m = single(body, 'CLOUD_MAC issue=(\\d+)'); return m && { issue: Number(m[1]) }; },
+  /** commit message 的 Claude-Session trailer，全部列出。 */
+  sessionTrailers: message => lines(message, `Claude-Session: (${SESSION})`).map(m => m[1]),
+};
+
+/** 檢查結果行算不算「在 sha 上通過完整檢查」；since 是審查派工的時刻，更早跑的不算。 */
+export function checkPassed(check, { sha, since }) {
+  return Boolean(check) && check.sha === sha && check.result === 'pass' && check.exit === 0 && check.log !== null
+    && check.start >= since && check.end >= check.start && /^CHECK_PASS(?: |$)/.test(check.line ?? '');
+}
+
+/** 審查代碼：只由 repo、PR、SHA、結論種類決定，換一個就不同；公開之後也只對那個 SHA 有效。 */
+export function reviewCode(secret, { repo, pr, sha, verdict }) {
+  if (!secret) throw new Error('沒有審查代碼的 secret');
+  return createHmac('sha256', secret).update(JSON.stringify([repo, pr, sha, verdict])).digest('hex');
+}
+export function codeMatches(expected, given) {
+  const a = Buffer.from(expected), b = Buffer.from(given ?? '');
+  return a.length === b.length && timingSafeEqual(a, b);
+}

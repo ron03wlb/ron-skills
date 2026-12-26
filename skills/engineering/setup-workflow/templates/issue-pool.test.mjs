@@ -12,7 +12,7 @@ import { git, run as runIn } from './test/repo-fixture.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./issue-pool.mjs', import.meta.url));
 // 真實 gh 回應的樣本（ron03wlb/ron-skills 2026-10-31；`parent` 是 2026-11-21、`lastEditedAt` 是 2026-11-28 對 #108 補查的）：issues.json 是列表用的 `gh api graphql`，issue-view.json 是 claim 讀的
-// `gh issue view --json assignees,comments`。fixture 只能覆寫樣本有的欄位，替身才不會長出 GitHub 沒有的形狀。
+// `gh issue view --json assignees,comments,labels`（`labels` 是 2026-12-26 對 #86 補查的）。fixture 只能覆寫樣本有的欄位，替身才不會長出 GitHub 沒有的形狀。
 const fixture = name => JSON.parse(readFileSync(new URL(`./test/fixtures/github/${name}.json`, import.meta.url), 'utf8'));
 const SAMPLE = fixture('issues');
 const NODE = SAMPLE.data.repository.issues.nodes[0];
@@ -43,7 +43,8 @@ function issue(number, { labels = [], assignees = [], subIssues = 0, blockedBy =
 }
 
 /** claim 讀到的 Issue：assignees 是登入名，comments 是 [作者, 內文, 建立時間（省略時沿用樣本，是很久以前）]。 */
-const view = ({ assignees = [], comments = [] } = {}) => mergeSample(VIEW, {
+const view = ({ assignees = [], comments = [], labels = [] } = {}) => mergeSample(VIEW, {
+  labels: labels.map(name => ({ name })),
   assignees: assignees.map(login => ({ login })),
   comments: comments.map(([login, body, createdAt = VIEW.comments[0].createdAt]) => ({ author: { login }, body, createdAt })),
 }, 'view');
@@ -1656,4 +1657,22 @@ test('view：沒有 workflow-templates.json（consumer）或全都有副本時�
   const all = fakeGh({ views: [ISSUE_941] });
   writeCopies(all.repo, Object.fromEntries(['issue-pool.mjs', 'claude-hook-git-bypass.mjs', 'claude-hook-git-bypass.test.mjs'].map(name => [`scripts/${name}`, { template: `skills/engineering/setup-workflow/templates/${name}` }])));
   assert.equal('noTemplateCopy' in JSON.parse(all.run('view', '941').stdout), false);
+});
+
+// 雲端自動流程（ADR 0006）：掛 `cloud` 的單本機一律跳過，印出跳過的單號。
+test('掛 cloud 的單不論其他 label、指派或子單都歸到 cloud 桶，收成一行印出單號，不印 NO_CATEGORY、PREREQ', () => {
+  const { run } = fakeGh({ issues: [
+    issue(7, { labels: ['cloud', 'ready-for-agent'], body: 'CI prerequisite：先查' }), issue(8, { labels: ['cloud', 'needs-triage'] }), issue(9, { labels: ['cloud'], subIssues: 2 }),
+    issue(10, { labels: ['cloud', 'ready-for-human'] }), issue(11, { labels: ['cloud', 'retro-candidates'] }), issue(12, { labels: ['cloud', 'bug'], assignees: ['ron'], assignedAt: hoursAgo(1) }),
+    issue(13, { labels: ['bug', 'ready-for-agent'] }), issue(14, { labels: ['bug', 'needs-triage'] }),
+  ] });
+  for (const flags of [[], ['--stale'], ['--skip-labels', 'retro-candidates']]) assert.equal(run(...flags).stdout, 'ready #13 標題 13\nCLOUD_SKIPPED 6 #7 #8 #9 #10 #11 #12\nneeds-triage #14 標題 14\n');
+});
+
+test('claim 掛 cloud 的單：STOP <n> cloud、exit 4，不改 Issue', () => {
+  const { run, calls } = fakeGh({ views: [view({ labels: ['enhancement', 'cloud'] })] });
+  const result = run('claim', '7', '--session', 'sess-a');
+  assert.equal(result.status, 4);
+  assert.equal(result.stdout, 'STOP 7 cloud\n');
+  assert.deepEqual(calls().map(([, sub]) => sub), ['view']);
 });

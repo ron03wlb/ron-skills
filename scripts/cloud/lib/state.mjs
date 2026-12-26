@@ -1,0 +1,200 @@
+// 每次決定之前重新讀的全部狀態：開著的雲端單、最近關閉而還沒收尾的、留言、PR、檢查。不依賴觸發這次執行的事件內容，也不留任何本機狀態。
+import { CONFIG_PATH, LABELS, isProtected } from './config.mjs';
+import { protectedHits, matchesAny } from './paths.mjs';
+import { isBot, parse } from './protocol.mjs';
+
+/** 每日次數、連續失敗與進行中的工作由最近這段時間的留言重建；開著的單另外讀它的全部留言。 */
+const FEED_MS = 14 * 86400_000;
+
+const slimComment = (raw, number) => ({
+  id: raw.id, number: number ?? Number(raw.issue_url.split('/').at(-1)), login: raw.user?.login, type: raw.user?.type,
+  app: raw.performed_via_github_app?.slug ?? null, body: raw.body ?? '', at: Date.parse(raw.created_at), url: raw.html_url,
+});
+
+export const decodeContent = file => Buffer.from(file.content, 'base64').toString('utf8');
+
+/** main 上的設定檔內容；沒有時 null。 */
+export async function readConfigText(gh, ref) {
+  const file = await gh.find(`/contents/${CONFIG_PATH}?ref=${encodeURIComponent(ref)}`);
+  return file ? decodeContent(file) : null;
+}
+
+/** 檔案樹：路徑 → { mode, sha }；GitHub 截斷時 null。 */
+async function treeOf(gh, sha) {
+  const tree = await gh.get(`/git/trees/${sha}?recursive=1`);
+  return tree.truncated ? null : new Map(tree.tree.map(({ path, mode, sha: blob }) => [path, { mode, sha: blob }]));
+}
+
+/**
+ * GitHub 檢查的結果：pass｜fail｜pending。每個必要檢查至少要有一筆成功，而且那一筆是 Actions 的 job、
+ * 來自這個 repo 的 pull_request 或 push run、流程檔路徑在 main 上已經有；只看名稱會被分支上的假流程檔騙過。
+ * 沒有必要檢查清單時不算通過。
+ */
+export async function githubChecks(gh, { sha, base, workflowOnMain }) {
+  const branch = await gh.get(`/branches/${encodeURIComponent(base)}`);
+  const required = branch.protection?.required_status_checks?.contexts ?? [];
+  if (!required.length) return { state: 'pending', reason: 'no-required-checks', evidence: [] };
+  const runs = await gh.list(`/commits/${sha}/check-runs?filter=latest`, 'check_runs');
+  const evidence = [];
+  let state = 'pass';
+  for (const name of required) {
+    const mine = runs.filter(run => run.name === name);
+    if (mine.some(run => run.status === 'completed' && !['success', 'skipped', 'neutral'].includes(run.conclusion))) return { state: 'fail', reason: name, evidence };
+    if (mine.some(run => run.status !== 'completed')) { state = 'pending'; continue; }
+    let trusted = null;
+    for (const run of mine.filter(({ conclusion }) => conclusion === 'success')) {
+      const job = await gh.find(`/actions/jobs/${run.id}`);
+      if (!job || job.head_sha !== sha || job.conclusion !== 'success') continue;
+      const workflow = await gh.get(`/actions/runs/${job.run_id}`);
+      const path = workflow.path?.split('@')[0];
+      if (workflow.head_sha !== sha || workflow.head_repository?.full_name !== gh.repo || !['pull_request', 'push'].includes(workflow.event)) continue;
+      if (path && await workflowOnMain(path)) { trusted = run; break; }
+    }
+    if (trusted) evidence.push(`${name}：${trusted.html_url ?? trusted.id}`);
+    else state = 'pending';
+  }
+  return { state, reason: state === 'pass' ? 'ok' : 'waiting', evidence };
+}
+
+/** 決定要用的留言：最近一段時間整個 repo 的，加上開著的單各自的全部；同一次執行裡只補抓新的。 */
+class Comments {
+  constructor(gh, now) { this.gh = gh; this.byId = new Map(); this.full = new Set(); this.since = now - FEED_MS; }
+  async refresh(now) {
+    const since = new Date(this.since).toISOString().replace(/\.\d+Z$/, 'Z');
+    for (const raw of await this.gh.list(`/issues/comments?since=${since}`, undefined, 20000)) this.byId.set(raw.id, slimComment(raw));
+    // 往回重疊兩分鐘：GitHub 的 since 看 updated_at，和這台的時鐘可能差一點。
+    this.since = Math.max(this.since, now - 120_000);
+  }
+  async loadAll(n) {
+    if (this.full.has(n)) return;
+    for (const raw of await this.gh.list(`/issues/${n}/comments`)) this.byId.set(raw.id, slimComment(raw, n));
+    this.full.add(n);
+  }
+  drop(id) { this.byId.delete(id); }
+  all() { return [...this.byId.values()].sort((a, b) => a.at - b.at || a.id - b.id); }
+}
+
+export class Store {
+  constructor({ gh, config, now }) {
+    Object.assign(this, { gh, config, now });
+    this.comments = new Comments(gh, now());
+    this.workflows = new Map();
+  }
+
+  async load() {
+    const { gh, config } = this;
+    const now = this.now();
+    const [owner] = gh.repo.split('/');
+    const repository = await gh.get('');
+    const base = repository.default_branch;
+    const mainSha = (await gh.get(`/branches/${encodeURIComponent(base)}`)).commit.sha;
+    const slim = raw => ({
+      number: raw.number, title: raw.title, author: raw.user.login, labels: raw.labels.map(({ name }) => name), assignees: raw.assignees.map(({ login }) => login),
+      open: raw.state === 'open', createdAt: Date.parse(raw.created_at), url: raw.html_url,
+      hasChildren: (raw.sub_issues_summary?.total ?? 0) > 0, blocked: (raw.issue_dependencies_summary?.blocked_by ?? 0) > 0,
+    });
+    const control = slim(await gh.get(`/issues/${config.control_issue}`));
+    const labelled = (await gh.list(`/issues?state=open&labels=${LABELS.cloud}`)).filter(raw => !raw.pull_request).map(slim);
+    const issues = labelled.filter(issue => issue.author === owner && issue.number !== control.number);
+    const ignored = labelled.filter(issue => issue.author !== owner).map(({ number }) => number);
+
+    await this.comments.refresh(now);
+    for (const { number } of [control, ...issues]) await this.comments.loadAll(number);
+
+    const pulls = await gh.list('/pulls?state=open');
+    const prs = new Map();
+    for (const raw of pulls) {
+      const n = Number(raw.head.ref.match(/^cloud\/issue-(\d+)$/)?.[1]);
+      // 不收 fork：分支名稱誰都能取，要看 head 在不在同一個 repo。
+      if (!n || raw.head.repo?.full_name !== gh.repo || raw.base.ref !== base || raw.user.login !== owner || raw.draft) continue;
+      if (issues.some(issue => issue.number === n)) prs.set(n, await this.pull(raw.number, { base, mainSha }));
+    }
+    const closed = new Map();
+    for (const { number } of issues) {
+      if (prs.has(number)) continue;
+      const last = await this.closedPull(number, owner);
+      if (last) closed.set(number, last);
+    }
+    const finished = await this.finished({ owner, slim, control, now });
+    for (const pr of prs.values()) await this.comments.loadAll(pr.number);
+    const comments = this.comments.all();
+    const mac = new Map();
+    for (const { number } of issues) {
+      const marker = comments.filter(comment => comment.number === number && isBot(comment)).map(comment => parse.mac(comment.body)).findLast(Boolean);
+      if (marker) mac.set(number, { number: marker.issue, open: (await gh.get(`/issues/${marker.issue}`)).state === 'open' });
+    }
+    return { repo: gh.repo, owner, base, mainSha, now, config, control, issues, ignored, finished, prs, closed, mac, comments };
+  }
+
+  /** 這張單的雲端分支最近一個已關閉的 PR；沒有時 undefined。 */
+  async closedPull(n, owner) {
+    const [last] = await this.gh.get(`/pulls?state=closed&head=${encodeURIComponent(`${owner}:cloud/issue-${n}`)}&sort=created&direction=desc&per_page=1`);
+    return last && { number: last.number, merged: Boolean(last.merged_at), closedAt: Date.parse(last.closed_at) };
+  }
+
+  /** 最近關閉、可能還沒收尾的雲端單，附已合併的 PR 編號（沒有時 null）；已收好的不必讀全部留言。 */
+  async finished({ owner, slim, control, now }) {
+    const since = new Date(now - FEED_MS).toISOString().replace(/\.\d+Z$/, 'Z');
+    const raws = await this.gh.list(`/issues?state=closed&labels=${LABELS.cloud}&since=${since}`);
+    const mine = raws.filter(raw => !raw.pull_request).map(slim).filter(issue => issue.author === owner && issue.number !== control.number);
+    const finished = [];
+    for (const issue of mine) {
+      const bodies = () => this.comments.all().filter(comment => comment.number === issue.number && isBot(comment)).map(({ body }) => body);
+      const pending = issue.assignees.includes(owner) || [LABELS.run, LABELS.owner].some(label => issue.labels.includes(label))
+        || (bodies().some(parse.dispatch) && !bodies().some(parse.done));
+      if (!pending) continue;
+      await this.comments.loadAll(issue.number);
+      const last = bodies().some(parse.dispatch) ? await this.closedPull(issue.number, owner) : undefined;
+      finished.push({ ...issue, merged: last?.merged ? last.number : null });
+    }
+    return finished;
+  }
+
+  async pull(number, { base, mainSha }) {
+    const { gh, config } = this;
+    let raw = await gh.get(`/pulls/${number}`);
+    // mergeable 是 GitHub 背景算的，剛推上去時是 null。
+    for (let i = 0; raw.mergeable === null && i < 3; i += 1) { await gh.sleep(2000); raw = await gh.get(`/pulls/${number}`); }
+    const sha = raw.head.sha;
+    // GitHub 最多給 3000 個檔，翻頁中途有人推送也可能重複或漏掉：不重複的檔數要和 changed_files 相同才算完整。
+    const files = await gh.list(`/pulls/${number}/files`);
+    const complete = new Set(files.map(({ filename }) => filename)).size === raw.changed_files;
+    const commits = await gh.list(`/pulls/${number}/commits`);
+    const { behind_by: behindBy } = await gh.get(`/compare/${mainSha}...${sha}?per_page=1`);
+    const head = await treeOf(gh, (await gh.get(`/git/commits/${sha}`)).tree.sha);
+    const main = await this.mainLinks(mainSha);
+    const hits = protectedHits({
+      files, complete: complete && main !== null, mainLinks: main ?? [],
+      headModes: head && new Map([...head].map(([path, { mode }]) => [path, mode])),
+    }, config.protected_paths);
+    // 改名的檔新舊路徑都算；清單不完整時當成什麼都可能改到。
+    const touches = globs => globs.length > 0 && (!complete || files.some(file => [file.filename, file.previous_filename].some(path => path && matchesAny(path, globs))));
+    const checks = config.checks_mode === 'github' ? await githubChecks(gh, { sha, base, workflowOnMain: path => this.onMain(path, mainSha) }) : null;
+    // PR 改了流程檔時，那些檢查跑的就是它自己改過的版本，不能當證據。
+    if (checks && touches(['.github/**']) && checks.state !== 'fail') checks.state = 'untrusted';
+    return {
+      number, sha, url: raw.html_url, mergeable: raw.mergeable, behindBy, protectedHits: hits, checks,
+      commits: commits.map(({ sha: id, commit, parents }) => ({ sha: id, message: commit.message, merge: parents.length > 1 })),
+      commitsComplete: commits.length === raw.commits,
+      needsMac: touches(config.needs_mac_paths),
+    };
+  }
+
+  async onMain(path, mainSha) {
+    if (!this.workflows.has(path)) this.workflows.set(path, Boolean(await this.gh.find(`/contents/${path}?ref=${mainSha}`)));
+    return this.workflows.get(path);
+  }
+
+  /** main 上位於保護路徑的 symlink 與它的目標；樹不完整時 null。 */
+  async mainLinks(mainSha) {
+    if (this.links?.sha !== mainSha) {
+      const tree = await treeOf(this.gh, (await this.gh.get(`/git/commits/${mainSha}`)).tree.sha);
+      const links = tree && [];
+      for (const [path, { mode, sha }] of tree ?? []) {
+        if (mode === '120000' && isProtected(path, this.config)) links.push({ path, target: decodeContent(await this.gh.get(`/git/blobs/${sha}`)) });
+      }
+      this.links = { sha: mainSha, links };
+    }
+    return this.links.links;
+  }
+}

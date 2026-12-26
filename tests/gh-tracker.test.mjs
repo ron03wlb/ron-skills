@@ -23,7 +23,7 @@ if (id) console.log(9000 + Number(id[1]));
 if (args.includes('--method')) console.log(JSON.stringify({ number: 1, user: { login: 'x' }, body: 'x'.repeat(40000) }));
 `);
   chmodSync(join(temp, 'gh'), 0o755);
-  const result = spawnSync('node', [script, ...args], { encoding: 'utf8', env: { ...process.env, PATH: `${temp}:${process.env.PATH}`, GH_REPO: 'other/repo', GH_HOST: 'other.example' } });
+  const result = spawnSync('node', [script, ...args], { encoding: 'utf8', env: { ...process.env, PATH: `${temp}:${process.env.PATH}`, GH_REPO: 'other/repo', GH_HOST: 'other.example', CLAUDE_CODE_REMOTE: '', GH_TRACKER_REST: '' } });
   let calls = [];
   try { calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)); } catch {}
   return { ...result, calls };

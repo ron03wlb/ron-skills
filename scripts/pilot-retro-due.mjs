@@ -19,7 +19,7 @@
 //       沒有時取該行第一個存在的檔案（絕對路徑或相對 --collect-in）的 mtime，都沒有時只計數、不算年齡。有 Roster command 卻沒有 Roster due 時 RETRO_FAILED roster-due-missing。
 //     否則是開著的 `retro-candidates` Issue（tracker 照 docs/agents/issue-tracker.md：寫 glab 是 GitLab，其他用 gh，`--limit 1000`：gh 預設只回 30 張，
 //       1123a 開著 42 張只看到 30 張），內文有 `From: retro-collect` 行的不算
-//       （收集者自己的 retro，不讓一次收集觸發下一次），年齡取建立時間。
+//       （收集者自己的 retro，不讓一次收集觸發下一次），年齡取建立時間。掛 `cloud` label 的由雲端流程收，也不算，stderr 印 `CLOUD_SKIPPED <數量> #<n>…`。
 //   安全點：`.scratch/pilot/batch-*.md` 有 `current: staged …` 的 batch（stage 到整合分支合入之間，含 regression 在跑）時，到期也只印 RETRO_WAIT。
 //     批次狀態不在這裡的 repo（spay2 #1227：`.scratch/batch-<key>/state.md`，`current:` 在行中段，預設判定從來看不到）在 Retro trigger 條目宣告
 //     `Retro safe point: \`<command>\``：到期時才在 coordinator checkout 以 sh -c 跑它，輸出第一個字是 `BUSY` 時印 `RETRO_WAIT busy <第二個字>`，
@@ -181,9 +181,14 @@ export function rosterItems(output, due, cwd) {
 /** GraphQL 抓的開著 Issue（labels.nodes[].name，pilot-probe 的 tracker 查詢）裡掛 `retro-candidates` 的。 */
 export const labelledRetro = issues => issues.filter(issue => (issue.labels?.nodes ?? issue.labels ?? []).some(label => (label.name ?? label) === 'retro-candidates'));
 
-/** tracker 的 Issue 列表 → 未收集的 [{ id, createdAt }]：內文有 `From: retro-collect` 行的不算。 */
+const isCloud = issue => (issue.labels?.nodes ?? issue.labels ?? []).some(label => (label.name ?? label) === 'cloud');
+
+/** tracker 的 Issue 列表 → 未收集的 [{ id, createdAt }]：內文有 `From: retro-collect` 行的、掛 `cloud` 的（雲端自己收）不算；跳過的 cloud 單號印在 stderr。 */
 export function trackerItems(issues) {
+  const cloud = issues.filter(isCloud);
+  if (cloud.length) console.error(`CLOUD_SKIPPED ${cloud.length} ${cloud.map(issue => `#${issue.number ?? issue.iid}`).join(' ')}`);
   return issues
+    .filter(issue => !isCloud(issue))
     .filter(issue => !/^From: retro-collect\s*$/m.test(issue.body ?? issue.description ?? ''))
     .map(issue => ({ id: `#${issue.number ?? issue.iid}`, createdAt: Date.parse(issue.createdAt ?? issue.created_at) }));
 }
@@ -418,7 +423,7 @@ export function uncollected(checkout, collectIn, texts, issues) {
   if (issues && !gitlab) return trackerItems(labelledRetro(issues));
   const [bin, args] = gitlab
     ? ['glab', ['issue', 'list', '--label', 'retro-candidates', '--per-page', '100', '-O', 'json']]
-    : ['gh', ['issue', 'list', '--state', 'open', '--label', 'retro-candidates', '--limit', String(TRACKER_LIMIT), '--json', 'number,createdAt,body']];
+    : ['gh', ['issue', 'list', '--state', 'open', '--label', 'retro-candidates', '--limit', String(TRACKER_LIMIT), '--json', 'number,createdAt,body,labels']];
   const run = spawnSync(bin, args, { cwd: checkout, encoding: 'utf8', timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
   if (run.status !== 0) throw new Error(`${bin} exit ${run.status ?? run.error?.code ?? run.signal}：${(run.stderr ?? '').trim().split('\n').at(-1) ?? ''}`);
   return trackerItems(JSON.parse(run.stdout || '[]'));

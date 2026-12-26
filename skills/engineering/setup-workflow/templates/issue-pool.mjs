@@ -19,7 +19,7 @@
 // 兩者同種時 CLI 從 checkout 推得主機與專案；不同種時取文件裡第一個該種主機的專案網址（GitLab 寫到 `/-/` 之前）。<專案> 是 GitHub 的 <owner>/<name>
 // 或 GitLab 的 group/…/project，覆寫推得的專案。GitLab 的子項目（Issue 底下是 Task）算 sub-issue，所以掛了 Task 的單歸 parent 桶，`is_blocked_by`／`blocks` 連結算相依，系統紀錄裡的「assigned to」算指派
 // （最近 100 則系統紀錄內）；`blocks` 連結是 GitLab Premium 以上才有，Free 版沒有 blocked 桶。
-// 一張只歸一個桶，依序取第一個符合的：parent（有 sub-issue；GitLab 是有子項目）、human（`ready-for-human`，指派給人不算認領）、
+// 一張只歸一個桶，依序取第一個符合的：cloud（掛 `cloud` label：交給雲端自動流程做的單，本機一律跳過，不論其他 label、指派或子單）、parent（有 sub-issue；GitLab 是有子項目）、human（`ready-for-human`，指派給人不算認領）、
 // retro-candidates（`retro-candidates` label：retro 的候選清單，等 `/retro-collect`；被 `/retro-collect` 認領、指派之後也歸這裡，不混進 claimed、stale，#270）、
 // `--skip-labels` 帶的每個 label（逗號分隔，adapter 宣告的「不進分級的 label」，例如 investing 的 `ci-report` 報告單）：歸到以該 label 命名的桶，與 retro-candidates 同樣處理，排在它之後，
 // 多個時取 --skip-labels 裡第一個掛著的（#326；沒帶時沒有這些桶）、
@@ -35,13 +35,13 @@
 // 帶 --integration 時已落地在整合分支的本 repo blocker 後面接 ` (landed <分支>)`（#352）。帶 --integration 而且主 checkout 的 main 暫停旗標有效時
 // （`.scratch/pilot/main-paused`，`pilot-hold.mjs set-main` 寫、until 當天仍有效，判斷是 export 的 mainPause，Probe 的 MAIN_PAUSED 共用，#379），
 // landed 桶不逐張印，在它的位置收成一行 `LANDED_COUNT <數量> <整合分支>`；旗標過期、讀不懂或沒有時照逐行印。stale 桶預設也不逐張印，在它的位置收成一行 `STALE <數量>`，
-// 帶 `--stale` 才逐行印（/issue-queue 要逐張列認領者時帶；investing retro 1123c：每輪 Pool 約 190 行 stale 蓋過 4 行 needs-triage，#550）；Probe 的 BLOCKER_OPEN_SCOPE 用同一份 blocker 資料（export 的 blockerOpenScope，#359），這支 CLI 不印。之後 ready 桶本文有行首的 `<字> prerequisite：<內容>` 一行（可帶清單標記與粗體；散文或行內碼裡提到的不算，#692）、內容不是「無」的，
+// cloud 桶也收成一行，印出跳過的單號：`CLOUD_SKIPPED <數量> #<n>…`，沒有這種單時不印。stale 桶帶 `--stale` 才逐行印（/issue-queue 要逐張列認領者時帶；investing retro 1123c：每輪 Pool 約 190 行 stale 蓋過 4 行 needs-triage，#550）；Probe 的 BLOCKER_OPEN_SCOPE 用同一份 blocker 資料（export 的 blockerOpenScope，#359），這支 CLI 不印。之後 ready 桶本文有行首的 `<字> prerequisite：<內容>` 一行（可帶清單標記與粗體；散文或行內碼裡提到的不算，#692）、內容不是「無」的，
 // 依 ready 的順序各印一行 `PREREQ <n> <內容>`（先查環境或開 gate 再派；沒有這行或寫「無」、但本文有 `#` 開頭的「為什麼是 needs-…」標題時，內容是去掉 `#` 的標題文字，#666）；再對 ready 桶前 PICK_TOP（5）張印 Pick 前的重疊提示（#591）：
 // 前面的 n 與後面的 m 本文提到同一個檔（帶常見副檔名的路徑，URL 裡的不算；裸檔名對得上完整路徑的尾段）印 `PICK_OVERLAP <n> <m> <檔>`，提到同一個 `**<條目>.**` 印 `PICK_OVERLAP <n> <m> **<條目>.**`；
 // n 本文提到的檔在別的 worktree 的實際改動裡（worktree-overlap.mjs 的 OVERLAP_WT，基準是 --integration 的分支、沒帶時 main；基底過舊的不算，n 自己號碼的分支不算）
 // 印 `PICK_OVERLAP <n> <m> <改到的檔> [**<條目>.**…]`，m 是分支最後一段 `<m>-` 的號碼、取不到時是分支名，條目是本文也提到、那個檔也改到的。
 // 只是提示、不保證準（本文推測會漏，#355 本文沒提 `orca-session-send.mjs` 卻改了它）；查不了 worktree 改動時 stderr 印 `PICK_OVERLAP_SKIP <原因>`、只比本文，exit 不變。最後對開著、有 triage 狀態 label（TRIAGE_STATES）卻沒有分類 label 的單印一行
-// `NO_CATEGORY <n> <n>...`（號碼升冪，沒有時不印），母單（有 sub-issue 或 `parent` label）、`retro-candidates` 與 `--skip-labels` 的 label 不算。分類 label 預設是 DEFAULT_CATEGORIES（triage 的 `bug`、`enhancement`），
+// `NO_CATEGORY <n> <n>...`（號碼升冪，沒有時不印），母單（有 sub-issue 或 `parent` label）、`cloud`、`retro-candidates` 與 `--skip-labels` 的 label 不算。分類 label 預設是 DEFAULT_CATEGORIES（triage 的 `bug`、`enhancement`），
 // adapter 用的 label 不同時以 `--categories` 覆寫（逗號分隔）。exit 0。gh 或 glab 失敗時 stderr 印原因（只留第一個非空行、最多 200 字，HTML 錯誤頁換成 `(HTML body omitted)`）、exit 1；用法錯誤或本機 Markdown tracker 時 exit 2。
 // 有母單的 ready 行在號碼與標題之間多寫 `parent #<p> `（`ready #<n> parent #<p> <標題>`；別的 repo 的母單寫 `<owner>/<repo>#<p>`，GitLab 是父項目），
 // Shared registry 看同一母單不必逐張查 sub-issue（#397）；其他桶不寫。
@@ -64,6 +64,7 @@
 // - 擋下的認領者是這台機器上的 session、它的 transcript（`$CLAUDE_CONFIG_DIR` 或 `~/.claude` 底下 `projects/*/<session>.jsonl`）超過 1 小時沒有寫入：
 //   STOP 之前先印 `STALE_CLAIM <n> <機器>／<session> <最後寫入的 ISO 時間>`；帶 `--take-stale` 時改以這個 session 認領，成功印 `CLAIMED <n> stale <session>`。
 //   transcript 沒寫入不代表 session 結束（可能在等人回覆），所以只有不等人的流程（/retro-collect）才帶 --take-stale（#212：#201 的認領者認領一分鐘後被中斷）。
+// 掛 `cloud` label 的單印 `STOP <n> cloud`、exit 4，不改 Issue：它由雲端做，要改回本機先拿掉 label。
 // 被擋時印 `STOP <n> claimed <機器>／<session>`（沒有認領留言、或最近一則認領的作者已不在指派名單時，是指派者登入名），exit 4。
 // 帶 --integration 時先看是否已落地：整合分支有這張的落地 commit（landedOn），或已指派且最近一則認領留言之後有 `DONE <n> <sha>` 而且那個 sha 是整合分支的祖先，就印 `LANDED <n> <sha>`、
 // exit 4，不留言也不指派（#352：#145 的 commit 早已在 develop，claim 照樣認領，worker 白跑），交給收尾。
@@ -165,7 +166,7 @@ function github({ repo, host }) {
       const [owner, name] = fullName.split('/');
       return JSON.parse(gh('api', 'graphql', '-F', `owner=${owner}`, '-F', `name=${name}`, '-F', `number=${n}`, '-f', `query=${OPEN_WORK_QUERY}`)).data.repository.issue.closedByPullRequestsReferences.nodes;
     },
-    view: n => JSON.parse(gh('issue', 'view', ...target(n), '--json', 'assignees,comments')),
+    view: n => JSON.parse(gh('issue', 'view', ...target(n), '--json', 'assignees,comments,labels')),
     show: n => JSON.parse(gh('issue', 'view', ...target(n), '--json', 'number,title,body,labels,comments,state')),
     revision(n) {
       const [owner, name] = this.repo().split('/');
@@ -209,6 +210,7 @@ function gitlab({ repo, host, origin }) {
       const notes = notesOf(n);
       return {
         assignees: issue.assignees.map(({ username }) => ({ login: username })),
+        labels: (issue.labels ?? []).map(name => ({ name })),
         comments: notes.filter(({ system }) => !system).map(({ id, author, body, created_at }) => ({ id, author: { login: author.username }, body, createdAt: created_at })),
       };
     },
@@ -403,6 +405,7 @@ function reclaimedAfter(sha, { comments, editedAt }, landed) {
 /** 每張 Issue 歸到一個桶，優先序見檔頭；landed 是 landedOn 的結果，沒給時沒有 landed 桶。 */
 export function bucketOf(issue, { staleHours = 24, now = Date.now(), landed, skipLabels = [] } = {}) {
   const labels = labelsOf(issue);
+  if (labels.has('cloud')) return 'cloud';
   if (issue.subIssuesSummary.total > 0) return 'parent';
   if (labels.has('ready-for-human')) return 'human';
   if (labels.has('retro-candidates')) return 'retro-candidates';
@@ -421,7 +424,7 @@ export function bucketOf(issue, { staleHours = 24, now = Date.now(), landed, ski
   return 'unlabeled';
 }
 
-const BUCKETS = ['ready', 'parent', 'human', 'retro-candidates', 'landed', 'stale', 'claimed', 'in-review', 'blocked', 'needs-info', 'needs-triage', 'unlabeled'];
+const BUCKETS = ['ready', 'cloud', 'parent', 'human', 'retro-candidates', 'landed', 'stale', 'claimed', 'in-review', 'blocked', 'needs-info', 'needs-triage', 'unlabeled'];
 
 /** 直接或間接被這張 block、而且還開著的 Issue 數；沿本 repo 列表裡的 blocking 邊走，別的 repo 或不在列表裡的開著的單只算一張。 */
 function blockingCount(issue, byNumber, repo) {
@@ -539,6 +542,7 @@ export function poolLines(issues, { repo, categories = DEFAULT_CATEGORIES, lande
   const count = bucket => rows.filter(row => row.bucket === bucket).length;
   // 收成一行的桶：main 暫停時的 landed（#379）、沒帶 --stale 時的 stale（#550）；桶的第一張的位置印計數行。
   const folded = {
+    cloud: `CLOUD_SKIPPED ${count('cloud')} ${rows.filter(({ bucket }) => bucket === 'cloud').map(({ issue }) => `#${issue.number}`).join(' ')}`,
     ...(paused && landed ? { landed: `LANDED_COUNT ${count('landed')} ${integration}` } : {}),
     ...(listStale ? {} : { stale: `STALE ${count('stale')}` }),
   };
@@ -624,7 +628,7 @@ export const DEFAULT_CATEGORIES = ['bug', 'enhancement'];
 export function missingCategory(issues, categories = DEFAULT_CATEGORIES, skipLabels = []) {
   return issues.filter(issue => {
     const labels = labelsOf(issue);
-    if (issue.subIssuesSummary.total > 0 || labels.has('parent') || labels.has('retro-candidates') || skipLabels.some(name => labels.has(name))) return false;
+    if (issue.subIssuesSummary.total > 0 || labels.has('parent') || labels.has('cloud') || labels.has('retro-candidates') || skipLabels.some(name => labels.has(name))) return false;
     return TRIAGE_STATES.some(name => labels.has(name)) && !categories.some(name => labels.has(name));
   }).map(({ number }) => number).sort((a, b) => a - b);
 }
@@ -769,6 +773,7 @@ function claim(n, tracker, session, takeStale, landed) {
   const read = () => tracker.view(n);
   const stop = claimer => { console.log(`STOP ${n} claimed ${claimer}`); return 4; };
   const before = read();
+  if (before.labels?.some(({ name }) => name === 'cloud')) { console.log(`STOP ${n} cloud`); return 4; }
   const sha = landed && landedSha(n, { assigned: before.assignees.length > 0, comments: before.comments }, landed);
   if (sha && !reworked(n, sha, before.comments, tracker, landed)) { console.log(`LANDED ${n} ${sha}`); return 4; }
   if (sha) console.log(`LANDED_STALE ${n} ${sha}`);
