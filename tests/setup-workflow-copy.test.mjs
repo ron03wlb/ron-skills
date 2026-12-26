@@ -847,6 +847,32 @@ test('--all：名稱取自清單 copies、扣掉 localExceptions，複製後接�
   assert.equal(run(copier, target, '--verify').stdout.trim(), 'VERIFIED 6');
 });
 
+test('--all：清單列的副本正本已刪掉時印 RETIRED、從清單拿掉、檔案留著，其餘照常刷新；歷史沒有刪除紀錄時照舊 exit 2', t => {
+  const { source, target, copier } = fixture(t);
+  withOrigin(source);
+  assert.equal(run(copier, target, '--yes', 'a', 'other').status, 0);
+  const templates = 'skills/engineering/setup-workflow/templates';
+  git(source, 'rm', '-q', `${templates}/other.mjs`, `${templates}/lib/pre.mjs`);
+  write(join(source, templates), { 'a.mjs': `${ORIGIN}\nimport { b } from './b.mjs';\n` });
+  git(source, 'commit', '-qam', 'drop');
+  const copies = () => JSON.parse(readFileSync(join(target, MANIFEST), 'utf8')).copies;
+  const gone = git(source, 'rev-parse', 'HEAD').slice(0, 8);
+  const retired = [`RETIRED scripts/lib/pre.mjs (${gone})`, `RETIRED scripts/other.mjs (${gone})`];
+  const dry = run(copier, target, '--all', '--dry-run');
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.deepEqual(dry.stdout.split('\n').filter(line => line.startsWith('RETIRED')), retired);
+  assert.ok(copies()['scripts/other.mjs'], '--dry-run 不改清單');
+  const result = run(copier, target, '--all');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.split('\n').filter(line => /^(RETIRED|UPDATE)/.test(line)), [...retired, 'UPDATE scripts/a.mjs']);
+  assert.deepEqual([copies()['scripts/other.mjs'], copies()['scripts/lib/pre.mjs']], [undefined, undefined]);
+  assert.ok(existsSync(join(target, 'scripts/other.mjs')), '檔案留著');
+  write(target, { [MANIFEST]: `${JSON.stringify({ copies: { ...copies(), 'scripts/never.mjs': { sha256: 'x' } } })}\n` });
+  const unknown = run(copier, target, '--all');
+  assert.equal(unknown.status, 2);
+  assert.match(unknown.stderr, /正本不存在：templates\/never\.mjs/);
+});
+
 test('--all 不能再明列正本；沒有清單時 exit 2', t => {
   const { target, copier } = fixture(t);
   assert.equal(run(copier, target, '--all').status, 2);

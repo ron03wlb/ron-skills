@@ -127,8 +127,8 @@
     },
     "scripts/issue-pool.mjs": {
       "template": "skills/engineering/setup-workflow/templates/issue-pool.mjs",
-      "commit": "1822fc39721e38265f8de3e1a351f1f5748d1edc",
-      "sha256": "4c2749a1b4102be0cb5d758cc956e438eb1542b75b53c42fffdb3bf3f23a148f"
+      "commit": "76abd76954eb2b0545a1969bc176f03f58c0b2cd",
+      "sha256": "f1accbbb7d337f1d8e4733669d4d87012a8737de1129b22bd13f9ec353dc1f72"
     },
     "scripts/land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/land.mjs",
@@ -272,8 +272,8 @@
     },
     "scripts/pilot-probe.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-probe.mjs",
-      "commit": "1822fc39721e38265f8de3e1a351f1f5748d1edc",
-      "sha256": "42786d6b9dd3a09d50136b10c094be71b10d51b2b858d95d789fc30bc02abc35"
+      "commit": "76abd76954eb2b0545a1969bc176f03f58c0b2cd",
+      "sha256": "e06085f1a0442788ee5818f11660caf5f762641be403d8a70d6d64e76e7d9de3"
     },
     "scripts/pilot-register.mjs": {
       "template": "skills/engineering/setup-workflow/templates/pilot-register.mjs",

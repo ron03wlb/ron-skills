@@ -299,13 +299,13 @@ test('正本 requires 的相依在來源不存在：TEMPLATES_SKIPPED missing-so
   assert.deepEqual(templatesBehind(fx.consumer), ['TEMPLATES_SKIPPED missing-source templates/data/gone.json（templates/app.mjs）']);
 });
 
-test('清單列的程式副本，正本已從來源刪掉：TEMPLATES_SKIPPED missing-source（copy-templates --all 同樣 exit 2）', t => {
+test('清單列的程式副本，正本已從來源刪掉：算一份落後（copy-templates --all 會印 RETIRED 並從清單拿掉）', t => {
   const fx = fixture();
   t.after(() => rmSync(fx.temp, { recursive: true, force: true }));
   sh(join(fx.temp, 'pusher'), 'rm', '-q', `${TEMPLATES}/${UNCHANGED}`);
   commit(join(fx.temp, 'pusher'), 'drop');
   sh(join(fx.temp, 'pusher'), 'push', '-q', 'origin', 'main');
-  assert.deepEqual(templatesBehind(fx.consumer), [`TEMPLATES_SKIPPED missing-source templates/${UNCHANGED}`]);
+  assert.deepEqual(templatesBehind(fx.consumer), [`TEMPLATES_BEHIND ${BEHIND.length + 1} ${[...BEHIND, UNCHANGED].map(file => `scripts/${file}`).sort().join(',')}`]);
 });
 
 test('正本引用的 fixtures 目錄在來源不存在：TEMPLATES_SKIPPED missing-source', t => {

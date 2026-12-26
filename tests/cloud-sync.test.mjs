@@ -42,6 +42,13 @@ test('同步到別的 repo：檔案齊全、重跑沿用 --signal、走樣抓得
   for (const path of ['.github/workflows/cloud-coordinator.yml', '.github/workflows/cloud-pr-signal.yml', 'scripts/cloud/coordinator.mjs', 'scripts/cloud/roles/work.md', '.claude/skills/issue-run/SKILL.md', '.claude/skills/code-review/SKILL.md', '.claude/cloud-skills-LICENSE.txt']) assert.ok(existsSync(join(target, path)), path);
   assert.ok(!existsSync(join(target, '.github/cloud-flow.json')), '設定檔由目標自己寫');
 
+  // 使用端 2026-12-26 回報：issue-run/ADAPTER.md 指到沒同步的 setup-workflow、issue-pilot，目標的連結檢查會失敗。
+  const links = spawnSync(process.execPath, [join(ROOT, 'skills/engineering/setup-workflow/templates/check-markdown-links.mjs')], { cwd: target, encoding: 'utf8' });
+  assert.equal(links.status, 0, links.stderr);
+  const adapter = readFileSync(join(target, '.claude/skills/issue-run/ADAPTER.md'), 'utf8');
+  assert.match(adapter, /\]\(https:\/\/github\.com\/ron03wlb\/ron-skills\/blob\/main\/skills\/engineering\/issue-pilot\/PILOT-STORE\.md#canonical-scripts\)/);
+  assert.match(adapter, /\]\(PILOT-TEMPLATE\.md\)/, '同步過去的檔照樣用相對連結');
+
   const check = () => spawnSync(process.execPath, ['scripts/cloud/check-sync.mjs'], { cwd: target, encoding: 'utf8' });
   assert.match(check().stdout, /^CLOUD_SYNC_OK \d+$/m);
   appendFileSync(join(target, 'scripts/cloud/verify.mjs'), '// x\n');
