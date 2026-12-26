@@ -41,10 +41,16 @@ Edit the "Label in our tracker" column to match whatever vocabulary you actually
 
 帶 `parent` label 的 issue 是母單（見 [issue-tracker.md](issue-tracker.md#母單)）：`/triage` 不把它放進 Unlabeled 桶，也不給它掛上表中任何 triage label。母單的 label 由 pilot 的 Reconcile 整理（[pilot.md](pilot.md) 的 **Probe**）。
 
+## `cloud` 與雲端流程的 label
+
+- **`cloud`**：這張交給雲端自動流程做（[cloud-flow.md](../cloud-flow.md)、[ADR 0006](../adr/0006-cloud-flow.md)）。本機的 pilot、`/issue-run`、`/issue-queue`、`/retro-collect` 一律跳過：`scripts/issue-pool.mjs` 把它們收成一行 `CLOUD_SKIPPED <數量> #<n>…`，`claim` 印 `STOP <n> cloud`。只有 repo 擁有者開的單有效；要改回本機就拿掉這個 label。triage 的狀態 label 照掛，雲端的總管照它們決定下一步。
+- **`needs-mac`**：沒有真的 Mac 驗證就不能合併的雲端單。總管另開一張 Mac 驗證單（`needs-triage`＋`needs-mac`，不掛 `cloud`，由本機處理），關閉後原單才繼續。
+- **`needs-owner`**、**`cloud-run`**、**`cloud-stop`**：由總管加減（等擁有者回答、啟動雲端工作、停下整條），其中 `cloud-stop` 擁有者也可以自己掛在總開關 Issue 上。
+
 ## `priority`、`retro` 與 `retro-candidates` label
 
 三個都不是 triage 角色。`scripts/issue-pool.mjs` 讀它們：
 
 - **`retro`**：`/retro-collect` 判定太大、交給 worker 的 retro 候選，可以和上表的 label 同時掛，照一般 triage 進池子；`ready` 桶排在最前，勝過 `priority`。
 - **`priority`**：可以和上表的 label 同時掛；`ready` 桶排在 `retro` 之後，勝過 block 開著的單的數目和號碼。
-- **`retro-candidates`**：一個 session 的 `/retro` 在收集模式開的候選清單，等 `/retro-collect`；不掛任何 triage label，也不進池子。不是母單或 `ready-for-human` 時，不論掛了什麼、有沒有被 `/retro-collect` 認領指派，都歸到 `retro-candidates` 桶，不混進 `claimed`、`stale`（優先序寫在腳本檔頭，#270）。`/triage` 比照 `parent`，不把它放進 Unlabeled 桶，也不給它掛 triage label。
+- **`retro-candidates`**：一個 session 的 `/retro` 在收集模式開的候選清單，等 `/retro-collect`；不掛任何 triage label，也不進池子。不是母單或 `ready-for-human` 時，不論掛了什麼、有沒有被 `/retro-collect` 認領指派，都歸到 `retro-candidates` 桶，不混進 `claimed`、`stale`（優先序寫在腳本檔頭，#270）。同時掛 `cloud` 的由雲端自己的回顧收，本機不收。`/triage` 比照 `parent`，不把它放進 Unlabeled 桶，也不給它掛 triage label。

@@ -1,0 +1,76 @@
+// 總管留言的內文。第一行是固定格式，後面是給人看的說明；公開 repo 看得到，不放任何秘密。
+import { format } from './protocol.mjs';
+
+/** 引用雲端工作寫的文字：不讓它標註人、夾帶 HTML 或固定格式行。 */
+export const quote = text => text.replaceAll('@', '＠').replaceAll('<', '＜').replace(/^(?:CLOUD_|認領：|釋放：|已接手 )/gm, '· $&').slice(0, 400);
+
+const QUESTION = /^(發生|要決定|選項 [A-Z]|建議)：(.+)$/;
+/** 雲端工作的提問裡認得的欄位；沒寫選項時由呼叫端給預設。 */
+export function questionParts(body) {
+  const found = body.replaceAll('\r', '').split('\n').map(line => line.trim().match(QUESTION)).filter(Boolean).map(([, key, text]) => [key, quote(text.trim())]);
+  const get = key => found.find(([name]) => name === key)?.[1];
+  const options = found.filter(([key]) => key.startsWith('選項 ')).map(([key, text]) => [key.slice(3), text]);
+  return { happened: get('發生'), decide: get('要決定'), options: [...new Map(options)], suggest: get('建議') };
+}
+
+const OPTION_TEXT = {
+  retry: '再試一輪（修正與重試的次數重新計算）', drop: '這張不交給雲端做（拿掉 cloud 標籤，回到本機流程）', resume: '恢復運作',
+  merge: '同意合併這一版', revise: '退回修正（把要改的寫在回答的說明裡）',
+};
+const REASONS = [
+  [/^merge$/, () => ['PR 的檢查與獨立審查都通過了。', '要不要合併這一版？', 'merge']],
+  [/^question-/, () => ['雲端工作遇到只有擁有者能決定的事。', '見下面的提問。', undefined]],
+  [/^fix-limit-(.*)$/, m => [`修正已達上限，PR 仍沒過（${m[1]}）。`, '要再試一輪，還是不交給雲端？', 'drop']],
+  [/^update-limit$/, () => ['分支一直落後主線，更新已達上限。', '要再試一輪，還是不交給雲端？', 'retry']],
+  [/^checks-missing$/, () => ['必要檢查超過 3 小時沒有可信的結果。', '要再試一輪，還是不交給雲端？', 'retry']],
+  [/^checks-unverified$/, () => ['審查做了兩次，還是沒有可信的通過結論或檢查結果。', '要再試一輪，還是不交給雲端？', 'drop']],
+  [/^repeated-failures$/, () => ['這張單的雲端工作連續失敗 3 次。', '要再試一輪，還是不交給雲端？', 'drop']],
+  [/^refine-limit$/, () => ['整理了兩次，仍沒有標成可以開工。', '要再試一輪，還是不交給雲端？', 'drop']],
+  [/^ready-for-human$/, () => ['這張單標了要由人處理或還缺資料。', '補上資料或決定後要不要繼續？', 'retry']],
+  [/^merge-refused$/, () => ['GitHub 拒絕合併這一版。', '看過原因後要再試一輪，還是不交給雲端？', 'retry']],
+  [/^pr-closed-(\d+)$/, m => [`PR #${m[1]} 沒有合併就關掉了。`, '要重做，還是不交給雲端？', 'drop']],
+  [/^failures-(\d+)$/, m => [`連續 ${m[1]} 個雲端工作失敗，整條已停下。`, '看過原因後，要不要恢復？', 'resume']],
+  [/^start-refused-([\w-]+)$/, m => [`啟動雲端工作被拒絕（${m[1]}），整條已停下。可能是額度用完、鑰匙失效或 routine 暫停。`, '處理完原因後，要不要恢復？', 'resume']],
+  [/^main-unverified (\w+)$/, m => [`主線的 commit ${m[1]} 不屬於任何合格的 PR 合併，整條已停下。`, '確認這個變動沒有問題後，要不要恢復？', 'resume']],
+];
+
+function describe(reason) {
+  for (const [pattern, text] of REASONS) { const m = reason.match(pattern); if (m) return text(m); }
+  return [`需要擁有者決定（${reason}）。`, '要怎麼處理？', undefined];
+}
+
+/** 請求留言；step.options 是最後採用的選項代碼。 */
+export function requestBody(step) {
+  const [happened, decide, suggest] = describe(step.reason);
+  const { facts = {} } = step;
+  const question = facts.question ? questionParts(facts.question) : null;
+  const own = new Map(question?.options ?? []);
+  const pr = facts.pr;
+  const lines = [
+    format.request(step), '', '## 需要擁有者', '',
+    `**發生什麼：** ${question?.happened ?? happened}`,
+    `**要決定什麼：** ${question?.decide ?? decide}`,
+    '**選項：**', ...step.options.map(option => `- \`${option}\`：${own.get(option) ?? OPTION_TEXT[option] ?? option}`),
+    `**建議：** ${question?.suggest ?? suggest ?? '看過說明再決定'}`,
+    ...(pr ? [`**PR：** #${pr.number}`] : []),
+    `**對應版本：** ${step.sha ?? '（沒有）'}`,
+    `**請求代號：** ${step.id}`,
+  ];
+  if (step.kind === 'merge') {
+    const { review } = facts;
+    lines.push('', '### 佐證', `- 實作 session：${facts.work}`, `- 審查 session：${review.session}`, `- 審查對的 SHA：${review.dispatch.sha}`, `- 審查留言：${review.url}`);
+    if (pr.checks) lines.push(`- 檢查結果：${pr.checks.state === 'untrusted' ? '這個 PR 改了（或無法確認有沒有改）GitHub 流程檔，檢查跑的可能是它自己改過的版本，不能當證據' : pr.checks.evidence.join('；')}`, '- 檢查紀錄 SHA-256：（GitHub Actions 的紀錄，見上面的連結）');
+    else lines.push(`- 檢查結果：\`${review.check.raw.replaceAll('`', "'")}\``, `- 檢查紀錄 SHA-256：${review.check.log}`);
+    if (facts.protectedHits.length) lines.push('', '### 碰到的保護檔案（一定要由擁有者親自合併）', ...facts.protectedHits.slice(0, 50).map(path => `- \`${path.replaceAll('`', "'")}\``));
+    lines.push('', 'session 連結是雲端工作自己報的，總管只核對了格式、先後與兩者不同。');
+  }
+  lines.push('', `回答方式：在這張單留言 \`CLOUD_ANSWER ${step.id} <選項>\` 加一行說明，再拿掉 \`needs-owner\` 標籤。只有上面這個代號有效；PR 有新的 commit 就要重問。`);
+  return lines.join('\n');
+}
+
+export const voidBody = request => `${format.request({ ...request, state: 'void' })}\n\n情況已改變，這個請求（${request.id}）作廢，不用回答。`;
+
+const MODE = { new: '實作', fix: '修正', update: '跟上主線' };
+const ROLE = { refine: '整理需求', work: '實作', review: '獨立審查', retro: '回顧' };
+export const dispatchBody = d => `${format.dispatch(d)}\n\n派工：${d.mode ? MODE[d.mode] : ROLE[d.role]}。規則在 \`scripts/cloud/roles/${d.role}.md\`。${d.reason ? `原因代碼：\`${d.reason}\`。` : ''}`;
+export const settledBody = (id, outcome, reason) => `${format.settled(id, outcome, reason)}\n\n這次派工已結束（${{ ok: '完成', owner: '有事要問擁有者', failed: '失敗', lost: '沒有人接手，會再派一次', cancelled: '取消' }[outcome]}：${reason}）。`;

@@ -90,6 +90,10 @@
       "related": true
     },
     {
+      "match": ["scripts/cloud/**", "scripts/cloud-sync.mjs", ".claude/skills/**", ".claude/cloud-*", "matt-skills.txt", "overlays/**"],
+      "tests": ["tests/cloud-*.test.mjs"]
+    },
+    {
       "match": ["scripts/workflow-doc-sync.json"],
       "steps": ["workflow-site"]
     },

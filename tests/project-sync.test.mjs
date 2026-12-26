@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { join } from 'node:path';
 import { env, git } from './helpers/git-fixture.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
-import { COLUMNS, statusAction, summarize, taipeiDate } from '../scripts/project-sync.mjs';
+import { BUCKET_COLUMN, COLUMNS, columnOf, statusAction, summarize, taipeiDate } from '../scripts/project-sync.mjs';
 
 const SCRIPT = new URL('../scripts/project-sync.mjs', import.meta.url).pathname;
 const REPO = 'ron03wlb/ron-skills'; // 寫入目標固定為 adapter Tracker 段的專案（#538），假 gh 的狀態也用它
@@ -155,6 +155,12 @@ test('dry-run 依桶分欄：每個桶、母單不設值、已合入／未合入
   assert.deepEqual(r.lines.filter(line => line.startsWith('#')), EXPECTED_CHANGES);
   assert.deepEqual(f.read().calls, []);
   assert.equal(r.lines.at(-1), 'PROJECT_SYNC dry-run ron03wlb/7 changes 15');
+});
+
+test('掛 cloud 的單由雲端流程做，看板放在處理中', () => {
+  assert.equal(BUCKET_COLUMN.cloud, '處理中');
+  const issue = { number: 1, state: 'OPEN', labels: { nodes: [{ name: 'cloud' }, { name: 'needs-triage' }] } };
+  assert.equal(columnOf(issue), '處理中');
 });
 
 test('--apply 寫入差異：PR 與別的 repo 的卡不動，再跑一次沒有變更；七欄張數與六項數字', t => {

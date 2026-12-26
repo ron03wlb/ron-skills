@@ -79,7 +79,7 @@ if (args.includes('--method')) console.log(JSON.stringify({ number: 1, user: { l
   chmodSync(join(bin, 'gh'), 0o755);
   const result = spawnSync('node', ['scripts/gh-tracker.mjs', ...args], {
     cwd: cwd ?? temp, encoding: 'utf8', input,
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GH_REPO: 'other/repo', GH_HOST: 'other.example', FAKE_GH_FAIL: fail ?? '', ...env },
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GH_REPO: 'other/repo', GH_HOST: 'other.example', CLAUDE_CODE_REMOTE: '', GH_TRACKER_REST: '', FAKE_GH_FAIL: fail ?? '', ...env },
   });
   let calls = [];
   try { calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)); } catch {}
@@ -133,7 +133,7 @@ test('不是專案的 GitHub 網址不算：文件站、API、gist、raw 與 org
 test('adapter 依腳本位置找，不依 cwd：從別的目錄跑仍寫同一個專案', t => {
   const first = run(t, ['comment', '1', '-b', 'x']);
   const result = spawnSync('node', [join(first.temp, 'scripts', 'gh-tracker.mjs'), 'comment', '1', '-b', 'x'], {
-    cwd: realTmpdir(), encoding: 'utf8', env: { ...process.env, PATH: `${join(first.temp, 'bin')}:${process.env.PATH}` },
+    cwd: realTmpdir(), encoding: 'utf8', env: { ...process.env, CLAUDE_CODE_REMOTE: '', GH_TRACKER_REST: '', PATH: `${join(first.temp, 'bin')}:${process.env.PATH}` },
   });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(readFileSync(join(first.temp, 'calls.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).at(-1),
@@ -514,5 +514,92 @@ test('batch：edit 的 clearBody: true 清空內文；其他值、和 body 並�
     const refused = run(t, ['batch', 'tickets.json'], { files: { ...BLANK_FILES, 'tickets.json': [step] } });
     assert.equal(refused.status, 2, `${JSON.stringify(step)}：${refused.stderr}`);
     assert.deepEqual(refused.calls, [], JSON.stringify(step));
+  }
+});
+
+// 雲端 session 的 gh 只能用 REST（ADR 0006）：同一組子命令改走 gh api；沒設環境變數時上面的測試證明行為不變。
+/** 假 gh 只認 `api --hostname … --method …`，記下方法、路徑與 stdin 的 JSON；fail 是「方法 路徑」裡的字串。 */
+function runRest(t, args, { env = { CLAUDE_CODE_REMOTE: 'true' }, fail, issues = [], files = {}, input } = {}) {
+  const temp = mkdtempSync(join(realTmpdir(), 'gh-tracker-rest-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  for (const [name, content] of Object.entries({ 'issues.json': issues, ...files })) writeFileSync(join(temp, name), typeof content === 'string' ? content : JSON.stringify(content));
+  mkdirSync(join(temp, 'scripts/lib'), { recursive: true });
+  mkdirSync(join(temp, 'docs/agents'), { recursive: true });
+  copyFileSync(template('gh-tracker.mjs'), join(temp, 'scripts/gh-tracker.mjs'));
+  copyFileSync(template('lib/hosts.mjs'), join(temp, 'scripts/lib/hosts.mjs'));
+  writeFileSync(join(temp, 'docs/agents/issue-run.md'), ADAPTER('https://github.com/acme/app'));
+  mkdirSync(join(temp, 'bin'));
+  const log = join(temp, 'calls.jsonl');
+  writeFileSync(log, '');
+  writeFileSync(join(temp, 'bin/gh'), `#!/usr/bin/env node
+const fs = require('fs');
+const [api, hostFlag, host, ...args] = process.argv.slice(2);
+if (api !== 'api' || hostFlag !== '--hostname' || host !== 'github.com') { console.error('GraphQL is not available'); process.exit(9); }
+if (args.includes('--jq')) { console.log(9000 + Number(args[0].split('/').at(-1))); process.exit(0); }
+const [method, path] = [args[1], args[2]];
+const text = args.includes('--input') ? fs.readFileSync(0, 'utf8') : '';
+const data = text ? JSON.parse(text) : undefined;
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify([method, path.replace('repos/acme/app', ''), ...(data ? [data] : [])]) + '\\n');
+if (process.env.FAKE_FAIL && (method + ' ' + path).includes(process.env.FAKE_FAIL)) process.exit(4);
+const issues = JSON.parse(fs.readFileSync(${JSON.stringify(join(temp, 'issues.json'))}, 'utf8'));
+const page = Number(path.match(/[?&]page=(\\d+)/)?.[1] ?? 1);
+if (path === 'user') console.log('{"login":"me"}');
+else if (method === 'GET' && /\\/comments\\?/.test(path)) console.log(JSON.stringify(page === 1 ? [{ id: 1, user: { login: 'a' }, body: '留言', created_at: 't' }] : []));
+else if (method === 'GET' && /\\/issues\\?/.test(path)) console.log(JSON.stringify(issues.slice((page - 1) * 100, page * 100)));
+else if (method === 'GET') console.log(JSON.stringify(issues[0]));
+else if (method !== 'DELETE') console.log(JSON.stringify({ number: 500, html_url: 'https://github.com/acme/app/issues/500' }));
+`);
+  chmodSync(join(temp, 'bin/gh'), 0o755);
+  const result = spawnSync('node', ['scripts/gh-tracker.mjs', ...args], { cwd: temp, encoding: 'utf8', input, env: { ...process.env, CLAUDE_CODE_REMOTE: '', GH_TRACKER_REST: '', ...env, PATH: `${join(temp, 'bin')}:${process.env.PATH}`, ...(fail ? { FAKE_FAIL: fail } : {}) } });
+  return { ...result, calls: readFileSync(log, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) };
+}
+const raw = (number, extra = {}) => ({ number, title: `t${number}`, state: 'open', labels: [{ name: 'bug' }], assignees: [{ login: 'a' }], created_at: 't', html_url: `u${number}`, body: '內文', ...extra });
+
+test('REST：雲端 session 或 GH_TRACKER_REST=1 時寫入都走 gh api，不用 gh issue', t => {
+  const cases = [
+    [['comment', '7', '--body', 'x'], [['POST', '/issues/7/comments', { body: 'x' }]]],
+    [['close', '7', '--comment', 'x', '--reason', 'not planned'], [['POST', '/issues/7/comments', { body: 'x' }], ['PATCH', '/issues/7', { state: 'closed', state_reason: 'not_planned' }]]],
+    [['reopen', '7'], [['PATCH', '/issues/7', { state: 'open' }]]],
+    [['edit', '7', '--title', 'T', '--add-label', 'a', '--add-label', 'b', '--remove-label', 'c d', '--add-assignee', '@me'], [['PATCH', '/issues/7', { title: 'T' }], ['POST', '/issues/7/labels', { labels: ['a', 'b'] }], ['DELETE', '/issues/7/labels/c%20d'], ['GET', 'user'], ['POST', '/issues/7/assignees', { assignees: ['me'] }]]],
+    [['edit', '7', '--clear-body'], [['PATCH', '/issues/7', { body: '' }]]],
+    [['create', '--title', 'T', '--body-file', 'note.md', '--label', 'a'], [['POST', '/issues', { title: 'T', body: '檔案內文', labels: ['a'], assignees: [] }]]],
+  ];
+  for (const [args, calls] of cases) for (const env of [{ CLAUDE_CODE_REMOTE: 'true' }, { GH_TRACKER_REST: '1' }]) {
+    const result = runRest(t, args, { env, files: { 'note.md': '檔案內文' } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.calls, calls);
+    assert.match(result.stdout, /^https:\/\/github\.com\/acme\/app\/issues\/\d+\n$/);
+  }
+  assert.deepEqual(runRest(t, ['comment', '7', '--body-file', '-'], { input: '標準輸入' }).calls, [['POST', '/issues/7/comments', { body: '標準輸入' }]]);
+});
+
+test('REST：某一步失敗就停、帶 gh 的 exit code；白名單與空白內文的檢查照舊', t => {
+  const failed = runRest(t, ['close', '7', '--comment', 'x'], { fail: 'POST' });
+  assert.equal(failed.status, 4);
+  assert.equal(failed.calls.length, 1, '留言失敗就不關單');
+  for (const args of [['comment', '7', '--body', ' '], ['comment', '7', '--repo', 'x/y'], ['view', 'x'], ['list', '--state', 'nope'], ['list', '7']]) {
+    const result = runRest(t, args);
+    assert.equal(result.status, 2, args.join(' '));
+    assert.deepEqual(result.calls, []);
+  }
+});
+
+test('REST：batch 的結果行與續跑不變，create 失敗但其實建成時用 REST 查回', t => {
+  const steps = [{ op: 'create', code: 'a', title: 'T', body: 'x', blockedBy: ['#3'] }, { op: 'close', issue: 'a', comment: '好' }];
+  const result = runRest(t, ['batch', 'b.json'], { files: { 'b.json': steps } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'CREATED a 500\nBLOCKED_BY add 500 3\nCLOSED 500\nBATCH_DONE 2\n');
+  const recovered = runRest(t, ['create', '--title', 'T', '--body', 'x'], { fail: 'POST', issues: [raw(501, { title: 'T', created_at: new Date().toISOString() })] });
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.equal(recovered.stdout, 'u501\n');
+});
+
+test('view、list：不論環境都走 REST；list 不列 PR、讀完全部頁', t => {
+  for (const env of [{}, { CLAUDE_CODE_REMOTE: 'true' }]) {
+    const view = runRest(t, ['view', '7'], { env, issues: [raw(7)] });
+    assert.deepEqual(JSON.parse(view.stdout), { number: 7, title: 't7', state: 'open', labels: ['bug'], createdAt: 't', url: 'u7', body: '內文', assignees: ['a'], comments: [{ id: 1, author: 'a', body: '留言', createdAt: 't' }] });
+    const list = runRest(t, ['list', '--label', 'cloud', '-l', 'retro-candidates', '--state', 'all'], { env, issues: [raw(1, { pull_request: {} }), ...Array.from({ length: 120 }, (_, i) => raw(i + 2))] });
+    assert.equal(JSON.parse(list.stdout).length, 120);
+    assert.deepEqual(list.calls, [1, 2].map(page => ['GET', `/issues?state=all&labels=cloud%2Cretro-candidates&per_page=100&page=${page}`]));
   }
 });

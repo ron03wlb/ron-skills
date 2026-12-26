@@ -13,6 +13,12 @@
 //       node scripts/gh-tracker.mjs sub-issue add|remove <parent> <child>...
 //       node scripts/gh-tracker.mjs blocked-by add|remove <n> <blocker>...
 //       node scripts/gh-tracker.mjs batch <file.json>
+//       node scripts/gh-tracker.mjs view <n>
+//       node scripts/gh-tracker.mjs list [--label|-l <label>]... [--state|-s open|closed|all]
+// view、list 是讀取，一律走 REST（`gh api`），給不能用 GraphQL 的環境（雲端 session）：view 印一張 Issue 的 JSON（number、title、body、state、labels、assignees、url、comments），
+// list 印 JSON 陣列（number、title、state、labels、createdAt、url；PR 不列，多個 --label 要都有，預設 open，全部頁）。
+// 環境變數 CLAUDE_CODE_REMOTE=true（雲端 session）或 GH_TRACKER_REST=1 時，comment、close、reopen、edit、create 與 batch 也走 REST：參數、檢查、stdout 的結果行與 exit code 相同，
+// 差別是單一 comment、close、reopen、edit 成功時印網址。沒設時照舊用 gh issue，行為不變。
 // comment、edit、create 與 batch 的 body（--body、--body-file）只有空白（空字串、0 byte 檔、只有換行）時 exit 2、不呼叫 gh：前一步讀內文失敗留下空檔時，
 // 照送會把 Issue 清空（#1097）。真的要清空時用 edit --clear-body（不帶值，不能和 --body、--body-file 並用），batch 的 edit 寫 "clearBody":true。
 // --body-file 是 -（stdin）或 pipe 時只能讀一次，所以由這支讀完、檢查過，再把同一份內容從 stdin 交給 gh；檔案不存在時照舊交給 gh 報錯，其他讀不到的情形 exit 2。
@@ -70,12 +76,79 @@ const RELATION_COMMANDS = {
 const fail = message => { console.error(`gh-tracker: ${message}`); process.exit(2); };
 const isNumber = arg => /^[1-9]\d*$/.test(arg ?? '');
 const { GH_HOST, GH_REPO, ...env } = process.env;
+const REST = process.env.CLAUDE_CODE_REMOTE === 'true' || process.env.GH_TRACKER_REST === '1';
 const spawnGh = (args, stdio, input) => {
-  const result = spawnSync('gh', args, { stdio, env, encoding: 'utf8', input });
+  const result = spawnSync('gh', args, { stdio, env, encoding: 'utf8', input, maxBuffer: 64 * 1024 * 1024 });
   if (result.error) fail(`無法執行 gh：${result.error.message}`);
   return result;
 };
 const gh = args => process.exit(spawnGh(args, 'inherit').status ?? 1);
+
+/** 一次 REST 呼叫（主機固定）；body 給了就從 stdin 送 JSON。回傳 { status, data }，失敗時 gh 的 stderr 照印。 */
+function rest({ host, repo }, method, path, body) {
+  const url = path.startsWith('/') ? `repos/${repo}${path}` : path;
+  const result = spawnGh(['api', '--hostname', host, '--method', method, url, ...(body ? ['--input', '-'] : [])], ['pipe', 'pipe', 'inherit'], body ? JSON.stringify(body) : '');
+  const status = result.status ?? 1;
+  return { status, data: status === 0 && result.stdout.trim() ? JSON.parse(result.stdout) : null };
+}
+
+/** 全部頁；任何一頁失敗就以 gh 的 exit code 結束。 */
+function restList(target, path) {
+  const items = [];
+  for (let page = 1; ; page += 1) {
+    const { status, data } = rest(target, 'GET', `${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
+    if (status !== 0) process.exit(status);
+    items.push(...data);
+    if (data.length < 100) return items;
+  }
+}
+
+/** `gh issue <op> [n] <flags>` 的 REST 版；flags 是 parse 或 loadBatch 產生的 `--長名=值`。回傳 { status, stdout }，stdout 是網址，同 gh issue create。遇到失敗就停，不做後面的步驟。 */
+function restIssue(target, op, n, flags, input) {
+  const values = name => flags.filter(flag => flag.startsWith(`--${name}=`)).map(flag => flag.slice(name.length + 3));
+  const file = values('body-file').at(-1);
+  let body = values('body').at(-1);
+  if (file !== undefined) {
+    try { body = file === '-' ? String(input) : readFileSync(file, 'utf8'); } catch (error) { console.error(`gh-tracker: 讀不到 --body-file ${file}：${error.message}`); return { status: 1, stdout: '' }; }
+  }
+  let failed = 0;
+  let url;
+  const send = (method, path, data) => {
+    if (failed) return;
+    const result = rest(target, method, path, data);
+    failed = result.status;
+    url ??= result.data?.html_url;
+  };
+  // gh 的 @me 是目前登入的帳號，REST 要真的登入名。
+  const people = names => names.map(name => {
+    if (name !== '@me' || failed) return name;
+    const me = rest(target, 'GET', 'user');
+    failed = me.status;
+    return me.data?.login;
+  });
+  const issue = `/issues/${n}`;
+  if (op === 'create') {
+    const assignees = people(values('assignee'));
+    send('POST', '/issues', { title: values('title').at(-1), body: body ?? '', labels: values('label'), assignees });
+  } else {
+    const comment = op === 'comment' ? body ?? '' : values('comment').at(-1);
+    if (comment !== undefined) send('POST', `${issue}/comments`, { body: comment });
+    if (op === 'close') send('PATCH', issue, { state: 'closed', state_reason: (values('reason').at(-1) ?? 'completed').replace(' ', '_') });
+    if (op === 'reopen') send('PATCH', issue, { state: 'open' });
+    if (op === 'edit') {
+      const title = values('title').at(-1);
+      const fields = { ...(title !== undefined ? { title } : {}), ...(body !== undefined ? { body } : {}) };
+      if (Object.keys(fields).length) send('PATCH', issue, fields);
+      const [add, remove] = [values('add-label'), values('remove-label')];
+      if (add.length) send('POST', `${issue}/labels`, { labels: add });
+      for (const label of remove) send('DELETE', `${issue}/labels/${encodeURIComponent(label)}`);
+      const [assign, unassign] = [people(values('add-assignee')), people(values('remove-assignee'))];
+      if (assign.length) send('POST', `${issue}/assignees`, { assignees: assign });
+      if (unassign.length) send('DELETE', `${issue}/assignees`, { assignees: unassign });
+    }
+  }
+  return { status: failed, stdout: failed ? '' : `${url ?? `https://${target.host}/${target.repo}/issues/${n}`}\n` };
+}
 
 // 時鐘誤差餘裕：本機時鐘可能比 GitHub 慢，createdAt 以 GitHub 為準，所以往前放寬 60 秒；更早的同標題舊單不算。
 const CLOCK_SKEW_MS = 60_000;
@@ -87,7 +160,7 @@ const CLOCK_SKEW_MS = 60_000;
  */
 function recoverCreate(target, title, startedAt, status) {
   if (typeof title !== 'string') return null;
-  const listed = spawnGh(['issue', 'list', '--repo', `${target.host}/${target.repo}`, '--state', 'all', '--limit', '30', '--json', 'number,title,createdAt,url'], ['ignore', 'pipe', 'inherit']);
+  const listed = REST ? restRecent(target) : spawnGh(['issue', 'list', '--repo', `${target.host}/${target.repo}`, '--state', 'all', '--limit', '30', '--json', 'number,title,createdAt,url'], ['ignore', 'pipe', 'inherit']);
   let issues;
   try { if (listed.status !== 0) throw new Error(`exit ${listed.status ?? 1}`); issues = JSON.parse(listed.stdout); if (!Array.isArray(issues)) throw new Error('輸出不是陣列'); } catch (error) {
     console.error(`gh-tracker: create 回報失敗（exit ${status}），查有沒有建出來的 issue list 失敗（${error.message}）；當作沒建成，重跑前先到 tracker 確認`);
@@ -101,6 +174,32 @@ function recoverCreate(target, title, startedAt, status) {
   if (!found.length) return null;
   console.error(`gh-tracker: create 回報失敗（exit ${status}），但 #${found[0].number} 已存在（標題相同、剛建立），當作建成`);
   return found[0];
+}
+
+/** recoverCreate 的 REST 版列表：最近建立的 30 張，欄位同 gh issue list --json。 */
+function restRecent(target) {
+  const { status, data } = rest(target, 'GET', '/issues?state=all&per_page=30');
+  return { status, stdout: JSON.stringify((data ?? []).filter(issue => !issue.pull_request).map(({ number, title, created_at: createdAt, html_url: url }) => ({ number, title, createdAt, url }))) };
+}
+
+/** view 與 list：唯讀，印 JSON。 */
+function read(command, args) {
+  const { args: [n, ...flags] } = parse(command === 'list' ? ['1', ...args] : args, { numbers: 1, flags: command === 'list' ? { '--label': '-l', '--state': '-s' } : {} });
+  const values = name => flags.filter(flag => flag.startsWith(`--${name}=`)).map(flag => flag.slice(name.length + 3));
+  const state = values('state').at(-1) ?? 'open';
+  if (!['open', 'closed', 'all'].includes(state)) fail(`--state 只能是 open、closed、all，收到：${state}`);
+  const target = trackerTarget();
+  const slim = issue => ({ number: issue.number, title: issue.title, state: issue.state, labels: issue.labels.map(({ name }) => name), createdAt: issue.created_at, url: issue.html_url });
+  if (command === 'list') {
+    const labels = values('label');
+    const issues = restList(target, `/issues?state=${state}${labels.length ? `&labels=${encodeURIComponent(labels.join(','))}` : ''}`);
+    console.log(JSON.stringify(issues.filter(issue => !issue.pull_request).map(slim), null, 2));
+    return;
+  }
+  const { status, data } = rest(target, 'GET', `/issues/${n}`);
+  if (status !== 0) process.exit(status);
+  const comments = restList(target, `/issues/${n}/comments`).map(({ id, user, body, created_at: createdAt }) => ({ id, author: user?.login, body, createdAt }));
+  console.log(JSON.stringify({ ...slim(data), body: data.body ?? '', assignees: data.assignees.map(({ login }) => login), comments }, null, 2));
 }
 
 // GitHub 主機上不是專案的網址：文件站、API、gist、raw 等子網域，以及 orgs、users 這類保留的第一段路徑（審查 #244）。
@@ -286,7 +385,8 @@ function runBatch(args) {
     if (!done.has(step.sig) && (step.op !== 'edit' || step.flags.length)) {
       const subject = step.op === 'create' ? [] : [number(step.issue)];
       const startedAt = Date.now();
-      const result = spawnGh(['issue', step.op, ...subject, ...step.flags, '--repo', `${target.host}/${target.repo}`], ['ignore', 'pipe', 'inherit']);
+      const result = REST ? restIssue(target, step.op, subject[0], step.flags)
+        : spawnGh(['issue', step.op, ...subject, ...step.flags, '--repo', `${target.host}/${target.repo}`], ['ignore', 'pipe', 'inherit']);
       const recovered = result.status !== 0 && step.op === 'create' ? recoverCreate(target, step.title, startedAt, result.status ?? 1) : null;
       if (result.status !== 0 && !recovered) { console.error(`gh-tracker: ${step.sig} 失敗（exit ${result.status ?? 1}）`); stop(step.sig, result.status ?? 1); }
       if (step.op === 'create') {
@@ -315,26 +415,35 @@ function runBatch(args) {
   process.exit(0);
 }
 
-const [command, ...rest] = process.argv.slice(2);
-if (command === 'batch') runBatch(rest);
+const [command, ...params] = process.argv.slice(2);
+if (command === 'batch') runBatch(params);
+if (command === 'view' || command === 'list') { read(command, params); process.exit(0); }
 if (Object.hasOwn(ISSUE_COMMANDS, command)) {
-  const { args, input } = parse(rest, ISSUE_COMMANDS[command]);
+  const { args, input } = parse(params, ISSUE_COMMANDS[command]);
   const { host, repo } = trackerTarget();
   const startedAt = Date.now();
+  if (REST) {
+    const [n, ...flags] = command === 'create' ? [undefined, ...args] : args;
+    const result = restIssue({ host, repo }, command, n, flags, input);
+    process.stdout.write(result.stdout);
+    const found = result.status !== 0 && command === 'create' ? recoverCreate({ host, repo }, flags.find(arg => arg.startsWith('--title='))?.slice('--title='.length), startedAt, result.status) : null;
+    if (found) console.log(found.url);
+    process.exit(found ? 0 : result.status);
+  }
   const status = spawnGh(['issue', command, ...args, '--repo', `${host}/${repo}`], input === undefined ? 'inherit' : ['pipe', 'inherit', 'inherit'], input).status ?? 1;
   const recovered = status !== 0 && command === 'create' ? recoverCreate({ host, repo }, args.find(arg => arg.startsWith('--title='))?.slice('--title='.length), startedAt, status) : null;
   if (recovered) console.log(recovered.url);
   process.exit(recovered ? 0 : status);
 }
-if ((command === 'issue' || command === 'pr') && (Object.hasOwn(ISSUE_COMMANDS, rest[0]) || Object.hasOwn(RELATION_COMMANDS, rest[0]) || rest[0] === 'batch')) {
-  console.error(`GH_TRACKER_DROP_PREFIX 改用：node scripts/gh-tracker.mjs ${rest.join(' ')}`);
+if ((command === 'issue' || command === 'pr') && (Object.hasOwn(ISSUE_COMMANDS, params[0]) || Object.hasOwn(RELATION_COMMANDS, params[0]) || params[0] === 'batch')) {
+  console.error(`GH_TRACKER_DROP_PREFIX 改用：node scripts/gh-tracker.mjs ${params.join(' ')}`);
   process.exit(2);
 }
 if (!Object.hasOwn(RELATION_COMMANDS, command)) {
   const usage = readFileSync(new URL(import.meta.url), 'utf8').split('\n').filter(line => /^\/\/ (用法：|\s+node )/.test(line)).map(line => line.slice(3));
   fail(`不支援的子命令：${command ?? '（空）'}\n${usage.join('\n')}`);
 }
-const [action, n, ...others] = rest;
+const [action, n, ...others] = params;
 if (!Object.hasOwn(RELATION_COMMANDS[command], action) || !others.length || ![n, ...others].every(isNumber)) fail(`用法：${command} add|remove <n> <m>...（m、n 是純數字 Issue 號碼）`);
 const target = trackerTarget();
 let exitCode = 0;

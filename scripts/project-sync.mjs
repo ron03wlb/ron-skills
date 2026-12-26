@@ -40,7 +40,7 @@ export const BUCKET_COLUMN = {
   'needs-triage': DISCUSS, 'needs-info': DISCUSS, unlabeled: DISCUSS,
   blocked: BLOCKED,
   ready: READY, human: READY,
-  claimed: ACTIVE, stale: ACTIVE, 'in-review': ACTIVE,
+  claimed: ACTIVE, stale: ACTIVE, cloud: ACTIVE, 'in-review': ACTIVE,
 };
 
 const NONE = '（無）';

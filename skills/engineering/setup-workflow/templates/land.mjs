@@ -6,7 +6,7 @@
 //   → 主 checkout 的 main 以 --ff-only 跟上 origin/main → bin/sync-skills（repo 有這支時）。
 // 每一步都能從中斷處重跑：還開著的 PR 沿用；head 等於分支 tip 的 PR 已合入就直接收尾，不重開、不重合。
 // 本機分支已經不在（Orca rm 會一起刪掉，#49）時不 push，只從已合入的 PR 接著收尾。
-// push 前先擋：沒有 origin/main 以外的 commit（no-commits）；`--keep-branch` 時分支沒包含 origin/main（behind-main）。
+// push 前先擋：`cloud/` 開頭的分支（cloud-branch：雲端流程的分支，什麼都不做，不管檢查是不是綠的）；沒有 origin/main 以外的 commit（no-commits）；`--keep-branch` 時分支沒包含 origin/main（behind-main）。
 // `--keep-branch`（pilot/integration）：不刪分支、不移除 worktree，改把分支 --ff-only 跟上 origin/main 再 push；
 // 不用 `git branch -f`，它會把 upstream 改成 origin/main（#27）。
 // `--local-checks <sha>`（CI 執行端改用本機：只在 GitHub Actions 沒啟動時用，#137）：不等 CI；push 前確認分支 tip 是 <sha>，
@@ -132,7 +132,9 @@ export function rerunCommand(argv = process.argv, cwd = process.cwd(), override 
  */
 export function checksTimeoutReason(number, checks, command, required = [], env = process.env) {
   const running = checks.filter(check => check.bucket === 'pending').map(check => check.name);
-  const pending = [...running, ...skippedRequired(checks, required).filter(name => !running.includes(name)), ...missingRequired(checks, required)];
+  // 必要檢查清單是空的、又沒有一筆通過：在等的就是那些只被略過的。
+  const none = required?.length === 0 && !checks.some(check => check.bucket === 'pass') ? skippedRequired(checks, null) : [];
+  const pending = [...new Set([...running, ...none, ...skippedRequired(checks, required).filter(name => !running.includes(name)), ...missingRequired(checks, required)])];
   let note = '';
   let rerun = command;
   if (!env.LAND_RERUN_COMMAND) {
@@ -212,11 +214,12 @@ function skippedRequired(checks, required) {
   return [...skipped].filter(name => !passed.has(name) && (required === null || required.includes(name)));
 }
 
-/** checks 的總結：fail（有失敗或取消）、pass（有檢查而且全部通過或略過，必要檢查不能只有略過或還沒登記）、pending（其他，含還沒登記）。required 同 skippedRequired。 */
+/** checks 的總結：fail（有失敗或取消）、pass（至少一筆真的通過、其餘通過或略過，必要檢查不能只有略過或還沒登記）、pending（其他，含還沒登記）。required 同 skippedRequired。 */
 export function checksVerdict(checks, required = []) {
   if (checks.some(check => check.bucket === 'fail' || check.bucket === 'cancel')) return 'fail';
   if (skippedRequired(checks, required).length > 0 || missingRequired(checks, required).length > 0) return 'pending';
-  if (checks.length > 0 && checks.every(check => check.bucket === 'pass' || check.bucket === 'skipping')) return 'pass';
+  // 必要檢查清單是空的（沒有主線保護的 repo）時，上面兩條都不擋：只有略過等於沒驗過，不能算通過。
+  if (checks.some(check => check.bucket === 'pass') && checks.every(check => check.bucket === 'pass' || check.bucket === 'skipping')) return 'pass';
   return 'pending';
 }
 
@@ -703,6 +706,8 @@ async function cleanup(main, branch, tree) {
 }
 
 export async function land({ branch, keepBranch = false, localChecksSha, checkCommand = 'bin/check', bodyFile, title, base, cwd = process.cwd() }) {
+  // 雲端流程的分支由雲端的總管或擁有者合併：本機收尾會繞過它的獨立審查，不論檢查是不是綠的都不碰。
+  if (branch.startsWith('cloud/')) throw new Stop(`cloud-branch ${branch} 由雲端流程處理，不在本機 push 或合併`);
   const main = worktrees(cwd)[0].path;
   BASE = base ?? defaultBranch(main);
   // 主 checkout 也算：--keep-branch 時在那裡 ff；收尾時無法刪掉主 checkout 正在用的分支，開頭就停。

@@ -54,6 +54,10 @@
           {
             "type": "command",
             "command": "node \"$CLAUDE_PROJECT_DIR/scripts/claude-hook-main-checkout.mjs\""
+          },
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/scripts/cloud/claude-hook-protected.mjs\""
           }
         ]
       }
