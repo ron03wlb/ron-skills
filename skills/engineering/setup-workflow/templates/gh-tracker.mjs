@@ -8,19 +8,22 @@
 // 用法：node scripts/gh-tracker.mjs comment <n> (--body|-b <text> | --body-file|-F <file>)
 //       node scripts/gh-tracker.mjs close <n> [--comment|-c <text>] [--reason|-r <reason>]
 //       node scripts/gh-tracker.mjs reopen <n> [--comment|-c <text>]
-//       node scripts/gh-tracker.mjs edit <n> [--title|-t、--body|-b、--body-file|-F、--add-label、--remove-label、--add-assignee、--remove-assignee <值>]...
+//       node scripts/gh-tracker.mjs edit <n> [--title|-t、--body|-b、--body-file|-F、--add-label、--remove-label、--add-assignee、--remove-assignee <值>]... [--clear-body]
 //       node scripts/gh-tracker.mjs create --title|-t <title> (--body|-b | --body-file|-F) [--label|-l、--assignee|-a <值>]...
 //       node scripts/gh-tracker.mjs sub-issue add|remove <parent> <child>...
 //       node scripts/gh-tracker.mjs blocked-by add|remove <n> <blocker>...
 //       node scripts/gh-tracker.mjs batch <file.json>
+// comment、edit、create 與 batch 的 body（--body、--body-file）只有空白（空字串、0 byte 檔、只有換行）時 exit 2、不呼叫 gh：前一步讀內文失敗留下空檔時，
+// 照送會把 Issue 清空（#1097）。真的要清空時用 edit --clear-body（不帶值，不能和 --body、--body-file 並用），batch 的 edit 寫 "clearBody":true。
+// --body-file 是 -（stdin）或 pipe 時只能讀一次，所以由這支讀完、檢查過，再把同一份內容從 stdin 交給 gh；檔案不存在時照舊交給 gh 報錯，其他讀不到的情形 exit 2。
 // sub-issue、blocked-by 一次可帶多個對象（ron-skills #201），每個成功的對象在 stdout 印一行 `SUB_ISSUE <add|remove> <parent> <child>` 或
 // `BLOCKED_BY <add|remove> <n> <blocker>`，不印 API 回應（整份 issue JSON，#140）；某個對象失敗時照樣做完其餘的，最後以第一個失敗的 gh exit code 結束。
 // batch（ron-skills #401）：<file.json> 是步驟陣列，依序執行，取代一次性的開單腳本。每步一個物件，`op` 決定可用欄位（其他欄位 exit 2）：
 //   {"op":"create","code":"a","title":…,"body"|"bodyFile":…,"labels":[…],"assignees":[…],"parent":<ref>,"blockedBy":[<ref>…]}
 //   {"op":"comment","issue":<ref>,"body"|"bodyFile":…}
 //   {"op":"close","issue":<ref>,"comment":…,"reason":…}
-//   {"op":"edit","issue":<ref>,"title"、"body"|"bodyFile"、"addLabels"、"removeLabels"、"addAssignees"、"removeAssignees"、"parent"、"blockedBy"}
-// <ref> 是 "#<n>"，或同批前面某個 create 的 code（字母開頭）；bodyFile 相對於批次檔所在目錄，開跑前要存在。整份先驗過才呼叫 gh，不合規則 exit 2、不呼叫 gh。
+//   {"op":"edit","issue":<ref>,"title"、"body"|"bodyFile"|"clearBody":true、"addLabels"、"removeLabels"、"addAssignees"、"removeAssignees"、"parent"、"blockedBy"}
+// <ref> 是 "#<n>"，或同批前面某個 create 的 code（字母開頭）；bodyFile 相對於批次檔所在目錄，開跑前要存在。整份（含每個 body 不是只有空白）先驗過才呼叫 gh，不合規則 exit 2、不呼叫 gh。
 // 每完成一步（開單、comment、close、edit，以及每個 parent、blocked-by 關係）就寫進旁邊的 <file.json>.state.json，含建立的單號；
 // 重跑同一份檔時跳過已完成的步驟，只做剩下的（狀態檔記的步驟和檔案對不上時 exit 2）。某步失敗就停，以 gh 的 exit code 結束。
 // create 的 gh 回報失敗時（建單後才失敗的 GraphQL 錯誤，#883）先不要重跑（會開出重複單）：用 `gh issue list --state all --limit 30 --json …`（不走搜尋索引，剛建好的單搜尋查不到）
@@ -43,12 +46,12 @@ import { hostKind, remoteHostname } from './lib/hosts.mjs';
 
 const ADAPTER = fileURLToPath(new URL('../docs/agents/issue-run.md', import.meta.url));
 
-// 每個子命令：Issue 號碼的個數，以及可用的旗標（都帶一個值）與它的短名。
+// 每個子命令：Issue 號碼的個數、可用的旗標（都帶一個值）與它的短名，以及不帶值的旗標（switches）換成的 gh 參數。
 const ISSUE_COMMANDS = {
   comment: { numbers: 1, flags: { '--body': '-b', '--body-file': '-F' } },
   close: { numbers: 1, flags: { '--comment': '-c', '--reason': '-r' } },
   reopen: { numbers: 1, flags: { '--comment': '-c' } },
-  edit: { numbers: 1, flags: { '--title': '-t', '--body': '-b', '--body-file': '-F', '--add-label': null, '--remove-label': null, '--add-assignee': null, '--remove-assignee': null } },
+  edit: { numbers: 1, flags: { '--title': '-t', '--body': '-b', '--body-file': '-F', '--add-label': null, '--remove-label': null, '--add-assignee': null, '--remove-assignee': null }, switches: { '--clear-body': '--body=' } },
   create: { numbers: 0, flags: { '--title': '-t', '--body': '-b', '--body-file': '-F', '--label': '-l', '--assignee': '-a' } },
 };
 
@@ -67,8 +70,8 @@ const RELATION_COMMANDS = {
 const fail = message => { console.error(`gh-tracker: ${message}`); process.exit(2); };
 const isNumber = arg => /^[1-9]\d*$/.test(arg ?? '');
 const { GH_HOST, GH_REPO, ...env } = process.env;
-const spawnGh = (args, stdio) => {
-  const result = spawnSync('gh', args, { stdio, env, encoding: 'utf8' });
+const spawnGh = (args, stdio, input) => {
+  const result = spawnSync('gh', args, { stdio, env, encoding: 'utf8', input });
   if (result.error) fail(`無法執行 gh：${result.error.message}`);
   return result;
 };
@@ -124,14 +127,40 @@ function trackerTarget() {
   return [...projects.values()][0];
 }
 
-/** 依白名單拆出 Issue 號碼與旗標；旗標一律寫成 `--長名=值`（值以 - 開頭也不會被當成旗標），所以 gh 收到的參數裡不會出現白名單以外的旗標或位置參數。 */
-function parse(args, { numbers, flags }) {
+const isBlank = text => !/\S/.test(text);
+const BLANK_BODY = '只有空白，不送出（照送會把內文清空）：先確認產生內文的那一步有沒有失敗';
+
+/** 只有空白的 --body、--body-file 一律 exit 2（#1097）。回傳 { args, input }：來源只能讀一次（stdin、pipe）時改成 --body-file=-，內容放在 input。 */
+function checkBody(args) {
+  let input;
+  const checked = args.map(arg => {
+    if (arg.startsWith('--body=') && isBlank(arg.slice('--body='.length))) fail(`--body ${BLANK_BODY}；真的要清空 Issue 內文用 edit <n> --clear-body`);
+    if (!arg.startsWith('--body-file=')) return arg;
+    const file = arg.slice('--body-file='.length);
+    const stdin = file === '-' || file === '/dev/stdin';
+    let content;
+    try { content = readFileSync(stdin ? 0 : file); } catch (error) {
+      if (error.code === 'ENOENT') return arg;
+      fail(`讀不到 --body-file ${file}：${error.message}`);
+    }
+    if (isBlank(content.toString('utf8'))) fail(`--body-file ${file} ${BLANK_BODY}；真的要清空 Issue 內文用 edit <n> --clear-body`);
+    if (!stdin && statSync(file).isFile()) return arg;
+    input = content;
+    return '--body-file=-';
+  });
+  return { args: checked, input };
+}
+
+/** 依白名單拆出 Issue 號碼與旗標；旗標一律寫成 `--長名=值`（值以 - 開頭也不會被當成旗標），所以 gh 收到的參數裡不會出現白名單以外的旗標或位置參數。回傳 { args, input }（input 見 checkBody）。 */
+function parse(args, { numbers, flags, switches = {} }) {
   const canonical = Object.fromEntries(Object.entries(flags).flatMap(([name, short]) => (short ? [[name, name], [short, name]] : [[name, name]])));
   const positional = [];
   const out = [];
+  const cleared = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (!arg.startsWith('-')) { positional.push(arg); continue; }
+    if (Object.hasOwn(switches, arg)) { cleared.push(switches[arg]); continue; }
     const [key, inline] = arg.startsWith('--') && arg.includes('=') ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)] : [arg];
     if (!Object.hasOwn(canonical, key)) fail(`不接受的旗標：${arg}`);
     const value = inline ?? args[++i];
@@ -139,7 +168,9 @@ function parse(args, { numbers, flags }) {
     out.push(`${canonical[key]}=${value}`);
   }
   if (positional.length !== numbers || !positional.every(isNumber)) fail(`要 ${numbers} 個 Issue 號碼（純數字），收到：${positional.join(' ') || '（無）'}`);
-  return [...positional, ...out];
+  const { args: checked, input } = checkBody(out);
+  if (cleared.length && checked.some(arg => /^--body(-file)?=/.test(arg))) fail('--clear-body 不能和 --body、--body-file 並用');
+  return { args: [...positional, ...cleared.slice(0, 1), ...checked], input };
 }
 
 /** 對 #n 加或移除一個關係（先查 other 的 database id）；成功時印一行結果，回傳 exit code。 */
@@ -155,12 +186,12 @@ function relate(target, command, action, n, other) {
   return status;
 }
 
-// batch 每個 op 的欄位：[欄位, 種類, gh 旗標]；種類 text 是字串、list 是字串陣列（旗標重複）、ref 是 <ref>、refs 是 <ref> 陣列（後兩者走關係 API，不是旗標）。
+// batch 每個 op 的欄位：[欄位, 種類, gh 旗標]；種類 text 是字串、list 是字串陣列（旗標重複）、clear 只收 true（換成空的旗標值）、ref 是 <ref>、refs 是 <ref> 陣列（後兩者走關係 API，不是旗標）。
 const BATCH_OPS = {
   create: { subject: 'code', fields: [['title', 'text', '--title'], ['body', 'text', '--body'], ['bodyFile', 'file', '--body-file'], ['labels', 'list', '--label'], ['assignees', 'list', '--assignee'], ['parent', 'ref'], ['blockedBy', 'refs']] },
   comment: { subject: 'issue', fields: [['body', 'text', '--body'], ['bodyFile', 'file', '--body-file']] },
   close: { subject: 'issue', fields: [['comment', 'text', '--comment'], ['reason', 'text', '--reason']] },
-  edit: { subject: 'issue', fields: [['title', 'text', '--title'], ['body', 'text', '--body'], ['bodyFile', 'file', '--body-file'], ['addLabels', 'list', '--add-label'], ['removeLabels', 'list', '--remove-label'], ['addAssignees', 'list', '--add-assignee'], ['removeAssignees', 'list', '--remove-assignee'], ['parent', 'ref'], ['blockedBy', 'refs']] },
+  edit: { subject: 'issue', fields: [['title', 'text', '--title'], ['body', 'text', '--body'], ['bodyFile', 'file', '--body-file'], ['clearBody', 'clear', '--body'], ['addLabels', 'list', '--add-label'], ['removeLabels', 'list', '--remove-label'], ['addAssignees', 'list', '--add-assignee'], ['removeAssignees', 'list', '--remove-assignee'], ['parent', 'ref'], ['blockedBy', 'refs']] },
 };
 const BATCH_LINES = { create: 'CREATED', comment: 'COMMENTED', close: 'CLOSED', edit: 'EDITED' };
 const CODE = /^[A-Za-z][\w.-]*$/;
@@ -197,16 +228,22 @@ function loadBatch(file) {
       if (step.issue === undefined) where(i, `${step.op} 要有 issue`);
       out.issue = ref(step.issue);
     }
-    if ('body' in step && 'bodyFile' in step) where(i, 'body 與 bodyFile 只能擇一');
+    if (['body', 'bodyFile', 'clearBody'].filter(name => Object.hasOwn(step, name)).length > 1) where(i, 'body、bodyFile 與 clearBody 只能擇一');
     for (const [name, kind, flag] of fields) {
       if (!Object.hasOwn(step, name)) continue;
       const value = step[name];
+      const refuseBlank = text => { if (isBlank(text)) where(i, `${name} ${BLANK_BODY}；真的要清空 Issue 內文用 edit 的 "clearBody":true`); };
+      if (name === 'body' && isText(value)) refuseBlank(value);
       if (kind === 'text' && isText(value)) out.flags.push(`${flag}=${value}`);
       else if (kind === 'file' && isText(value)) {
         const path = resolve(dirname(file), value);
         if (!existsSync(path) || !statSync(path).isFile()) where(i, `找不到 ${name}：${value}${path === value ? '' : `（相對於批次檔目錄 → ${path}）`}`);
+        let content;
+        try { content = readFileSync(path, 'utf8'); } catch (error) { where(i, `讀不到 ${name}：${error.message}`); }
+        refuseBlank(content);
         out.flags.push(`${flag}=${path}`);
-      } else if (kind === 'list' && Array.isArray(value) && value.every(isText)) out.flags.push(...value.map(item => `${flag}=${item}`));
+      } else if (kind === 'clear' && value === true) out.flags.push(`${flag}=`);
+      else if (kind === 'list' && Array.isArray(value) && value.every(isText)) out.flags.push(...value.map(item => `${flag}=${item}`));
       else if (kind === 'ref') out.parent = ref(value);
       else if (kind === 'refs' && Array.isArray(value)) out.blockedBy = value.map(ref);
       else where(i, `${name} 的型別不對：${JSON.stringify(value)}`);
@@ -281,10 +318,10 @@ function runBatch(args) {
 const [command, ...rest] = process.argv.slice(2);
 if (command === 'batch') runBatch(rest);
 if (Object.hasOwn(ISSUE_COMMANDS, command)) {
-  const args = parse(rest, ISSUE_COMMANDS[command]);
+  const { args, input } = parse(rest, ISSUE_COMMANDS[command]);
   const { host, repo } = trackerTarget();
   const startedAt = Date.now();
-  const status = spawnGh(['issue', command, ...args, '--repo', `${host}/${repo}`], 'inherit').status ?? 1;
+  const status = spawnGh(['issue', command, ...args, '--repo', `${host}/${repo}`], input === undefined ? 'inherit' : ['pipe', 'inherit', 'inherit'], input).status ?? 1;
   const recovered = status !== 0 && command === 'create' ? recoverCreate({ host, repo }, args.find(arg => arg.startsWith('--title='))?.slice('--title='.length), startedAt, status) : null;
   if (recovered) console.log(recovered.url);
   process.exit(recovered ? 0 : status);
