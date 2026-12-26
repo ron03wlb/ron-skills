@@ -41,6 +41,9 @@ export class World {
     /** main 上的檔案內容；測試沒寫的檔讀起來就是不存在。 */
     this.files = new Map([['.github/workflows/checks.yml', 'on: pull_request\n']]);
     this.runs = [];
+    /** main 上的執行紀錄，舊的在前；主線判定用。 */
+    this.mainRuns = [];
+    this.mainChecks = [];
     this.mainTree = new Map([['README.md', { mode: '100644' }]]);
     this.failures = [];
     this.fireStatus = 200;
@@ -51,6 +54,9 @@ export class World {
   }
 
   // ── 測試扮演的角色 ──
+  get cloud() { return this.config.coordinator === 'cloud'; }
+  /** 總管寫入時用的帳號：在雲端跑時是擁有者。 */
+  get writer() { return this.cloud ? OWNER : BOT_LOGIN; }
   get mainSha() { return this.main.at(-1).sha; }
   tick(ms = 1000) { this.now += ms; return this.now; }
   sha() { this.shas += 1; return this.shas.toString(16).padStart(40, '0'); }
@@ -68,11 +74,11 @@ export class World {
   }
   labelsOf(n) { return [...this.issues.get(n).labels].sort(); }
   bodies(n) { return this.comments.filter(comment => comment.issue === n).map(({ body }) => body); }
-  dispatches() { return this.comments.filter(({ login }) => login === BOT_LOGIN).map(({ body }) => parse.dispatch(body)).filter(Boolean); }
+  dispatches() { return this.comments.filter(({ login }) => login === this.writer).map(({ body }) => parse.dispatch(body)).filter(Boolean); }
   settledIds() { return new Set(this.comments.map(({ body }) => parse.settled(body)?.id).filter(Boolean)); }
   active() { const settled = this.settledIds(); return this.dispatches().filter(({ id }) => !settled.has(id)); }
   outcomes() { return this.comments.map(({ body }) => parse.settled(body)).filter(Boolean).map(({ outcome, reason }) => `${outcome} ${reason}`); }
-  request(n) { return this.comments.filter(({ issue, login }) => issue === n && login === BOT_LOGIN).map(({ body }) => parse.request(body)).findLast(Boolean); }
+  request(n) { return this.comments.filter(({ issue, login }) => issue === n && login === this.writer).map(({ body }) => parse.request(body)).findLast(Boolean); }
   merges() { return this.requests.filter(({ method, path }) => method === 'PUT' && /\/merge$/.test(path)); }
 
   ack(d, who) { this.comment(d.issue, format.ack(d.id, session(who))); }
@@ -141,9 +147,16 @@ export class World {
 
   // ── 總管 ──
   env() { return { GITHUB_TOKEN: 'gh-token-value', GITHUB_REPOSITORY: REPO, GITHUB_RUN_ID: '4242', ...(this.config.start_mode === 'api' ? { CLOUD_FIRE_URL: FIRE_URL, CLOUD_FIRE_TOKEN: FIRE_TOKEN, CLOUD_REVIEW_SECRET: SECRET } : {}), ...this.extraEnv }; }
-  async run(command = 'run') {
+  async run(command = this.cloud ? 'tick' : 'run', ...flags) {
     this.tick();
+    if (this.cloud) return this.runInCloud([command, ...flags]);
     return main([command], this.env(), { fetch: (url, init) => this.fetch(url, init), log: line => this.log.push(line), now: () => this.now, random: () => this.random(), sleep: async () => {} });
+  }
+
+  /** 在雲端 session 裡跑：role 是這個 session 接手的派工，lock 是假的鎖（真的鎖見 cloud-lock.test.mjs）。 */
+  runInCloud(argv) {
+    this.lock ??= { held: false, log: [], acquire() { if (this.busy) return false; this.held = true; this.log.push('acquire'); return true; }, renew() { return this.held && !this.lost?.(); }, release() { this.held = false; this.log.push('release'); } };
+    return main(argv, { CLAUDE_CODE_REMOTE: 'true', CLAUDE_CODE_REMOTE_SESSION_ID: 'cse_0000000099' }, { repo: REPO, cloudFetch: (url, init) => this.fetch(url, init), lock: this.lock, role: () => this.role ?? null, log: line => this.log.push(line), now: () => this.now, random: () => this.random(), sleep: async ms => { this.slept = (this.slept ?? 0) + ms; } });
   }
 
   /** 流程檔的三個 job：總管、有 PR 等合併時的合併 job、之後再跑一輪總管。 */
@@ -208,25 +221,29 @@ export class World {
         const commits = from < 0 ? [] : this.main.slice(from + 1, to + 1);
         return { status: from < 0 ? 'diverged' : 'ahead', total_commits: commits.length, commits: page(commits) };
       }
-      if ((m = at(/^\/git\/commits\/(\w+)$/))) return { tree: { sha: m[1] } };
+      if ((m = at(/^\/git\/commits\/(\w+)$/))) return { tree: { sha: this.trees?.get(m[1]) ?? m[1] } };
       if ((m = at(/^\/git\/trees\/(\w+)$/))) {
         const pr = [...this.pulls.values()].find(({ sha }) => sha === m[1]);
         const tree = pr ? pr.tree : this.mainTree;
         return { truncated: Boolean(pr?.truncated), tree: [...tree].map(([name, { mode, target }]) => ({ path: name, mode, sha: target ? Buffer.from(target).toString('hex') : 'f' })) };
       }
       if ((m = at(/^\/git\/blobs\/(\w+)$/))) return encode(Buffer.from(m[1], 'hex').toString());
-      if ((m = at(/^\/commits\/(\w+)\/check-runs$/))) { const pr = [...this.pulls.values()].find(({ sha }) => sha === m[1]); return { check_runs: page(pr?.checks ?? []) }; }
+      if ((m = at(/^\/commits\/(\w+)\/check-runs$/))) { const pr = [...this.pulls.values()].find(({ sha }) => sha === m[1]); return { check_runs: page(pr?.checks ?? (m[1] === this.mainSha ? this.mainChecks : [])) }; }
       if ((m = at(/^\/commits\/(\w+)\/pulls$/))) return [...this.pulls.values()].filter(pr => pr.mergeSha === m[1] || (pr.merged && pr.sha === m[1])).map(pullOf);
       if ((m = at(/^\/actions\/jobs\/(\d+)$/))) { const run = this.runs.find(({ id }) => id === Number(m[1])); return run?.job ? { head_sha: run.sha, conclusion: run.conclusion, run_id: run.id } : undefined; }
+      if (path === '/actions/runs' && query.has('head_sha')) return { workflow_runs: page(this.mainRuns.filter(({ head_sha: sha }) => sha === query.get('head_sha'))) };
+      if (path === '/actions/workflows') return { workflows: page([...new Set(this.mainRuns.map(({ workflow_id: id }) => id))].map(id => ({ id, path: `.github/workflows/${id}.yml` }))) };
+      if ((m = at(/^\/actions\/workflows\/(\w+)\/runs$/))) return { workflow_runs: page(this.mainRuns.filter(({ workflow_id: id }) => id === m[1]).toReversed()) };
+      if ((m = at(/^\/actions\/runs\/(\d+)\/jobs$/))) return { jobs: page(this.mainRuns.find(({ id }) => id === Number(m[1])).jobs) };
       if (path === '/actions/runs') return { workflow_runs: page(this.runs.filter(({ branch }) => branch === query.get('branch')).map(run => ({ path: run.path, head_sha: run.runSha, event: run.event }))) };
       if ((m = at(/^\/actions\/runs\/(\d+)$/))) { const run = this.runs.find(({ id }) => id === Number(m[1])); return { path: run.path, event: run.event, head_sha: run.runSha, head_repository: { full_name: REPO } }; }
     }
     if (method === 'POST') {
       if (path === '/labels') { this.labels.add(data.name); return {}; }
-      if (path === '/issues') { const n = 500 + this.issues.size; this.issue(n, { labels: data.labels, title: data.title, author: BOT_LOGIN }); return { number: n }; }
+      if (path === '/issues') { const n = 500 + this.issues.size; this.issue(n, { labels: data.labels, title: data.title, author: this.writer }); return { number: n }; }
       if (path === '/deployments') { this.deployments.push({ ...data, labels: [...this.issues.values()].filter(issue => issue.labels.has('needs-owner')).map(({ number }) => number) }); return { id: this.deployments.length }; }
       if ((m = at(/^\/deployments\/(\d+)\/statuses$/))) { this.deployments[m[1] - 1].status = data.state; return {}; }
-      if ((m = at(/^\/issues\/(\d+)\/comments$/))) { const entry = this.comment(Number(m[1]), data.body, BOT_LOGIN); this.onComment?.(entry); return commentOf(entry); }
+      if ((m = at(/^\/issues\/(\d+)\/comments$/))) { const entry = this.comment(Number(m[1]), data.body, this.writer); this.onComment?.(entry); return commentOf(entry); }
       if ((m = at(/^\/issues\/(\d+)\/labels$/))) { for (const label of data.labels) (this.issues.get(Number(m[1])) ?? this.pulls.get(Number(m[1]))).labels.add(label); return []; }
       if ((m = at(/^\/issues\/(\d+)\/assignees$/))) { for (const login of data.assignees) this.issues.get(Number(m[1])).assignees.add(login); return {}; }
     }
@@ -242,7 +259,7 @@ export class World {
     if (method === 'PUT' && (m = at(/^\/pulls\/(\d+)\/merge$/))) {
       const pr = this.pulls.get(Number(m[1]));
       if (pr.sha !== data.sha) throw new Error('合併的 SHA 不是 PR head');
-      this.land(pr, { by: BOT_LOGIN });
+      this.land(pr, { by: this.writer });
       return { merged: true };
     }
     throw new Error(`假 GitHub 沒有實作 ${method} ${path}`);

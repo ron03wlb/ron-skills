@@ -10,7 +10,7 @@ permissions: {}
 
 jobs:
   signal:
-    if: startsWith(github.head_ref, 'cloud/') && github.event.pull_request.head.repo.full_name == github.repository
+    if: vars.CLOUD_FLOW != 'off' && startsWith(github.head_ref, 'cloud/') && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

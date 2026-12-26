@@ -2,7 +2,7 @@
 import { CONFIG_PATH, LABELS, guardedPaths } from './config.mjs';
 import { checkPaths, ownerReasons } from './owner-gate.mjs';
 import { classifyHits, matchesAny, namesOf } from './paths.mjs';
-import { isBot, parse } from './protocol.mjs';
+import { isCoordinator, parse } from './protocol.mjs';
 
 /** 每日次數、連續失敗與進行中的工作由最近這段時間的留言重建；開著的單另外讀它的全部留言。 */
 const FEED_MS = 14 * 86400_000;
@@ -87,6 +87,9 @@ export class Store {
     this.bases = new Map();
   }
 
+  /** 是不是總管寫的留言。 */
+  fromCoordinator(comment) { return isCoordinator(comment, { owner: this.gh.repo.split('/')[0], coordinator: this.config.coordinator }); }
+
   async load() {
     const { gh, config } = this;
     const now = this.now();
@@ -129,7 +132,7 @@ export class Store {
     const comments = this.comments.all();
     const mac = new Map();
     for (const { number } of issues) {
-      const marker = comments.filter(comment => comment.number === number && isBot(comment)).map(comment => parse.mac(comment.body)).findLast(Boolean);
+      const marker = comments.filter(comment => comment.number === number && this.fromCoordinator(comment)).map(comment => parse.mac(comment.body)).findLast(Boolean);
       if (marker) mac.set(number, { number: marker.issue, open: (await gh.get(`/issues/${marker.issue}`)).state === 'open' });
     }
     return { repo: gh.repo, owner, base, mainSha, now, config, control, issues, ignored, finished, prs, parked, closed, mac, comments };
@@ -148,7 +151,7 @@ export class Store {
     const mine = raws.filter(raw => !raw.pull_request).map(slim).filter(issue => issue.author === owner && issue.number !== control.number);
     const finished = [];
     for (const issue of mine) {
-      const bodies = () => this.comments.all().filter(comment => comment.number === issue.number && isBot(comment)).map(({ body }) => body);
+      const bodies = () => this.comments.all().filter(comment => comment.number === issue.number && this.fromCoordinator(comment)).map(({ body }) => body);
       const pending = issue.assignees.includes(owner) || [LABELS.run, LABELS.owner].some(label => issue.labels.includes(label))
         || (bodies().some(parse.dispatch) && !bodies().some(parse.done));
       if (!pending) continue;
@@ -162,8 +165,8 @@ export class Store {
   async pull(number, { base, mainSha }) {
     const { gh, config } = this;
     let raw = await gh.get(`/pulls/${number}`);
-    // mergeable 是 GitHub 背景算的，剛推上去時是 null。
-    for (let i = 0; raw.mergeable === null && i < 3; i += 1) { await gh.sleep(2000); raw = await gh.get(`/pulls/${number}`); }
+    // mergeable 是 GitHub 背景算的，剛推上去時是 null。總管在雲端時沒有下一個事件會叫醒它，所以等久一點。
+    for (let i = 0; raw.mergeable === null && i < (config.coordinator === 'cloud' ? 15 : 3); i += 1) { await gh.sleep(2000); raw = await gh.get(`/pulls/${number}`); }
     const sha = raw.head.sha;
     // GitHub 最多給 3000 個檔，翻頁中途有人推送也可能重複或漏掉：不重複的檔數要和 changed_files 相同才算完整。
     const files = await gh.list(`/pulls/${number}/files`);

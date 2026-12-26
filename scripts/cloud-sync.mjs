@@ -4,6 +4,8 @@
 // 用法：node scripts/cloud-sync.mjs <目標 repo 的 checkout> [--signal <完成後要叫醒總管的流程名稱>]...
 //   目標是 ron-skills 自己時：流程程式本來就在這裡、不複製；自家 skill 以 symlink 指到 skills/，改了不必重跑；只有上游 skill 是複製的。
 //   --signal 沒帶時沿用清單上次記的；目標的檢查流程（GitHub Actions 的 workflow name）完成時會叫醒總管。
+//   兩個流程檔只在目標的設定檔已打開（enabled 是 true）而且 coordinator 是 actions 時產生，否則拿掉並印一行 NEXT：留著會定時和每次 push 白開機器。
+//     設定檔改了這兩項要重跑；check-sync.mjs 會檢查有沒有對上。
 //   不產生 .github/cloud-flow.json（每個 repo 自己寫，欄位見 docs/cloud-flow.md），也不改 .claude/settings.json：目標沒有設定檔、沒掛保護檔案的 hook 時各印一行 NEXT。
 //   目標裡同名、但不在上次清單裡的 skill 目錄不覆寫：印 `STOP foreign-skill <路徑>`、exit 4，什麼都不寫。
 //   複製來的 skill 指到沒同步的檔案時，自家 skill 的連結改成 ron-skills 的網址；寫出去之前用 check-markdown-links.mjs 核對，還有斷連結就失敗、什麼都不寫。
@@ -14,7 +16,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CONFIG_PATH } from './cloud/lib/config.mjs';
+import { CONFIG_PATH, wantsWorkflows } from './cloud/lib/config.mjs';
 import { MANIFEST, digest, filesIn } from './cloud/check-sync.mjs';
 import { applyPatch, upstreamSkill } from './sync-skills.mjs';
 
@@ -76,6 +78,8 @@ export function sync(target, signals) {
   const previous = existsSync(join(top, MANIFEST)) ? JSON.parse(readFileSync(join(top, MANIFEST), 'utf8')) : { files: {}, managed: [], signals: [] };
   const wanted = signals.length ? signals : previous.signals;
   if (wanted.some(name => /[[\],\n'"#:]/.test(name))) throw new Error('--signal 的名稱不能有 [ ] , 引號 # :');
+  const configured = existsSync(join(top, CONFIG_PATH));
+  const actions = !self && configured && wantsWorkflows(readFileSync(join(top, CONFIG_PATH), 'utf8'));
   const skillDir = name => `.claude/skills/${name}`;
   for (const name of [...OWN, ...UPSTREAM]) {
     if (lstatSync(join(top, skillDir(name)), { throwIfNoEntry: false }) && !previous.managed.includes(skillDir(name))) return { stop: `foreign-skill ${skillDir(name)}` };
@@ -103,8 +107,8 @@ export function sync(target, signals) {
     if (!self) {
       managed.push('scripts/cloud');
       cpSync(join(ROOT, 'scripts/cloud'), join(stage, 'scripts/cloud'), { recursive: true });
-      mkdirSync(join(stage, '.github/workflows'), { recursive: true });
-      for (const path of WORKFLOWS) {
+      if (actions) mkdirSync(join(stage, '.github/workflows'), { recursive: true });
+      for (const path of actions ? WORKFLOWS : []) {
         const text = readFileSync(join(ROOT, path), 'utf8');
         if (path.endsWith('cloud-coordinator.yml') && !SIGNALS.test(text)) throw new Error(`${path} 找不到 workflows 清單`);
         writeFileSync(join(stage, path), text.replace(SIGNALS, (_, head) => `${[head, ...wanted].join(', ')}]`));
@@ -129,7 +133,8 @@ export function sync(target, signals) {
     return {
       count: paths.length, top,
       next: [
-        ...(existsSync(join(top, CONFIG_PATH)) ? [] : [`寫 ${CONFIG_PATH}（欄位見 ron-skills 的 docs/cloud-flow.md，先設 "enabled": false）`]),
+        ...(self || actions ? [] : ['這次沒有產生 GitHub Actions 的流程檔：流程沒打開，或總管在 Claude 雲端執行。把 enabled 改成 true 或 coordinator 改成 actions 時，在同一個 PR 重跑這支']),
+        ...(configured ? [] : [`寫 ${CONFIG_PATH}（欄位見 ron-skills 的 docs/cloud-flow.md，先設 "enabled": false）`]),
         ...(existsSync(settings) && /claude-hook-protected\.mjs[\s\S]*mcp__github__|mcp__github__[\s\S]*claude-hook-protected\.mjs/.test(readFileSync(settings, 'utf8')) ? [] : ['在 .claude/settings.json 的 PreToolUse（Edit|Write|Bash 與 mcp__github__.*）掛 node "$CLAUDE_PROJECT_DIR/scripts/cloud/claude-hook-protected.mjs"']),
       ],
     };

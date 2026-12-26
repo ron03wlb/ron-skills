@@ -33,14 +33,17 @@ test('同步到別的 repo：檔案齊全、重跑沿用 --signal、走樣抓得
   const target = join(temp, 'target');
   mkdirSync(target);
   spawnSync('git', ['init', '-q', target]);
+  const config = fields => { mkdirSync(join(target, '.github'), { recursive: true }); writeFileSync(join(target, '.github/cloud-flow.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(ROOT, '.github/cloud-flow.json'), 'utf8')), ...fields })); };
   const first = node('scripts/cloud-sync.mjs', target, '--signal', 'My checks');
   assert.equal(first.status, 0, first.stderr);
   assert.match(lines(first)[0], /^SYNCED \d+ /);
-  assert.equal(lines(first).filter(line => line.startsWith('NEXT ')).length, 2, '沒有設定檔、沒掛 hook 各提醒一次');
+  assert.equal(lines(first).filter(line => line.startsWith('NEXT ')).length, 3, '沒有流程檔、沒有設定檔、沒掛 hook 各提醒一次');
+  assert.ok(!existsSync(join(target, '.github')), '沒打開時不產生流程檔');
+  config({ enabled: true });
+  assert.equal(node('scripts/cloud-sync.mjs', target).status, 0);
   const flow = () => readFileSync(join(target, '.github/workflows/cloud-coordinator.yml'), 'utf8');
   assert.match(flow(), /^ {4}workflows: \[Cloud PR signal, My checks\]$/m);
   for (const path of ['.github/workflows/cloud-coordinator.yml', '.github/workflows/cloud-pr-signal.yml', 'scripts/cloud/coordinator.mjs', 'scripts/cloud/roles/work.md', '.claude/skills/issue-run/SKILL.md', '.claude/skills/code-review/SKILL.md', '.claude/cloud-skills-LICENSE.txt']) assert.ok(existsSync(join(target, path)), path);
-  assert.ok(!existsSync(join(target, '.github/cloud-flow.json')), '設定檔由目標自己寫');
 
   // 使用端 2026-12-26 回報：issue-run/ADAPTER.md 指到沒同步的 setup-workflow、issue-pilot，目標的連結檢查會失敗。
   const links = spawnSync(process.execPath, [join(ROOT, 'skills/engineering/setup-workflow/templates/check-markdown-links.mjs')], { cwd: target, encoding: 'utf8' });
@@ -61,6 +64,18 @@ test('同步到別的 repo：檔案齊全、重跑沿用 --signal、走樣抓得
   assert.equal(node('scripts/cloud-sync.mjs', target).status, 0);
   assert.equal(check().status, 0, '重跑就修好');
   assert.match(flow(), /\[Cloud PR signal, My checks\]/);
+
+  for (const fields of [{ enabled: false }, { enabled: true, coordinator: 'cloud', checks_mode: 'reviewer' }]) {
+    config(fields);
+    assert.match(check().stdout, /^CLOUD_SYNC_DRIFT workflows .*重跑/m, '改了設定沒重跑');
+    assert.equal(node('scripts/cloud-sync.mjs', target).status, 0);
+    assert.deepEqual(readdirSync(join(target, '.github/workflows')), [], '不會白開機器');
+    assert.equal(check().status, 0);
+    config({ enabled: true });
+    assert.equal(check().status, 1, '打開了卻沒有流程檔');
+    assert.equal(node('scripts/cloud-sync.mjs', target).status, 0);
+    assert.match(flow(), /My checks/);
+  }
 
   const other = join(temp, 'other');
   spawnSync('git', ['init', '-q', other]);

@@ -1,12 +1,13 @@
 // 總管與雲端工作在 GitHub 留言裡交換的固定格式。只認整行開頭的格式：引用（`> `）與散文裡提到的不算。
 // 總管（github-actions[bot]）寫：
-//   CLOUD_DISPATCH <d-…> role=<refine|work|review|retro> issue=<n> pr=<n|-> sha=<sha|-> mode=<new|fix|update|-> protected=<yes|no>
+//   CLOUD_DISPATCH <d-…> role=<refine|work|review|retro|merge> issue=<n> pr=<n|-> sha=<sha|-> mode=<new|fix|update|-> protected=<yes|no>
 //   CLOUD_SETTLED <d-…> <ok|owner|failed|lost|cancelled> <原因代碼>
 //   CLOUD_OWNER_REQUEST <r-…> kind=<merge|decision|stop> sha=<sha|-> options=<a,b> state=<open|void> [gen=<n>]（作廢後重問時 gen 加 1，代號跟著換）
 //   CLOUD_ANSWERED <r-…> <選項> kind=<…> sha=<…>
 //   CLOUD_RETRO_REQUEST <run 編號> state=<open|empty>（擁有者手動要求回顧；之後有一次回顧完成就算做到，沒有候選時改成 empty）
 //   CLOUD_MERGE pr=<n> sha=<sha> work=<d-…> work_session=<連結> review=<d-…> review_session=<連結>（留在 PR；合併之前寫，事後核對用）
 //   CLOUD_READY pr=<n> sha=<sha> work=… work_session=… review=… review_session=… by=<auto|owner> state=<open|void>（留在 PR；可以合併，等外部工具）
+//   CLOUD_TICK <d-…> session=<連結> state=<started|done> actions=<n> requests=<n> seconds=<n>（總管在雲端定時執行一次；量用量用）
 //   CLOUD_DONE pr=<n>、CLOUD_MAC issue=<n>、CLOUD_AUDIT_BAD <sha>、CLOUD_MAIN_AUDIT <sha>
 //   認領：cloud／issue-<n>、釋放：cloud／issue-<n>（ADR 0003 的認領格式，整則只有這一行）
 // 雲端工作（用擁有者的帳號）寫：
@@ -19,7 +20,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { BOT_LOGIN } from './config.mjs';
 
-export const ROLES = ['refine', 'work', 'review', 'retro'];
+export const ROLES = ['refine', 'work', 'review', 'retro', 'merge'];
 const DISPATCH_ID = 'd-\\d{8}-[0-9a-f]{8}';
 const REQUEST_ID = 'r-[0-9a-f]{12}';
 const SHA = '[0-9a-f]{40}';
@@ -34,6 +35,11 @@ const origin = o => `work=${o.work} work_session=${o.workSession} review=${o.rev
 export const requestId = parts => `r-${createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 12)}`;
 
 export const isBot = comment => comment.login === BOT_LOGIN && comment.type === 'Bot';
+/**
+ * 是不是總管寫的。總管在 Actions 時只認 github-actions[bot]；在 Claude 雲端時它用擁有者的帳號寫，和雲端工作分不開，
+ * 所以那時擁有者帳號寫的總管格式都算（限制見 docs/cloud-flow.md）。
+ */
+export const isCoordinator = (comment, { owner, coordinator }) => isBot(comment) || (coordinator === 'cloud' && isOwner(comment, owner));
 export const isOwner = (comment, owner) => comment.login === owner && comment.type === 'User';
 
 /** body 裡符合的整行（容許行尾空白）；回傳每個 match。 */
@@ -51,6 +57,7 @@ export const format = {
   retroRequest: (run, state = 'open') => `CLOUD_RETRO_REQUEST ${run} state=${state}`,
   merge: m => `CLOUD_MERGE pr=${m.pr} sha=${m.sha} ${origin(m)}`,
   ready: m => `CLOUD_READY pr=${m.pr} sha=${m.sha} ${origin(m)} by=${m.by} state=${m.state ?? 'open'}`,
+  tick: t => `CLOUD_TICK ${t.id} session=${t.session} state=${t.state} actions=${t.actions ?? 0} requests=${t.requests ?? 0} seconds=${t.seconds ?? 0}`,
   ownerGate: (verdict, reason) => `owner_gate: ${verdict} ${reason}`,
   fileGate: (path, verdict, reason) => `file_gate: ${verdict} ${JSON.stringify(path)} ${reason}`,
   claim: n => `認領：cloud／issue-${n}`,
@@ -107,13 +114,18 @@ export const parse = {
   },
   retroRequest(body) { const m = single(body, 'CLOUD_RETRO_REQUEST (\\d+) state=(open|empty)'); return m && { run: m[1], state: m[2] }; },
   marker: (body, name) => single(body, `${name} (${SHA})`)?.[1],
-  merge(body) { const m = single(body, `CLOUD_MERGE pr=(\\d+) sha=(${SHA})(?: .*)?`); return m && { pr: Number(m[1]), sha: m[2] }; },
+  /** 出處欄位少了也認得（第一版的格式沒有）；要用出處的地方自己確認有 review。 */
+  merge(body) {
+    const m = single(body, `CLOUD_MERGE pr=(\\d+) sha=(${SHA})(?: work=(${DISPATCH_ID}) work_session=(${SESSION}) review=(${DISPATCH_ID}) review_session=(${SESSION}))?(?: .*)?`);
+    return m && { pr: Number(m[1]), sha: m[2], ...(m[3] ? { work: m[3], workSession: m[4], review: m[5], reviewSession: m[6] } : {}) };
+  },
   ready(body) {
     const m = single(body, `CLOUD_READY pr=(\\d+) sha=(${SHA}) work=(${DISPATCH_ID}) work_session=(${SESSION}) review=(${DISPATCH_ID}) review_session=(${SESSION}) by=(auto|owner) state=(open|void)`);
     return m && { pr: Number(m[1]), sha: m[2], work: m[3], workSession: m[4], review: m[5], reviewSession: m[6], by: m[7], state: m[8] };
   },
   ownerGate(body) { const m = single(body, 'owner_gate: (none|needed|unsure) (\\S.*)'); return m && { verdict: m[1], reason: m[2].trimEnd() }; },
   fileGates: body => lines(body, 'file_gate: (none|loosened|unsure) ("(?:[^"\\\\]|\\\\.)*") (\\S.*)').flatMap(m => { try { return [{ verdict: m[1], path: JSON.parse(m[2]), reason: m[3].trimEnd() }]; } catch { return []; } }),
+  tick(body) { const m = single(body, `CLOUD_TICK (${DISPATCH_ID}) session=(${SESSION}) state=(started|done) actions=(\\d+) requests=(\\d+) seconds=(\\d+)`); return m && { id: m[1], session: m[2], state: m[3] }; },
   done(body) { const m = single(body, 'CLOUD_DONE pr=(\\d+)'); return m && { pr: Number(m[1]) }; },
   mac(body) { const m = single(body, 'CLOUD_MAC issue=(\\d+)'); return m && { issue: Number(m[1]) }; },
   /** commit message 的 Claude-Session trailer，全部列出。 */

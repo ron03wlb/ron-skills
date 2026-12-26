@@ -75,7 +75,7 @@ _Avoid_: retro 單、retro backlog
 ## 雲端流程
 
 **雲端流程**:
-帶 `cloud` 標籤的單由 GitHub Actions 啟動雲端工作完成的流程，和本機的 pilot 互不依賴（ADR 0006）。
+帶 `cloud` 標籤的單由總管啟動雲端工作完成的流程，和本機的 pilot 互不依賴（ADR 0006）。
 _Avoid_: 雲端 pilot、自動化
 
 **總管**:

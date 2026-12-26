@@ -3,8 +3,12 @@
 // 用法：node scripts/cloud/coordinator.mjs run      在 Actions 裡跑一輪：先核對主線，再一直做到沒有事
 //       node scripts/cloud/coordinator.mjs merge    只負責合併的 job 用：自己重讀設定、狀態與最新 SHA，全部條件都過才合併一個 PR；
 //                                                   merge_mode 不是 auto 或 start_mode 不是 label 時什麼都不做。不接受參數指定要合併誰
+//       node scripts/cloud/coordinator.mjs tick [--timed]   總管在 Claude 雲端執行時用：拿鎖（lib/lock.mjs）、跑一輪、放開。
+//                                                   雲端工作做完後最後跑它，接著啟動下一個；--timed 給定時的 session，另留一則 CLOUD_TICK 量用量
 //       node scripts/cloud/coordinator.mjs request-retro   記下擁有者手動要求的回顧，由下一輪執行來做；沒有候選時印 `NO_RETRO_CANDIDATES`，不記
 //       node scripts/cloud/coordinator.mjs mode     只印 `start_mode=<label|api|off>` 與 `merge_mode=<auto|human>`，給流程檔挑 job；設定停用或有錯時是 off
+// 設定的 coordinator 決定總管在哪裡跑：actions 時只有 Actions 裡的執行有作用，cloud 時只有雲端 session 裡的有作用，另一邊印 `NOT_HERE coordinator=…`、exit 0。
+// 雲端 session 裡經 `gh api` 讀寫，不用 GITHUB_TOKEN。鎖一直被占著時印 `TICK_BUSY`、exit 0：拿著鎖的那一個會重讀狀態。
 // 環境變數：GITHUB_TOKEN、GITHUB_REPOSITORY；start_mode 是 api 時另要 CLOUD_FIRE_URL、CLOUD_FIRE_TOKEN、CLOUD_REVIEW_SECRET。
 // stdout：每個動作一行 `ACTION <種類> …`，沒事做時 `IDLE`；`DISABLED`、`CONFIG_ERROR <原因>` 時不啟動也不合併。
 //   `READY_REFUSED PR #<n> …`：GitHub 不讓這次執行在 PR 上加標籤或留言，PR 停在可以合併，其他單照做、最後 exit 1。`MERGE_PENDING`：有 PR 等合併 job（GITHUB_OUTPUT 另寫 merge=yes）。
@@ -14,10 +18,13 @@ import { appendFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { LABELS, LIMITS, parseConfig } from './lib/config.mjs';
-import { GitHub } from './lib/github.mjs';
-import { cloudHeld, decide, dispatchesToday, history } from './lib/decide.mjs';
+import { GitHub, ghFetch } from './lib/github.mjs';
+import { Lock } from './lib/lock.mjs';
+import { cloudHeld, decide, dispatchesToday, history, mergeStep } from './lib/decide.mjs';
 import { format, newDispatchId } from './lib/protocol.mjs';
 import { dispatchBody, questionParts, readyBody, requestBody, settledBody, voidBody } from './lib/render.mjs';
+import { readRole } from './lib/role-lock.mjs';
+import { sessionUrl } from './session.mjs';
 import { StartError, apiStarter, labelStarter } from './lib/start.mjs';
 import { Store, readConfigText } from './lib/state.mjs';
 import { auditMain } from './lib/audit.mjs';
@@ -26,8 +33,9 @@ import { auditMain } from './lib/audit.mjs';
 const MAX_ACTIONS = 60;
 
 export class Coordinator {
-  constructor({ gh, config, starter, secret, now = Date.now, log = console.log, random }) {
-    Object.assign(this, { gh, config, starter, secret, now, log, random });
+  /** hold：每個動作之前確認還拿著鎖，回 false 就停；不用鎖時一律 true。 */
+  constructor({ gh, config, starter, secret, now = Date.now, log = console.log, random, hold = () => true, role = readRole }) {
+    Object.assign(this, { gh, config, starter, secret, now, log, random, hold, role, actions: 0 });
     this.store = new Store({ gh, config, now });
     /** 這次執行裡，加標籤或留言被 GitHub 拒絕的 PR。 */
     this.refused = new Set();
@@ -41,7 +49,7 @@ export class Coordinator {
 
   /** 做到沒有事為止；回傳有沒有 PR 等合併 job。api 模式的 job 自己有合併權限，label 模式沒有。 */
   async run() {
-    const merger = this.config.start_mode === 'api' ? 'here' : 'job';
+    const merger = this.config.coordinator === 'cloud' ? 'work' : this.config.start_mode === 'api' ? 'here' : 'job';
     let previous;
     await this.audit();
     for (let i = 0; i < MAX_ACTIONS; i += 1) {
@@ -55,6 +63,8 @@ export class Coordinator {
       const key = JSON.stringify([action.type, action.issue, action.id, action.dispatch?.id, action.role, action.sha, action.label, action.option]);
       if (key === previous) throw new Error(`同一個動作連續出現兩次：${action.type} #${action.issue ?? action.dispatch?.issue}`);
       previous = key;
+      if (!this.hold()) { this.log('LOCK_LOST'); return false; }
+      this.actions += 1;
       if (await this[HANDLERS[action.type]](action, state) === 'stop') return false;
     }
     throw new Error(`一輪超過 ${MAX_ACTIONS} 個動作`);
@@ -64,7 +74,7 @@ export class Coordinator {
   async audit() {
     const { gh, config } = this;
     const { default_branch: base } = await gh.get('');
-    const { bad, head, marker, checked } = await auditMain(gh, { base, control: config.control_issue, mergeMode: config.merge_mode });
+    const { bad, head, marker, checked } = await auditMain(gh, { base, control: config.control_issue, mergeMode: config.merge_mode, coordinator: config.coordinator });
     for (const { sha, reason } of bad) {
       await gh.addLabel(config.control_issue, LABELS.stop);
       await gh.comment(config.control_issue, `CLOUD_AUDIT_BAD ${sha}\n\n主線核對不合格（${reason}），整條已停下。`);
@@ -136,6 +146,8 @@ export class Coordinator {
 
   /** 叫醒外部工具用的 Deployment，environment 和放鑰匙的那個分開；只在請求或「可以合併」剛寫好時送一次，失敗不影響流程。 */
   async wake(environment) {
+    // 雲端 session 建 Deployment 會被擋（403）；外部工具改靠標籤與定時對帳發現。
+    if (this.config.coordinator === 'cloud') return;
     try {
       const { default_branch: ref } = await this.gh.get('');
       const deployment = await this.gh.request('POST', '/deployments', { ref, environment, description: environment, required_contexts: [], auto_merge: false, production_environment: false });
@@ -260,8 +272,16 @@ export class Coordinator {
 
   /** 重讀全部狀態再判斷一次，結論還是合併同一個 PR 的同一版：審查留言、檢查、草稿、認領都可能剛剛改變。 */
   async stillMerges({ pr, sha }) {
-    const { action } = decide(await this.load(), { secret: this.secret, merger: 'here', refused: this.refused });
-    return action?.type === 'merge' && action.pr === pr && action.sha === sha;
+    const action = await this.nextMerge();
+    return action?.pr === pr && action.sha === sha;
+  }
+
+  /** 重讀狀態後該合併的那一步，沒有時 null。雲端的合併工作只看派給它的那一個 PR 與版本，要合併誰看它接手的派工。 */
+  async nextMerge() {
+    const role = this.config.coordinator === 'cloud' ? this.role() : null;
+    const state = await this.load();
+    const step = role ? mergeStep(state, { issue: role.issue, self: role.id }) : decide(state, { secret: this.secret, merger: 'here', refused: this.refused }).action;
+    return step?.type === 'merge' && (!role || (step.pr === role.pr && step.sha === role.sha)) ? step : null;
   }
 
   /** 合併一個 PR：先留紀錄再合併，主線核對靠它認出自動合併。被拒時不重試，下一次判斷會改成交給外部工具。 */
@@ -296,16 +316,41 @@ export class Coordinator {
   async mergeOnly() {
     const { merge_mode: merge, start_mode: start } = this.config;
     if (merge !== 'auto' || start !== 'label') { this.log(`MERGE_SKIPPED merge_mode=${merge} start_mode=${start}`); return; }
-    const { action } = decide(await this.load(), { merger: 'here' });
-    if (action?.type !== 'merge') { this.log('MERGE_SKIPPED 重新核對後沒有可以合併的 PR'); return; }
+    if (this.config.coordinator === 'cloud' && this.role()?.role !== 'merge') { this.log('MERGE_SKIPPED 這個 session 接手的不是合併派工'); return; }
+    const action = await this.nextMerge();
+    if (!action) { this.log('MERGE_SKIPPED 重新核對後沒有可以合併的 PR'); return; }
     await this.putMerge(action);
   }
+}
+
+/** 拿鎖，占著時等一下再試；拿不到時 false。 */
+async function acquire(lock, sleep) {
+  for (let i = 0; i < 8; i += 1) { if (lock.acquire()) return true; await sleep(15_000); }
+  return false;
+}
+
+/** 雲端 session 裡的一輪：全程拿著鎖。timed 時留一則紀錄，結束時補上做了幾個動作、幾次 GitHub 請求、幾秒。 */
+async function inCloud(coordinator, { command, timed, lock, session, sleep }) {
+  const { gh, config, log, now } = coordinator;
+  if (!await acquire(lock, sleep)) { log('TICK_BUSY'); return; }
+  coordinator.hold = () => lock.renew();
+  try {
+    if (command === 'merge') { await coordinator.mergeOnly(); return; }
+    const start = now();
+    const tick = { id: newDispatchId(start, coordinator.random?.()), session };
+    const record = timed && await gh.comment(config.control_issue, `${format.tick({ ...tick, state: 'started' })}\n\n定時總管開始。`);
+    await coordinator.run();
+    if (record && lock.renew()) await gh.editComment(record.id, `${format.tick({ ...tick, state: 'done', actions: coordinator.actions, requests: gh.requests, seconds: Math.round((now() - start) / 1000) })}\n\n定時總管結束。這個 session 用了多少額度，看上面的連結。`);
+  } finally { lock.release(); }
 }
 
 const HANDLERS = {
   settle: 'settle', claim: 'claim', dispatch: 'dispatch', request: 'request', 'label-owner': 'labelOwner', void: 'void', stop: 'stop',
   answer: 'answer', unlabel: 'unlabel', 'mac-issue': 'macIssue', done: 'done', tidy: 'tidy', 'retro-empty': 'retroEmpty', merge: 'merge', ready: 'ready', unready: 'unready',
 };
+
+/** 各自能跑的指令；設定的 coordinator 不是自己時什麼都不做。 */
+const COMMANDS = { actions: ['run', 'merge', 'request-retro'], cloud: ['tick', 'merge'] };
 
 /** 讀 main 上的設定；停用、沒有總開關 Issue 或有錯時 active 是 false。 */
 export async function loadConfig(gh) {
@@ -315,21 +360,30 @@ export async function loadConfig(gh) {
 }
 
 export async function main(argv, env, { fetch = globalThis.fetch, log = console.log, ...options } = {}) {
-  const [command] = argv;
-  if (argv.length !== 1 || !['run', 'merge', 'mode', 'request-retro'].includes(command)) { console.error('用法：node scripts/cloud/coordinator.mjs run | merge | mode | request-retro'); return 2; }
-  const gh = new GitHub({ token: env.GITHUB_TOKEN, repo: env.GITHUB_REPOSITORY, fetch, ...(options.sleep ? { sleep: options.sleep } : {}) });
+  const [command, flag] = argv;
+  const timed = command === 'tick' && flag === '--timed';
+  if (argv.length !== (timed ? 2 : 1) || !['run', 'merge', 'mode', 'tick', 'request-retro'].includes(command)) { console.error('用法：node scripts/cloud/coordinator.mjs run | merge | mode | tick [--timed] | request-retro'); return 2; }
+  const here = env.CLAUDE_CODE_REMOTE === 'true' ? 'cloud' : 'actions';
+  const cloudFetch = options.cloudFetch ?? ghFetch(env);
+  const gh = here === 'cloud'
+    ? new GitHub({ repo: options.repo ?? (await (await cloudFetch('https://api.github.com/repos/{owner}/{repo}', { method: 'GET' })).json()).full_name, fetch: cloudFetch, ...(options.sleep ? { sleep: options.sleep } : {}) })
+    : new GitHub({ token: env.GITHUB_TOKEN, repo: env.GITHUB_REPOSITORY, fetch, ...(options.sleep ? { sleep: options.sleep } : {}) });
   const { config, errors, active } = await loadConfig(gh);
-  if (command === 'mode') { log(`start_mode=${active ? config.start_mode : 'off'}`); log(`merge_mode=${config.merge_mode}`); return 0; }
+  if (command === 'mode') { log(`start_mode=${active && config.coordinator === here ? config.start_mode : 'off'}`); log(`merge_mode=${config.merge_mode}`); return 0; }
   if (!config.enabled) { log('DISABLED'); return 0; }
   if (errors.length) { log(`CONFIG_ERROR ${errors.join('；')}`); return 1; }
   if (!active) { log('DISABLED control_issue 是 null'); return 0; }
+  if (config.coordinator !== here || !COMMANDS[here].includes(command)) { log(`NOT_HERE coordinator=${config.coordinator}`); return 0; }
   const secret = env.CLOUD_REVIEW_SECRET;
   const mask = value => { if (env.GITHUB_ACTIONS === 'true') process.stdout.write(`::add-mask::${value}\n`); };
   const starter = config.start_mode === 'api'
     ? apiStarter({ url: env.CLOUD_FIRE_URL, token: env.CLOUD_FIRE_TOKEN, secret, repo: gh.repo, mask, fetch })
     : labelStarter(gh);
-  const coordinator = new Coordinator({ gh, config, starter, secret, log, now: options.now, random: options.random });
-  if (command === 'request-retro') await coordinator.requestRetro(env.GITHUB_RUN_ID);
+  const coordinator = new Coordinator({ gh, config, starter, secret, log, now: options.now, random: options.random, role: options.role });
+  if (here === 'cloud') {
+    const session = sessionUrl(env);
+    await inCloud(coordinator, { command, timed, session, lock: options.lock ?? new Lock({ owner: session, env }), sleep: options.sleep ?? (ms => new Promise(resolve => { setTimeout(resolve, ms); })) });
+  } else if (command === 'request-retro') await coordinator.requestRetro(env.GITHUB_RUN_ID);
   else if (command === 'merge') await coordinator.mergeOnly();
   else if (await coordinator.run() && env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, 'merge=yes\n');
   return coordinator.refused.size ? 1 : 0;

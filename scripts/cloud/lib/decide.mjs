@@ -1,13 +1,14 @@
 // 總管的判斷：輸入 Store.load() 的狀態，輸出下一個動作。純函式，不呼叫 GitHub；每做完一個動作就重讀狀態再問一次。
-import { LABELS, LIMITS, taipeiMidnight } from './config.mjs';
-import { checkPassed, codeMatches, isBot, isOwner, parse, requestId, reviewCode } from './protocol.mjs';
+import { LABELS, LIMITS, TIMED_TICK, taipeiMidnight } from './config.mjs';
+import { checkPassed, codeMatches, isCoordinator, isOwner, parse, requestId, reviewCode } from './protocol.mjs';
 
 const after = (a, b) => a.at > b.at || (a.at === b.at && a.id > b.id);
 
 /** 從留言重建的派工、結果、請求與認領。 */
 export function history(state) {
   const { comments, owner } = state;
-  const bot = comments.filter(isBot);
+  const { coordinator } = state.config;
+  const bot = comments.filter(comment => isCoordinator(comment, { owner, coordinator }));
   const mine = comments.filter(comment => isOwner(comment, owner));
   const pick = (list, parser) => list.flatMap(comment => { const value = parser(comment.body); return value ? [{ ...value, comment }] : []; });
   // 派工留言所在的單就是它寫的那張，搬到別張的不算。
@@ -36,14 +37,15 @@ export function history(state) {
     reviews: pick(mine, parse.review),
     retroRequests: pick(bot, parse.retroRequest).filter(item => item.comment.number === state.control.number),
     done: pick(bot, parse.done),
+    ticks: pick(bot, parse.tick).filter(item => item.comment.number === state.control.number),
     merges: pick(bot, parse.merge),
     readies: pick(bot, parse.ready),
     auditBad: bot.flatMap(comment => { const sha = parse.marker(comment.body, 'CLOUD_AUDIT_BAD'); return sha ? [{ sha, comment }] : []; }),
     // 雲端的認領只認總管寫的；擁有者帳號寫的是本機 session 的認領（ADR 0003），整則只有一行。依時間先後，最近一則說了算。
     claims: comments.flatMap(comment => {
       const m = comment.body.trim().match(/^(認領|釋放)：([^\n]+)$/);
-      const cloud = isBot(comment);
-      if (!m || (cloud ? m[2] !== `cloud／issue-${comment.number}` : !isOwner(comment, owner))) return [];
+      const cloud = isCoordinator(comment, { owner, coordinator }) && m?.[2] === `cloud／issue-${comment.number}`;
+      if (!m || (!cloud && !isOwner(comment, owner))) return [];
       return [{ claimed: m[1] === '認領', cloud, comment }];
     }),
   };
@@ -147,6 +149,8 @@ export function ownerAsks(state, review, pr) {
 /** 進行中的派工該不該結束：{ outcome, reason }，還在跑時 null。 */
 export function evaluate(state, h, d, secret) {
   const issue = state.issues.find(({ number }) => number === d.issue);
+  // 合併工作做完時單子可能已經因 Closes 關了。
+  if (d.role === 'merge' && (state.closed.get(d.issue) ?? state.finished.find(({ number }) => number === d.issue))?.merged) return { outcome: 'ok', reason: 'merged' };
   if (d.role !== 'retro' && !issue) return { outcome: 'cancelled', reason: 'issue-left' };
   const pr = state.prs.get(d.issue);
   if (d.role === 'review') {
@@ -209,16 +213,16 @@ function stopStep(state, h) {
   return { type: 'stop', issue: number, id, kind: 'stop', sha: null, reason, options: ['resume'], comment: request?.comment.id ?? null, exists: request?.id === id, facts: {} };
 }
 
-export const dispatchesToday = (state, h) => h.dispatches.filter(d => d.comment.at >= taipeiMidnight(state.now)).length;
+export const dispatchesToday = (state, h) => [...h.dispatches, ...(TIMED_TICK.countsDaily ? h.ticks : [])].filter(d => d.comment.at >= taipeiMidnight(state.now)).length;
 
 const dispatch = (issue, role, fields = {}) => ({ type: 'dispatch', issue, role, pr: null, sha: null, mode: null, protected: false, ...fields });
 
 /** 這張單下一步：{ type: … }；要等的是 { type: 'wait', reason }。 */
-function issueStep(state, h, issue, { secret, merger }) {
+function issueStep(state, h, issue, { secret, merger, self }) {
   const n = issue.number;
   const on = list => list.filter(item => item.comment.number === n);
   const wait = reason => ({ type: 'wait', issue: n, reason });
-  if (h.dispatches.some(d => d.issue === n && !d.settled)) return wait('running');
+  if (h.dispatches.some(d => d.issue === n && !d.settled && d.id !== self)) return wait('running');
 
   const claimed = cloudClaimed(issue, h, state.owner);
   // 認領不是雲端的（含雲端放開後由本機接走、之後又加回 cloud 的）：不派工、不合併，也不動它。
@@ -317,6 +321,10 @@ function issueStep(state, h, issue, { secret, merger }) {
     if (state.config.merge_mode !== 'auto' || asks.length) return ask('merge', state.config.merge_mode === 'auto' ? 'owner-gate' : 'merge', { sha: pr.sha, options: reviewOptions, pr, work: source.session, review, asks });
     // 已經試過而 GitHub 拒絕：不重試，交給外部工具。
     if (h.merges.some(item => item.comment.number === pr.number && item.pr === pr.number && item.sha === pr.sha)) return ready('auto');
+    // 合併工作自己報告做不到（例如雲端環境不准），或同一版已經試過兩次：也交給外部工具。
+    const merges = h.dispatches.filter(d => d.issue === n && d.role === 'merge' && d.sha === pr.sha && d.id !== self && d.settled?.outcome !== 'lost');
+    if (merges.length >= 2 || merges.some(d => d.settled?.outcome === 'failed')) return ready('auto');
+    if (merger === 'work') return go(dispatch(n, 'merge', { pr: pr.number, sha: pr.sha }));
     return merger === 'here' ? go({ type: 'merge', issue: n, pr: pr.number, sha: pr.sha, from: sources() }) : go({ ...wait('可以合併，交給合併 job'), merge: true });
 
     /** 事後核對用的出處。 */
@@ -364,6 +372,15 @@ function retroDue(state, h) {
   return pending.length >= LIMITS.retroCount || pending.some(issue => state.now - issue.createdAt >= LIMITS.retroAgeMs);
 }
 
+/** 合併工作自己重新核對：這張單現在能不能合併，能的話回傳合併動作，否則 null。self 是它自己的派工代號。 */
+export function mergeStep(state, { issue: n, self }) {
+  const h = history(state);
+  const issue = state.issues.find(({ number }) => number === n);
+  if (!issue || state.control.labels.includes(LABELS.stop) || stopReason(state, h)) return null;
+  const step = issueStep(state, h, issue, { merger: 'here', self });
+  return step.type === 'merge' ? step : null;
+}
+
 /** 先收尾再開新的：PR 上的步驟、已認領的單、回顧、新的實作、整理。 */
 function rank(state, h, step) {
   if (step.pr) return 0;
@@ -376,7 +393,7 @@ function rank(state, h, step) {
 
 /**
  * 下一個動作與這一輪的說明。action 是 null 表示這次執行沒有事要做。
- * merger：誰合併。'here' 是這次執行自己合併，'job' 是交給流程檔裡只負責合併的 job；回傳的 merge 是 true 時表示有 PR 等它，這時先不啟動新工作。
+ * merger：誰合併。'here' 是這次執行自己合併，'job' 是交給流程檔裡只負責合併的 job，'work' 是另外啟動一個只負責合併的雲端工作；回傳的 merge 是 true 時表示有 PR 等它，這時先不啟動新工作。
  * refused：這次執行裡加標籤或留言被 GitHub 拒絕的 PR，不再試。
  * 順序：收結果 → 清掉已接手的 cloud-run → 已關閉的單收尾 → 擁有者的回答 → 整條停止 → 不占名額的步驟 → 啟動一個工作。
  */

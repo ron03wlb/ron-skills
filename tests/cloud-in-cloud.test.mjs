@@ -1,0 +1,379 @@
+// 總管在 Claude 雲端執行（coordinator: cloud，docs/cloud-flow.md 的「總管在哪裡跑」）：接力、鎖、合併工作、計數與用量紀錄、主線判定。
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import { main } from '../scripts/cloud/coordinator.mjs';
+import { LIMITS, TIMED_TICK, parseConfig } from '../scripts/cloud/lib/config.mjs';
+import { ghFetch, GitHub } from '../scripts/cloud/lib/github.mjs';
+import { format, isCoordinator, parse } from '../scripts/cloud/lib/protocol.mjs';
+import { roleReason } from '../scripts/cloud/lib/role-lock.mjs';
+import { main as verdictMain, mainVerdict } from '../scripts/cloud/main-verdict.mjs';
+import { CONTROL, HOUR, OWNER, REPO, World, session } from './helpers/fake-cloud-github.mjs';
+import { env, write } from './helpers/git-fixture.mjs';
+import { realTmpdir } from './helpers/real-tmpdir.mjs';
+
+const CLOUD = { coordinator: 'cloud', merge_mode: 'auto', start_mode: 'label', checks_mode: 'reviewer' };
+const temp = mkdtempSync(join(realTmpdir(), 'cloud-in-cloud-'));
+after(() => rmSync(temp, { recursive: true, force: true }));
+const writes = w => w.requests.filter(({ method }) => method !== 'GET');
+const only = w => { const active = w.active(); assert.equal(active.length, 1, w.log.slice(-6).join(' | ')); return active[0]; };
+const roleOf = (d, who) => ({ id: d.id, role: d.role, issue: d.issue, pr: d.pr, sha: d.sha, session: session(who) });
+
+/** 走到派出合併工作；回傳世界、PR 與合併派工。 */
+const toMerge = async (config = {}) => {
+  const w = new World({ ...CLOUD, ...config });
+  w.issue(7);
+  const pr = await w.implement(7);
+  const r = await w.startReview(7);
+  w.review(r, 2, 'pass', { check: w.passLine(pr.sha) });
+  await w.run();
+  const d = only(w);
+  return { w, pr, d, review: r };
+};
+/** 合併工作：接手、合併、回報。 */
+const mergeWork = async ({ w, d }, { outcome = 'done', who = 3 } = {}) => {
+  w.ack(d, who);
+  w.role = roleOf(d, who);
+  await w.run('merge');
+  w.result(d, who, outcome);
+};
+
+test('整條接力：實作 → 審查 → 合併工作 → 收尾並派下一張；全程是擁有者帳號，沒有 Deployment', async () => {
+  const all = await toMerge();
+  const { w, pr, d, review } = all;
+  assert.deepEqual([d.role, d.issue, d.pr, d.sha], ['merge', 7, pr.number, pr.sha]);
+  assert.equal(w.merges().length, 0, 'tick 自己不合併');
+  assert.ok(w.labelsOf(7).includes('cloud-run'), '合併工作也用標籤啟動');
+  w.issue(8);
+  await mergeWork(all);
+  assert.equal(w.merges().length, 1);
+  const work = w.dispatches().find(({ role }) => role === 'work');
+  assert.equal(w.bodies(pr.number).at(-1).split('\n')[0], format.merge({ pr: pr.number, sha: pr.sha, work: work.id, workSession: session(1), review: review.id, reviewSession: session(2) }));
+  await w.run();
+  assert.equal(w.issues.get(7).state, 'closed');
+  assert.equal(w.issues.get(7).assignees.size, 0);
+  assert.ok(w.outcomes().includes('ok merged'));
+  assert.deepEqual([only(w).role, only(w).issue], ['work', 8]);
+  assert.ok(!w.labelsOf(CONTROL).includes('cloud-stop'), '主線核對認得這次合併');
+  assert.equal(w.deployments.length, 0);
+  assert.deepEqual(new Set(w.lock.log), new Set(['acquire', 'release']));
+  assert.equal(w.lock.held, false);
+});
+
+test('單子因 Closes 先關掉：合併算完成；沒合併就關掉的算作廢', async () => {
+  const merged = await toMerge();
+  await mergeWork(merged);
+  merged.w.issues.get(7).state = 'closed';
+  await merged.w.run();
+  assert.ok(merged.w.outcomes().includes('ok merged'));
+  assert.ok(merged.w.bodies(7).some(parse.done));
+  const { w } = await toMerge();
+  w.issues.get(7).state = 'closed';
+  await w.run();
+  assert.equal(w.outcomes().at(-1), 'cancelled issue-left');
+});
+
+test('merge_mode 是 human 時不派合併工作，照樣問擁有者；同意後停在可以合併', async () => {
+  const w = new World({ ...CLOUD, merge_mode: 'human' });
+  w.issue(7);
+  const pr = await w.implement(7);
+  w.review(await w.startReview(7), 2, 'pass', { check: w.passLine(pr.sha) });
+  await w.run();
+  assert.equal(w.active().length, 0);
+  assert.equal(w.deployments.length, 0, '雲端建不了 Deployment，不試');
+  w.answer(7, 'merge');
+  await w.run();
+  assert.ok(pr.labels.has('ready-to-merge'));
+  w.land(pr);
+  await w.run();
+  assert.equal(w.issues.get(7).state, 'closed');
+  assert.ok(!w.labelsOf(CONTROL).includes('cloud-stop'), '有「可以合併」紀錄的擁有者合併算合格');
+});
+
+// ── 合併工作只合併派給它的那一個 ──
+const REFUSE = {
+  '沒接手過派工': w => { w.role = null; },
+  '接手的是實作': w => { w.role.role = 'work'; },
+  '派工的版本不是最新': w => { w.role.sha = 'e'.repeat(40); },
+  '派工的 PR 不同': w => { w.role.pr = 999; },
+  '派工的單不同': w => { w.role.issue = 8; },
+  '總開關停下': w => w.issues.get(CONTROL).labels.add('cloud-stop'),
+  '主線核對不合格，標籤還沒掛上': w => w.comment(CONTROL, `CLOUD_AUDIT_BAD ${'e'.repeat(40)}`),
+  '有新的 commit': w => w.push(7, 1),
+  '補了要修正的結論': (w, { review }) => w.review(review, 2, 'fix'),
+  '主線前進': w => w.land(w.otherPull()),
+  '拿不到鎖': w => { w.lock.busy = true; },
+};
+for (const [name, change] of Object.entries(REFUSE)) test(`合併工作不合併：${name}`, async () => {
+  const all = await toMerge();
+  const { w, d } = all;
+  w.ack(d, 3);
+  w.role = roleOf(d, 3);
+  change(w, all);
+  await w.run('merge');
+  assert.equal(w.merges().length, 0);
+});
+
+test('合併工作做不到：回報 blocked 就標成可以合併，不再派；GitHub 拒絕也一樣', async () => {
+  const blocked = await toMerge();
+  blocked.w.ack(blocked.d, 3);
+  blocked.w.result(blocked.d, 3, 'blocked');
+  const refused = await toMerge();
+  refused.w.failures = [{ method: 'PUT', path: /merge$/, status: 403 }];
+  await mergeWork(refused);
+  for (const { w, pr } of [blocked, refused]) {
+    for (let i = 0; i < 3; i += 1) await w.run();
+    assert.ok(pr.labels.has('ready-to-merge'));
+    assert.equal(w.dispatches().filter(({ role }) => role === 'merge').length, 1);
+  }
+});
+
+test('合併工作說做完但沒合併：同一版最多派 2 次，之後標成可以合併', async () => {
+  const { w, pr, d: first } = await toMerge();
+  let d = first;
+  for (let i = 0; i < 2; i += 1) {
+    w.ack(d, 3 + i);
+    w.result(d, 3 + i, 'done');
+    await w.run();
+    d = w.active()[0];
+  }
+  assert.equal(d, undefined);
+  assert.equal(w.dispatches().filter(({ role }) => role === 'merge').length, 2);
+  assert.ok(pr.labels.has('ready-to-merge'));
+});
+
+test('角色鎖：只有合併工作能跑合併指令，而且只有那一條', () => {
+  const say = (role, name, args) => roleReason({ tool: 'Bash', role: { role }, commands: [{ name, args, dir: '/' }] }, { repoPath: () => undefined, readText: () => undefined, branch: () => 'x' });
+  const fixed = ['scripts/cloud/coordinator.mjs', 'merge'];
+  for (const role of ['work', 'review', 'refine', 'retro', null]) assert.match(say(role, 'node', fixed), /^CLOUD_ROLE 雲端工作不能合併/);
+  assert.equal(say('merge', 'node', fixed), null);
+  assert.match(say('merge', 'gh', ['pr', 'merge', '5']), /不能合併/);
+  assert.match(say('merge', 'gh', ['api', '-X', 'PUT', 'repos/a/b/pulls/5/merge']), /不能合併/);
+  for (const role of ['work', 'review', 'merge']) assert.equal(say(role, 'node', ['scripts/cloud/coordinator.mjs', 'tick']), null);
+});
+
+// ── 鎖 ──
+test('鎖一直被占著：等到放棄，什麼都不寫；放開後照常', async () => {
+  const w = new World(CLOUD);
+  w.issue(7);
+  await w.run();
+  w.requests = [];
+  w.lock.busy = true;
+  assert.equal(await w.run(), 0);
+  assert.equal(w.log.at(-1), 'TICK_BUSY');
+  assert.ok(w.slept >= 60_000);
+  assert.deepEqual(writes(w), []);
+});
+
+test('途中失去鎖：馬上停，之後不再寫', async () => {
+  const w = new World(CLOUD);
+  w.issue(7);
+  await w.run();
+  const d = only(w);
+  w.ack(d, 1);
+  w.result(d, 1, 'blocked');
+  w.requests = [];
+  w.lost = undefined;
+  w.lock.lost = () => true;
+  await w.run();
+  assert.equal(w.log.at(-1), 'LOCK_LOST');
+  assert.deepEqual(writes(w), []);
+});
+
+test('做到一半丟錯也會放開鎖', async () => {
+  const w = new World(CLOUD);
+  w.issue(7);
+  w.failures = [{ method: 'POST', path: /comments$/, status: 500 }];
+  await assert.rejects(w.run());
+  assert.equal(w.lock.log.at(-1), 'release');
+});
+
+// ── 在哪裡跑 ──
+test('設定不是自己時什麼都不做：Actions 與雲端互不重複', async () => {
+  const w = new World(CLOUD);
+  w.issue(7);
+  const actions = (command, log) => main([command], { GITHUB_TOKEN: 't', GITHUB_REPOSITORY: REPO }, { fetch: (url, init) => w.fetch(url, init), log: line => log.push(line), sleep: async () => {} });
+  w.requests = [];
+  for (const command of ['run', 'merge', 'request-retro', 'tick']) {
+    const log = [];
+    assert.equal(await actions(command, log), 0);
+    assert.deepEqual(log, ['NOT_HERE coordinator=cloud']);
+  }
+  const mode = [];
+  await actions('mode', mode);
+  assert.equal(mode[0], 'start_mode=off', '流程檔不開合併 job 與 api job');
+  const other = new World({});
+  other.issue(7);
+  for (const command of ['tick', 'merge', 'run']) await other.runInCloud([command]);
+  assert.deepEqual(other.log, Array(3).fill('NOT_HERE coordinator=actions'));
+  assert.deepEqual([...writes(w), ...writes(other)], []);
+});
+
+test('設定：雲端總管只能配 label 與 reviewer；沒寫就是 actions', () => {
+  const parsed = extra => parseConfig(JSON.stringify({ ...new World(CLOUD).config, ...extra }));
+  assert.deepEqual(parsed({}).errors, []);
+  assert.equal(parsed({ start_mode: 'api' }).errors.length, 1);
+  assert.equal(parsed({ checks_mode: 'github' }).errors.length, 1);
+  assert.equal(parsed({ coordinator: 'mac' }).errors.length, 1);
+  assert.equal(parsed({ coordinator: undefined }).config.coordinator, 'actions');
+});
+
+test('actions 模式不收擁有者帳號寫的派工；cloud 模式才收，別人的都不收', () => {
+  const by = (login, type = 'User') => ({ login, type });
+  assert.ok(!isCoordinator(by(OWNER), { owner: OWNER, coordinator: 'actions' }));
+  assert.ok(!isCoordinator(by(OWNER), { owner: OWNER }));
+  assert.ok(isCoordinator(by(OWNER), { owner: OWNER, coordinator: 'cloud' }));
+  assert.ok(!isCoordinator(by('mallory'), { owner: OWNER, coordinator: 'cloud' }));
+});
+
+// ── 計數與用量 ──
+test('定時總管：留一則紀錄，結束時補上動作數、請求數與秒數；接力的 tick 不留', async () => {
+  const w = new World(CLOUD);
+  w.issue(7);
+  const ticks = () => w.bodies(CONTROL).filter(body => parse.tick(body));
+  await w.run();
+  assert.equal(ticks().length, 0);
+  await w.run('tick', '--timed');
+  assert.equal(ticks().length, 1);
+  const [, actions, requests] = ticks()[0].match(/state=done actions=(\d+) requests=(\d+) seconds=\d+$/m);
+  assert.equal(Number(actions), 0);
+  assert.ok(Number(requests) > 5);
+  assert.match(ticks()[0], /session=https:\/\/claude\.ai\/code\/session_0000000099 /);
+});
+
+test('定時總管算進每日 10 次；頻率與算不算寫在同一處', async () => {
+  assert.deepEqual(TIMED_TICK, { everyHours: 6, countsDaily: true });
+  for (const [ticks, started] of [[LIMITS.daily - 1, 1], [LIMITS.daily, 0]]) {
+    const w = new World(CLOUD);
+    for (let i = 0; i < ticks; i += 1) w.comment(CONTROL, format.tick({ id: `d-20261228-${String(i).padStart(8, '0')}`, session: session(50 + i), state: 'done' }));
+    w.issue(7);
+    await w.run();
+    assert.equal(w.active().length, started, `${ticks} 次`);
+  }
+  const other = new World(CLOUD);
+  for (let i = 0; i < LIMITS.daily; i += 1) other.comment(CONTROL, format.tick({ id: `d-20261227-${String(i).padStart(8, '0')}`, session: session(50 + i), state: 'done' }));
+  other.now += 24 * HOUR;
+  other.issue(7);
+  await other.run();
+  assert.equal(other.active().length, 1, '昨天的不算');
+});
+
+// ── 主線核對 ──
+test('雲端 PR 沒有總管的紀錄就進了主線：整條停下；一般 PR 由擁有者合併照舊合格', async () => {
+  const { w, pr } = await toMerge();
+  w.land(pr);
+  await w.run();
+  assert.ok(w.labelsOf(CONTROL).includes('cloud-stop'));
+  assert.ok(w.bodies(CONTROL).some(body => /no-merge-record/.test(body)));
+  const plain = new World(CLOUD);
+  plain.land(plain.otherPull());
+  await plain.run();
+  assert.ok(!plain.labelsOf(CONTROL).includes('cloud-stop'));
+});
+
+// ── gh api ──
+const bin = join(temp, 'bin');
+write(bin, { gh: `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const body = args.includes('--input') ? require('node:fs').readFileSync(0, 'utf8') : '';
+const path = args[args.indexOf('--method') + 2];
+if (path.endsWith('down')) { console.error('error connecting'); process.exit(1); }
+const status = path.endsWith('missing') ? 404 : args.includes('DELETE') ? 204 : 200;
+process.stdout.write('HTTP/2.0 ' + status + ' X\\r\\nContent-Type: application/json\\r\\nLink: <a>; rel="next"\\r\\n\\r\\n' + (status === 204 ? '' : JSON.stringify({ args, body, text: 'a\\n\\nb' })));
+process.exit(status > 299 ? 1 : 0);
+` });
+chmodSync(join(bin, 'gh'), 0o755);
+test('雲端經 gh api 讀寫：狀態碼、內容、404、204 與斷線都分得出來', async () => {
+  const gh = new GitHub({ repo: REPO, fetch: ghFetch({ ...env, PATH: `${bin}:${env.PATH}` }), sleep: async () => {} });
+  const got = await gh.get('/issues/1?x=1');
+  assert.deepEqual(got.args, ['api', '--include', '--method', 'GET', `repos/${REPO}/issues/1?x=1`]);
+  assert.equal(got.text, 'a\n\nb');
+  assert.equal((await gh.comment(1, '內文')).body, JSON.stringify({ body: '內文' }));
+  assert.equal(await gh.find('/missing'), null);
+  assert.equal(await gh.request('DELETE', '/x'), null);
+  await assert.rejects(gh.get('/down'), /連線失敗/);
+  assert.equal(gh.requests, 7, '斷線的讀取重試 3 次也算');
+});
+
+// ── session.mjs 認得雲端總管 ──
+test('session start：雲端模式收擁有者帳號寫的派工，接手後自己拿掉 cloud-run；actions 模式不收', () => {
+  const ID = 'd-20261228-0000000a';
+  const calls = join(temp, 'calls');
+  const fake = join(temp, 'bin-session');
+  write(fake, { gh: `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.CALLS, args.join(' ') + '\\n');
+const store = process.env.CALLS + '.json';
+const all = JSON.parse(fs.readFileSync(store, 'utf8'));
+if (args[1] === 'repos/{owner}/{repo}') console.log(JSON.stringify({ owner: { login: 'acme' } }));
+else if (args.includes('DELETE')) { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
+else if (args.includes('POST')) { all.push({ id: 9, user: { login: 'acme', type: 'User' }, body: JSON.parse(fs.readFileSync(0, 'utf8')).body }); fs.writeFileSync(store, JSON.stringify(all)); console.log('{}'); }
+else console.log(JSON.stringify(all));
+` });
+  chmodSync(join(fake, 'gh'), 0o755);
+  for (const [coordinator, status] of [['cloud', 0], ['actions', 4]]) {
+    const root = join(temp, `repo-${coordinator}`);
+    cpSync(new URL('../scripts/cloud', import.meta.url), join(root, 'scripts/cloud'), { recursive: true });
+    write(root, { '.github/cloud-flow.json': JSON.stringify({ ...new World(CLOUD).config, coordinator }), 'home/.keep': '' });
+    writeFileSync(calls, '');
+    writeFileSync(`${calls}.json`, JSON.stringify([{ id: 1, user: { login: 'acme', type: 'User' }, body: format.dispatch({ id: ID, role: 'work', issue: 7, mode: 'new' }) }]));
+    const result = spawnSync(process.execPath, [join(root, 'scripts/cloud/session.mjs'), 'start', '7'], { encoding: 'utf8', env: { ...env, HOME: join(root, 'home'), PATH: `${fake}:${env.PATH}`, CALLS: calls, CLOUD_ACK_SETTLE_MS: '1', CLAUDE_CODE_REMOTE_SESSION_ID: 'cse_AAAAAAAAAA' } });
+    assert.equal(result.status, status, result.stdout + result.stderr);
+    assert.equal(/DELETE repos\/\{owner\}\/\{repo\}\/issues\/7\/labels\/cloud-run/.test(readFileSync(calls, 'utf8')), coordinator === 'cloud');
+  }
+});
+
+// ── 主線算不算通過 ──
+const landed = async () => {
+  const all = await toMerge();
+  await mergeWork(all);
+  const { w, pr } = all;
+  w.trees = new Map([[w.mainSha, pr.sha]]);
+  return all;
+};
+const ghOf = w => new GitHub({ repo: REPO, fetch: (url, init) => w.fetch(url, init), sleep: async () => {} });
+const NEVER = [{ status: 'completed', conclusion: 'failure', steps: [] }];
+const RAN = [{ status: 'completed', conclusion: 'failure', steps: [{ name: 'x' }] }];
+const run = (w, fields) => w.mainRuns.push({ id: w.mainRuns.length + 1, workflow_id: 'checks', path: '.github/workflows/checks.yml', head_sha: w.mainSha, status: 'completed', conclusion: 'failure', jobs: NEVER, ...fields });
+const OLD = { head_sha: '0'.repeat(39) + 'f' };
+
+test('主線判定：內容相同、審查跑過完整檢查、檢查沒開始、沒有舊的失敗，才算通過', async () => {
+  const { w, pr, review } = await landed();
+  assert.deepEqual(await mainVerdict(ghOf(w)), { sha: w.mainSha, pr: pr.number, review: review.id });
+  run(w, { ...OLD, jobs: RAN });
+  run(w, { ...OLD, conclusion: 'success' });
+  run(w, {});
+  const log = [];
+  assert.equal(await verdictMain([], {}, { repo: REPO, fetch: (url, init) => w.fetch(url, init), log: line => log.push(line) }), 0);
+  assert.deepEqual(log, [`MAIN_PASS ${w.mainSha} pr=${pr.number} review=${review.id}`]);
+});
+
+const UNVERIFIED = {
+  '最新的 commit 不是雲端 PR': [w => w.land(w.otherPull()), /^not-cloud-merge$/],
+  '內容和 PR 不同': [w => w.trees.clear(), /^tree-differs$/],
+  '沒有合併紀錄': [w => { w.comments = w.comments.filter(({ body }) => !parse.merge(body)); }, /^no-review-check$/],
+  '審查沒跑完整檢查': [w => { const c = w.comments.find(({ body }) => parse.review(body)); c.body = c.body.replace('result=pass', 'result=timeout'); }, /^no-review-check$/],
+  '審查留言被編輯': [w => { w.comments.find(({ body }) => parse.review(body)).edited = w.tick(); }, /^no-review-check$/],
+  '事後補了要修正': [(w, { review }) => w.review(review, 2, 'fix'), /^no-review-check$/],
+  '檢查有跑而失敗': [w => run(w, { jobs: RAN }), /^main-check /],
+  '檢查被取消，一步都沒跑': [w => run(w, { conclusion: 'cancelled' }), /^main-check /],
+  '檢查逾時': [w => run(w, { conclusion: 'timed_out' }), /^main-check /],
+  '檢查還在跑': [w => run(w, { status: 'in_progress', conclusion: null }), /^main-check /],
+  '失敗但一個 job 都沒有': [w => run(w, { jobs: [] }), /^main-check /],
+  '每週檢查之前失敗還沒處理': [w => { run(w, { ...OLD, workflow_id: 'weekly', jobs: RAN }); run(w, { ...OLD, workflow_id: 'weekly' }); }, /^main-failure .*weekly/],
+  '每週檢查失敗後只有略過的執行': [w => { run(w, { ...OLD, workflow_id: 'weekly', jobs: RAN }); run(w, { ...OLD, workflow_id: 'weekly', conclusion: 'skipped' }); }, /^main-failure .*weekly/],
+  '往回看太久都沒有真的跑過': [w => { for (let i = 0; i < 300; i += 1) run(w, OLD); run(w, { ...OLD, jobs: RAN }); w.mainRuns.unshift(w.mainRuns.pop()); }, /^history-unclear /],
+  'Actions 以外的檢查失敗': [w => { w.mainChecks = [{ conclusion: 'failure', app: { slug: 'other' } }]; }, /^main-check other$/],
+  '「可以合併」紀錄已作廢': [(w, { pr }) => { const c = w.comments.find(({ body }) => parse.merge(body)); c.body = format.ready({ ...parse.merge(c.body), pr: pr.number, sha: pr.sha, by: 'auto', state: 'void' }); }, /^no-review-check$/],
+  '核對途中主線又前進': [w => { const real = w.route.bind(w); w.route = (method, path, ...rest) => { if (path === '/actions/workflows') w.land(w.otherPull()); return real(method, path, ...rest); }; }, /^main-moved$/],
+  '設定壞了': [w => { w.configText = '{'; }, /^config-error$/],
+};
+for (const [name, [change, reason]] of Object.entries(UNVERIFIED)) test(`主線判定不算通過：${name}`, async () => {
+  const all = await landed();
+  change(all.w, all);
+  const verdict = await mainVerdict(ghOf(all.w));
+  assert.match(verdict.reason ?? 'pass', reason);
+});

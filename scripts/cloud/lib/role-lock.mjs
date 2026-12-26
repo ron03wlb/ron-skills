@@ -66,7 +66,7 @@ function contentOf({ args, dir, body }, readText) {
 }
 
 /** 一個指令越界的原因；沒有時 null。commands 來自 shellWrites。 */
-function commandReason(command, readText) {
+function commandReason(command, role, readText) {
   const { name, args } = command;
   const text = args.join(' ');
   if (name === 'gh') {
@@ -77,6 +77,7 @@ function commandReason(command, readText) {
     const sends = (group === 'api' && (writesOut('gh', args) || /graphql/.test(text))) || (['pr', 'issue'].includes(group) && ['comment', 'create', 'edit', 'review', 'close'].includes(action));
     if (!sends) return null;
   } else if (name === 'curl' || name === 'wget') { if (!writesOut('curl', args) && !/--(?:post|body|method)/.test(text)) return null; }
+  else if (/^node(?:js)?$/.test(name) && args.some(arg => /(?:^|\/)scripts\/cloud\/coordinator\.mjs$/.test(arg)) && args.includes('merge')) return role === 'merge' ? null : NO_MERGE;
   else if (/^node(?:js)?$/.test(name)) { if (!args.some(arg => basename(arg) === 'gh-tracker.mjs') || !args.some(arg => ['comment', 'edit', 'create', 'close'].includes(arg))) return null; }
   else return null;
   const content = contentOf(command, readText);
@@ -126,7 +127,7 @@ export function roleReason({ tool, input = {}, role, commands = [], writes = [],
   if (tool.startsWith('mcp__')) return mcpReason(tool, input);
   const touched = [...writes, ...(editing ? [{ path: editing, dir: null }] : [])];
   if (touched.some(({ path, dir }) => { const full = path.replace(/^~(?=\/|$)/, homedir()); return (full.startsWith('/') || dir) && `${resolve(dir ?? '/', full)}/`.startsWith(`${dirname(roleFile())}/`); })) return deny('不能改角色紀錄。');
-  for (const command of commands) { const reason = commandReason(command, readText); if (reason) return reason; }
+  for (const command of commands) { const reason = commandReason(command, role.role, readText); if (reason) return reason; }
   const gits = commands.flatMap(({ name, args, dir }) => (name === 'git' ? [{ dir, ...gitParts(args) }] : []));
   if (gits.some(item => item.action === 'push' && pushesMain(item, dir => branch(dir)))) return NO_MAIN;
   if (role.role === 'work') return null;

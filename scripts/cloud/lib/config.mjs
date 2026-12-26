@@ -18,6 +18,11 @@ export const LIMITS = {
   retroCount: 5,
   retroAgeMs: 8 * 3600_000,
 };
+/**
+ * 總管在 Claude 雲端執行時的定時總管：每幾小時一次，算不算進每日啟動上限。要改只改這裡，再到 routine 改排程。
+ * 每 6 小時一次、全部都算（一天 4 次，剩 6 次給其他工作）。要不要改成不算，等量過用量由擁有者決定。
+ */
+export const TIMED_TICK = { everyHours: 6, countsDaily: true };
 export const LABELS = { cloud: 'cloud', run: 'cloud-run', stop: 'cloud-stop', owner: 'needs-owner', mac: 'needs-mac', ready: 'ready-to-merge' };
 /** 不論設定檔怎麼寫都受保護：設定檔、流程檔、權限與總管自己。 */
 const PROTECTED_FLOOR = ['.github/**', '.claude/settings*.json', 'scripts/cloud/**', 'bin/check'];
@@ -53,6 +58,7 @@ export function parseConfig(text) {
     enabled: raw.enabled === true,
     merge_mode: oneOf('merge_mode', ['auto', 'human'], 'human'),
     checks_mode: oneOf('checks_mode', ['github', 'reviewer'], 'reviewer'),
+    coordinator: oneOf('coordinator', ['actions', 'cloud'], 'actions'),
     start_mode: oneOf('start_mode', ['label', 'api'], 'label'),
     check_command: list('check_command'),
     check_timeout_minutes: raw.check_timeout_minutes,
@@ -66,6 +72,9 @@ export function parseConfig(text) {
   for (const name of ['protected_paths', 'needs_mac_paths']) for (const glob of config[name]) if (!validGlob(glob)) errors.push(`${name} 的樣式無效：${glob}`);
   // 一個檔寫一行，不用萬用字元：新檔不會不知不覺變成第二級。
   for (const path of config.review_paths) if (!validGlob(path) || /[*?]|(?:^|\/)\.\.?\//.test(path) || !matchesAny(path, [TIERED])) errors.push(`review_paths 只能逐檔列 docs/agents/ 底下的檔：${path}`);
+  if (config.coordinator === 'cloud' && config.start_mode !== 'label') errors.push('coordinator 是 cloud 時 start_mode 只能是 label');
+  // GitHub 檢查跑完不會叫醒雲端的總管；GitHub 能用時就該用 actions。
+  if (config.coordinator === 'cloud' && config.checks_mode !== 'reviewer') errors.push('coordinator 是 cloud 時 checks_mode 只能是 reviewer');
   if (!config.check_command.length) errors.push('check_command 不能是空的');
   if (!Number.isFinite(config.check_timeout_minutes) || config.check_timeout_minutes <= 0) errors.push('check_timeout_minutes 要是正數');
   if (!Array.isArray(config.allowed_skips) || !config.allowed_skips.every(skip => typeof skip?.name === 'string' && typeof skip?.reason === 'string' && skip.name && skip.reason)) {
@@ -74,6 +83,12 @@ export function parseConfig(text) {
   }
   if (raw.control_issue !== null && config.control_issue === null) errors.push('control_issue 要是正整數或 null');
   return { config, errors };
+}
+
+/** 這個 repo 要不要有 GitHub Actions 的兩個流程檔：流程打開、而且總管在 Actions 執行時才要，其他情況留著只會白開機器。text 是設定檔內容，沒有時 null。 */
+export function wantsWorkflows(text) {
+  const { config } = parseConfig(text);
+  return config.enabled && config.coordinator === 'actions';
 }
 
 /** 台北時間當天 00:00 的時刻（ms）；台北沒有日光節約時間，固定 UTC+8。 */

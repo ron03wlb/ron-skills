@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // 審查工作跑完整檢查：在全新的 clone 取得 PR head，核對 SHA 與工作樹，跑設定檔的 check_command，再核對一次，最後印一行 CLOUD_CHECK。
 // 用法：node scripts/cloud/verify.mjs <pr> <sha> [--user <帳號，預設 ubuntu>] [--out <檔>]
-//   設定讀 main 上的 .github/cloud-flow.json，不讀 PR 的版本；指令照 check_command 原樣跑，不加略過參數，也清掉會改變檢查範圍的環境變數。
+//   設定讀 main 上的 .github/cloud-flow.json，不讀 PR 的版本；指令照 check_command 原樣跑，不加略過參數，也清掉會改變檢查範圍的環境變數與雲端 session 自己的變數，讓環境和 GitHub 上的檢查一致。
 //   目前是 root 時以 runuser 換成 --user 跑（root 會讓權限相關的測試失準）；目前就是 --user 時直接跑；其他帳號不跑。
+//   PATH 拿掉跑檢查的帳號進不去的目錄；root 時在獨立的 PID namespace 裡跑，結束的行程馬上收掉（#1119）。開不了 namespace 時照常跑，並在 stderr 說明。
 // stdout 最後一行（格式見 lib/protocol.mjs）：
 //   CLOUD_CHECK sha=<sha> result=<結果> exit=<n|-> start=<ISO> end=<ISO> log_sha256=<hex|-> line=<CHECK_PASS 原文|->
 //   結果只有 pass 算通過。其他：fail（檢查沒過）、timeout、skipped（有清單外的略過）、no-pass-line、sha-mismatch、dirty、missing-tool、wrong-user、setup-failed。
@@ -45,9 +46,9 @@ export function conclude({ exit, timedOut, output, allowed, headAfter, sha, dirt
   return { result, line, skips };
 }
 
-const CHANGES_CHECKS = /^(?:CHECK_|HEAVY_SLOT_|NODE_TEST_|LAND_|GIT_)|^CI$|^(?:MATT|PSTACK)_SKILLS$/;
+const CHANGES_CHECKS = /^(?:CHECK_|HEAVY_SLOT_|NODE_TEST_|LAND_|GIT_|GH_TRACKER_|CLAUDE|ANTHROPIC_)|^CI$|^(?:MATT|PSTACK)_SKILLS$/;
 const SECRET = /TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL/i;
-/** 給檢查用的環境：拿掉會改變檢查範圍的變數與看起來像憑證的變數（PR 的程式會在裡面執行）。 */
+/** 給檢查用的環境：拿掉會改變檢查範圍的變數、雲端 session 的變數（CLAUDE_CODE_REMOTE…）與看起來像憑證的變數（PR 的程式會在裡面執行）。 */
 export function checkEnv(env, { home, exists = existsSync } = {}) {
   const kept = Object.fromEntries(Object.entries(env).filter(([key]) => !CHANGES_CHECKS.test(key) && !SECRET.test(key)));
   if (home) kept.HOME = home;
@@ -55,6 +56,23 @@ export function checkEnv(env, { home, exists = existsSync } = {}) {
   if (exists('/usr/bin/google-chrome')) kept.CHROMIUM_PATH = '/usr/bin/google-chrome';
   return kept;
 }
+
+/**
+ * PATH 裡 as 那個帳號真的進得去的目錄。root 的 PATH 有 /root 底下的目錄，換帳號後找不到指令會變成 EACCES 而不是 ENOENT。
+ * as(command) 把指令換成用那個帳號跑；問不出來時丟錯。
+ */
+export function usablePath(path, as, run = spawnSync) {
+  const dirs = [...new Set(path.split(':').filter(Boolean))];
+  const [bin, ...args] = as(['/bin/sh', '-c', 'for d do if [ -d "$d" ] && [ -x "$d" ]; then echo 1; else echo 0; fi; done', 'sh', ...dirs]);
+  const result = run(bin, args, { cwd: '/', encoding: 'utf8', env: { PATH: path } });
+  const answers = (result.stdout ?? '').trim().split('\n');
+  if (result.status !== 0 || answers.length !== dirs.length) throw new Error('查不出 PATH 裡哪些目錄進得去');
+  return dirs.filter((_, at) => answers[at] === '1').join(':');
+}
+
+/** 在獨立的 PID namespace 跑：sh 當 PID 1，會馬上收掉孤兒行程；容器原本的 PID 1 要約 2 秒。--kill-child 讓逾時時裡面的行程一起結束。 */
+const ISOLATE = ['unshare', '--pid', '--fork', '--mount-proc', '--kill-child', '--', '/bin/sh', '-c', '"$@"; exit $?', 'sh'];
+const canIsolate = () => spawnSync(ISOLATE[0], [...ISOLATE.slice(1), 'true'], { stdio: 'ignore' }).status === 0;
 
 const must = (args, cwd) => {
   const result = spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
@@ -100,20 +118,22 @@ export async function verify({ pr, sha, user = 'ubuntu', origin = must(['remote'
   const childEnv = checkEnv(env, { home: asRoot ? `/home/${user}` : undefined });
   if (asRoot && spawnSync('chown', ['-R', user, temp]).status !== 0) return done('setup-failed', { note: 'chown 失敗' });
   const as = command => (asRoot ? ['runuser', '-u', user, '--', ...command] : command);
+  try { childEnv.PATH = usablePath(childEnv.PATH ?? '', as); } catch (error) { return done('setup-failed', { note: error.message }); }
+  const isolated = asRoot && canIsolate();
   const missing = config.check_requires.filter(tool => {
     const [bin, ...args] = as(['sh', '-c', 'command -v "$1" >/dev/null', 'sh', tool]);
     return spawnSync(bin, args, { cwd: dir, env: childEnv }).status !== 0;
   });
   if (missing.length) return done('missing-tool', { note: `缺少：${missing.join('、')}` });
 
-  const { exit, timedOut } = await runLogged(as(config.check_command), { cwd: dir, env: childEnv, log, timeoutMs: config.check_timeout_minutes * 60_000 });
+  const { exit, timedOut } = await runLogged([...(isolated ? ISOLATE : []), ...as(config.check_command)], { cwd: dir, env: childEnv, log, timeoutMs: config.check_timeout_minutes * 60_000 });
   const bytes = readFileSync(log);
   // root 讀別人擁有的 repo 時 git 會拒絕，這裡只讀、不執行它的設定以外的東西。
   const inspect = args => must(['-c', `safe.directory=${dir}`, '-c', 'core.fsmonitor=false', ...args], dir);
   let headAfter, dirtyAfter;
   try { headAfter = inspect(['rev-parse', 'HEAD']); dirtyAfter = Boolean(inspect(['status', '--porcelain', '--untracked-files=all'])); } catch { dirtyAfter = true; }
   const { result, line, skips } = conclude({ exit, timedOut, output: bytes.toString('utf8'), allowed: config.allowed_skips, headAfter, sha, dirtyAfter });
-  return done(result, { exit: timedOut ? undefined : exit, log: createHash('sha256').update(bytes).digest('hex'), line, skips, logPath: log });
+  return done(result, { exit: timedOut ? undefined : exit, log: createHash('sha256').update(bytes).digest('hex'), line, skips, logPath: log, ...(asRoot && !isolated ? { note: '開不了獨立的 PID namespace，結束的行程可能要等幾秒才收掉' } : {}) });
 }
 
 export async function main(argv) {

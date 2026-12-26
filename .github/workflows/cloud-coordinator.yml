@@ -3,6 +3,7 @@ name: Cloud coordinator
 # 雲端自動流程的總管（docs/cloud-flow.md、ADR 0006）。每次都重讀全部狀態再決定，不看事件內容；事件只用來叫醒它。
 # 這裡列的事件都跑 main 上的流程檔。pull_request 事件跑的是 PR 自己的版本，所以不放在這裡，由 cloud-pr-signal.yml 轉成 workflow_run。
 # 總管自己（GITHUB_TOKEN）造成的事件不會再觸發流程，所以一次執行會一直做到沒有事為止。
+# repo 變數 CLOUD_FLOW 是 off 時每個 job 都略過，不開機器；沒設就照常跑。總管在 Claude 雲端執行、或還沒打開的專案，cloud-sync.mjs 不產生這個檔。
 on:
   # main 前進就核對主線並跑一輪（每輪一開始都會核對）。
   push:
@@ -31,7 +32,7 @@ permissions: {}
 concurrency:
   group: >-
     ${{ (
-      github.event_name == 'schedule' || ((github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.retro)) && github.ref == 'refs/heads/main') ||
+      vars.CLOUD_FLOW != 'off' && (github.event_name == 'schedule' || ((github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.retro)) && github.ref == 'refs/heads/main') ||
       (github.event_name == 'issues' && github.event.sender.login == github.repository_owner &&
         (contains(github.event.issue.labels.*.name, 'cloud') || startsWith(github.event.label.name, 'cloud') || github.event.label.name == 'needs-owner')) ||
       (github.event_name == 'issue_comment' && github.event.comment.user.login == github.repository_owner &&
@@ -39,7 +40,7 @@ concurrency:
          contains(github.event.comment.body, 'CLOUD_REVIEW d-') || contains(github.event.comment.body, 'CLOUD_ANSWER r-'))) ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped' &&
         startsWith(github.event.workflow_run.head_branch, 'cloud/') &&
-        github.event.workflow_run.head_repository.full_name == github.repository)
+        github.event.workflow_run.head_repository.full_name == github.repository))
     ) && 'cloud-flow' || format('cloud-flow-ignored-{0}', github.run_id) }}
   cancel-in-progress: false
 
@@ -47,7 +48,7 @@ jobs:
   run:
     # 不相干的事件在這裡擋掉，不開 runner。留言只收擁有者寫的固定格式；雲端工作也用擁有者的帳號。
     if: >-
-      github.event_name == 'schedule' || ((github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.retro)) && github.ref == 'refs/heads/main') ||
+      vars.CLOUD_FLOW != 'off' && (github.event_name == 'schedule' || ((github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.retro)) && github.ref == 'refs/heads/main') ||
       (github.event_name == 'issues' && github.event.sender.login == github.repository_owner &&
         (contains(github.event.issue.labels.*.name, 'cloud') || startsWith(github.event.label.name, 'cloud') || github.event.label.name == 'needs-owner')) ||
       (github.event_name == 'issue_comment' && github.event.comment.user.login == github.repository_owner &&
@@ -55,7 +56,7 @@ jobs:
          contains(github.event.comment.body, 'CLOUD_REVIEW d-') || contains(github.event.comment.body, 'CLOUD_ANSWER r-'))) ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped' &&
         startsWith(github.event.workflow_run.head_branch, 'cloud/') &&
-        github.event.workflow_run.head_repository.full_name == github.repository)
+        github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # 沒有 contents: write：這個 job 合併不了任何 PR。
@@ -92,7 +93,7 @@ jobs:
   # 手動勾選「跑一次回顧」：只把要求記在總開關 Issue，由下一輪一般的執行來做。它自己一組，不會在排隊時被取代而丟掉。
   retro-request:
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.retro && github.ref == 'refs/heads/main' &&
+      vars.CLOUD_FLOW != 'off' && github.event_name == 'workflow_dispatch' && inputs.retro && github.ref == 'refs/heads/main' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 5
