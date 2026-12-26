@@ -1,9 +1,13 @@
 diff --git a/SKILL.md b/SKILL.md
-index fff8fcd..b84575a 100644
+index fff8fcd..a39c100 100644
 --- a/SKILL.md
 +++ b/SKILL.md
-@@ -59,6 +59,24 @@ Each smell reads *what it is* → *how to fix*; match it against the diff:
+@@ -57,8 +57,28 @@ Each smell reads *what it is* → *how to fix*; match it against the diff:
  
+ ### 4. Spawn both sub-agents in parallel
+ 
++**Inputs first.** Any commit you are making, any brief or spec file the sub-agents read, and the checks you run before a review must have finished, with their success output seen (`git rev-parse HEAD`, the file listed, the check's exit 0), in an earlier tool-call batch than the two sub-agent calls. Calls in one batch run independently: when a hook blocks the Bash call, the sub-agents still start and read a missing file or the old commit. (#1081)
++
  Issue both sub-agent calls together, in the foreground, and aggregate the reports they return.
  
 +**Models.** Spawn the **Standards** sub-agent with `model: sonnet`: it matches the diff against written rules. Spawn the **Spec** sub-agent with `model: sonnet` only when the caller's arguments say `low-risk`; otherwise leave `model` unset so it runs on the session's model, since a missed requirement costs more than the tokens.

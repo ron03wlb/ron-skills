@@ -5,7 +5,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { needsHeadingOf } from './issue-pool.mjs';
+import { mentions, needsHeadingOf } from './issue-pool.mjs';
 import { mergeSample } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { git, run as runIn } from './test/repo-fixture.mjs';
@@ -448,6 +448,49 @@ test('PICK_OVERLAP：ready 前幾張的本文提到同一個檔（裸檔名對�
   assert.equal(result.stdout, 'ready #339 標題 339\nready #340 標題 340\nready #341 標題 341\n'
     + 'PICK_OVERLAP 339 340 scripts/pilot-probe.mjs\n'
     + 'PICK_OVERLAP 340 341 **Dispatch.**\n');
+});
+
+// #1086：檔名部分只認 \w，中文檔名整個對不上，別的 worktree 正在改那個檔也不印，看起來像沒有重疊。
+test('PICK_OVERLAP：本文提到的中文檔名在別的 worktree 的改動裡時照印', () => {
+  const paths = ['docs/2026-設計.md', 'docs/design-notes.md', 'docs/設計筆記.md'];
+  const f = fakeGh({ issues: [issue(354, { labels: ['enhancement', 'ready-for-agent'], body: paths.map(path => `改 \`${path}\`。`).join('\n') })] });
+  const g = (cwd, ...args) => git(cwd, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args);
+  mkdirSync(join(f.repo, 'docs'), { recursive: true });
+  for (const path of paths) writeFileSync(join(f.repo, path), '舊\n');
+  g(f.repo, 'add', '.');
+  g(f.repo, 'commit', '-q', '-m', 'init');
+  const member = join(f.repo, '..', 'wt-352');
+  g(f.repo, 'worktree', 'add', '-q', '-b', 'issue/352-notes', member);
+  for (const path of paths) writeFileSync(join(member, path), '新\n');
+  const result = f.run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n').slice(1).sort(), paths.map(path => `PICK_OVERLAP 354 352 ${path}`).sort());
+});
+
+test('mentions：中文檔名的邊界（#1086）', () => {
+  const files = body => mentions(body).files;
+  // 中文內文緊貼檔名：仍是兩個檔，前後的字不吃進去。
+  assert.deepEqual(files('改scripts/a.mjs和docs/b.md'), ['scripts/a.mjs', 'docs/b.md']);
+  assert.deepEqual(files('改docs/設計.md和b.md'), ['b.md', 'docs/設計.md']);
+  // 英文字黏著中文時，路徑不被前面的字吃掉。
+  assert.deepEqual(files('更新README與docs/設計.md'), ['docs/設計.md']);
+  assert.deepEqual(files('用git改docs/筆記/設計.md'), ['docs/筆記/設計.md']);
+  // 多重副檔名取完整的，不多認出前半段；純英數的結果不變。
+  assert.deepEqual(files('`docs/設計.js.md` `docs/設計.md.patch`'), ['docs/設計.js.md', 'docs/設計.md.patch']);
+  assert.deepEqual(files('`SKILL.md.patch` x.json.md'), ['SKILL.md.patch', 'x.json.md']);
+  // 原本認得的英數檔名，前面有英文字接中文時也不能漏。
+  assert.ok(files('改scripts目錄的a.md').includes('a.md'));
+  for (const body of ['`設計.md`', '「設計.md」', '（設計.md）', '(設計.md)', '"設計.md"', '資料/設計.md']) assert.deepEqual(files(body), ['設計.md'], body);
+  // 中文開頭、前面沒有分隔的看不出從哪裡開始；URL 裡的路徑不算。
+  assert.deepEqual(files('請改設計.md'), []);
+  assert.deepEqual(files('見 https://example.invalid/x/設計.md'), []);
+});
+
+test('mentions：很長、沒有標點的本文也很快比完（#1086 審查）', () => {
+  const started = Date.now();
+  for (const [text, times] of [['a的', 30000], ['的a.mdx', 10000], ['a的/', 20000], ['/設', 30000], ['a/', 30000]]) mentions(text.repeat(times));
+  mentions(`https://${'/設'.repeat(30000)}`);
+  assert.ok(Date.now() - started < 20000, `${Date.now() - started} ms`);
 });
 
 // #591：#354 與在跑的 #352 都改 pilot.md 的 **Dispatch.**，到 stage 才 `STOP conflict 354 docs/agents/pilot.md=integration:entry Dispatch`。
