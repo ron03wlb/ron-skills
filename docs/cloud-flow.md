@@ -4,21 +4,67 @@ Issue 加上 `cloud` 標籤後，不需要開著電腦，GitHub Actions 裡的�
 
 本機流程完全保留：沒有 `cloud` 標籤的單照舊由本機做，有 `cloud` 標籤的單本機一律跳過。兩邊不會搶同一張，其中一邊停掉也不影響另一邊。
 
-**現在是關閉的**：設定檔寫著 `"enabled": false`，總管看到就結束。要啟用，照下面的「[擁有者的一次性網頁設定](#擁有者的一次性網頁設定)」。
+**有沒有開看設定檔**：`"enabled"` 是 `false` 時，總管看到就結束。要啟用，照下面的「[擁有者的一次性網頁設定](#擁有者的一次性網頁設定)」。
 
 ## 一張單怎麼走
 
 1. 擁有者開單，加 `cloud`。
 2. 還沒有 `ready-for-agent` 時，總管啟動「整理」；有了就啟動「實作」，實作會推到 `cloud/issue-<單號>` 並開 PR。
 3. PR 的檢查通過後，總管啟動「獨立審查」：新的 session，只對那一個 commit 有效。同一個 commit 只要有一則有效的「要修正」就不算通過，合併前才補上的也算。要修正就再啟動一次實作，最多 2 次。
-4. 檢查與審查都通過：`merge_mode` 是 `auto` 而且沒碰保護檔案時，總管自動合併；其他情況加 `needs-owner` 並停在這張，等擁有者合併。
+4. 檢查與審查對同一個 commit 都通過：`merge_mode` 是 `auto` 而且沒有要問擁有者的改動時，自動合併；其他情況加 `needs-owner` 並停在這張，等擁有者決定。規則見「[誰決定合併](#誰決定合併)」。
 5. 合併後關單，在同一次執行接著派下一張。累積 5 張回顧候選，或最舊的一張滿 8 小時，就啟動「回顧」，採用的做法會變成一張新的 `cloud` 單。不想等，可以[手動要求一次](#手動要求一次回顧)。
 
-擁有者自己按合併、單子因 PR 的 `Closes` 先關掉時，總管照樣留完成紀錄，並拿掉負責人、`cloud-run` 和 `needs-owner`。
+擁有者或外部工具合併、單子因 PR 的 `Closes` 先關掉時，總管照樣留完成紀錄，並拿掉負責人、`cloud-run` 和 `needs-owner`。
 
 每個角色的規則在 [`scripts/cloud/roles/`](../scripts/cloud/roles/common.md)。驗收、檢查、審查標準不另抄一份，都引用 repo 原本的文件與 skill。
 
 只處理擁有者開的單，只收同一個 repo 裡 `cloud/issue-<單號>` 分支的 PR（不收 fork），其他人的留言一律忽略。加了 `cloud` 但本機 session 正認領著的單，總管不派工也不動它，執行紀錄會寫明在等；本機放開後才接手。
+
+## 誰決定合併
+
+`merge_mode` 是 `human` 時，每張都由擁有者決定。是 `auto` 時分三層，判斷不了就問：
+
+| 層 | 改到什麼 | 怎麼處理 |
+| --- | --- | --- |
+| 一定問擁有者 | 流程檔的權限、鑰匙、environment、觸發條件、`runs-on`，以及新增、刪除流程檔或拿掉裡面的內容；`.claude/settings*.json` 的權限或移除 hook；雲端流程的設定檔與程式（`.github/cloud-flow.json`、`scripts/cloud/**`、`scripts/cloud-sync.mjs`）；刪除或停用檢查、hook、測試；看起來和鑰匙有關的檔；「只有擁有者能決定」的規則 | 由程式比對改動前後的內容判定，審查寫什麼都不影響 |
+| 逐檔說明 | 其他保護檔案 | 審查逐檔寫「沒有放寬」和理由，全部都是才自動合併；任一檔寫「放寬」或「不確定」就問 |
+| 一般 | 沒碰保護檔案 | 審查對整個差異寫 `owner_gate: none` 才自動合併；`needed`、`unsure` 就問 |
+
+- 每次審查都要有 `owner_gate`，不管有沒有碰保護檔案。漏寫或格式不對，這次審查作廢，重審一次，再漏才問擁有者。
+- PR 改到 `.github/**` 或檢查入口（`bin/check` 與 `check_command` 指到的檔）時，它自己的 GitHub 檢查可能已被改過，不能單獨採信。另外要有審查用主線版 `verify.mjs` 對同一個 commit 跑過的完整檢查。
+- 分支跑過主線沒有、或內容不同的流程檔時問擁有者，之後改回去也算。
+- 兩個 session 接手同一個派工、接手或結論的留言被編輯過，那次工作都不算。編輯過的「要修正」仍然算。
+
+合併前會再查一次：設定、`cloud-stop`、PR 最新的 commit、有沒有落後主線。任何一項變了就不合併。
+
+### 誰按下合併
+
+| 情況 | 由誰合併 |
+| --- | --- |
+| `auto` 加 `label` | 流程檔裡只負責合併的 `merge` job。它沒有鑰匙，只跑主線的固定程式，自己重讀設定、狀態與最新 commit，不信前一個 job 的結論 |
+| `auto` 加 `api` | `run-api` job，用同一套核對 |
+| `human` 而且擁有者同意、`auto` 但有問過擁有者、GitHub 拒絕合併 | 外部工具或擁有者。總管只標成「可以合併」 |
+
+標成「可以合併」時，總管在 PR 上加 `ready-to-merge` 標籤、留一則 `CLOUD_READY` 留言，並送一筆名叫 `ready-to-merge` 的 Deployment 叫醒外部工具。PR 有新 commit、審查作廢或 `cloud-stop` 掛上時，總管會拿掉標籤，把留言改成作廢。
+
+外部工具用標籤找 PR，但合併前一定要重新核對，三項都成立才合併，並帶上 `sha`：
+
+1. `CLOUD_READY` 是 `github-actions[bot]` 寫的，`state=open`，`sha` 等於 PR 最新的 commit。
+2. 總開關 Issue 沒有 `cloud-stop`。
+3. 主線的設定檔 `enabled` 是 `true`。
+
+這一段靠外部工具，還不是全雲端：外部工具沒開時，PR 就停在「可以合併」。
+
+GitHub 不讓總管在 PR 上加標籤或留言時，執行紀錄會印 `READY_REFUSED` 並標成失敗，其他單照走。這時要不要給總管 `pull-requests: write`，由擁有者決定。
+
+### 事後核對
+
+GitHub 讀不到 Claude 的執行紀錄，所以「審查真的是另一個 session、真的跑過檢查」只能事後由擁有者的電腦核對。需要的資料都在 PR 上：
+
+- `CLOUD_MERGE`（自動合併）或 `CLOUD_READY`（交給外部工具）：`pr`、`sha`、`work` 和 `review` 的派工代號、`work_session` 和 `review_session` 的連結。
+- 審查留言裡的 `CLOUD_CHECK`：檢查的 commit、結果、起訖時間與紀錄的 SHA-256。
+
+核對不符時，在總開關加 `cloud-stop` 並開單。
 
 ## 上限
 
@@ -38,13 +84,13 @@ Issue 加上 `cloud` 標籤後，不需要開著電腦，GitHub Actions 裡的�
 
 總管在那張單加 `needs-owner`，留一則「需要擁有者」留言，寫明發生什麼、要決定什麼、選項、建議、對應的 commit 與請求代號。這張停下，其他單繼續。只有三種情況：
 
-- PR 檢查與審查都通過，等人同意合併（`human` 模式；`auto` 模式只有碰到保護檔案才算）。
+- PR 檢查與審查都通過，等人同意合併（`human` 模式；`auto` 模式只有[要問擁有者的改動](#誰決定合併)才算，留言會寫明是哪個檔、為什麼）。
 - 只有擁有者能決定的事，或修正、重試到上限仍沒過。
 - 整條停下：連續失敗 3 次、啟動被拒、主線有不合格的變動。寫在總開關 Issue。
 
-**回答**：在那張單留言 `CLOUD_ANSWER <請求代號> <選項>`，可以加說明，再拿掉 `needs-owner`。代號只對目前那個請求有效，PR 有新 commit 就會換新代號重問。
+**回答**：在那張單留言 `CLOUD_ANSWER <請求代號> <選項>`，可以加說明，再拿掉 `needs-owner`。代號只對目前那個請求有效，PR 有新 commit、或請求作廢後重問，都會換新代號。留言送出後不要編輯，編輯過的回答不算；寫錯就再留一則。
 
-選 `merge` 表示同意，但總管不會替你合併：`human` 模式和碰到保護檔案的 PR 一定由擁有者自己按合併，按之前確認 PR 最新的 commit 就是留言裡寫的那一個。整條停下時，處理完原因後回答 `resume` 才會恢復；只拿掉 `cloud-stop`，原因還在就會再掛上。
+選 `merge` 表示同意這一個 commit。總管把 PR 標成「可以合併」，由外部工具核對後合併；你也可以自己按，按之前確認 PR 最新的 commit 就是留言裡寫的那一個。整條停下時，處理完原因後回答 `resume` 才會恢復；只拿掉 `cloud-stop`，原因還在就會再掛上。
 
 總管寫好請求後還會建一筆名叫 `needs-owner` 的 Deployment，只用來叫醒訂閱它的外部工具。同一個請求只送一次，失敗也不影響流程。
 
@@ -71,6 +117,7 @@ Issue 加上 `cloud` 標籤後，不需要開著電腦，GitHub Actions 裡的�
 | `cloud-run` | 總管 | 啟動雲端工作用，有人接手後由總管拿掉；不要手動加 |
 | `cloud-stop` | 擁有者或總管 | 掛在總開關 Issue 上，整條停下 |
 | `needs-owner` | 總管 | 停在這張，等擁有者決定 |
+| `ready-to-merge` | 總管 | 加在 PR 上：可以合併，等外部工具；不要手動加 |
 | `needs-mac` | 整理工作、總管 | 要真的 Mac 才能驗證；總管另開一張 Mac 驗證單，由本機處理 |
 
 ## 設定檔 `.github/cloud-flow.json`
@@ -80,28 +127,42 @@ Issue 加上 `cloud` 標籤後，不需要開著電腦，GitHub Actions 裡的�
 | 欄位 | 內容 |
 | --- | --- |
 | `enabled` | `true` 才會動 |
-| `merge_mode` | `auto` 自動合併；`human` 由擁有者合併。沒寫就是 `human` |
-| `checks_mode` | `github` 讀 GitHub Actions 的必要檢查；`reviewer` 由審查工作用 `scripts/cloud/verify.mjs` 跑完整檢查，只能搭配 `human` |
-| `start_mode` | `label` 加標籤啟動，不用鑰匙；`api` 呼叫 routine 的網址啟動，要鑰匙。`auto` 一定要搭配 `api`，否則算設定錯誤 |
+| `merge_mode` | `auto` 自動合併；`human` 每張都由擁有者決定。沒寫就是 `human` |
+| `checks_mode` | `github` 讀 GitHub Actions 的必要檢查；`reviewer` 由審查工作用 `scripts/cloud/verify.mjs` 跑完整檢查 |
+| `start_mode` | `label` 加標籤啟動，不用鑰匙；`api` 呼叫 routine 的網址啟動，要鑰匙。兩種都能搭配 `auto` |
 | `check_command` | 完整檢查的指令，字串陣列 |
 | `check_timeout_minutes` | 完整檢查最多跑幾分鐘 |
 | `check_requires` | 檢查需要的指令，例如 `["zsh", "python3"]`；缺任何一個就是沒通過 |
 | `allowed_skips` | 允許略過的測試 `[{ "name", "reason" }]`；清單外的略過不算通過 |
-| `protected_paths` | 保護檔案的樣式，碰到就一定由擁有者合併。`**` 包含根目錄與點開頭的檔案，不分大小寫；樣式無效時當成碰到 |
+| `protected_paths` | 保護檔案的樣式，碰到時審查要逐檔說明，見「[誰決定合併](#誰決定合併)」。`**` 包含根目錄與點開頭的檔案，不分大小寫；樣式無效時當成碰到 |
 | `needs_mac_paths` | 改到這些檔案就另開 Mac 驗證單 |
 | `control_issue` | 總開關 Issue 的號碼；`null` 時不啟動 |
 
 `.github/**`、`.claude/settings*.json`、`scripts/cloud/**`、`bin/check` 不管設定檔有沒有寫都受保護。
 
-私人 repo 若不能限制哪個分支讀得到鑰匙，就不要放任何鑰匙，只用 `label` 加 `human`。
+私人 repo 若不能限制哪個分支讀得到鑰匙，就不要放任何鑰匙，只用 `label`。
+
+### 自動合併的幾種組合
+
+| 組合 | 「通過」靠什麼 |
+| --- | --- |
+| `api` 加 `github` | 審查代碼只交給審查工作，檢查來自 GitHub。最強 |
+| `label` 加 `github` | 檢查來自 GitHub。審查結論靠派工代號、commit、接手的 session 和先後對得上；沒有祕密代碼，實作工作技術上寫得出一樣的留言 |
+| `api` 加 `reviewer` | 有審查代碼，但檢查結果是審查工作自己回報的 |
+| `label` 加 `reviewer` | 檢查與審查都是雲端工作自己回報的。**最弱** |
+
+沒有代碼的組合防的是弄錯和角色越界，防不了存心作假，所以要搭配[事後核對](#事後核對)。
 
 ## 擁有者的一次性網頁設定
 
-以下都要擁有者自己在網頁上做，流程不會代辦。先做第一階段（不用鑰匙、由人合併），跑順之後再做第二階段。
+流程不會代辦這些設定。先做第一階段（不用鑰匙），跑順之後，要更強的保護再做第二階段。步驟分兩種：
 
-### 第一階段：`label` 加 `human`
+- **外部工具可以用 `gh` 代做**：第 1 步建標籤、第 2 步開總開關 Issue（要用擁有者帳號）、第 6 步改設定的 PR、第二階段第 2 步建 environment 和分支規則。
+- **只有擁有者能在網頁上做**：第 3 步安裝 App、第 4 步建 routine、第 5 步拿掉可跳過的權限、第二階段的 token 與三個 secret。
 
-**1. 建標籤。** 開 repo 頁面 → **Issues** → **Labels** → **New label**，在 **Label name** 貼上名稱，按 **Create label**。依序建 `cloud`、`cloud-run`、`cloud-stop`、`needs-mac`，還有 `needs-owner`（ron-skills 已經有，不用再建）。
+### 第一階段：`label`，不用鑰匙
+
+**1. 建標籤。** 開 repo 頁面 → **Issues** → **Labels** → **New label**，在 **Label name** 貼上名稱，按 **Create label**。依序建 `cloud`、`cloud-run`、`cloud-stop`、`needs-mac`，還有 `needs-owner`（ron-skills 已經有，不用再建）。`ready-to-merge` 由總管第一次用到時自己建。
 確認：在 Labels 頁搜尋 `cloud` 看到 3 個，搜尋 `needs-` 看到 `needs-owner` 和 `needs-mac`。
 
 **2. 開總開關 Issue。** 用擁有者帳號按 **Issues** → **New issue**，標題寫「雲端流程總開關」，按 **Create**，再加 `cloud-stop` 標籤，讓它一開始是停的。不要加 `cloud`。
@@ -127,6 +188,9 @@ Issue 加上 `cloud` 標籤後，不需要開著電腦，GitHub Actions 裡的�
 **6. 打開。** 用一個一般的 PR 把 `.github/cloud-flow.json` 的 `control_issue` 改成第 2 步的 `<n>`，`enabled` 改成 `true`，照本機流程合併。
 確認：**Actions** → **Cloud coordinator** → **Run workflow**（分支選 `main`）→ 執行紀錄有 `停止中：總開關有 cloud-stop 標籤`。接著拿掉總開關的 `cloud-stop`，挑一張小單加 `cloud` 試跑；約一分鐘內應該出現派工留言，再來是「已接手」留言。
 
+**7. 打開自動合併。** 先讓幾張單以 `human` 跑完，再用一個 PR 把 `merge_mode` 改成 `auto`。第一張先用「只改流程檔註解」的 PR 試：GitHub 沒有保證內建 token 能合併改到流程檔的 PR。
+確認：執行紀錄的 `merge` job 有 `ACTION merge`，下一輪關單；若是 `ACTION merge-refused`，PR 會改標 `ready-to-merge`，由外部工具合併。
+
 #### 拿掉「管理員可跳過」會不會影響本機合併
 
 不會影響正常流程。本機的 `scripts/land.mjs` 本來就是推分支、開 PR、等檢查、再用 GitHub 合併，而這個規則要求的核准數是 0。會被擋下的只有直接推 `main`、強推 `main` 和刪除 `main`，這些本機的 pre-push hook 原本就不准。
@@ -134,7 +198,7 @@ Issue 加上 `cloud` 標籤後，不需要開著電腦，GitHub Actions 裡的�
 - 要緊急直推時，得先把 **Repository admin** 加回 **Bypass list**，做完再拿掉。
 - 規則裡有一項「沒有掛在真人名下的 Copilot PR 要多一個核准」。[GitHub 的說明](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)只提到 Copilot 開的 PR，不影響用自己帳號開的。哪天合併突然被要求核准，先看這一項。
 
-### 第二階段：`api` 加 `auto`（只限公開、而且主線有保護的 repo）
+### 第二階段：`api`，用鑰匙啟動（只限公開、而且主線有保護的 repo）
 
 **1. 加 API 觸發。** routine 頁面 → 名稱旁的選單 → **Edit** → **Trigger** 那一列按 **+** → **API**。複製 **Fire URL**，按 **Generate token** 並馬上複製；token 只顯示一次。先不要關掉這一頁。
 
@@ -150,7 +214,7 @@ Issue 加上 `cloud` 標籤後，不需要開著電腦，GitHub Actions 裡的�
 
    確認：頁面上三個名稱都在，分支規則只有 `main`。**不要**放在 repo 層的 **Secrets and variables**，那裡每個分支都讀得到。
 
-**3. 換設定。** 先在總開關加 `cloud-stop`，等進行中的工作結束。用一個 PR 把 `start_mode` 改成 `api`、`merge_mode` 改成 `auto`，兩個一起改。合併後到 routine 的 **Edit** 刪掉 GitHub event 觸發，再拿掉 `cloud-stop`。
+**3. 換設定。** 先在總開關加 `cloud-stop`，等進行中的工作結束。用一個 PR 把 `start_mode` 改成 `api`。合併後到 routine 的 **Edit** 刪掉 GitHub event 觸發，再拿掉 `cloud-stop`。
 確認：下一次執行裡跑的是 `run-api` 這個 job，紀錄裡看不到鑰匙和審查代碼。
 
 鑰匙外洩時：routine 的 API 觸發按 **Regenerate** 換 token，並換掉 `CLOUD_REVIEW_SECRET`。
@@ -199,9 +263,9 @@ node scripts/cloud-sync.mjs <目標 repo 的 checkout> --signal "<目標的檢�
 目標 repo 自己要做的：
 
 1. 寫 `.github/cloud-flow.json`，先設 `"enabled": false`。
-2. 在 `.claude/settings.json` 的 `PreToolUse`（`Edit|Write|Bash`）掛 `node "$CLAUDE_PROJECT_DIR/scripts/cloud/claude-hook-protected.mjs"`。它只在雲端擋下改保護檔案，本機不動作。
+2. 在 `.claude/settings.json` 的 `PreToolUse`，用 `Edit|Write|Bash` 和 `mcp__github__.*` 兩個 matcher 都掛 `node "$CLAUDE_PROJECT_DIR/scripts/cloud/claude-hook-protected.mjs"`。它只在雲端動作：擋下改保護檔案，接手派工後另依角色擋下合併、推主線等越界動作。
 3. 用 setup-workflow 更新這五支 script，本機才會跳過 `cloud` 單：`node skills/engineering/setup-workflow/scripts/copy-templates.mjs <目標> issue-pool land gh-tracker pilot-retro-due pilot-probe`。
-4. 檢查裡加一行 `node scripts/cloud/check-sync.mjs`：複製來的檔案被改過、少了或多了就會失敗。
+4. 檢查裡加一行 `node scripts/cloud/check-sync.mjs`：複製來的檔案被改過、少了或多了就會失敗。再加一行 `node scripts/cloud/check-protected.mjs`：掛著的 hook 或它匯入的檔不在 `protected_paths` 裡就會失敗，換成 `auto` 之前一定要有。
 5. 做上面的一次性網頁設定。
 
 **更新**：ron-skills 改版後重跑同一條指令，看過 diff 再用 PR 合併。不要直接改複製來的檔案，要改就改 ron-skills。目標已有同名、但不是這個工具產生的 skill 時，它會停下，什麼都不寫。
@@ -210,11 +274,13 @@ node scripts/cloud-sync.mjs <目標 repo 的 checkout> --signal "<目標的檢�
 
 ## 已知限制
 
-- **session 連結是自己報的。** 總管只核對格式、先後，以及實作與審查的連結不同。`label` 模式沒有秘密代碼，所以一定由人合併；請求留言會列出兩個 session、commit 與檢查紀錄的雜湊，供另外核對。
-- **`verify.mjs` 防得了漏跑和對錯版本，防不了說謊。** 它不能證明審查工作真的執行過，所以 `checks_mode: reviewer` 只能搭配 `human`。
-- **分支上的流程檔可以假造同名檢查。** 總管會核對檢查來自主線已有的流程檔，PR 改了 `.github/**` 時不採信檢查結果，一定由擁有者合併。防不了的是：流程檔沒變，但它呼叫的程式被 PR 改成永遠通過；這要靠獨立審查，以及把檢查入口放進 `protected_paths`。
-- **擋保護檔案的 hook 只防誤用。** 它看得懂常見的寫入指令，只讀的放行；repo 裡的腳本會寫什麼它看不到，要到提交和推送時才從差異擋下。雲端工作有心就繞得過，真正的關卡是總管在審查前與合併前各查一次。
-- **雲端工作用的是擁有者的帳號**，技術上寫得出 `CLOUD_ANSWER`。角色檔禁止、總管也不收帶 Claude App 標記的回答，但這同樣只防誤用。所以保護檔案一定要擁有者親自合併。
+- **session 連結是自己報的。** 總管只核對格式、先後，以及實作與審查的連結不同。`label` 模式沒有祕密代碼，擁有者決定讓它也能自動合併，代價是防不了存心冒充；合併紀錄會列出兩個 session、派工代號與 commit，供[事後核對](#事後核對)。
+- **`verify.mjs` 防得了漏跑和對錯版本，防不了說謊。** 它不能證明審查工作真的執行過，所以 `checks_mode: reviewer` 加 `auto` 比 `github` 弱。
+- **分支上的流程檔可以假造同名檢查。** 總管會核對檢查來自主線已有的流程檔，PR 改了 `.github/**` 時不單獨採信檢查結果。防不了的是：流程檔沒變，但它呼叫的程式被 PR 改成永遠通過；這要靠獨立審查，以及把檢查入口放進 `protected_paths`。
+- **擋保護檔案的 hook 只防誤用。** 它看得懂常見的寫入指令，只讀的放行；repo 裡的腳本會寫什麼它看不到，要到提交和推送時才從差異擋下。雲端工作有心就繞得過，真正的關卡是總管在審查前與合併前各查一次。角色鎖也一樣只防誤用，沒跑過 `session.mjs start` 的 session 不受角色限制。
+- **「一定問擁有者」是比對文字。** 程式認得常見的寫法，例如少了測試、多了 `skip`、改到流程檔的權限。換一種寫法達到同樣效果的，要靠審查的 `owner_gate`。
+- **雲端工作用的是擁有者的帳號**，技術上寫得出 `CLOUD_ANSWER`。角色檔禁止、總管也不收帶 Claude App 標記的回答，但這同樣只防誤用。
+- **編輯留言要隔一秒以上才看得出來。** GitHub 的時間只到秒。
 - **總管自動合併後，`push` 觸發的流程不會跑**，例如部署文件網站。這是 GitHub 對內建 token 的限制，要靠定時或手動補跑。
 - **逾時和沒人接手，要等下一次觸發才會發現。** 沒有其他事件時，最晚等到每天 4 次的定時執行。
 - **主線核對是事後發現**，事前擋住要靠主線保護。

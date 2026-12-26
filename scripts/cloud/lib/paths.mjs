@@ -28,35 +28,59 @@ export function matchesAny(path, globs) {
 const SYMLINK = '120000';
 const SUBMODULE = '160000';
 
-/** symlink 內容解析成 repo 內的路徑；指到 repo 外時 undefined。 */
-export function linkTarget(path, target) {
-  if (posix.isAbsolute(target)) return undefined;
-  const resolved = posix.normalize(posix.join(posix.dirname(path), target)).replace(/\/$/, '');
-  return resolved.startsWith('..') ? undefined : resolved;
+/**
+ * 一路跟著 symlink 走到底：{ paths, loop }。paths 是途中與最後的每個 repo 內路徑（不含起點），指到 repo 外就停；繞圈或太深時 loop 是 true。
+ * links：路徑 → symlink 內容。路徑中間的資料夾是 symlink 時也跟。
+ */
+export function followLinks(path, links) {
+  const paths = [];
+  let current = path;
+  for (let hops = 0; hops < 40; hops += 1) {
+    const parts = current.split('/');
+    const at = parts.findIndex((_, i) => links.has(parts.slice(0, i + 1).join('/')));
+    if (at < 0) return { paths, loop: false };
+    const link = parts.slice(0, at + 1).join('/');
+    const target = links.get(link);
+    if (posix.isAbsolute(target)) return { paths, loop: false };
+    current = posix.normalize(posix.join(posix.dirname(link), target, ...parts.slice(at + 1))).replace(/\/$/, '');
+    if (current === '..' || current.startsWith('../')) return { paths, loop: false };
+    paths.push(current);
+  }
+  return { paths, loop: true };
 }
 
 /**
- * PR 碰到的保護檔案，每項是給人看的一行；沒碰到時是空陣列。
+ * PR 碰到的保護檔案：files 是改到的保護路徑，opaque 是判斷不了、一定要問擁有者的情形（給人看的一行）。
  * files：REST `pulls/<n>/files` 的項目（改名時 previous_filename 是舊路徑，刪除也在列表裡）；complete：列表有沒有取完整。
  * headModes：PR head 的 路徑 → git mode；null 表示取不到完整的樹。
- * mainLinks：main 上的 symlink [{ path, target }]：保護路徑本身是 symlink 時，它指到的檔也受保護。
+ * mainLinks：main 上全部的 symlink [{ path, target }]：保護路徑是 symlink、或中間經過 symlink 時，實際指到的檔也受保護。
  */
-export function protectedHits({ files, complete, headModes, mainLinks }, protectedPaths) {
+export function classifyHits({ files, complete, headModes, mainLinks }, protectedPaths) {
   const hits = [];
-  if (!complete) hits.push('（檔案清單不完整，無法確認）');
-  if (!headModes) hits.push('（讀不到完整的檔案樹，無法確認 symlink）');
-  const viaLink = mainLinks.filter(({ path }) => matchesAny(path, protectedPaths)).flatMap(({ path, target }) => {
-    const to = linkTarget(path, target);
-    return to ? [to, `${to}/**`] : [];
-  });
+  const opaque = [];
+  if (!complete) opaque.push('（檔案清單不完整，無法確認）');
+  if (!headModes) opaque.push('（讀不到完整的檔案樹，無法確認 symlink）');
+  const links = new Map(mainLinks.map(({ path, target }) => [path, target]));
+  const follow = (path, name) => {
+    const { paths, loop } = followLinks(path, links);
+    if (loop) opaque.push(`${name}（symlink 繞圈或太深，解不開）`);
+    return paths;
+  };
+  const viaLink = [
+    ...mainLinks.filter(({ path }) => matchesAny(path, protectedPaths)).flatMap(({ path }) => follow(path, path)).flatMap(to => [to, `${to}/**`]),
+    // `docs/agents/**` 而 docs 本身是 symlink：檔案實際在它指到的地方。
+    ...protectedPaths.filter(glob => mainLinks.some(({ path }) => glob.startsWith(`${path}/`))).flatMap(glob => follow(glob, glob)),
+  ];
   const globs = [...protectedPaths, ...viaLink];
   for (const file of files) {
     for (const path of new Set([file.filename, file.previous_filename].filter(Boolean))) {
       if (matchesAny(path, globs)) hits.push(path);
     }
     const mode = headModes?.get(file.filename);
-    if (mode === SYMLINK) hits.push(`${file.filename}（symlink）`);
-    if (mode === SUBMODULE) hits.push(`${file.filename}（submodule）`);
+    if (mode === SYMLINK) opaque.push(`${file.filename}（symlink）`);
+    if (mode === SUBMODULE) opaque.push(`${file.filename}（submodule）`);
   }
-  return [...new Set(hits)];
+  return { files: [...new Set(hits)], opaque: [...new Set(opaque)] };
 }
+/** 同上，合成一份清單；沒碰到時是空陣列。 */
+export function protectedHits(pr, protectedPaths) { const { files, opaque } = classifyHits(pr, protectedPaths); return [...opaque, ...files]; }

@@ -101,7 +101,7 @@ export function sync(target, signals) {
       count: paths.length, top,
       next: [
         ...(existsSync(join(top, CONFIG_PATH)) ? [] : [`寫 ${CONFIG_PATH}（欄位見 ron-skills 的 docs/cloud-flow.md，先設 "enabled": false）`]),
-        ...(existsSync(settings) && readFileSync(settings, 'utf8').includes('claude-hook-protected.mjs') ? [] : ['在 .claude/settings.json 的 PreToolUse（Edit|Write|Bash）掛 node "$CLAUDE_PROJECT_DIR/scripts/cloud/claude-hook-protected.mjs"']),
+        ...(existsSync(settings) && /claude-hook-protected\.mjs[\s\S]*mcp__github__|mcp__github__[\s\S]*claude-hook-protected\.mjs/.test(readFileSync(settings, 'utf8')) ? [] : ['在 .claude/settings.json 的 PreToolUse（Edit|Write|Bash 與 mcp__github__.*）掛 node "$CLAUDE_PROJECT_DIR/scripts/cloud/claude-hook-protected.mjs"']),
       ],
     };
   } finally { rmSync(stage, { recursive: true, force: true }); }

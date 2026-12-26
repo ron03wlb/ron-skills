@@ -6,7 +6,8 @@ import { decide, history, mergeGate } from '../scripts/cloud/lib/decide.mjs';
 import { format, reviewCode } from '../scripts/cloud/lib/protocol.mjs';
 import { CONTROL, FIRE_TOKEN, FIRE_URL, HOUR, OWNER, REPO, SECRET, World, auto, session } from './helpers/fake-cloud-github.mjs';
 
-const COMBOS = [['label＋human', {}], ['api＋auto', auto], ['label＋human＋reviewer', { checks_mode: 'reviewer' }], ['api＋human', { start_mode: 'api' }]];
+const COMBOS = [['label＋human', {}], ['api＋auto', auto], ['label＋human＋reviewer', { checks_mode: 'reviewer' }], ['api＋human', { start_mode: 'api' }],
+  ['label＋auto', { merge_mode: 'auto' }], ['label＋auto＋reviewer', { merge_mode: 'auto', checks_mode: 'reviewer' }], ['api＋auto＋reviewer', { ...auto, checks_mode: 'reviewer' }]];
 
 for (const [name, config] of COMBOS) {
   test(`整條走完：${name}`, async () => {
@@ -26,7 +27,7 @@ for (const [name, config] of COMBOS) {
     const d = await w.startReview(7);
     assert.equal(d.sha, pr.sha);
     w.review(d, 2, 'pass', { check: config.checks_mode === 'reviewer' ? w.passLine(pr.sha) : undefined });
-    await w.run();
+    assert.equal(await w.cycle(), 0);
     if (config.merge_mode === 'auto') {
       assert.deepEqual(w.merges().map(({ body }) => body), [{ sha: pr.sha, merge_method: 'merge' }]);
     } else {
@@ -66,14 +67,14 @@ test('設定停用、control_issue 是 null、設定讀不到時什麼都不寫'
   }
 });
 
-test('設定有錯時不啟動也不合併：auto 加 label、auto 加 reviewer、不認得的值、缺欄位', async () => {
-  for (const change of [{ merge_mode: 'auto' }, { ...auto, checks_mode: 'reviewer' }, { merge_mode: 'yes' }, { check_command: undefined }, { protected_paths: 'x' }, { check_timeout_minutes: 0 }, { allowed_skips: [{ name: 'x' }] }, { protected_paths: ['hooks/{a,b}.sh'] }, { needs_mac_paths: ['[mac]/**'] }]) {
+test('設定有錯時不啟動也不合併：不認得的值、缺欄位', async () => {
+  for (const change of [{ merge_mode: 'yes' }, { check_command: undefined }, { protected_paths: 'x' }, { check_timeout_minutes: 0 }, { allowed_skips: [{ name: 'x' }] }, { protected_paths: ['hooks/{a,b}.sh'] }, { needs_mac_paths: ['[mac]/**'] }]) {
     const w = new World(change); w.issue(7);
     assert.equal(await w.run(), 1);
     assert.match(w.log[0], /^CONFIG_ERROR /);
     assert.deepEqual(w.requests.filter(({ method }) => method !== 'GET'), []);
     await w.run('mode');
-    assert.equal(w.log.at(-1), 'start_mode=off');
+    assert.equal(w.log.at(-2), 'start_mode=off');
   }
 });
 
@@ -546,30 +547,44 @@ const PROTECTED = {
   '內建清單：總管程式': { files: [{ filename: 'scripts/cloud/lib/decide.mjs' }] },
   '內建清單：bin/check': { files: [{ filename: 'bin/check' }] },
   '內建清單：設定與 hook 掛載': { files: [{ filename: '.claude/settings.local.json' }] },
-  '設定檔列的路徑': { files: [{ filename: 'docs/agents/pilot.md' }] },
   '大小寫不同': { files: [{ filename: '.GitHub/workflows/x.yml' }] },
   '刪除': { files: [{ filename: 'hooks/a.sh', status: 'removed' }], tree: [] },
   '改名搬走': { files: [{ filename: 'src/a.sh', previous_filename: 'hooks/a.sh', status: 'renamed' }] },
   '新增 symlink': { files: [{ filename: 'src/link' }], tree: [['src/link', { mode: '120000' }]] },
   'submodule': { files: [{ filename: 'vendor' }], tree: [['vendor', { mode: '160000' }]] },
-  '中文檔名': { files: [{ filename: 'hooks/檢查 一.sh' }] },
-  '中文資料夾': { files: [{ filename: 'docs/agents/規則/甲.md' }] },
-  '中文檔名改名搬走': { files: [{ filename: 'src/甲.md', previous_filename: 'docs/agents/甲.md', status: 'renamed' }] },
-  '在第二頁': { files: [...many(100), { filename: 'hooks/a.sh' }] },
   '檔案清單不完整': { changedFiles: 4000 },
   '超過 GitHub 的 3000 個上限': { files: many(3000), changedFiles: 3001 },
   '數量相同但有重複的檔': { files: [{ filename: 'src/a.mjs' }, { filename: 'src/a.mjs' }], changedFiles: 2 },
   '數量比 changed_files 多': { files: many(3), changedFiles: 2 },
   '檔案樹被截斷': { truncated: true },
 };
-for (const [name, push] of Object.entries(PROTECTED)) test(`碰到保護檔案就請擁有者合併：${name}`, async () => {
+/** 審查逐檔寫「沒有放寬」就能自動合併的保護檔案。 */
+const REVIEWED = {
+  '設定檔列的路徑': { files: [{ filename: 'docs/agents/pilot.md' }] },
+  '中文檔名': { files: [{ filename: 'hooks/檢查 一.sh' }] },
+  '中文資料夾': { files: [{ filename: 'docs/agents/規則/甲.md' }] },
+  '中文檔名改名搬走': { files: [{ filename: 'src/甲.md', previous_filename: 'docs/agents/甲.md', status: 'renamed' }] },
+  '在第二頁': { files: [...many(100), { filename: 'hooks/a.sh' }] },
+};
+for (const [name, push] of Object.entries(REVIEWED)) test(`碰到保護檔案，審查逐檔寫沒有放寬才自動合併：${name}`, async () => {
+  const path = push.files.at(-1).previous_filename ?? push.files.at(-1).filename;
+  for (const verdict of ['none', 'loosened', 'unsure']) {
+    const { w, d } = await ready(auto, push);
+    assert.equal(d.protected, true, '審查前就寫進派工');
+    w.review(d, 2, 'pass', { gates: w.gates(d.pr, { files: { [path]: verdict } }) });
+    await w.run();
+    assert.equal(w.merges().length, verdict === 'none' ? 1 : 0, verdict);
+    if (verdict !== 'none') assert.ok(w.bodies(7).join('\n').includes(`${path}：審查寫`), '請求寫明是哪個檔');
+  }
+});
+for (const [name, push] of Object.entries(PROTECTED)) test(`一定請擁有者決定，審查寫沒有放寬也一樣：${name}`, async () => {
   const { w, d } = await ready(auto, push);
   assert.equal(d.protected, true, '審查前就寫進派工');
   w.review(d, 2, 'pass');
   await w.run();
   assert.equal(w.merges().length, 0);
   assert.equal(w.request(7).kind, 'merge');
-  assert.match(w.bodies(7).join('\n'), /碰到的保護檔案/);
+  assert.match(w.bodies(7).join('\n'), /要由擁有者決定的改動/);
 });
 
 test('超過一頁的 PR 讀完整、沒碰到保護檔案時照常自動合併', async () => {
@@ -648,9 +663,7 @@ test('落後主線或有衝突時派更新，更新後要重新審查；最多 2
   for (let i = 0; i < 2; i += 1) {
     const d = await w.startReview(7, 40 + i);
     w.review(d, 40 + i, 'pass');
-    const other = { number: 900 + i, issue: 900, state: 'open', sha: w.sha(), files: [], commits: [], ref: 'x', headRepo: REPO, author: OWNER };
-    w.pulls.set(other.number, other);
-    w.land(other);
+    w.land(w.otherPull(900 + i));
     await w.run();
     assert.equal(w.merges().length, 0);
     const update = w.active()[0];
@@ -692,15 +705,16 @@ test('要修正的結論派修正；同一張最多 2 次，之後請擁有者�
   assert.equal(w.active()[0].mode, 'fix', '擁有者同意後重新計算次數');
 });
 
-test('GitHub 拒絕合併時不一直重試，請擁有者看', async () => {
-  const { w, d } = await ready(auto);
+test('GitHub 拒絕合併時不重試，標成可以合併交給外部工具，不問擁有者', async () => {
+  const { w, d, pr } = await ready(auto);
   w.failures = [{ method: 'PUT', path: /merge$/, status: 405 }];
   w.review(d, 2, 'pass');
   await w.run();
   await w.run();
   await w.run();
   assert.equal(w.merges().length, 1);
-  assert.equal(w.request(7).kind, 'decision');
+  assert.equal(w.request(7), undefined);
+  assert.ok(pr.labels.has('ready-to-merge'));
   assert.equal(w.issues.get(7).state, 'open');
 });
 
@@ -806,9 +820,7 @@ test('同意合併後總管仍不合併，main 前進也不重來', async () => 
   const { w, d, pr } = await ready();
   w.review(d, 2, 'pass');
   await w.run();
-  const other = { number: 900, issue: 900, state: 'open', sha: w.sha(), files: [], commits: [], ref: 'x', headRepo: REPO, author: OWNER };
-  w.pulls.set(900, other);
-  w.land(other);
+  w.land(w.otherPull());
   await w.run();
   assert.equal(w.request(7).state, 'open');
   assert.equal(w.active().length, 0);
@@ -900,7 +912,7 @@ test('回顧：滿 5 張或最舊一張滿 8 小時才在總開關 Issue 派工�
 
 // ── 主線核對 ──
 test('主線核對：人合併的 PR 合格；直接推、機器人合併、head 不符、沒簽章、改寫歷史都停下整條', async () => {
-  const base = () => { const w = new World(); const pr = { number: 900, issue: 900, state: 'open', sha: w.sha(), files: [], commits: [], ref: 'x', headRepo: REPO, author: OWNER }; w.pulls.set(900, pr); return { w, pr }; };
+  const base = () => { const w = new World(); return { w, pr: w.otherPull() }; };
   const cases = {
     ok: ['', (w, pr) => w.land(pr)],
     push: ['no-merged-pr', w => w.land(undefined, { login: OWNER, verified: false })],
@@ -996,9 +1008,9 @@ test('有停止標籤時 decide 不給合併動作', async () => {
   // 審查派工先結束，否則第一個動作是收結果。
   const review = history(state).dispatches.at(-1);
   state.comments.push({ id: 9e6, number: 7, login: BOT_LOGIN, type: 'Bot', body: format.settled(review.id, 'ok', 'pass'), at: state.now });
-  assert.equal(decide(state, { secret: SECRET }).action.type, 'merge');
+  assert.equal(decide(state, { secret: SECRET, merger: 'here' }).action.type, 'merge');
   state.control.labels.push('cloud-stop');
-  assert.equal(decide(state, { secret: SECRET }).action, null);
+  assert.equal(decide(state, { secret: SECRET, merger: 'here' }).action, null);
 });
 
 // ── 冒充總管 ──

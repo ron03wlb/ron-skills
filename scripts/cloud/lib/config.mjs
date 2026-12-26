@@ -18,7 +18,7 @@ export const LIMITS = {
   retroCount: 5,
   retroAgeMs: 8 * 3600_000,
 };
-export const LABELS = { cloud: 'cloud', run: 'cloud-run', stop: 'cloud-stop', owner: 'needs-owner', mac: 'needs-mac' };
+export const LABELS = { cloud: 'cloud', run: 'cloud-run', stop: 'cloud-stop', owner: 'needs-owner', mac: 'needs-mac', ready: 'ready-to-merge' };
 /** 不論設定檔怎麼寫都受保護：設定檔、流程檔、權限與總管自己。 */
 const PROTECTED_FLOOR = ['.github/**', '.claude/settings*.json', 'scripts/cloud/**', 'bin/check'];
 
@@ -66,8 +66,6 @@ export function parseConfig(text) {
     errors.push('allowed_skips 要是 [{name, reason}]');
     config.allowed_skips = [];
   }
-  if (config.merge_mode === 'auto' && config.start_mode !== 'api') errors.push('merge_mode auto 一定要 start_mode api：審查代碼只能經啟動文字私下交給審查工作');
-  if (config.merge_mode === 'auto' && config.checks_mode !== 'github') errors.push('merge_mode auto 一定要 checks_mode github：審查工作自報的檢查結果只能搭配 human');
   if (raw.control_issue !== null && config.control_issue === null) errors.push('control_issue 要是正整數或 null');
   return { config, errors };
 }

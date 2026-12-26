@@ -2,18 +2,22 @@
 // 雲端工作自己用的指令：接手派工、回報結果、貼審查結論。固定格式只在這裡組，角色檔不手寫。只用 gh 的 REST（gh api）。
 // 用法：node scripts/cloud/session.mjs start <issue> [--id <d-…>]
 //         讀總管最新的派工留言，留「已接手」；別的 session 先接手、派工已結束或沒有派工時印 `STOP <原因>`、exit 4：立刻結束，什麼都不要做。
-//         成功印一行 `CLOUD_SESSION <d-…> role=… issue=… pr=… sha=… mode=… protected=…`。
+//         成功印一行 `CLOUD_SESSION <d-…> role=… issue=… pr=… sha=… mode=… protected=…`，並把角色記在本機（lib/role-lock.mjs）給 hook 用；審查時接著每個保護檔案一行 `PROTECTED_FILE "<路徑>"`。
+//         這台已經接手過別的派工時也是 STOP。
 //       node scripts/cloud/session.mjs findings <issue> <d-…>
 //         修正時要處理的內容：這個派工那一版 PR 的審查意見，加上擁有者的回答。只印擁有者帳號留的、代號與 SHA 都對得上總管派工的留言；
 //         沒有審查意見時印 `NO_REVIEW_FINDINGS`；派工不是目前的印 `STOP <原因>`、exit 4。
 //       node scripts/cloud/session.mjs result <issue> <d-…> <done|owner|blocked> --body-file <檔> [--sha <PR head>]
 //       node scripts/cloud/session.mjs review <pr> <d-…> <sha> <pass|fix> --body-file <檔> [--check-file <verify.mjs 的輸出>] [--code-file <檔>]
+//           [--owner-gate <none|needed|unsure> --owner-gate-reason <一句理由>] [--file-gates <JSON 檔：[{ "path", "verdict": "none|loosened|unsure", "reason" }]>]
+//         只有接手審查派工的 session 能用，代號、PR、SHA 要和派工相同。pass 一定要有 --owner-gate；有保護檔案時 --file-gates 要逐檔寫，一檔一項。
 //       node scripts/cloud/session.mjs trailer     印這個 session 的 commit trailer（Claude-Session: <連結>）
 // session 連結取自 CLAUDE_CODE_REMOTE_SESSION_ID；不在雲端 session 裡時 exit 2。exit：0 完成、2 用法錯誤、4 STOP、1 gh 失敗。
 import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { readRole, writeRole } from './lib/role-lock.mjs';
 import { format, isBot, isDispatchId, isOwner, isSession, isSha, parse } from './lib/protocol.mjs';
 
 class Usage extends Error {}
@@ -45,8 +49,9 @@ const post = (n, body, api = gh) => api(['--method', 'POST', `repos/{owner}/{rep
 /** 目前該做的派工；沒有時丟出原因字串。wanted 給了就要是同一個。 */
 export function currentDispatch(comments, wanted) {
   const bot = comments.filter(isBot);
-  const d = bot.map(comment => parse.dispatch(comment.body)).findLast(Boolean);
-  if (!d) return { stop: 'no-dispatch' };
+  const comment = bot.findLast(item => parse.dispatch(item.body));
+  if (!comment) return { stop: 'no-dispatch' };
+  const d = { ...parse.dispatch(comment.body), files: parse.protectedFiles(comment.body) };
   if (wanted && d.id !== wanted) return { stop: `not-current ${wanted}` };
   if (bot.some(comment => parse.settled(comment.body)?.id === d.id)) return { stop: `settled ${d.id}` };
   return { dispatch: d };
@@ -62,6 +67,8 @@ async function start(n, wanted, session) {
   const comments = commentsOf(n);
   const { dispatch: d, stop } = currentDispatch(comments, wanted);
   if (stop) return { stop };
+  const held = readRole();
+  if (held && held.id !== d.id) return { stop: `other-role ${held.id ?? '讀不出來'}` };
   const owner = ownerLogin();
   const taken = ackers(comments, d.id, owner);
   if (taken.length) return { stop: `taken ${d.id}` };
@@ -69,7 +76,9 @@ async function start(n, wanted, session) {
   // 同時啟動兩個時，留言較早的繼續、另一個停下。
   await sleep(Number(process.env.CLOUD_ACK_SETTLE_MS || 5000));
   if (ackers(commentsOf(n), d.id, owner)[0] !== session) return { stop: `taken ${d.id}` };
-  return { line: `CLOUD_SESSION ${d.id} role=${d.role} issue=${d.issue} pr=${d.pr ?? '-'} sha=${d.sha ?? '-'} mode=${d.mode ?? '-'} protected=${d.protected ? 'yes' : 'no'}` };
+  writeRole({ id: d.id, role: d.role, issue: d.issue, pr: d.pr, sha: d.sha, session, files: d.files });
+  const line = `CLOUD_SESSION ${d.id} role=${d.role} issue=${d.issue} pr=${d.pr ?? '-'} sha=${d.sha ?? '-'} mode=${d.mode ?? '-'} protected=${d.protected ? 'yes' : 'no'}`;
+  return { line: [line, ...d.files.map(path => `PROTECTED_FILE ${JSON.stringify(path)}`)].join('\n') };
 }
 
 /** 修正派工要處理的留言內文。PR 與 Issue 上誰都能留言，所以只挑身分、代號、SHA 都對的。 */
@@ -96,13 +105,27 @@ function bodyFrom(file) {
   if (!file) throw new Usage('要 --body-file');
   const body = readFileSync(file, 'utf8').trim();
   if (!body) throw new Usage('--body-file 是空的');
-  if (/^(?:CLOUD_|認領：|釋放：|已接手 )/m.test(body)) throw new Usage('內文不能有 CLOUD_、認領、釋放、已接手 開頭的行：固定格式由這支加');
+  if (/^(?:CLOUD_|認領：|釋放：|已接手 |owner_gate:|file_gate:)/m.test(body)) throw new Usage('內文不能有 CLOUD_、認領、釋放、已接手、owner_gate、file_gate 開頭的行：固定格式由這支加');
   return body;
 }
 
+/** 「要不要問擁有者」的固定欄位；通過時缺一項就不送，免得這次審查白做。 */
+export function gateLines({ verdict, owner, reason, gates, files }) {
+  const oneLine = text => typeof text === 'string' && /\S/.test(text) && !/[\r\n]/.test(text);
+  if (owner === undefined && gates === undefined && verdict === 'fix') return [];
+  if (!['none', 'needed', 'unsure'].includes(owner) || !oneLine(reason)) throw new Usage('要 --owner-gate <none|needed|unsure> 與一行 --owner-gate-reason');
+  const list = gates ?? [];
+  if (!Array.isArray(list) || list.some(item => typeof item?.path !== 'string' || !['none', 'loosened', 'unsure'].includes(item.verdict) || !oneLine(item.reason))) throw new Usage('--file-gates 要是 [{ path, verdict: none|loosened|unsure, reason: 一行 }]');
+  const paths = list.map(({ path }) => path.normalize('NFC'));
+  if (new Set(paths).size !== paths.length) throw new Usage('--file-gates 同一個檔寫了兩次');
+  const missing = files.filter(path => !paths.includes(path.normalize('NFC')));
+  if (verdict === 'pass' && missing.length) throw new Usage(`--file-gates 漏了保護檔案：${missing.join('、')}`);
+  return [format.ownerGate(owner, reason.trim()), ...list.map(item => format.fileGate(item.path, item.verdict, item.reason.trim()))];
+}
+
 /** 審查留言：結論與檢查結果分開寫；沒有檢查結果行時照實寫沒有。 */
-export function reviewComment({ id, sha, verdict, session, code, body, check }) {
-  return [`## 審查結論`, '', format.review(id, sha, verdict, session, code), '', body, '', '## 檢查結果', '', check ?? '這次沒有跑完整檢查。'].join('\n');
+export function reviewComment({ id, sha, verdict, session, code, body, check, gates = [] }) {
+  return [`## 審查結論`, '', format.review(id, sha, verdict, session, code), ...gates, '', body, '', '## 檢查結果', '', check ?? '這次沒有跑完整檢查。'].join('\n');
 }
 
 export async function main(argv, env = process.env) {
@@ -110,7 +133,7 @@ export async function main(argv, env = process.env) {
   const args = [];
   for (let i = 0; i < argv.length; i += 1) {
     if (!argv[i].startsWith('--')) { args.push(argv[i]); continue; }
-    if (!['--id', '--body-file', '--sha', '--check-file', '--code-file'].includes(argv[i]) || argv[i + 1] === undefined) throw new Usage(`不認得的旗標：${argv[i]}`);
+    if (!['--id', '--body-file', '--sha', '--check-file', '--code-file', '--owner-gate', '--owner-gate-reason', '--file-gates'].includes(argv[i]) || argv[i + 1] === undefined) throw new Usage(`不認得的旗標：${argv[i]}`);
     flags[argv[i].slice(2)] = argv[i += 1];
   }
   const [command, n, id, ...rest] = args;
@@ -128,20 +151,26 @@ export async function main(argv, env = process.env) {
     console.log(stop ? `STOP ${stop}` : text);
     return stop ? 4 : 0;
   }
+  const held = readRole();
+  const mine = held?.id === id && held.session === session;
   if (command === 'result' && rest.length === 1 && ['done', 'owner', 'blocked'].includes(rest[0]) && (flags.sha === undefined || isSha(flags.sha))) {
+    if (!mine || held.issue !== Number(n)) { console.log(`STOP not-mine ${id}`); return 4; }
     post(Number(n), `${format.result(id, rest[0], session, flags.sha)}\n\n${bodyFrom(flags['body-file'])}`);
     console.log(`REPORTED ${id} ${rest[0]}`);
     return 0;
   }
   if (command === 'review' && rest.length === 2 && isSha(rest[0]) && ['pass', 'fix'].includes(rest[1])) {
     const [sha, verdict] = rest;
+    if (!mine || held.role !== 'review' || held.pr !== Number(n) || held.sha !== sha) { console.log(`STOP not-my-review ${id}`); return 4; }
     let check;
     if (flags['check-file']) {
       check = parse.check(readFileSync(flags['check-file'], 'utf8'))?.raw;
       if (!check) throw new Usage('--check-file 沒有恰好一行 CLOUD_CHECK');
     }
+    const read = path => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { throw new Usage('--file-gates 不是 JSON'); } };
+    const gates = gateLines({ verdict, owner: flags['owner-gate'], reason: flags['owner-gate-reason'], gates: flags['file-gates'] && read(flags['file-gates']), files: held.files ?? [] });
     const code = flags['code-file'] && readFileSync(flags['code-file'], 'utf8').trim();
-    post(Number(n), reviewComment({ id, sha, verdict, session, code, body: bodyFrom(flags['body-file']), check }));
+    post(Number(n), reviewComment({ id, sha, verdict, session, code, body: bodyFrom(flags['body-file']), check, gates }));
     console.log(`REVIEWED ${id} ${sha} ${verdict}`);
     return 0;
   }

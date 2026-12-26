@@ -15,10 +15,12 @@ export function questionParts(body) {
 
 const OPTION_TEXT = {
   retry: '再試一輪（修正與重試的次數重新計算）', drop: '這張不交給雲端做（拿掉 cloud 標籤，回到本機流程）', resume: '恢復運作',
-  merge: '同意合併這一版', revise: '退回修正（把要改的寫在回答的說明裡）',
+  merge: '同意合併這一版（由外部工具核對同一個 commit 後合併，你也可以自己按）', revise: '退回修正（把要改的寫在回答的說明裡）',
 };
 const REASONS = [
   [/^merge$/, () => ['PR 的檢查與獨立審查都通過了。', '要不要合併這一版？', 'merge']],
+  [/^owner-gate$/, () => ['PR 的檢查與獨立審查都通過了，但有下面這些要由擁有者決定的改動。', '要不要合併這一版？', undefined]],
+  [/^gates-missing$/, () => ['審查做了兩次，都沒有照格式寫出有沒有放寬規則。', '要再試一輪，還是不交給雲端？', 'retry']],
   [/^question-/, () => ['雲端工作遇到只有擁有者能決定的事。', '見下面的提問。', undefined]],
   [/^fix-limit-(.*)$/, m => [`修正已達上限，PR 仍沒過（${m[1]}）。`, '要再試一輪，還是不交給雲端？', 'drop']],
   [/^update-limit$/, () => ['分支一直落後主線，更新已達上限。', '要再試一輪，還是不交給雲端？', 'retry']],
@@ -27,7 +29,6 @@ const REASONS = [
   [/^repeated-failures$/, () => ['這張單的雲端工作連續失敗 3 次。', '要再試一輪，還是不交給雲端？', 'drop']],
   [/^refine-limit$/, () => ['整理了兩次，仍沒有標成可以開工。', '要再試一輪，還是不交給雲端？', 'drop']],
   [/^ready-for-human$/, () => ['這張單標了要由人處理或還缺資料。', '補上資料或決定後要不要繼續？', 'retry']],
-  [/^merge-refused$/, () => ['GitHub 拒絕合併這一版。', '看過原因後要再試一輪，還是不交給雲端？', 'retry']],
   [/^pr-closed-(\d+)$/, m => [`PR #${m[1]} 沒有合併就關掉了。`, '要重做，還是不交給雲端？', 'drop']],
   [/^failures-(\d+)$/, m => [`連續 ${m[1]} 個雲端工作失敗，整條已停下。`, '看過原因後，要不要恢復？', 'resume']],
   [/^start-refused-([\w-]+)$/, m => [`啟動雲端工作被拒絕（${m[1]}），整條已停下。可能是額度用完、鑰匙失效或 routine 暫停。`, '處理完原因後，要不要恢復？', 'resume']],
@@ -59,18 +60,24 @@ export function requestBody(step) {
   if (step.kind === 'merge') {
     const { review } = facts;
     lines.push('', '### 佐證', `- 實作 session：${facts.work}`, `- 審查 session：${review.session}`, `- 審查對的 SHA：${review.dispatch.sha}`, `- 審查留言：${review.url}`);
-    if (pr.checks) lines.push(`- 檢查結果：${pr.checks.state === 'untrusted' ? '這個 PR 改了（或無法確認有沒有改）GitHub 流程檔，檢查跑的可能是它自己改過的版本，不能當證據' : pr.checks.evidence.join('；')}`, '- 檢查紀錄 SHA-256：（GitHub Actions 的紀錄，見上面的連結）');
+    if (pr.checks) lines.push(`- 檢查結果：${pr.checks.state === 'untrusted' ? '這個 PR 改了（或無法確認有沒有改）GitHub 流程檔或檢查入口，檢查跑的可能是它自己改過的版本，不能單獨當證據' : pr.checks.evidence.join('；')}`, '- 檢查紀錄 SHA-256：（GitHub Actions 的紀錄，見上面的連結）');
     else lines.push(`- 檢查結果：\`${review.check.raw.replaceAll('`', "'")}\``, `- 檢查紀錄 SHA-256：${review.check.log}`);
-    if (facts.protectedHits.length) lines.push('', '### 碰到的保護檔案（一定要由擁有者親自合併）', ...facts.protectedHits.slice(0, 50).map(path => `- \`${path.replaceAll('`', "'")}\``));
+    const list = items => items.slice(0, 50).map(text => `- \`${text.replaceAll('`', "'").replaceAll('\n', ' ')}\``);
+    if (facts.asks.length) lines.push('', '### 要由擁有者決定的改動', ...list(facts.asks));
+    if (pr.protectedHits.length) lines.push('', '### 碰到的保護檔案', ...list(pr.protectedHits));
     lines.push('', 'session 連結是雲端工作自己報的，總管只核對了格式、先後與兩者不同。');
   }
   lines.push('', `回答方式：在這張單留言 \`CLOUD_ANSWER ${step.id} <選項>\` 加一行說明，再拿掉 \`needs-owner\` 標籤。只有上面這個代號有效；PR 有新的 commit 就要重問。`);
   return lines.join('\n');
 }
 
+/** PR 上的「可以合併」留言；state 是 void 時表示不可再合併。 */
+export const readyBody = r => `${format.ready(r)}\n\n${r.state === 'void' ? '這一則作廢：PR 有新版本、審查不再成立，或整條已停下。不要合併。'
+  : `檢查與獨立審查都通過${r.by === 'owner' ? '，擁有者也同意了' : ''}。外部工具合併前要再核對：PR 最新的 commit 等於上面的 sha、總開關沒有 \`cloud-stop\`、設定的 \`enabled\` 還是 \`true\`。`}`;
+
 export const voidBody = request => `${format.request({ ...request, state: 'void' })}\n\n情況已改變，這個請求（${request.id}）作廢，不用回答。`;
 
 const MODE = { new: '實作', fix: '修正', update: '跟上主線' };
 const ROLE = { refine: '整理需求', work: '實作', review: '獨立審查', retro: '回顧' };
-export const dispatchBody = d => `${format.dispatch(d)}\n\n派工：${d.mode ? MODE[d.mode] : ROLE[d.role]}。規則在 \`scripts/cloud/roles/${d.role}.md\`。${d.reason ? `原因代碼：\`${d.reason}\`。` : ''}`;
+export const dispatchBody = d => `${format.dispatch(d)}\n\n派工：${d.mode ? MODE[d.mode] : ROLE[d.role]}。規則在 \`scripts/cloud/roles/${d.role}.md\`。${d.reason ? `原因代碼：\`${d.reason}\`。` : ''}${d.files?.length ? `\n\n通過時每個檔都要寫一行 \`file_gate\`（共 ${d.files.length} 個）：\n\n${d.files.slice(0, 300).map(format.protectedFile).join('\n')}` : ''}`;
 export const settledBody = (id, outcome, reason) => `${format.settled(id, outcome, reason)}\n\n這次派工已結束（${{ ok: '完成', owner: '有事要問擁有者', failed: '失敗', lost: '沒有人接手，會再派一次', cancelled: '取消' }[outcome]}：${reason}）。`;

@@ -17,9 +17,8 @@ export async function commitProblem(gh, commit, { base, mergeMode }) {
   const pr = await gh.get(`/pulls/${found.number}`);
   if (pr.merged_by?.type === 'User') return null;
   if (pr.merged_by?.login !== BOT_LOGIN || mergeMode !== 'auto') return 'merged-by-bot';
-  const issue = pr.head.ref.match(/^cloud\/issue-(\d+)$/)?.[1];
-  if (!issue || pr.head.repo?.full_name !== gh.repo) return 'not-cloud-pr';
-  const record = (await gh.list(`/issues/${issue}/comments`)).some(comment => isBot({ login: comment.user.login, type: comment.user.type })
+  if (!/^cloud\/issue-\d+$/.test(pr.head.ref) || pr.head.repo?.full_name !== gh.repo) return 'not-cloud-pr';
+  const record = (await gh.list(`/issues/${pr.number}/comments`)).some(comment => isBot({ login: comment.user.login, type: comment.user.type })
     && (({ pr: number, sha } = {}) => number === pr.number && sha === pr.head.sha)(parse.merge(comment.body) ?? undefined));
   return record ? null : 'no-merge-record';
 }
