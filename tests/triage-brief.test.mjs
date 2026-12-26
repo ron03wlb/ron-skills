@@ -16,7 +16,23 @@ const entry = (text, name) => {
 // macOS 沒有 timeout、主 checkout 寫入防護這些 repo 專屬事實常漏。改成 adapter 的 **Triage brief** 條目提供範本，SKILL 的 Pick 指向它（不做 pilot-brief.mjs）。
 test('issue-pilot SKILL 的 Pick：子代理細化 needs-triage 時從 adapter 的 Triage brief 條目起頭', () => {
   const pick = read('skills/engineering/issue-pilot/SKILL.md').split('\n').find(line => line.startsWith('5. **Pick.**'));
-  assert.match(pick, /refine any `needs-triage` member per the adapter before dispatching it; when a subagent does the refining, start its prompt from the adapter's Pilot \*\*Triage brief\*\* entry when it has one/);
+  assert.match(pick, /still `needs-triage` is refined per \[Refine\]\(#refine\) before it is dispatched/);
+  const text = read('skills/engineering/issue-pilot/SKILL.md');
+  const refine = text.slice(text.indexOf('## Refine'), text.indexOf('## Stops'));
+  assert.match(refine, /its prompt starting from the adapter's Pilot \*\*Triage brief\*\* entry when it has one/);
+});
+
+// #1098：一直有 ready 單時 needs-triage 沒人碰。細化不等 Pick 的名額，暫停時不做，關單要有證據與授權。
+test('issue-pilot SKILL：印 POOL_TRIAGE 的那一輪就細化，在名額判斷之前；Refine 先擋暫停、再記次數、才派子代理', () => {
+  const text = read('skills/engineering/issue-pilot/SKILL.md');
+  const pick = text.split('\n').find(line => line.startsWith('5. **Pick.**'));
+  const order = (body, ...parts) => parts.map(part => body.indexOf(part)).reduce((last, at, i) => {
+    assert.ok(at > last, `${parts[i]} 缺少或順序不對`);
+    return at;
+  }, -1);
+  order(pick, '`POOL_TRIAGE <n>...`', 'whether or not a worker slot is free', 'when workers in flight are below the cap');
+  const refine = text.slice(text.indexOf('## Refine'), text.indexOf('## Stops'));
+  order(refine, '`PAUSED` or `MAIN_PAUSED`', '--triage-start', 'Spawn one background subagent', 'Permission first', 'Only when nothing is missing', 'to the new one and close it');
 });
 
 test('pilot adapter 骨架：ADAPTER.md 的 Pilot 條目清單有 Triage brief，PILOT-ROUND-TEMPLATE 有整條範本，placeholder 都在 PILOT-TEMPLATE 註解說明', () => {

@@ -2093,7 +2093,7 @@ test('--skip-labels 的單不進 POOL_READY、POOL_TRIAGE，也不算「最後�
   assert.deepEqual(poolOutput(skipped), ['POOL_READY 80']);
   const plain = probe();
   assert.deepEqual(lines(plain), ['DEPS_PROSE 80 last new #81 #82']);
-  assert.deepEqual(poolOutput(plain), ['POOL_READY 80 81']);
+  assert.deepEqual(poolOutput(plain), ['POOL_READY 80 81', 'POOL_TRIAGE 82']);
 });
 
 test('--skip-labels 沒給值時印用法、exit 2', t => {
@@ -2154,9 +2154,83 @@ test('gh 失敗時不印 UNBLOCKED，其他行照印', t => {
   assert.ok(!out.some(line => line.startsWith('UNBLOCKED')), out.join('\n'));
 });
 
-test('有 ready 單時不印 POOL_TRIAGE', t => {
-  const { probe } = fixture(t, { issues: [issue(5, '', { labels: ['needs-triage'] }), issue(6, '')] });
-  assert.deepEqual(poolOutput(probe()), ['POOL_READY 6']);
+// #1098：一直有 ready 單時 needs-triage 從不列出，約 24 小時積到 27 張。
+const triageAged = (n, hours, extra = {}) => ({ ...issue(n, '', { labels: ['needs-triage'] }), createdAt: new Date(Date.now() - hours * 3600_000).toISOString(), ...extra });
+const triageOutput = result => result.stdout.split('\n').filter(line => /^(POOL_|TRIAGE_)/.test(line));
+
+test('有 ready 單：needs-triage 滿 5 張，或有一張放了 24 小時以上，才多印 POOL_TRIAGE（#1098）', t => {
+  const run = (...issues) => triageOutput(fixture(t, { issues: [issue(60, ''), ...issues] }).probe());
+  const fresh = count => Array.from({ length: count }, (_, i) => triageAged(i + 1, 1));
+  assert.deepEqual(run(...fresh(5)), ['POOL_READY 60', 'POOL_TRIAGE 1 2 3 4 5']);
+  assert.deepEqual(run(...fresh(4)), ['POOL_READY 60']);
+  assert.deepEqual(run(triageAged(1, 25)), ['POOL_READY 60', 'POOL_TRIAGE 1']);
+});
+
+test('有 ready 單：batch 成員、已認領、被 skip label 排除的 needs-triage 不列，也不算進門檻（#1098）', t => {
+  const claimed = { assignees: { nodes: [{ login: 'someone' }] }, comments: { nodes: [{ createdAt: new Date().toISOString() }] } };
+  const skipped = { labels: { nodes: [{ name: 'needs-triage' }, { name: 'ci-report' }] } };
+  const { probe, batch } = fixture(t, { issues: [issue(60, ''), triageAged(1, 30), triageAged(2, 30, claimed), triageAged(3, 30, skipped), triageAged(4, 1)] });
+  batch('1', 'dispatched 2026-11-20T10:00:00+08:00', [{ n: 1, state: 'stop' }]);
+  assert.deepEqual(triageOutput(probe({ args: ['--skip-labels', 'ci-report'] })), ['POOL_READY 60']);
+});
+
+test('PAUSED 或 main 暫停時不印 POOL_TRIAGE、TRIAGE_STUCK，--triage-start 也不記（#1098）', t => {
+  const { probe, pilot, repo } = fixture(t, { issues: [issue(60, ''), triageAged(1, 30), triageAged(2, 30)] });
+  writeFileSync(join(pilot, 'triage.json'), JSON.stringify({ 2: { tries: 2, at: new Date(Date.now() - 25 * 3600_000).toISOString() } }));
+  assert.deepEqual(triageOutput(probe()), ['POOL_READY 60', 'POOL_TRIAGE 1', 'TRIAGE_STUCK 2']);
+  writeFileSync(join(pilot, 'main-paused'), JSON.stringify({ reason: 'owner', until: '2999-01-01' }));
+  assert.deepEqual(triageOutput(probe()), ['POOL_READY 60']);
+  // 沒有待推的 batch 時 probe 不印 MAIN_PAUSED，所以 --triage-start 自己也要擋。
+  const start = () => spawnSync(process.execPath, [script, repo, '--triage-start', '1'], { encoding: 'utf8' }).stdout;
+  const before = readFileSync(join(pilot, 'triage.json'), 'utf8');
+  assert.equal(start(), 'MAIN_PAUSED owner until 2999-01-01\n');
+  rmSync(join(pilot, 'main-paused'));
+  writeFileSync(join(pilot, 'hold'), PAUSE_HOLD);
+  assert.deepEqual(triageOutput(probe()), []);
+  assert.equal(start(), 'PAUSED owner 暫停：先收 retro 1127a\n');
+  assert.equal(readFileSync(join(pilot, 'triage.json'), 'utf8'), before);
+});
+
+test('--triage-start 記過的單 24 小時內不再列；第二次之後改印 TRIAGE_STUCK；--triage-clear 重新算（#1098）', t => {
+  const { probe, pilot, repo } = fixture(t, { issues: [triageAged(1, 30), triageAged(2, 30)] });
+  const log = join(pilot, 'triage.json');
+  const triage = (...args) => spawnSync(process.execPath, [script, repo, ...args], { encoding: 'utf8' });
+  const age = () => {
+    const rows = JSON.parse(readFileSync(log, 'utf8'));
+    for (const row of Object.values(rows)) row.at = new Date(Date.parse(row.at) - 25 * 3600_000).toISOString();
+    writeFileSync(log, JSON.stringify(rows));
+  };
+  assert.equal(triage('--triage-start', '1').stdout, 'TRIAGE_STARTED 1\n');
+  assert.deepEqual(triageOutput(probe()), ['POOL_TRIAGE 2']);
+  assert.equal(triage('--triage-start', '1,2').stdout, 'TRIAGE_STARTED 2\nTRIAGE_SKIPPED 1\n');
+  assert.deepEqual(triageOutput(probe()), ['POOL_EMPTY']);
+  age();
+  assert.deepEqual(triageOutput(probe()), ['POOL_TRIAGE 1 2']);
+  assert.equal(triage('--triage-start', '1').stdout, 'TRIAGE_STARTED 1\n');
+  age();
+  assert.deepEqual(triageOutput(probe()), ['POOL_TRIAGE 2', 'TRIAGE_STUCK 1']);
+  assert.equal(triage('--triage-start', '1').stdout, 'TRIAGE_SKIPPED 1\n');
+  assert.equal(triage('--triage-clear', '1').stdout, 'TRIAGE_CLEARED 1\n');
+  assert.deepEqual(triageOutput(probe()), ['POOL_TRIAGE 1 2']);
+  for (const args of [['--triage-start'], ['--triage-start', 'x'], ['--triage-start', '1', '--apply']]) assert.equal(triage(...args).status, 2, args.join(' '));
+});
+
+test('--apply 刪掉已離開 needs-triage 的細化記錄；不帶 --apply 或 gh 失敗時不動；記錄檔壞掉當成沒有（#1098）', t => {
+  const at = new Date().toISOString();
+  const rows = { 1: { tries: 1, at }, 9: { tries: 2, at } };
+  const { probe, pilot } = fixture(t, { issues: [triageAged(1, 30), triageAged(3, 30), issue(9, '', { labels: ['needs-info'] })] });
+  const log = join(pilot, 'triage.json');
+  writeFileSync(log, JSON.stringify(rows));
+  probe();
+  assert.deepEqual(JSON.parse(readFileSync(log, 'utf8')), rows);
+  assert.equal(probe({ args: ['--apply'] }).status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(log, 'utf8')), { 1: rows[1] });
+  writeFileSync(log, '{');
+  assert.deepEqual(triageOutput(probe()), ['POOL_TRIAGE 1 3']);
+  const failed = fixture(t, { issues: null });
+  writeFileSync(join(failed.pilot, 'triage.json'), JSON.stringify(rows));
+  failed.probe({ args: ['--apply'] });
+  assert.deepEqual(JSON.parse(readFileSync(join(failed.pilot, 'triage.json'), 'utf8')), rows);
 });
 
 test('有 ready 單時印 POOL_READY <n>...：照 issue-pool 的排序，略過開著的 batch checkpoint 裡的 Issue', t => {
@@ -3619,7 +3693,7 @@ for (const [name, hold] of [['沒有 hold', undefined], ['一般 hold（無 kind
     const out = result.stdout.split('\n');
     assert.equal(out.includes('HOLD'), hold !== undefined);
     assert.ok(!out.some(line => line.startsWith('PAUSED')), result.stdout);
-    assert.deepEqual(pickDispatch(out), ['POOL_READY 5', 'UNPARK 94']);
+    assert.deepEqual(pickDispatch(out), ['POOL_READY 5', 'POOL_TRIAGE 6', 'UNPARK 94']);
   });
 }
 

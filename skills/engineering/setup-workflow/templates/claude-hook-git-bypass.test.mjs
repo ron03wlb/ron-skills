@@ -2388,8 +2388,9 @@ for (const [label, change, message] of [
   });
 }
 
-test('底線跑不完的 100 KB 指令在上限內拒絕，不等到 hook 逾時', () => {
-  const { status, stderr } = hook(JSON.stringify({ tool_input: { command: `x ${'-e "a" '.repeat(14_000)}` } }));
+// 長度要遠超過 3 秒跑得完的量：100 KB 在舊版約 3 秒，機器快一點就跑完、照判定放行（2.9 秒時失敗過）。
+test('底線跑不完的 200 KB 指令在上限內拒絕，不等到 hook 逾時', () => {
+  const { status, stderr } = hook(JSON.stringify({ tool_input: { command: `x ${'-e "a" '.repeat(28_000)}` } }));
   assert.equal(status, 2);
   assert.match(stderr, /3 秒內沒有跑完.*Write/);
 });

@@ -136,6 +136,15 @@ test('OVERLAP 新出現、檔數變：不喚醒；同一輪別的新行仍喚醒
 });
 
 // #975：`RETRO_RUNNING … stuck=<h>` 的 stuck 小時數也是隨時間自己變動的數字，不能讓 4.9h → 5.0h 每約 5 分鐘 WAKE 一次。
+test('POOL_TRIAGE 第一次出現醒一次；單號沒變、變少或換順序都不醒，多一張才醒（#1098）', t => {
+  const at = numbers => ({ lines: ['POOL_READY 60', ...(numbers ? [`POOL_TRIAGE ${numbers}`] : [])] });
+  const wait = (before, after, seconds) => fixture(t, [at(before), at(after)]).run(['--max-wait', seconds]).stdout;
+  assert.equal(wait('', '1 2 3 4 5', '30'), 'WAKE probe POOL_TRIAGE 1 2 3 4 5\n');
+  assert.equal(wait('1 2 3 4 5', '2 3 4 5 6', '30'), 'WAKE probe POOL_TRIAGE 2 3 4 5 6\n');
+  // 上限極短時剛好比對一次。
+  for (const after of ['1 2 3 4 5', '5 1 2 3', '']) assert.equal(wait('1 2 3 4 5', after, '0.001'), 'IDLE_TIMEOUT 0.001\n', after);
+});
+
 test('RETRO_RUNNING 只差 stuck=<h>：不算新行；基準沒有 stuck= 而現在有仍 WAKE（#975）', t => {
   const base = ['RETRO_RUNNING term_x 4 oldest=13.2h stuck=4.9h → 讀'];
   const later = ['RETRO_RUNNING term_x 4 oldest=13.3h stuck=5.0h → 讀'];
