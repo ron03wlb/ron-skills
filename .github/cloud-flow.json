@@ -1,5 +1,5 @@
 {
-  "enabled": false,
+  "enabled": true,
   "merge_mode": "human",
   "checks_mode": "github",
   "start_mode": "label",
@@ -43,5 +43,5 @@
     "pstack-skills.txt"
   ],
   "needs_mac_paths": [],
-  "control_issue": null
+  "control_issue": 1110
 }
