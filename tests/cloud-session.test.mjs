@@ -481,7 +481,7 @@ test('流程檔：只有 api job 拿得到 secrets，而且只在 main', () => {
 test('本 repo 的設定：有效；啟用時一定有總開關 Issue', () => {
   const { config: own, errors } = parseConfig(readFileSync(new URL('../.github/cloud-flow.json', import.meta.url), 'utf8'));
   assert.deepEqual(errors, []);
-  assert.deepEqual([own.merge_mode, own.start_mode], ['human', 'label']);
+  assert.deepEqual([own.merge_mode, own.start_mode], ['auto', 'label']);
   assert.ok(!own.enabled || own.control_issue !== null, 'enabled 是 true 時要有 control_issue');
 });
 test('角色檔：每個角色都有，提到的腳本都在', () => {
