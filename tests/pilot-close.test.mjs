@@ -12,7 +12,8 @@ const GH_SAMPLES = Object.fromEntries(['issue-view', 'issue', 'issue-parent', 'i
 
 const script = new URL('../scripts/pilot-close.mjs', import.meta.url).pathname;
 // pre-commit hook 匯出 GIT_DIR 等變數；繼承下去，腳本的 git 會指回本 repo 而不是 fixture。
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+// CLAUDE_CODE_REMOTE、GH_TRACKER_REST：gh-tracker.mjs 看到就改走 REST，假 gh 只認得 `gh issue …`（#1116）。
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_') && !['CLAUDE_CODE_REMOTE', 'GH_TRACKER_REST'].includes(key)));
 const git = (cwd, ...args) => {
   const result = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8', env });
   assert.equal(result.status, 0, result.stderr);

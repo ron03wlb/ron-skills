@@ -8,7 +8,8 @@ import '../../skills/engineering/setup-workflow/templates/test/isolate-heavy-slo
 
 // CLAUDE_CODE_SESSION_ID 等：在 Claude Code 裡跑測試時 pilot-probe 會讀到這個 session 的 transcript，
 // context 超過門檻就多印 HANDOFF_DUE（#663）；要測 context 的測試自己用 PILOT_TRANSCRIPT 指到 fixture。
-const SESSION_KEYS = ['CLAUDE_CODE_SESSION_ID', 'CLAUDE_CONFIG_DIR', 'PILOT_TRANSCRIPT'];
+// CLAUDE_CODE_REMOTE、GH_TRACKER_REST：gh-tracker.mjs 看到就改走 REST，假 gh 只認得 `gh issue …`（#1116）。
+const SESSION_KEYS = ['CLAUDE_CODE_SESSION_ID', 'CLAUDE_CONFIG_DIR', 'PILOT_TRANSCRIPT', 'CLAUDE_CODE_REMOTE', 'GH_TRACKER_REST'];
 
 export const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_') && !SESSION_KEYS.includes(key))),
