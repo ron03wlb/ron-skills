@@ -1,6 +1,6 @@
 {
   "enabled": true,
-  "merge_mode": "human",
+  "merge_mode": "auto",
   "checks_mode": "github",
   "start_mode": "label",
   "check_command": ["bin/check", "--upstream"],

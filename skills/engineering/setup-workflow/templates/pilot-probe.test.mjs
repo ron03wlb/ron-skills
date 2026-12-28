@@ -17,7 +17,8 @@ import { ALWAYS_LINES, applyResults, changedUnits, externalFixLines, parseBatch,
 const script = new URL('./pilot-probe.mjs', import.meta.url).pathname;
 // pre-commit hook 匯出的 GIT_DIR 等會讓暫存 repo 的 git 指令寫到本 repo。
 // CLAUDE_CODE_SESSION_ID 等：在 Claude Code 裡跑測試時 probe 會讀到這個 session 的 transcript（HANDOFF_CONTEXT），測試自己給。
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_') && !['CLAUDE_CODE_SESSION_ID', 'CLAUDE_CONFIG_DIR', 'PILOT_TRANSCRIPT'].includes(key)));
+// CLAUDE_CODE_REMOTE、GH_TRACKER_REST：gh-tracker.mjs 看到就改走 REST，假 gh 只認得 `gh issue …`（#1116）。
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_') && !['CLAUDE_CODE_SESSION_ID', 'CLAUDE_CONFIG_DIR', 'PILOT_TRANSCRIPT', 'CLAUDE_CODE_REMOTE', 'GH_TRACKER_REST'].includes(key)));
 
 const ago = minutes => new Date(Date.now() - minutes * 60000).toISOString();
 const SHA = 'a'.repeat(40);
