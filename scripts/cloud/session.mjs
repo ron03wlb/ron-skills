@@ -14,7 +14,7 @@
 //       node scripts/cloud/session.mjs checked <pr> <d-…> <sha> --check-file <verify.mjs 的輸出>
 //         只有接手檢查派工的 session 能用：把完整檢查的結果貼在 PR，沒過也照貼。
 //       node scripts/cloud/session.mjs trailer     印這個 session 的 commit trailer（Claude-Session: <連結>）
-// result 的內文：合併工作只留固定格式的結果行，blocked 拿掉網址、本機路徑與 git 的原始輸出（lib/public.mjs）。
+// result 的內文：合併工作只留固定格式的結果行，blocked 拿掉網址、本機路徑與 git 的原始輸出；其他結果與審查留言拿掉鑰匙與信箱（lib/public.mjs）。
 // result、review 與 checked 的留言最後附 CLOUD_USAGE：這個 session 到這時用的 token，只有數字；讀不到寫 unknown，不影響回報（lib/usage.mjs）。
 // session 連結取自 CLAUDE_CODE_REMOTE_SESSION_ID；不在雲端 session 裡時 exit 2。exit：0 完成、2 用法錯誤、4 STOP、1 gh 失敗。
 import { spawnSync } from 'node:child_process';
@@ -23,7 +23,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { readRole, writeRole } from './lib/role-lock.mjs';
 import { CONFIG_PATH, LABELS, parseConfig } from './lib/config.mjs';
-import { mergeReport, scrub } from './lib/public.mjs';
+import { mergeReport, redact, scrub } from './lib/public.mjs';
 import { sessionUsage, usageLines } from './lib/usage.mjs';
 import { format, isCoordinator, isDispatchId, isOwner, isSession, isSha, parse } from './lib/protocol.mjs';
 
@@ -138,7 +138,7 @@ function findings(n, id) {
 }
 
 /** 內文自己寫了固定格式行時不送：那會讓總管讀到兩行而整則作廢，或冒充別的訊息。 */
-function bodyFrom(file, clean = text => text) {
+function bodyFrom(file, clean = redact) {
   if (!file) throw new Usage('要 --body-file');
   const body = clean(readFileSync(file, 'utf8')).trim();
   if (!body) throw new Usage('--body-file 是空的');
@@ -157,7 +157,7 @@ export function gateLines({ verdict, owner, reason, gates, files }) {
   if (new Set(paths).size !== paths.length) throw new Usage('--file-gates 同一個檔寫了兩次');
   const missing = files.filter(path => !paths.includes(path.normalize('NFC')));
   if (verdict === 'pass' && missing.length) throw new Usage(`--file-gates 漏了保護檔案：${missing.join('、')}`);
-  return [format.ownerGate(owner, reason.trim()), ...list.map(item => format.fileGate(item.path, item.verdict, item.reason.trim()))];
+  return [format.ownerGate(owner, redact(reason.trim())), ...list.map(item => format.fileGate(item.path, item.verdict, redact(item.reason.trim())))];
 }
 
 /** verify.mjs 輸出檔裡的 CLOUD_CHECK 行。 */
@@ -200,7 +200,7 @@ export async function main(argv, env = process.env) {
   if (command === 'result' && rest.length === 1 && ['done', 'owner', 'blocked'].includes(rest[0]) && (flags.sha === undefined || isSha(flags.sha))) {
     if (!mine || held.issue !== Number(n)) { console.log(`STOP not-mine ${id}`); return 4; }
     // 合併工作和做不到的回報最容易貼進指令的原始輸出；留言是公開的，由程式拿掉，不靠角色檔。
-    const body = bodyFrom(flags['body-file'], held.role === 'merge' ? mergeReport : rest[0] === 'blocked' ? scrub : text => text);
+    const body = bodyFrom(flags['body-file'], held.role === 'merge' ? mergeReport : rest[0] === 'blocked' ? scrub : redact);
     post(Number(n), `${format.result(id, rest[0], session, flags.sha)}\n\n${body}\n\n${usageLines(held, sessionUsage(env))}`);
     console.log(`REPORTED ${id} ${rest[0]}`);
     return 0;

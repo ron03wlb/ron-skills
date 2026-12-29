@@ -14,7 +14,7 @@ import { ROLES, format, parse } from '../scripts/cloud/lib/protocol.mjs';
 import { dispatchBody } from '../scripts/cloud/lib/render.mjs';
 import { sessionUsage, usageLines } from '../scripts/cloud/lib/usage.mjs';
 import { currentDispatch } from '../scripts/cloud/session.mjs';
-import { mergeReport, scrub } from '../scripts/cloud/lib/public.mjs';
+import { mergeReport, redact, scrub } from '../scripts/cloud/lib/public.mjs';
 import { REAPER, checkEnv, conclude, unexpectedSkips, usablePath, verify } from '../scripts/cloud/verify.mjs';
 import { env, git, write } from './helpers/git-fixture.mjs';
 
@@ -262,6 +262,30 @@ const RAW = [
   'git push 失敗', `fatal: unable to access 'https://${at('user', 'proxy.internal')}:3128/acme/demo.git/': 403`, 'remote: Permission denied', ' ! [remote rejected] x -> y', 'To https://github.com/acme/demo.git',
   `看 http://10.0.0.5:3128/x 或 10.0.0.5:3128，還有 ${at('git', 'host.internal')}:acme/demo.git`, "ENOENT: open '/root/.claude/settings.json'", '在/home/ubuntu/工作/repo，或 ~/repo/x 裡',
 ].join('\n');
+/** 鑰匙與信箱：分開組字串，個資檢查才不會當成真的。每項是 [原文, 不能留下的部分]。 */
+const long = 'Zz9'.repeat(12);
+const KEYS = [
+  ...['ghp', 'gho', 'ghs', 'github_pat', 'sk-ant', 'xoxb', 'AKIA', 'AIza', 'glpat'].map(head => { const text = head + (/^(gh|git)/.test(head) ? '_' : /^A/.test(head) ? '' : '-') + long; return [text, long]; }),
+  [`eyJ${long}.${long}.${long}`, long], [`Authorization: Bearer ${long}`, long], [`"authorization": "token ${long}"`, long], [`bearer ${long}`, long],
+  [`API_KEY=${long}`, long], [`password: '${long}'`, long], [`https://x:${long}@github.com/a/b`, long], [`http://x:${long}@proxy:3128/a`, long], [`-----BEGIN RSA ${'PRIVATE'} KEY-----\n${long}\n${long}`, long],
+  [`寫信到 ${at('some.one', 'private-company.com')}。`, 'company'],
+];
+test('每種公開回報都拿掉鑰匙與信箱；連結、檔案位置與一般說明留著', () => {
+  for (const [text, hidden] of KEYS) for (const clean of [redact, scrub]) assert.ok(!clean(`前 ${text} 後`).includes(hidden), text.slice(0, 14));
+  const fine = `看 https://github.com/acme/demo/pull/9#issuecomment-1，src/a.mjs:3 的 token 沒檢查；actions/checkout@v4；/tmp/x；${SHA}\ntoken: 要換`;
+  assert.equal(redact(fine), fine);
+});
+test('blocked 的回報：主機、IPv6 與各種路徑寫法', () => {
+  const mac = ['', 'Users', 'me'].join('/');
+  for (const [text, hidden] of [
+    ['Could not resolve host: proxy.example.com', 'proxy'], ['getaddrinfo ENOTFOUND api.example.com', 'api'], ['connect ECONNREFUSED proxy.example.com:3128', 'proxy'], ['Failed to connect to proxy port 3128', 'proxy '], ['看 build.corp:8080', 'build'],
+    ['fe80::1', 'fe80'], ['連 [2001:db8::7]:3128', '2001'], ['2001:db8:0:0:0:0:0:7', '2001'], ['::1', '::1'],
+    ['在 /root 裡', 'root'], ['git -C/home/ubuntu/x status', 'ubuntu'], ['../../home/ubuntu/x', 'ubuntu'], [['C:', 'Users', 'me', 'x'].join('\\'), 'Users'], ['\\\\server\\share\\x', 'server'],
+    [`open '${mac}/my secret dir/x'`, 'secret'], [`${mac}/my\\ secret/x`, 'secret'], ['gh api repos/acme/private-thing/pulls', 'private-thing'],
+  ]) assert.ok(!scrub(text).includes(hidden), `${text} → ${scrub(text)}`);
+  const fine = '10:20:30 開始，src/a.mjs:12，docs/x.md，gh api repos/{owner}/{repo}/pulls，3/4，and/or';
+  assert.equal(scrub(fine), fine);
+});
 const PRIVATE = /proxy|internal|10\.0|denied|rejected|acme|root|ubuntu|工作|~|https?:/;
 test('公開的回報：拿掉網址、本機路徑與 git 的輸出，一般說明與 repo 內的路徑留著', () => {
   assert.doesNotMatch(scrub(RAW), PRIVATE);
@@ -288,6 +312,27 @@ test('session result：合併工作貼整份輸出、其他工作回報 blocked 
     assert.doesNotMatch(said, PRIVATE);
     assert.equal(/ENOENT/.test(said), role === 'work');
   }
+});
+test('session result done 與 review：內文和理由裡的鑰匙、信箱都不會貼出去', () => {
+  const file = join(temp, 'keys.md');
+  const text = KEYS.map(([item]) => item).join('\n');
+  writeFileSync(file, `看 src/a.mjs:3\n${text}`);
+  const HOME = newHome();
+  seed(dispatched);
+  assert.equal(run(['start', '7'], { HOME }).status, 0);
+  for (const outcome of ['done', 'owner']) {
+    assert.equal(run(['result', '7', ID, outcome, '--body-file', file], { HOME }).status, 0);
+    assert.match(posted().body, /src\/a\.mjs:3/);
+    assert.ok(!posted().body.includes(long) && !posted().body.includes('company'));
+  }
+  const own = newHome();
+  seed(reviewing(['bin/check']));
+  assert.equal(run(['start', '7'], { HOME: own }).status, 0);
+  const gates = join(temp, 'gates.json');
+  writeFileSync(gates, JSON.stringify([{ path: 'bin/check', verdict: 'none', reason: `bearer ${long}` }]));
+  const result = run(['review', '9', REVIEW_ID, SHA, 'pass', '--owner-gate', 'none', '--owner-gate-reason', `token=${long}`, '--file-gates', gates, '--body-file', file], { HOME: own });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(!posted().body.includes(long) && !posted().body.includes('company'));
 });
 test('總管出錯時印的訊息沒有網址與本機路徑', () => {
   const dir = join(temp, 'bin-bad');

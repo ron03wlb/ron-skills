@@ -465,6 +465,28 @@ test('雲端改回 actions：還沒有 PR 的，放開認領就重新派工；�
   assert.equal(full.active().length, 0);
 });
 
+test('外人的留言卡不住流程，也不占名額：認領、派工、接手、定時紀錄、停下的紀錄都不算', async () => {
+  for (const coordinator of ['actions', 'cloud']) {
+    const w = new World({ ...CLOUD, coordinator });
+    w.issue(7);
+    const id = 'd-20261228-aaaaaaaa';
+    const say = (n, body) => w.comment(n, body, 'mallory');
+    say(7, format.claim(7));
+    say(7, format.dispatch({ id, role: 'work', issue: 7, mode: 'new' }));
+    say(7, format.ack(id, session(1)));
+    say(CONTROL, `CLOUD_AUDIT_BAD ${'e'.repeat(40)}`);
+    for (let i = 0; i < 20; i += 1) {
+      say(CONTROL, format.tick({ id: `d-20261228-${String(i).padStart(8, '0')}`, session: session(50 + i), state: 'done' }));
+      say(CONTROL, format.dispatch({ id: `d-20261228-${String(i).padStart(8, 'b')}`, role: 'retro', issue: CONTROL }));
+    }
+    // 真的工作用同一個 session 連結：外人的紀錄若算數，這個 PR 會被當成雲端期間做的。
+    const pr = await w.implement(7);
+    await w.run();
+    assert.deepEqual(w.active().map(({ role, pr: on }) => [role, on]), [['review', pr.number]], `${coordinator}：${w.log.slice(-3).join(' | ')}`);
+    assert.deepEqual(manual(w, 7), []);
+  }
+});
+
 // ── 主線核對 ──
 test('雲端 PR 沒有總管的紀錄就進了主線：整條停下；一般 PR 由擁有者合併照舊合格', async () => {
   const { w, pr } = await toMerge();

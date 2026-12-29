@@ -10,19 +10,24 @@ export const LOCK_MS = 10 * 60_000;
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const MESSAGE = /^CLOUD_LOCK (held|free) (\S+) (\d+)$/;
 
-/** 錯誤訊息只寫哪個指令和 exit code：git 的原始輸出帶遠端網址、代理位址或本機路徑，可能被貼到公開的 Issue。 */
-const failed = (name, { status }) => `git ${name} 失敗（exit ${status ?? '-'}）`;
-
 export class Lock {
   /** owner：這次執行的 session；cwd：任何有 origin 的 clone。 */
-  constructor({ owner, cwd = process.cwd(), now = Date.now, env = process.env }) {
-    Object.assign(this, { cwd, now, env, id: `${owner}#${randomBytes(4).toString('hex')}`, tip: null });
+  constructor({ owner, cwd = process.cwd(), now = Date.now, env = process.env, note = console.error }) {
+    Object.assign(this, { cwd, now, env, note, id: `${owner}#${randomBytes(4).toString('hex')}`, tip: null });
   }
 
   git(args, input) { return spawnSync('git', ['-C', this.cwd, ...args], { encoding: 'utf8', input, env: { ...this.env, GIT_TERMINAL_PROMPT: '0' } }); }
+  /**
+   * 失敗的說明：訊息只寫哪個指令和 exit code，它可能被貼到公開的 Issue。git 的原始輸出帶網址或路徑，
+   * 另外每行加上 `git: ` 印在 stderr，只留在這個 session 自己的紀錄；lib/public.mjs 會拿掉這樣開頭的行。
+   */
+  failed(name, { status, stderr }) {
+    for (const line of (stderr ?? '').split('\n')) if (line.trim()) this.note(`git: ${line.trimEnd()}`);
+    return `git ${name} 失敗（exit ${status ?? '-'}）`;
+  }
   must(args, input) {
     const result = this.git(args, input);
-    if (result.status !== 0) throw new Error(failed(args.find(arg => /^[a-z]+(?:-[a-z]+)*$/.test(arg)), result));
+    if (result.status !== 0) throw new Error(this.failed(args.find(arg => /^[a-z]+(?:-[a-z]+)*$/.test(arg)), result));
     return result.stdout.trim();
   }
 
@@ -49,7 +54,7 @@ export class Lock {
       const tip = this.read()?.sha;
       if (tip === sha) break;
       if (tip !== parent) return false;
-      if (attempt === 3) throw new Error(`推不上 cloud/lock，試了 ${attempt} 次：${failed('push', pushed)}`);
+      if (attempt === 3) throw new Error(`推不上 cloud/lock，試了 ${attempt} 次：${this.failed('push', pushed)}`);
     }
     this.tip = sha;
     return true;
