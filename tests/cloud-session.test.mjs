@@ -18,10 +18,13 @@ import { mergeReport, redact, scrub } from '../scripts/cloud/lib/public.mjs';
 import { REAPER, checkEnv, conclude, unexpectedSkips, usablePath, verify } from '../scripts/cloud/verify.mjs';
 import { env, git, write } from './helpers/git-fixture.mjs';
 
-const SCRIPT = fileURLToPath(new URL('../scripts/cloud/session.mjs', import.meta.url));
 const HOOK = fileURLToPath(new URL('../scripts/cloud/claude-hook-protected.mjs', import.meta.url));
 const temp = mkdtempSync(join(realTmpdir(), 'cloud-session-'));
 after(() => rmSync(temp, { recursive: true, force: true }));
+// session.mjs 讀它自己所在 repo 的設定：在副本裡跑，設定固定，不受這個 repo 現在怎麼設影響。
+const SCRIPT = join(temp, 'own/scripts/cloud/session.mjs');
+cpSync(new URL('../scripts/cloud', import.meta.url), join(temp, 'own/scripts/cloud'), { recursive: true });
+write(join(temp, 'own'), { '.github/cloud-flow.json': JSON.stringify({ ...JSON.parse(readFileSync(new URL('../.github/cloud-flow.json', import.meta.url), 'utf8')), coordinator: 'actions', checks_mode: 'github' }) });
 const BOT = { login: 'github-actions[bot]', type: 'Bot' };
 const APP = { performed_via_github_app: { slug: 'claude', id: 1236702 } };
 const URL_A = 'https://claude.ai/code/session_AAAAAAAAAA';

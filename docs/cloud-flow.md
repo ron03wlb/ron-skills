@@ -146,7 +146,7 @@ CLOUD_USAGE <派工代號> role=<角色|tick> model=<模型> input=<n> cache_rea
 | --- | --- |
 | 有可信的結果，而且是 `pass` | `success` |
 | 結果是沒過、逾時、缺工具、有清單外的略過，或派工後超過 3 小時才貼 | `failure` |
-| 寫過 `success`，之後證據不成立了：留言被編輯或刪除、有第二個 session 接手 | `pending` |
+| 寫過 `success`，之後重跑一次，或證據不成立了（留言被編輯或刪除、有第二個 session 接手） | 下一次寫狀態時改成 `pending` |
 | 沒跑、結果對著別的 commit、剛推了新 commit | 沒有狀態，GitHub 一樣不給合併 |
 
 「可信」要全部成立：
@@ -155,7 +155,7 @@ CLOUD_USAGE <派工代號> role=<角色|tick> model=<模型> input=<n> cache_rea
 - 留言沒有被編輯；派工代號有效、沒有被兩個 session 接手；由接手的那個 session 回報。
 - 派工、結果和檢查紀錄都對著同一個 commit；檢查在派工之後才開始，派工後 3 小時內貼出結果。
 
-**舊的通過不會復活。** 只看最近一次有人接手的派工。狀態已經是 `failure` 或 `pending` 時，只有比它更新的通過才改得回來；把沒過的留言編輯或刪除，不會退回更早的通過。
+**舊的通過不會復活。** 只看最近一次派工，沒有人接手而收回的不算。這個 commit 已經通過又要重跑時，一派出就在 PR 留一則 `CLOUD_CHECK_RETRY` 叫醒流程檔，先把舊的通過改成 `pending`，約一分鐘內生效。狀態已經是 `failure` 或 `pending` 時，只有比它更新的通過才改得回來；把沒過的留言編輯或刪除，不會退回更早的通過。
 
 總管自己判斷審查與合併時用同一個來源規則。`start_mode` 是 `api` 時，審查改用審查代碼核對，不看 App 標記；核對要 `CLOUD_REVIEW_SECRET`，寫狀態的流程檔沒有這把鑰匙，所以 `api` 模式目前得不到 `success`，不能拿 `cloud-check` 當必要檢查。
 
@@ -163,6 +163,7 @@ CLOUD_USAGE <派工代號> role=<角色|tick> model=<模型> input=<n> cache_rea
 - **其他 PR（本機開的）**：用 `node scripts/cloud/request-check.mjs <pr>` 申請。它派一個[只跑檢查的雲端工作](../scripts/cloud/roles/check.md)，結果貼在 PR，本機不能自己說通過。`scripts/land.mjs` 發現缺這個狀態、或它是 `pending` 時會自己申請並等它，通常不必手動跑。申請前要先合入最新的主線。
 - 申請和其他雲端工作共用同時 1 個、每日上限和 `cloud-stop`。撞到上限時印 `CHECK_LIMIT` 並停下，不放寬。
 - 偶發的失敗要重跑：`node scripts/cloud/request-check.mjs <pr> --again`。
+- 上一次派工結束了卻沒有結果（工作做不到、逾時、沒有人接手）時，印 `CHECK_NO_RESULT` 和原因並停下，不自動重派：重派多半一樣，還會用掉名額、累積到整條停下。處理好再用 `--again`。
 - 結果貼了、狀態卻 10 分鐘還沒寫上去時，再申請一次會在 PR 留一則 `CLOUD_CHECK_RETRY` 叫醒寫狀態的流程檔（不是檢查結果，也不花雲端工作）。再 10 分鐘還是沒有，就印 `CHECK_NOT_WRITTEN` 停下：到 **Actions** 看 **Cloud check status** 的執行紀錄。
 - `scripts/land.mjs` 只認 commit 狀態型的 `cloud-check`，同名的 check run 不算。用雲端檢查的 repo，讀不到必要檢查清單時一直等到期限，不判定通過。
 
@@ -465,6 +466,8 @@ node scripts/cloud-sync.mjs <目標 repo 的 checkout> --signal "<目標的檢�
 
 - **session 連結是自己報的。** 總管只核對格式、先後，以及實作與審查的連結不同。`label` 模式沒有祕密代碼，擁有者決定讓它也能自動合併，代價是防不了存心冒充；合併紀錄會列出兩個 session、派工代號與 commit，供[事後核對](#事後核對)。
 - **`cloud-check` 防得了本機和弄錯，防不了雲端 session 存心造假。** 本機貼的結果沒有 Claude App 標記，不算；漏跑、對錯 commit、別人的留言也擋得住。但同一個帳號的另一個雲端 session 若存心照格式貼一份假的派工、接手與結果，就會通過。角色鎖只看得懂常見的指令寫法，把內容從標準輸入送進去，或用自己寫的 node、python 程式送出，都繞得過。
+- **本機用 Claude 的 GitHub 連接器留言時，GitHub 會不會也標成雲端的 Claude App，還沒驗證。** 目前沒有裝這個連接器。會的話，從那條路貼的假結果就擋不住，裝之前先實測。
+- **`cloud-check` 不是即時的。** 只有 PR 上出現、編輯或刪除含 `CLOUD_CHECK` 的留言時才重寫。第二個 session 接手，或接手、派工的留言被編輯或刪除，都不會自己叫醒它，要等下一次寫狀態時才反映。流程檔沒跑成時，舊的狀態也會留著。
 - **`log_sha256` 不能證明真的跑過檢查。** 程式只核對它的格式，完整紀錄沒有保存下來，沒有東西可以比對。
 - **必要檢查只認得「GitHub Actions 寫的」，認不出是哪個流程檔。** 同一個 repo 的分支上，流程檔若自己要 `statuses: write`，就寫得出同名的 `success` 狀態，也產生得出同名的 check run。`land.mjs` 不認同名的 check run，但認不出同名狀態是誰寫的。雲端流程的 PR 改到 `.github/**` 一定問擁有者；本機開的 PR 沒有這一關，靠合併的人看差異。
 - **公開回報的過濾認不全。** 拿掉的是常見開頭的鑰匙、名稱看得出是密碼或鑰匙的值、`Authorization` 與 `Cookie` 標頭、信箱和 `*.ts.net`。認不出來的有：單獨出現、沒有固定開頭的鑰匙；名稱看不出用途的值；一般網域的主機名；沒加引號又含空白的路徑；私人 repo 的名稱。寧可多遮：`password:` 後面的英數文字一律遮掉。角色檔照樣要求不要貼原始輸出。

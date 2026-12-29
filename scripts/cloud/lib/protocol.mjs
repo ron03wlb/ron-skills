@@ -16,7 +16,7 @@
 //   CLOUD_REVIEW <d-…> <sha> <pass|fix> session=<連結> [code=<代碼>]（留在 PR）
 //   owner_gate: <none|needed|unsure> <理由>、file_gate: <none|loosened|unsure> "<保護檔案>" <理由>（和 CLOUD_REVIEW 同一則；通過時一定要有）
 //   CLOUD_CHECKED <d-…> <sha> session=<連結>（留在 PR；只跑檢查的工作貼的，和 CLOUD_CHECK 同一則）
-//   CLOUD_CHECK_RETRY <sha>（留在 PR；結果貼了但狀態沒寫上去時，申請程式留一則叫醒寫狀態的流程檔，本身不是證據）
+//   CLOUD_CHECK_RETRY <sha>（留在 PR；叫醒寫狀態的流程檔：結果貼了但狀態沒寫上去，或已經通過又要重跑時留一則，本身不是證據）
 //   CLOUD_USAGE <d-…> role=<角色|tick> model=<模型> input=<n> cache_read=<n> cache_write=<n> output=<n>（和 CLOUD_RESULT、CLOUD_REVIEW、CLOUD_TICK 同一則，每個模型一行；讀不到時五個值都是 unknown。只給人和外部工具看，總管不讀）
 //   CLOUD_CHECK sha=<sha> result=<pass|…> exit=<n|-> start=<ISO> end=<ISO> log_sha256=<hex|-> line=<CHECK_PASS 原文|->
 // 擁有者回答：CLOUD_ANSWER <r-…> <選項>

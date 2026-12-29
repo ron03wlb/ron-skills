@@ -856,17 +856,19 @@ const cloudStatus = state => ({ __typename: 'StatusContext', context: 'cloud-che
 const requester = (line, code = 0) => ({ 'scripts/cloud/request-check.mjs': `import { appendFileSync } from 'node:fs';\nappendFileSync('.scratch-requests', process.argv.slice(2).join(' ') + '\\n');\n${line ? `console.log(${JSON.stringify(line)});` : "console.error('boom');"}\nprocess.exitCode = ${code};\n`, '.scratch-requests': '' });
 const requestsOf = main => readFileSync(join(main, '.scratch-requests'), 'utf8').trim().split('\n').filter(Boolean);
 const CLOUD_REQUIRED = ['cloud-check', 'privacy'];
+/** 預設一次申請要留 120 秒，比測試等檢查的期限長，不縮短就不會開始申請。 */
+const QUICK = { LAND_CLOUD_REQUEST_TIMEOUT_MS: '2000' };
 
 test('cloud-check 是 pending（先前的結果失效）：也會重新申請', t => {
   const { main, body, land, last, prs } = fixture(t, { seed: requester('CHECK_REQUESTED 40 x d-1'), checks: [[PRIVACY, cloudStatus('PENDING')], [PRIVACY, cloudStatus('PENDING')], [PRIVACY, cloudStatus('SUCCESS')]], required: CLOUD_REQUIRED });
-  const result = land(['feature', '--keep-branch', '--body-file', body]);
+  const result = land(['feature', '--keep-branch', '--body-file', body], undefined, QUICK);
   assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
   assert.deepEqual(requestsOf(main), ['40']);
 });
 test('同名的 check run 不能頂替 cloud-check 狀態：照樣申請、不合併；它沒過時停下', t => {
   const twin = conclusion => ({ status: 'COMPLETED', conclusion, name: 'cloud-check' });
   const passed = fixture(t, { seed: requester('CHECK_RUNNING d-1'), checks: [[PRIVACY, twin('SUCCESS')]], required: CLOUD_REQUIRED });
-  assert.match(passed.last(passed.land(['feature', '--body-file', passed.body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' })), /^STOP checks-timeout 40 .*（pending：cloud-check）/);
+  assert.match(passed.last(passed.land(['feature', '--body-file', passed.body], undefined, { ...QUICK, LAND_CHECKS_TIMEOUT_MS: '3000' })), /^STOP checks-timeout 40 .*（pending：cloud-check）/);
   assert.deepEqual(requestsOf(passed.main), ['40']);
   assert.doesNotMatch(passed.calls(), /^gh pr merge /m);
   const failed = fixture(t, { seed: requester('CHECK_RUNNING d-1'), checks: [[PRIVACY, twin('FAILURE'), cloudStatus('SUCCESS')]], required: CLOUD_REQUIRED });
@@ -879,11 +881,21 @@ test('讀不到必要檢查清單：用雲端檢查的 repo 一直等、不合�
     assert.match(last(land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' })), /^STOP checks-timeout 40 .*（pending：讀不到必要檢查清單）/);
     assert.doesNotMatch(calls(), /^gh pr merge /m);
   }
+  // 目標分支在本機讀不到：不知道是不是，照樣等。
+  const unknown = fixture(t, { seed: requester('CHECK_RUNNING d-1'), checks: [[PRIVACY]], required: 'error', prBase: 'release/1' });
+  assert.match(unknown.last(unknown.land(['feature', '--body-file', unknown.body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' })), /^STOP checks-timeout 40 .*（pending：讀不到必要檢查清單）/);
   for (const seed of [{}, flow(JSON.stringify({ enabled: false, coordinator: 'cloud' })), flow(JSON.stringify({ enabled: true, coordinator: 'actions' }))]) {
     const { body, land } = fixture(t, { seed: { ...requester('CHECK_RUNNING d-1'), ...seed }, checks: [[PRIVACY]], required: 'error' });
     const result = land(['feature', '--body-file', body]);
     assert.equal(result.status, 0, result.stdout + result.stderr);
   }
+});
+test('離期限太近：不開始申請，印 WARN，等到期限', t => {
+  const { main, body, land, last } = fixture(t, { seed: requester('CHECK_REQUESTED 40 x d-1'), checks: [[PRIVACY]], required: CLOUD_REQUIRED });
+  const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500', LAND_CLOUD_REQUEST_TIMEOUT_MS: '60000' });
+  assert.deepEqual(result.stdout.match(/^CLOUD_CHECK .*$/gm), ['CLOUD_CHECK 40 WARN 離期限不到 60 秒，不再申請']);
+  assert.match(last(result), /^STOP checks-timeout 40 /);
+  assert.deepEqual(requestsOf(main), []);
 });
 test('申請程式卡住：到時限就中止、印 WARN，不會一直等下去', t => {
   const { body, land, last } = fixture(t, { seed: { 'scripts/cloud/request-check.mjs': 'setInterval(() => {}, 1000);\n' }, checks: [[PRIVACY]], required: CLOUD_REQUIRED });
@@ -893,7 +905,7 @@ test('申請程式卡住：到時限就中止、印 WARN，不會一直等下去
 });
 test('必要檢查有 cloud-check 而還沒有狀態：申請一次、等它通過才合併', t => {
   const { main, body, land, calls, prs, last } = fixture(t, { seed: requester('CHECK_REQUESTED 40 x d-1'), checks: [[PRIVACY], [PRIVACY], [PRIVACY], [PRIVACY, cloudStatus('PENDING')], [PRIVACY, cloudStatus('SUCCESS')]], required: CLOUD_REQUIRED });
-  const result = land(['feature', '--keep-branch', '--body-file', body]);
+  const result = land(['feature', '--keep-branch', '--body-file', body], undefined, QUICK);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /^CLOUD_CHECK 40 CHECK_REQUESTED 40 x d-1$/m);
   assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
@@ -913,22 +925,22 @@ for (const [name, required, checks, pattern] of [
 });
 test('申請不了雲端檢查：STOP 帶原因，不合併；申請程式暫時失敗時只印出來，到期限才停', t => {
   const stopped = fixture(t, { seed: requester('CHECK_STOPPED cloud-stop', 3), checks: [[PRIVACY]], required: CLOUD_REQUIRED });
-  const result = stopped.land(['feature', '--body-file', stopped.body]);
+  const result = stopped.land(['feature', '--body-file', stopped.body], undefined, QUICK);
   assert.equal(result.status, 4);
   assert.equal(stopped.last(result), 'STOP cloud-check 40 CHECK_STOPPED cloud-stop');
   assert.doesNotMatch(stopped.calls(), /^gh pr merge /m);
   const broken = fixture(t, { seed: requester('', 1), checks: [[PRIVACY]], required: CLOUD_REQUIRED });
-  const waited = broken.land(['feature', '--body-file', broken.body], undefined, { LAND_CHECKS_TIMEOUT_MS: '600', LAND_CLOUD_REQUEST_MS: '100' });
+  const waited = broken.land(['feature', '--body-file', broken.body], undefined, { ...QUICK, LAND_CHECKS_TIMEOUT_MS: '3000', LAND_CLOUD_REQUEST_MS: '100' });
   assert.match(waited.stdout, /^CLOUD_CHECK 40 WARN boom$/m);
   assert.match(broken.last(waited), /^STOP checks-timeout 40 /);
   assert.ok(requestsOf(broken.main).length > 1, '隔一段時間再申請');
 });
 test('必要檢查沒有 cloud-check，或 PR 的 head 還是舊的：不申請雲端檢查', t => {
-  const none = fixture(t, { seed: requester('CHECK_REQUESTED x'), checks: [PASS], required: ['checks'] });
-  assert.equal(none.land(['feature', '--body-file', none.body]).status, 0);
+  const none = fixture(t, { seed: requester('CHECK_REQUESTED x'), checks: [PENDING, PENDING, PASS], required: ['checks'] });
+  assert.equal(none.land(['feature', '--body-file', none.body], undefined, QUICK).status, 0);
   assert.deepEqual(requestsOf(none.main), []);
   const stale = fixture(t, { seed: requester('CHECK_REQUESTED x'), checks: [{ head: 'e'.repeat(40), checks: [PRIVACY] }], required: CLOUD_REQUIRED });
-  assert.equal(stale.land(['feature', '--body-file', stale.body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' }).status, 4);
+  assert.equal(stale.land(['feature', '--body-file', stale.body], undefined, { ...QUICK, LAND_CHECKS_TIMEOUT_MS: '3000' }).status, 4);
   assert.deepEqual(requestsOf(stale.main), []);
 });
 

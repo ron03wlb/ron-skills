@@ -14,13 +14,13 @@ export const issueOfBranch = ref => { const m = ref.match(/^cloud\/issue-([1-9]\
 /**
  * state 要有 comments、owner、config、control（api 模式另外要 repo）；secret 只有 api 模式用。回傳 { h, dispatches, latest }。
  * dispatches 是這一版的檢查派工；latest 是現在算數的結果 { state: success｜failure, result, url, at }，沒有時 null。
- * 只看最近一次有人接手的派工，不退回更早的：它沒有結果、有第二個 session 接手、結果被編輯過，更早的通過也不算。
+ * 只看最近一次派工，不退回更早的（沒有人接手而收回的不算）：它還沒跑完、沒有結果、有第二個 session 接手、結果被編輯過，更早的通過也不算。
  * 「沒過」從嚴認：被編輯過，或那次派工說不清（兩個 session 接手……）時仍然算沒過。
  */
 export function evidenceOf(state, { pr, sha, issue }, secret) {
   const h = history(state);
   const dispatches = h.dispatches.filter(d => covers(d, { pr, sha, issue, control: state.control.number }));
-  const d = dispatches.findLast(item => item.ack || item.settled?.outcome === 'ok');
+  const d = dispatches.findLast(item => item.settled?.outcome !== 'lost');
   const items = !d ? [] : (d.role === 'check' ? h.checked : h.reviews.filter(review => codeOk(state, d, review, secret)))
     .filter(item => item.id === d.id && item.comment.number === pr && item.sha === sha);
   const last = items.flatMap(item => {

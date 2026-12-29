@@ -67,8 +67,9 @@
 //   必要檢查是 PR 目標分支 branch protection 的 required status check contexts（不含 repository rulesets）；讀不到時把每個只有 skipping 的檢查都當成必要。
 // 必要檢查有 `cloud-check`（雲端工作跑的完整檢查寫成的 commit 狀態）而 PR 最新的 commit 還沒有它（或是 pending）、主 checkout 又有 scripts/cloud/request-check.mjs 時，
 //   由那支申請一次雲端檢查，之後每 LAND_CLOUD_REQUEST_MS（預設 180000）再問一次；它的結果行變了就印 `CLOUD_CHECK <pr> <結果行>`。
-//   它說申請不了（exit 3：整條停下、到每日上限、落後主線……）時印 `STOP cloud-check <pr> <結果行>`，不合併；處理好原因再重跑同一行。這種 repo 一開始就讀必要檢查清單。
-//   一次申請最多跑 LAND_CLOUD_REQUEST_TIMEOUT_MS（預設 120000），也不超過等 CI 的期限；超過就中止、印 WARN，下次再問。
+//   它說申請不了（exit 3：整條停下、到每日上限、落後主線、上一次派工結束卻沒有結果……）時印 `STOP cloud-check <pr> <結果行>`，不合併；處理好原因再重跑同一行。這種 repo 一開始就讀必要檢查清單。
+//   一次申請最多跑 LAND_CLOUD_REQUEST_TIMEOUT_MS（預設 120000）；超過就中止、印 WARN，下次再問。
+//   離等 CI 的期限不到這麼久時不再開始申請，印一行 WARN：做到一半被中止會留下沒人啟動的派工，占住名額。
 //   只認 commit 狀態型的 `cloud-check`：同名的 check run 不能頂替，列成 `cloud-check（check run）`。
 //   設定檔（目標分支上的 .github/cloud-flow.json）把總管設在雲端時，讀不到必要檢查清單就一直等，不判定通過：不知道缺不缺 `cloud-check`。
 // exit：0 已合入；4 STOP；2 用法錯誤；1 其他失敗。
@@ -474,12 +475,12 @@ function awaitingPrRun(cwd, head, checks, required, events) {
 }
 
 /** 申請一次雲端檢查，回傳它的結果行；說申請不了就 Stop，讀寫失敗只回報、下次再試。 */
-function requestCloudCheck(cwd, number, previous, timeout) {
+function requestCloudCheck(cwd, number) {
+  const timeout = CLOUD_REQUEST_TIMEOUT_MS;
   const result = spawnSync('node', [join(cwd, CLOUD_REQUEST), String(number)], { cwd, encoding: 'utf8', timeout, killSignal: 'SIGKILL' });
   if (result.error && result.error.code !== 'ETIMEDOUT') throw result.error;
   const line = result.error ? `WARN 申請超過 ${Math.round(timeout / 1000)} 秒沒有結束，已中止` : (result.stdout ?? '').trim().split('\n').pop() || `WARN ${(result.stderr ?? '').trim().split('\n').pop() || `exit ${result.status}`}`;
   if (result.status === 3) throw new Stop(`cloud-check ${number} ${line}`);
-  if (line !== previous) console.log(`CLOUD_CHECK ${number} ${line}`);
   return line;
 }
 
@@ -540,7 +541,9 @@ async function waitChecks(cwd, number, head) {
     // PR 的 head 還是舊的時不申請：會派到舊的 commit。
     const lacking = required?.includes(CLOUD_CHECK) && !checks.some(check => check.name === CLOUD_CHECK && check.bucket !== 'pending');
     if (cloud && current && lacking && Date.now() - askedAt >= CLOUD_REQUEST_MS) {
-      asked = requestCloudCheck(cwd, number, asked, Math.min(CLOUD_REQUEST_TIMEOUT_MS, Math.max(1000, deadline - Date.now())));
+      const line = deadline - Date.now() >= CLOUD_REQUEST_TIMEOUT_MS ? requestCloudCheck(cwd, number) : `WARN 離期限不到 ${CLOUD_REQUEST_TIMEOUT_MS / 1000} 秒，不再申請`;
+      if (line !== asked) console.log(`CLOUD_CHECK ${number} ${line}`);
+      asked = line;
       askedAt = Date.now();
     }
     if (Date.now() >= deadline) {
