@@ -78,6 +78,6 @@ export const readyBody = r => `${format.ready(r)}\n\n${r.state === 'void' ? '這
 export const voidBody = request => `${format.request({ ...request, state: 'void' })}\n\n情況已改變，這個請求（${request.id}）作廢，不用回答。`;
 
 const MODE = { new: '實作', fix: '修正', update: '跟上主線' };
-const ROLE = { refine: '整理需求', work: '實作', review: '獨立審查', retro: '回顧' };
+const ROLE = { refine: '整理需求', work: '實作', review: '獨立審查', retro: '回顧', merge: '合併' };
 export const dispatchBody = d => `${format.dispatch(d)}\n\n派工：${d.mode ? MODE[d.mode] : ROLE[d.role]}。規則在 \`scripts/cloud/roles/${d.role}.md\`。${d.reason ? `原因代碼：\`${d.reason}\`。` : ''}${d.files?.length ? `\n\n通過時每個檔都要寫一行 \`file_gate\`（共 ${d.files.length} 個）：\n\n${d.files.slice(0, 300).map(format.protectedFile).join('\n')}` : ''}`;
 export const settledBody = (id, outcome, reason) => `${format.settled(id, outcome, reason)}\n\n這次派工已結束（${{ ok: '完成', owner: '有事要問擁有者', failed: '失敗', lost: '沒有人接手，會再派一次', cancelled: '取消' }[outcome]}：${reason}）。`;

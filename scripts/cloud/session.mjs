@@ -12,13 +12,18 @@
 //           [--owner-gate <none|needed|unsure> --owner-gate-reason <一句理由>] [--file-gates <JSON 檔：[{ "path", "verdict": "none|loosened|unsure", "reason" }]>]
 //         只有接手審查派工的 session 能用，代號、PR、SHA 要和派工相同。pass 一定要有 --owner-gate；有保護檔案時 --file-gates 要逐檔寫，一檔一項。
 //       node scripts/cloud/session.mjs trailer     印這個 session 的 commit trailer（Claude-Session: <連結>）
+// result 的內文：合併工作只留固定格式的結果行，blocked 拿掉網址、本機路徑與 git 的原始輸出（lib/public.mjs）。
+// result 與 review 的留言最後附 CLOUD_USAGE：這個 session 到這時用的 token，只有數字；讀不到寫 unknown，不影響回報（lib/usage.mjs）。
 // session 連結取自 CLAUDE_CODE_REMOTE_SESSION_ID；不在雲端 session 裡時 exit 2。exit：0 完成、2 用法錯誤、4 STOP、1 gh 失敗。
 import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { readRole, writeRole } from './lib/role-lock.mjs';
-import { format, isBot, isDispatchId, isOwner, isSession, isSha, parse } from './lib/protocol.mjs';
+import { CONFIG_PATH, LABELS, parseConfig } from './lib/config.mjs';
+import { mergeReport, scrub } from './lib/public.mjs';
+import { sessionUsage, usageLines } from './lib/usage.mjs';
+import { format, isCoordinator, isDispatchId, isOwner, isSession, isSha, parse } from './lib/protocol.mjs';
 
 class Usage extends Error {}
 
@@ -47,8 +52,8 @@ export function commentsOf(n, api = gh) {
 const post = (n, body, api = gh) => api(['--method', 'POST', `repos/{owner}/{repo}/issues/${n}/comments`, '--input', '-'], JSON.stringify({ body }));
 
 /** 目前該做的派工；沒有時丟出原因字串。wanted 給了就要是同一個。 */
-export function currentDispatch(comments, wanted) {
-  const bot = comments.filter(isBot);
+export function currentDispatch(comments, wanted, who = {}) {
+  const bot = comments.filter(comment => isCoordinator(comment, who));
   const comment = bot.findLast(item => parse.dispatch(item.body));
   if (!comment) return { stop: 'no-dispatch' };
   const d = { ...parse.dispatch(comment.body), files: parse.protectedFiles(comment.body) };
@@ -56,10 +61,17 @@ export function currentDispatch(comments, wanted) {
   if (bot.some(comment => parse.settled(comment.body)?.id === d.id)) return { stop: `settled ${d.id}` };
   return { dispatch: d };
 }
+/** 總管在哪裡跑、擁有者是誰：決定哪些留言算總管寫的。設定讀這個 clone（main）的檔案。 */
+const identity = () => {
+  let text;
+  try { text = readFileSync(new URL(`../../${CONFIG_PATH}`, import.meta.url), 'utf8'); } catch { text = ''; }
+  return { owner: ownerLogin(), coordinator: parseConfig(text).config.coordinator };
+};
 const ownerLogin = () => gh(['repos/{owner}/{repo}']).owner.login;
 /** 接手了這個派工的 session，依先後。和總管同一套規則：擁有者帳號留的、在派工留言之後；別人搶先留言不算。 */
-function ackers(comments, id, owner) {
-  const from = comments.findIndex(comment => isBot(comment) && parse.dispatch(comment.body)?.id === id);
+function ackers(comments, id, who) {
+  const { owner } = who;
+  const from = comments.findIndex(comment => isCoordinator(comment, who) && parse.dispatch(comment.body)?.id === id);
   return comments.slice(from + 1).filter(comment => isOwner(comment, owner)).map(comment => parse.ack(comment.body)).filter(ack => ack?.id === id).map(ack => ack.session);
 }
 
@@ -71,8 +83,9 @@ function adopt(command, n, id, session) {
   const issue = command === 'review' ? Number(gh([`repos/{owner}/{repo}/pulls/${n}`]).head?.ref?.match(/^cloud\/issue-(\d+)$/)?.[1]) : n;
   if (!issue) return null;
   const comments = commentsOf(issue);
-  const { dispatch: d } = currentDispatch(comments, id);
-  if (!d || d.issue !== issue || ackers(comments, id, ownerLogin())[0] !== session) return null;
+  const who = identity();
+  const { dispatch: d } = currentDispatch(comments, id, who);
+  if (!d || d.issue !== issue || ackers(comments, id, who)[0] !== session) return null;
   return remember(d, session);
 }
 /** 把接手的派工記在本機給 hook 用。 */
@@ -84,17 +97,19 @@ function remember(d, session) {
 
 async function start(n, wanted, session) {
   const comments = commentsOf(n);
-  const { dispatch: d, stop } = currentDispatch(comments, wanted);
+  const who = identity();
+  const { dispatch: d, stop } = currentDispatch(comments, wanted, who);
   if (stop) return { stop };
   const held = readRole();
   if (held && held.id !== d.id) return { stop: `other-role ${held.id ?? '讀不出來'}` };
-  const owner = ownerLogin();
-  const taken = ackers(comments, d.id, owner);
+  const taken = ackers(comments, d.id, who);
   if (taken.length) return { stop: `taken ${d.id}` };
   post(n, format.ack(d.id, session));
   // 同時啟動兩個時，留言較早的繼續、另一個停下。
   await sleep(Number(process.env.CLOUD_ACK_SETTLE_MS || 5000));
-  if (ackers(commentsOf(n), d.id, owner)[0] !== session) return { stop: `taken ${d.id}` };
+  if (ackers(commentsOf(n), d.id, who)[0] !== session) return { stop: `taken ${d.id}` };
+  // 總管在雲端時沒有人會因為接手而醒來拿掉 cloud-run；留著的話，之後加任何標籤都會再啟動一次。
+  if (who.coordinator === 'cloud') { try { gh(['--method', 'DELETE', `repos/{owner}/{repo}/issues/${n}/labels/${LABELS.run}`]); } catch (error) { if (!/404/.test(error.message)) throw error; } }
   remember(d, session);
   const line = `CLOUD_SESSION ${d.id} role=${d.role} issue=${d.issue} pr=${d.pr ?? '-'} sha=${d.sha ?? '-'} mode=${d.mode ?? '-'} protected=${d.protected ? 'yes' : 'no'}`;
   return { line: [line, ...d.files.map(path => `PROTECTED_FILE ${JSON.stringify(path)}`)].join('\n') };
@@ -103,10 +118,11 @@ async function start(n, wanted, session) {
 /** 修正派工要處理的留言內文。PR 與 Issue 上誰都能留言，所以只挑身分、代號、SHA 都對的。 */
 function findings(n, id) {
   const comments = commentsOf(n);
-  const { dispatch: d, stop } = currentDispatch(comments, id);
+  const who = identity();
+  const { dispatch: d, stop } = currentDispatch(comments, id, who);
   if (stop) return { stop };
-  const owner = ownerLogin();
-  const bot = comments.filter(isBot);
+  const { owner } = who;
+  const bot = comments.filter(comment => isCoordinator(comment, who));
   const rounds = new Set(bot.map(comment => parse.dispatch(comment.body)).filter(item => item?.role === 'review' && item.pr === d.pr && item.sha === d.sha).map(item => item.id));
   const requests = new Set(bot.map(comment => parse.request(comment.body)?.id).filter(Boolean));
   const mine = list => list.filter(comment => isOwner(comment, owner));
@@ -120,9 +136,9 @@ function findings(n, id) {
 }
 
 /** 內文自己寫了固定格式行時不送：那會讓總管讀到兩行而整則作廢，或冒充別的訊息。 */
-function bodyFrom(file) {
+function bodyFrom(file, clean = text => text) {
   if (!file) throw new Usage('要 --body-file');
-  const body = readFileSync(file, 'utf8').trim();
+  const body = clean(readFileSync(file, 'utf8')).trim();
   if (!body) throw new Usage('--body-file 是空的');
   if (/^(?:CLOUD_|認領：|釋放：|已接手 |owner_gate:|file_gate:)/m.test(body)) throw new Usage('內文不能有 CLOUD_、認領、釋放、已接手、owner_gate、file_gate 開頭的行：固定格式由這支加');
   return body;
@@ -143,8 +159,8 @@ export function gateLines({ verdict, owner, reason, gates, files }) {
 }
 
 /** 審查留言：結論與檢查結果分開寫；沒有檢查結果行時照實寫沒有。 */
-export function reviewComment({ id, sha, verdict, session, code, body, check, gates = [] }) {
-  return [`## 審查結論`, '', format.review(id, sha, verdict, session, code), ...gates, '', body, '', '## 檢查結果', '', check ?? '這次沒有跑完整檢查。'].join('\n');
+export function reviewComment({ id, sha, verdict, session, code, body, check, gates = [], usage }) {
+  return [`## 審查結論`, '', format.review(id, sha, verdict, session, code), ...gates, '', body, '', '## 檢查結果', '', check ?? '這次沒有跑完整檢查。', ...(usage ? ['', usage] : [])].join('\n');
 }
 
 export async function main(argv, env = process.env) {
@@ -174,7 +190,9 @@ export async function main(argv, env = process.env) {
   const mine = held?.id === id && held.session === session;
   if (command === 'result' && rest.length === 1 && ['done', 'owner', 'blocked'].includes(rest[0]) && (flags.sha === undefined || isSha(flags.sha))) {
     if (!mine || held.issue !== Number(n)) { console.log(`STOP not-mine ${id}`); return 4; }
-    post(Number(n), `${format.result(id, rest[0], session, flags.sha)}\n\n${bodyFrom(flags['body-file'])}`);
+    // 合併工作和做不到的回報最容易貼進指令的原始輸出；留言是公開的，由程式拿掉，不靠角色檔。
+    const body = bodyFrom(flags['body-file'], held.role === 'merge' ? mergeReport : rest[0] === 'blocked' ? scrub : text => text);
+    post(Number(n), `${format.result(id, rest[0], session, flags.sha)}\n\n${body}\n\n${usageLines(held, sessionUsage(env))}`);
     console.log(`REPORTED ${id} ${rest[0]}`);
     return 0;
   }
@@ -189,7 +207,7 @@ export async function main(argv, env = process.env) {
     const read = path => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { throw new Usage('--file-gates 不是 JSON'); } };
     const gates = gateLines({ verdict, owner: flags['owner-gate'], reason: flags['owner-gate-reason'], gates: flags['file-gates'] && read(flags['file-gates']), files: held.files ?? [] });
     const code = flags['code-file'] && readFileSync(flags['code-file'], 'utf8').trim();
-    post(Number(n), reviewComment({ id, sha, verdict, session, code, body: bodyFrom(flags['body-file']), check, gates }));
+    post(Number(n), reviewComment({ id, sha, verdict, session, code, body: bodyFrom(flags['body-file']), check, gates, usage: usageLines(held, sessionUsage(env)) }));
     console.log(`REVIEWED ${id} ${sha} ${verdict}`);
     return 0;
   }

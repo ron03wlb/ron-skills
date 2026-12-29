@@ -1,7 +1,7 @@
 // 雲端工作自己用的三支：session.mjs（接手與回報）、verify.mjs（審查跑完整檢查）、claude-hook-protected.mjs（擋保護檔案）。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,10 +10,12 @@ import { after, before, test } from 'node:test';
 import { blocked } from '../scripts/cloud/claude-hook-protected.mjs';
 import { parseConfig } from '../scripts/cloud/lib/config.mjs';
 import { matchesAny, protectedHits } from '../scripts/cloud/lib/paths.mjs';
-import { format, parse } from '../scripts/cloud/lib/protocol.mjs';
+import { ROLES, format, parse } from '../scripts/cloud/lib/protocol.mjs';
 import { dispatchBody } from '../scripts/cloud/lib/render.mjs';
+import { sessionUsage, usageLines } from '../scripts/cloud/lib/usage.mjs';
 import { currentDispatch } from '../scripts/cloud/session.mjs';
-import { checkEnv, conclude, unexpectedSkips, verify } from '../scripts/cloud/verify.mjs';
+import { mergeReport, scrub } from '../scripts/cloud/lib/public.mjs';
+import { REAPER, checkEnv, conclude, unexpectedSkips, usablePath, verify } from '../scripts/cloud/verify.mjs';
 import { env, git, write } from './helpers/git-fixture.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../scripts/cloud/session.mjs', import.meta.url));
@@ -139,6 +141,58 @@ test('session result、review：組固定格式；內文夾帶固定格式、空
   assert.equal(JSON.parse(readFileSync(store, 'utf8')).length, count);
   assert.equal(run(['trailer']).stdout.trim(), `Claude-Session: ${URL_A}`);
 });
+
+// ── 用量 ──
+const SID = '11111111-2222-3333-4444-555555555555';
+const said = (requestId, model, [input, read, made, output], extra = {}) => JSON.stringify({ type: 'assistant', requestId, message: { id: `m-${requestId}`, model, content: [{ type: 'text', text: '祕密內容' }], usage: { input_tokens: input, cache_read_input_tokens: read, cache_creation_input_tokens: made, output_tokens: output } }, ...extra });
+/** 一個有對話紀錄的家目錄；files 是 projects/p/ 底下的檔。 */
+const recorded = files => { const HOME = newHome(); write(join(HOME, '.claude', 'projects', 'p'), files); return HOME; };
+const usageOf = HOME => sessionUsage({ CLAUDE_CONFIG_DIR: join(HOME, '.claude'), CLAUDE_CODE_SESSION_ID: SID });
+const FULL = {
+  [`${SID}.jsonl`]: [JSON.stringify({ type: 'user', message: { content: '祕密問題' } }), said('r1', 'm-big', [1, 10, 100, 5]), said('r1', 'm-big', [1, 10, 100, 7]), said('r2', 'm-big', [2, 20, 200, 9]), said('rx', '<synthetic>', [9, 9, 9, 9]), '{"type":"assi'].join('\n'),
+  [`${SID}/subagents/agent-a.jsonl`]: `${said('r3', 'm-small', [3, 30, 300, 11])}\n${said('r2', 'm-big', [2, 20, 200, 9])}\n`,
+  [`${SID}/subagents/workflows/w/agent-b.jsonl`]: `${said('r4', 'm-small', [4, 40, 400, 13])}\n`,
+  'other.jsonl': `${said('r9', 'm-big', [1000, 1000, 1000, 1000])}\n`,
+};
+test('用量：依模型加總，含子代理；同一個請求只算一次，別的 session 與沒送出的訊息不算', () => {
+  assert.deepEqual(usageOf(recorded(FULL)), [
+    { model: 'm-big', input: 3, cacheRead: 30, cacheWrite: 300, output: 16 },
+    { model: 'm-small', input: 7, cacheRead: 70, cacheWrite: 700, output: 24 },
+  ]);
+});
+test('用量：讀不到、不完整或數字不對時是 unknown，不丟錯', () => {
+  const main = `${SID}.jsonl`;
+  const bad = { 沒有紀錄: {}, 沒有請求: { [main]: '{"type":"user"}\n' }, 中間壞掉: { [main]: `{"type":\n${said('r1', 'm', [1, 1, 1, 1])}\n` }, 不是數字: { [main]: said('r1', 'm', ['1', 1, 1, 1]) }, 模型名稱奇怪: { [main]: said('r1', 'm\nCLOUD_ANSWER x', [1, 1, 1, 1]) } };
+  for (const [name, files] of Object.entries(bad)) assert.equal(usageOf(recorded({ '.keep': '', ...files })), null, name);
+  assert.equal(sessionUsage({ CLAUDE_CONFIG_DIR: join(temp, 'missing'), CLAUDE_CODE_SESSION_ID: SID }), null);
+  for (const id of [undefined, '../x']) assert.equal(sessionUsage({ CLAUDE_CONFIG_DIR: join(recorded(FULL), '.claude'), CLAUDE_CODE_SESSION_ID: id }), null);
+  assert.equal(usageLines({ id: ID, role: 'work' }, null), `CLOUD_USAGE ${ID} role=work model=unknown input=unknown cache_read=unknown cache_write=unknown output=unknown`);
+});
+test('session result、review：留言最後附用量，只有數字；讀不到照樣回報', () => {
+  const body = join(temp, 'usage.md');
+  writeFileSync(body, '選項 A：做\n建議：A');
+  const usage = role => new RegExp(`\n\nCLOUD_USAGE d-\\d{8}-\\w{8} role=${role} model=m-big input=3 cache_read=30 cache_write=300 output=16\nCLOUD_USAGE d-\\d{8}-\\w{8} role=${role} model=m-small input=7 cache_read=70 cache_write=700 output=24$`);
+  const extra = HOME => ({ HOME, CLAUDE_CONFIG_DIR: join(HOME, '.claude'), CLAUDE_CODE_SESSION_ID: SID });
+  const worker = extra(recorded(FULL));
+  seed(dispatched);
+  run(['start', '7'], worker);
+  assert.equal(run(['result', '7', ID, 'owner', '--body-file', body], worker).status, 0);
+  assert.match(posted().body, usage('work'));
+  assert.doesNotMatch(posted().body, /祕密/);
+  assert.equal(parse.result(posted().body).outcome, 'owner');
+  const reviewer = extra(recorded(FULL));
+  seed(reviewing());
+  run(['start', '7'], reviewer);
+  assert.equal(run(['review', '9', REVIEW_ID, SHA, 'fix', '--body-file', body], reviewer).status, 0);
+  assert.match(posted().body, usage('review'));
+  assert.equal(parse.review(posted().body).verdict, 'fix');
+  const blind = extra(newHome());
+  seed(dispatched);
+  run(['start', '7'], blind);
+  assert.equal(run(['result', '7', ID, 'done', '--body-file', body], blind).status, 0);
+  assert.match(posted().body, /CLOUD_USAGE \S+ role=work model=unknown input=unknown /);
+});
+
 test('session review：只有接手那次審查派工的 session 能用，代號、PR、SHA 都要相同', () => {
   const body = join(temp, 'r.md');
   writeFileSync(body, '看過');
@@ -201,7 +255,60 @@ test('currentDispatch：不認擁有者帳號寫的派工', () => {
   assert.deepEqual(currentDispatch([{ login: 'acme', type: 'User', body: dispatched.body }]), { stop: 'no-dispatch' });
 });
 
+// ── 公開的回報 ──
+// 帳號和主機分開寫：個資檢查會把連在一起的當成信箱。
+const at = (name, host) => `${name}@${host}`;
+const RAW = [
+  'git push 失敗', `fatal: unable to access 'https://${at('user', 'proxy.internal')}:3128/acme/demo.git/': 403`, 'remote: Permission denied', ' ! [remote rejected] x -> y', 'To https://github.com/acme/demo.git',
+  `看 http://10.0.0.5:3128/x 或 10.0.0.5:3128，還有 ${at('git', 'host.internal')}:acme/demo.git`, "ENOENT: open '/root/.claude/settings.json'", '在/home/ubuntu/工作/repo，或 ~/repo/x 裡',
+].join('\n');
+const PRIVATE = /proxy|internal|10\.0|denied|rejected|acme|root|ubuntu|工作|~|https?:/;
+test('公開的回報：拿掉網址、本機路徑與 git 的輸出，一般說明與 repo 內的路徑留著', () => {
+  assert.doesNotMatch(scrub(RAW), PRIVATE);
+  const fine = 'node scripts/cloud/verify.mjs 9 → exit 1\nCHECK_PASS abc 1s\nsrc/a.mjs:3 沒過，通過 3/4';
+  assert.equal(scrub(fine), fine);
+});
+test('合併工作的回報只留固定格式的行', () => {
+  const lines = ['exit=0', `ACTION merge #7 PR #9 ${SHA}`, 'ACTION merge-skipped PR #9 lock-lost', 'ACTION merge-refused PR #9 405', 'MERGE_SKIPPED 重新核對後沒有可以合併的 PR', 'TICK_BUSY'];
+  assert.equal(mergeReport([RAW, ...lines, 'ACTION merged x', '我覺得沒問題'].join('\n')), lines.join('\n'));
+  assert.doesNotMatch(mergeReport(`MERGE_SKIPPED 看 https://proxy.internal/x\n${RAW}`), PRIVATE);
+  assert.match(mergeReport(RAW), /^沒有固定格式的結果行/);
+});
+test('session result：合併工作貼整份輸出、其他工作回報 blocked 時，貼出去的都沒有原始輸出', () => {
+  const raw = join(temp, 'raw.md');
+  writeFileSync(raw, `MERGE_SKIPPED x\n${RAW}`);
+  for (const role of ['merge', 'work']) {
+    const HOME = newHome();
+    seed({ user: BOT, body: format.dispatch({ id: ID, role, issue: 7, ...(role === 'merge' ? { pr: 9, sha: SHA } : { mode: 'new' }) }) });
+    assert.equal(run(['start', '7'], { HOME }).status, 0);
+    const result = run(['result', '7', ID, 'blocked', '--body-file', raw], { HOME });
+    assert.equal(result.status, 0, result.stderr);
+    const said = posted().body.split('\n').slice(1).join('\n');
+    assert.match(said, /^MERGE_SKIPPED x$/m);
+    assert.doesNotMatch(said, PRIVATE);
+    assert.equal(/ENOENT/.test(said), role === 'work');
+  }
+});
+test('總管出錯時印的訊息沒有網址與本機路徑', () => {
+  const dir = join(temp, 'bin-bad');
+  write(dir, { gh: `#!/usr/bin/env node
+const body = process.argv.includes('repos/{owner}/{repo}') ? { get full_name() { return 'acme/demo'; } } : null;
+process.stdout.write('HTTP/2.0 200 OK\\r\\n\\r\\n' + (body ? JSON.stringify(body) : 'https://proxy.internal/x'));
+` });
+  chmodSync(join(dir, 'gh'), 0o755);
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/cloud/coordinator.mjs', import.meta.url)), 'merge'], { encoding: 'utf8', env: { ...env, PATH: `${dir}:${env.PATH}`, CLAUDE_CODE_REMOTE: 'true', CLAUDE_CODE_REMOTE_SESSION_ID: 'cse_AAAAAAAAAA' } });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /JSON/);
+  assert.doesNotMatch(result.stderr, PRIVATE);
+});
+
 // ── verify.mjs ──
+test('隔離用的 sh：原樣傳回檢查的 exit code，而且自己留著當父行程', () => {
+  const inside = command => spawnSync(REAPER[0], [...REAPER.slice(1), '/bin/sh', '-c', command], { encoding: 'utf8' });
+  for (const [command, code] of [['exit 0', 0], ['exit 3', 3], ['kill -KILL $$', 137], ['kill -TERM $$', 143]]) assert.equal(inside(command).status, code, command);
+  const result = inside('echo $PPID');
+  assert.equal(Number(result.stdout), result.pid, '被檢查的指令取代的話，沒有人收孤兒行程');
+});
 test('略過：認得三種寫法與總數，清單外的列出來', () => {
   const output = '﹣ 甲 (0.1ms) # SKIP\nok 3 - 乙 # SKIP 原因\nSKIP 丙\n\u001b[34mℹ skipped 4\u001b[39m\n';
   assert.deepEqual(unexpectedSkips(output, [{ name: '甲' }, { name: '乙' }, { name: '丙' }]), ['（1 個認不出名稱的略過）']);
@@ -216,8 +323,19 @@ test('結論：每一項不成立都不是 pass', () => {
   }
 });
 test('檢查的環境：拿掉會改變檢查範圍的變數與憑證', () => {
-  const kept = checkEnv({ PATH: '/bin', CHECK_FULL: '1', CI: '1', NODE_TEST_CONCURRENCY: '1', GIT_DIR: 'x', GITHUB_TOKEN: 't', FOO_API_KEY: 'k', LANG: 'C' }, { home: '/srv/u', exists: path => path === '/opt/node24/bin' });
+  const kept = checkEnv({ PATH: '/bin', CHECK_FULL: '1', CI: '1', NODE_TEST_CONCURRENCY: '1', GIT_DIR: 'x', GITHUB_TOKEN: 't', FOO_API_KEY: 'k', CLAUDE_CODE_REMOTE: 'true', CLAUDE_CODE_REMOTE_SESSION_ID: 'cse_x', CLAUDECODE: '1', CLAUDE_PROJECT_DIR: '/x', GH_TRACKER_REST: '1', LANG: 'C' }, { home: '/srv/u', exists: path => path === '/opt/node24/bin' });
   assert.deepEqual(kept, { PATH: '/opt/node24/bin:/bin', LANG: 'C', HOME: '/srv/u' });
+});
+
+test('檢查的 PATH：拿掉那個帳號進不去的目錄；問不出來就停', () => {
+  // 換帳號的指令（runuser）自己也要從 PATH 找得到。
+  const as = command => ['env', ...command];
+  const [open, closed] = ['path-open', 'path-closed'].map(name => { mkdirSync(join(temp, name)); return join(temp, name); });
+  chmodSync(closed, 0o600);
+  assert.equal(usablePath(`${closed}:${open}::/no/such/dir:/usr/bin:${open}`, as), `${open}:/usr/bin`);
+  chmodSync(closed, 0o700);
+  assert.throws(() => usablePath('/bin', () => ['false']));
+  assert.throws(() => usablePath('/bin:/usr/bin', () => ['echo', '1']));
 });
 
 const origin = join(temp, 'origin');
@@ -409,11 +527,11 @@ test('流程檔：預設沒有權限、action 釘完整 SHA、只 checkout main�
   assert.equal(coordinator.match(/actions\/checkout@/g).length, coordinator.match(/^ {10}ref: main$/gm).length);
 });
 /** 在 Actions 的條件式裡代入事件；只實作流程檔用到的語法。 */
-const evaluate = (expression, { inputs = {}, ...github }) => {
+const evaluate = (expression, { inputs = {}, vars = {}, ...github }) => {
   const js = expression.replace(/\blabels\.\*\.name\b/g, 'labels.map(label => label.name)').replaceAll('==', '===').replaceAll('!===', '!==')
     .replace(/\n/g, ' ').replace(/github(?:\.\w+)+/g, path => path.replaceAll('.', '?.'));
   const helpers = { contains: (list, item) => (list ?? '').includes(item), startsWith: (text, head) => (text ?? '').startsWith(head), format: (text, value) => text.replace('{0}', value) };
-  return new Function('inputs', 'github', ...Object.keys(helpers), `return (${js});`)(inputs, github, ...Object.values(helpers));
+  return new Function('inputs', 'vars', 'github', ...Object.keys(helpers), `return (${js});`)(inputs, vars, github, ...Object.values(helpers));
 };
 test('流程檔：每個會跑的事件共用一組、都跑完整一輪；會被 if 擋掉的執行不進同一組', () => {
   assert.ok(!existsSync(new URL('../.github/workflows/cloud-main-audit.yml', import.meta.url)), '主線核對併進總管，不會互相取代');
@@ -428,7 +546,12 @@ test('流程檔：每個會跑的事件共用一組、都跑完整一輪；會�
   const runs = [{ event_name: 'push' }, { event_name: 'schedule' }, { event_name: 'workflow_dispatch' }, labelled('acme', ['cloud'], 'bug'), labelled('acme', [], 'cloud'), labelled('acme', ['cloud'], undefined),
     comment('acme', '已接手 d-1'), comment('acme', 'CLOUD_RESULT d-1'), comment('acme', '## 審查結論\n\nCLOUD_REVIEW d-1'), comment('acme', 'CLOUD_ANSWER r-1'), finished('cloud/issue-7')];
   const ignored = [comment('acme', '一般留言'), comment('stranger', '已接手 d-1'), labelled('acme', ['bug'], 'bug'), labelled('stranger', ['cloud'], 'cloud'), finished('issue/7-x'), finished('cloud/issue-7', 'skipped'), finished('cloud/issue-7', 'success', 'x/demo'), { event_name: 'workflow_dispatch', ref: 'refs/heads/x' }, { event_name: 'workflow_dispatch', inputs: { retro: true } }, { event_name: 'push', ref: 'refs/heads/x' }];
-  for (const event of runs) { const github = { ...base, ...event }; assert.ok(evaluate(condition, github), JSON.stringify(event)); assert.equal(evaluate(group, github), 'cloud-flow'); }
+  for (const event of runs) {
+    const github = { ...base, ...event };
+    assert.ok(evaluate(condition, github), JSON.stringify(event));
+    assert.equal(evaluate(group, github), 'cloud-flow');
+    assert.ok(!evaluate(condition, { ...github, vars: { CLOUD_FLOW: 'off' } }), 'CLOUD_FLOW 是 off 時不開機器');
+  }
   for (const event of ignored) { const github = { ...base, ...event }; assert.ok(!evaluate(condition, github), JSON.stringify(event)); assert.equal(evaluate(group, github), 'cloud-flow-ignored-55'); }
   assert.match(text, /^ {2}push:\n {4}branches: \[main\]$/m);
 });
@@ -438,9 +561,14 @@ test('流程檔：手動要求回顧只有擁有者能用，自己一組，拿�
   const condition = job.match(/^ {4}if: >-\n((?: {6}.*\n)+)/)[1];
   const manual = { event_name: 'workflow_dispatch', ref: 'refs/heads/main', repository_owner: 'acme', actor: 'acme', triggering_actor: 'acme', inputs: { retro: true } };
   assert.ok(evaluate(condition, manual));
-  for (const change of [{ actor: 'x' }, { triggering_actor: 'x' }, { ref: 'refs/heads/x' }, { inputs: { retro: false } }, { inputs: {} }, { event_name: 'push' }]) assert.ok(!evaluate(condition, { ...manual, ...change }), JSON.stringify(change));
+  for (const change of [{ actor: 'x' }, { triggering_actor: 'x' }, { ref: 'refs/heads/x' }, { inputs: { retro: false } }, { inputs: {} }, { event_name: 'push' }, { vars: { CLOUD_FLOW: 'off' } }]) assert.ok(!evaluate(condition, { ...manual, ...change }), JSON.stringify(change));
   assert.doesNotMatch(job, /secrets\.|contents: write|environment:/);
   assert.match(text, /^ {6}retro:\n(?: {8}.*\n)*? {8}type: boolean\n {8}default: false$/m);
+});
+test('流程檔：每個 job 自己或它等的 job 都看 CLOUD_FLOW，關掉時一台機器都不開；沒設變數照常跑', () => {
+  const all = { ...jobs(workflow('cloud-coordinator')), ...jobs(workflow('cloud-pr-signal')) };
+  assert.deepEqual(Object.keys(all).sort(), ['after-merge', 'merge', 'retro-request', 'run', 'run-api', 'signal']);
+  for (const [name, block] of Object.entries(all)) assert.ok(/^ {4}if: (?:>-\n {6})?vars\.CLOUD_FLOW != 'off' && /m.test(block) || /^ {4}needs: (?:run|merge)$/m.test(block), name);
 });
 test('流程檔：所有 job 都沒有 actions: write', () => {
   for (const name of ['cloud-coordinator', 'cloud-pr-signal']) assert.doesNotMatch(workflow(name), /\bactions:\s*['"]?write|write-all/, name);
@@ -485,7 +613,7 @@ test('本 repo 的設定：有效；啟用時一定有總開關 Issue', () => {
   assert.ok(!own.enabled || own.control_issue !== null, 'enabled 是 true 時要有 control_issue');
 });
 test('角色檔：每個角色都有，提到的腳本都在', () => {
-  for (const role of ['common', 'refine', 'work', 'review', 'retro']) {
+  for (const role of ['common', ...ROLES]) {
     const url = new URL(`../scripts/cloud/roles/${role}.md`, import.meta.url);
     const text = readFileSync(url, 'utf8');
     for (const [, path] of text.matchAll(/node (scripts\/[\w/.-]+\.mjs)/g)) assert.ok(existsSync(new URL(`../${path}`, import.meta.url)), `${role}：${path}`);
