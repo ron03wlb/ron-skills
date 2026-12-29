@@ -163,7 +163,7 @@ export class World {
   /** 在雲端 session 裡跑：role 是這個 session 接手的派工，lock 是假的鎖（真的鎖見 cloud-lock.test.mjs）。 */
   runInCloud(argv) {
     this.lock ??= { held: false, log: [], acquire() { if (this.busy) return false; this.held = true; this.log.push('acquire'); return true; }, renew() { return this.held && !this.lost?.(); }, release() { this.held = false; this.log.push('release'); } };
-    return main(argv, { CLAUDE_CODE_REMOTE: 'true', CLAUDE_CODE_REMOTE_SESSION_ID: 'cse_0000000099' }, { repo: REPO, cloudFetch: (url, init) => this.fetch(url, init), lock: this.lock, role: () => this.role ?? null, log: line => this.log.push(line), now: () => this.now, random: () => this.random(), sleep: async ms => { this.slept = (this.slept ?? 0) + ms; } });
+    return main(argv, { CLAUDE_CODE_REMOTE: 'true', CLAUDE_CODE_REMOTE_SESSION_ID: 'cse_0000000099' }, { repo: REPO, cloudFetch: (url, init) => this.fetch(url, init), lock: this.lock, role: () => this.role ?? null, log: line => this.log.push(line), now: () => this.now, random: () => this.random(), sleep: async ms => { this.slept = (this.slept ?? 0) + ms; await this.onSleep?.(ms); } });
   }
 
   /** 流程檔的三個 job：總管、有 PR 等合併時的合併 job、之後再跑一輪總管。 */
@@ -238,7 +238,7 @@ export class World {
       if ((m = at(/^\/commits\/(\w+)\/check-runs$/))) { const pr = [...this.pulls.values()].find(({ sha }) => sha === m[1]); return { check_runs: page(pr?.checks ?? (m[1] === this.mainSha ? this.mainChecks : [])) }; }
       if ((m = at(/^\/commits\/(\w+)\/statuses$/))) return page(this.statuses.filter(({ sha }) => sha === m[1]).toReversed());
       if ((m = at(/^\/commits\/(\w+)\/pulls$/))) return [...this.pulls.values()].filter(pr => pr.mergeSha === m[1] || (pr.merged && pr.sha === m[1])).map(pullOf);
-      if ((m = at(/^\/actions\/jobs\/(\d+)$/))) { const run = this.runs.find(({ id }) => id === Number(m[1])); return run?.job ? { head_sha: run.sha, conclusion: run.conclusion, run_id: run.id } : undefined; }
+      if ((m = at(/^\/actions\/jobs\/(\d+)$/))) { const run = this.runs.find(({ id }) => id === Number(m[1])); return run?.job ? { head_sha: run.sha, conclusion: run.conclusion, run_id: run.id, ...(run.steps ? { steps: run.steps } : {}) } : undefined; }
       if (path === '/actions/runs' && query.has('head_sha')) return { workflow_runs: page(this.mainRuns.filter(({ head_sha: sha }) => sha === query.get('head_sha'))) };
       if (path === '/actions/workflows') return { workflows: page([...new Set(this.mainRuns.map(({ workflow_id: id }) => id))].map(id => ({ id, path: `.github/workflows/${id}.yml` }))) };
       if ((m = at(/^\/actions\/workflows\/(\w+)\/runs$/))) return { workflow_runs: page(this.mainRuns.filter(({ workflow_id: id }) => id === m[1]).toReversed()) };
@@ -282,7 +282,7 @@ export class World {
     if (!d) throw new Error(`沒有派出 #${n} 的實作：${this.log.slice(-5).join(' | ')}`);
     this.ack(d, who);
     const pr = this.push(n, who, push);
-    if (conclusion !== 'none' && this.config.checks_mode === 'github') this.check(pr, conclusion);
+    if (conclusion !== 'none') this.check(pr, conclusion);
     this.result(d, who, 'done', { sha: pr.sha });
     return pr;
   }

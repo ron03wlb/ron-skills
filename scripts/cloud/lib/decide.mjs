@@ -1,6 +1,6 @@
 // 總管的判斷：輸入 Store.load() 的狀態，輸出下一個動作。純函式，不呼叫 GitHub；每做完一個動作就重讀狀態再問一次。
 import { LABELS, LIMITS, TIMED_TICK, taipeiMidnight } from './config.mjs';
-import { ON_CONTROL, checkPassed, codeMatches, isCloudSession, isCoordinator, isOwner, isWorker, parse, requestId, reviewCode } from './protocol.mjs';
+import { ON_CONTROL, checkPassed, codeMatches, format as lineOf, isCloudSession, isCoordinator, isOwner, isWorker, parse, requestId, reviewCode } from './protocol.mjs';
 
 const after = (a, b) => a.at > b.at || (a.at === b.at && a.id > b.id);
 
@@ -159,6 +159,8 @@ export function mergeGate(state, h, issue, pr, secret) {
   if (state.config.checks_mode === 'github') {
     if (pr.checks?.state !== 'pass' && !(pr.checks?.state === 'untrusted' && pr.changesChecks)) missing.push('checks');
   } else if (!review || !checkPassed(review.check, { sha: pr.sha, since: review.dispatch.comment.at, at: review.at })) missing.push('checks');
+  // 審查附的檢查過了，GitHub 的必要檢查也要過：沒過時合併一定被拒。
+  if (pr.required && pr.required.state !== 'pass') missing.push('required');
   return missing;
 }
 
@@ -342,13 +344,16 @@ function issueStep(state, h, issue, { secret, merger, self }) {
         return state.now - since > LIMITS.timeoutMs ? ask('decision', 'checks-missing', { sha: pr.sha, pr }) : go(wait('checks'));
       }
     }
+    // GitHub 的必要檢查紅了就退回修正，不必等審查。還在跑時不等，先審查，等到只差它才等。
+    if (pr.required?.state === 'fail') return fix('checks');
     if (review && state.config.checks_mode === 'reviewer' && review.check?.sha === pr.sha && review.check.result === 'fail') return fix('checks');
-    const missing = mergeGate(state, h, issue, settledPr, secret).filter(item => item !== 'unclaimed');
+    const missing = mergeGate(state, h, issue, settledPr, secret).filter(item => !['unclaimed', 'required'].includes(item));
     if (missing.length) {
       const reviewed = h.dispatches.filter(d => d.issue === n && d.role === 'review' && d.sha === pr.sha && fresh(d) && d.settled?.outcome === 'ok');
       if (reviewed.length >= LIMITS.reviewsPerSha) return ask('decision', reviewed.at(-1).settled.reason === 'gates-missing' ? 'gates-missing' : 'checks-unverified', { sha: pr.sha, pr });
       return go(dispatch(n, 'review', { ...base, files: pr.protectedFiles }));
     }
+    if (pr.required && pr.required.state !== 'pass') return awaitRequired();
     if (!claimed) return { type: 'claim', issue: n };
     if (pr.needsMac && !mac) return { type: 'mac-issue', issue: n, blocking: false };
     const asks = ownerAsks(state, review, pr);
@@ -363,6 +368,19 @@ function issueStep(state, h, issue, { secret, merger, self }) {
     if (merger === 'work') return go(dispatch(n, 'merge', { pr: pr.number, sha: pr.sha }));
     return merger === 'here' ? go({ type: 'merge', issue: n, pr: pr.number, sha: pr.sha, from: sources() }) : go({ ...wait('可以合併，交給合併 job'), merge: true });
 
+    /**
+     * 只差主線的必要檢查：等，不標成可以合併。poll 讓這一輪留下來多看幾次。
+     * cloud-check 遲遲沒寫好時叫醒流程檔一次；流程檔只認擁有者帳號的留言，總管在 Actions 時叫不動。
+     * 從審查、擁有者上次回答、檢查開始、叫醒之中最晚的算起，超過時限才問擁有者。
+     */
+    function awaitRequired() {
+      const { reason, since: started, unwritten } = pr.required;
+      const from = Math.max(review.at, lastAnswered?.comment.at ?? 0, started);
+      const woken = state.comments.findLast(comment => comment.number === pr.number && comment.at > from && isOwner(comment, state.owner) && comment.body.startsWith(lineOf.checkRetry(pr.sha)));
+      if (unwritten && !woken && state.config.coordinator === 'cloud' && state.now - from > LIMITS.wakeMs) return { type: 'wake-status', issue: n, pr: pr.number, sha: pr.sha };
+      if (state.now - (woken?.at ?? from) > LIMITS.timeoutMs) return ask('decision', 'checks-missing', { sha: pr.sha, pr });
+      return go({ ...wait(`必要檢查${reason}`), poll: true });
+    }
     /** 事後核對用的出處。 */
     function sources() { return { work: source.dispatch.id, workSession: source.session, review: review.dispatch.id, reviewSession: review.session }; }
     /** 停在「可以合併」：標籤與留言都到位就等，沒到位就補。 */
@@ -433,9 +451,10 @@ function rank(state, h, step) {
  * 下一個動作與這一輪的說明。action 是 null 表示這次執行沒有事要做。
  * merger：誰合併。'here' 是這次執行自己合併，'job' 是交給流程檔裡只負責合併的 job，'work' 是另外啟動一個只負責合併的雲端工作；回傳的 merge 是 true 時表示有 PR 等它，這時先不啟動新工作。
  * refused：這次執行裡加標籤或留言被 GitHub 拒絕的 PR，不再試。
+ * patient：只差必要檢查的 PR 還要不要等；回傳的 poll 是 true 時，隔一下重讀狀態再問一次，先不啟動新工作。
  * 順序：收結果 → 清掉已接手的 cloud-run → 已關閉的單收尾 → 擁有者的回答 → 整條停止 → 不占名額的步驟 → 啟動一個工作。
  */
-export function decide(state, { secret, merger = 'job', refused = new Set() } = {}) {
+export function decide(state, { secret, merger = 'job', refused = new Set(), patient = false } = {}) {
   const h = history(state);
   const notes = [];
   const active = h.dispatches.filter(d => !d.settled);
@@ -485,6 +504,7 @@ export function decide(state, { secret, merger = 'job', refused = new Set() } = 
   if (stopped || reason) { notes.push(`停止中：${reason ?? '總開關有 cloud-stop 標籤'}`); return { action: null, notes }; }
   if (steps.some(step => step.merge)) return { action: null, notes, merge: true };
   if (active.length >= LIMITS.concurrent) { notes.push(`進行中：${active.map(d => `#${d.issue} ${d.role} ${d.id}`).join('、')}`); return { action: null, notes }; }
+  if (patient && steps.some(step => step.poll)) return { action: null, notes, poll: true };
 
   const candidates = steps.filter(step => step.type === 'dispatch');
   if (requested && !retroCandidates(state).length) return { action: { type: 'retro-empty', issue: state.control.number, id: requested.comment.id, run: requested.run }, notes };

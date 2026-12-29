@@ -409,6 +409,20 @@ test('重跑一派出就叫醒流程檔，舊的通過改成 pending；重跑沒
   assert.match(broken.w.log.join('\n'), /^WARN recheck /m);
 });
 
+test('總管重派審查時也叫醒流程檔：舊的通過先改成 pending，重審通過才回來', async () => {
+  const w = new World(CLOUD);
+  w.issue(7);
+  const pr = await w.implement(7);
+  // 檢查通過，但漏寫 owner_gate：狀態是通過，審查要重做一次。
+  w.review(await w.startReview(7), 2, 'pass', { check: w.passLine(pr.sha), gates: '' });
+  assert.equal(await write(w, pr), `CHECK_STATUS ${pr.sha} success`);
+  const again = await w.startReview(7, 3);
+  assert.equal(w.bodies(pr.number).filter(body => body.startsWith(`CLOUD_CHECK_RETRY ${pr.sha}\n`)).length, 1);
+  assert.equal(await write(w, pr), `CHECK_STATUS ${pr.sha} pending`);
+  w.review(again, 3, 'pass', { check: w.passLine(pr.sha) });
+  assert.equal(await write(w, pr), `CHECK_STATUS ${pr.sha} success`);
+});
+
 test('申請：別人貼的 CLOUD_CHECK_RETRY 不算已經叫醒過', async () => {
   const { w, pr, d } = await requested();
   report(w, d, 5);

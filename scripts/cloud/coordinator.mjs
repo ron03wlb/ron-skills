@@ -12,13 +12,14 @@
 // 環境變數：GITHUB_TOKEN、GITHUB_REPOSITORY；start_mode 是 api 時另要 CLOUD_FIRE_URL、CLOUD_FIRE_TOKEN、CLOUD_REVIEW_SECRET。
 // stdout：每個動作一行 `ACTION <種類> …`，沒事做時 `IDLE`；`DISABLED`、`CONFIG_ERROR <原因>` 時不啟動也不合併。
 //   `READY_REFUSED PR #<n> …`：GitHub 不讓這次執行在 PR 上加標籤或留言，PR 停在可以合併，其他單照做、最後 exit 1。`MERGE_PENDING`：有 PR 等合併 job（GITHUB_OUTPUT 另寫 merge=yes）。
+//   `WAITING …`：有 PR 只差主線的必要檢查，這一輪先留下來重看幾次（lib/config.mjs 的 POLL），整支可能要跑好幾分鐘。
 //   審查代碼與 secrets 不印。
 // exit：0 正常；1 設定錯誤、READY_REFUSED 或 GitHub 讀寫失敗（下一次觸發會重讀狀態接著做）；2 用法錯誤。
 import { appendFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { currentStatus } from './lib/check-evidence.mjs';
-import { LABELS, parseConfig } from './lib/config.mjs';
+import { LABELS, POLL, parseConfig } from './lib/config.mjs';
 import { GitHub, HttpError, ghFetch } from './lib/github.mjs';
 import { Lock } from './lib/lock.mjs';
 import { cloudHeld, dailyFull, decide, history, mergeStep } from './lib/decide.mjs';
@@ -54,10 +55,19 @@ export class Coordinator {
   async run() {
     const merger = this.config.coordinator === 'cloud' ? 'work' : this.config.start_mode === 'api' ? 'here' : 'job';
     let previous;
+    let polls = 0;
     await this.audit();
     for (let i = 0; i < MAX_ACTIONS; i += 1) {
       const state = await this.load();
-      const { action, notes, merge = false } = decide(state, { secret: this.secret, merger, refused: this.refused });
+      const { action, notes, merge = false, poll = false } = decide(state, { secret: this.secret, merger, refused: this.refused, patient: polls < POLL.times });
+      if (poll) {
+        if (!this.hold()) { this.log('LOCK_LOST'); return false; }
+        if (!polls) this.log(`WAITING ${notes.find(note => note.includes('必要檢查'))}`);
+        polls += 1;
+        i -= 1;
+        await this.gh.sleep(POLL.everyMs);
+        continue;
+      }
       if (!action) {
         for (const note of [...(state.ignored.length ? [`略過不是擁有者開的單：${state.ignored.join('、')}`] : []), ...notes]) this.log(note);
         this.log(merge ? 'MERGE_PENDING' : 'IDLE');
@@ -141,6 +151,12 @@ export class Coordinator {
     try {
       if ((await currentStatus(this.gh, sha))?.state === 'success') await this.gh.comment(pr, checkRetryBody(sha, '這個 commit 重新檢查中，先前的通過不再算數。'));
     } catch (error) { this.log(`WARN recheck ${error.message}`); }
+  }
+
+  /** 審查通過了，cloud-check 還沒寫好：叫醒寫狀態的流程檔。 */
+  async wakeStatus({ issue, pr, sha }) {
+    await this.gh.comment(pr, checkRetryBody(sha, '審查與檢查結果已經貼出，但 commit 狀態還沒寫好，重新觸發一次。'));
+    this.log(`ACTION wake-status #${issue} PR #${pr} ${sha}`);
   }
 
   async request(step) {
@@ -367,7 +383,7 @@ async function inCloud(coordinator, { command, timed, lock, session, sleep, env 
 
 const HANDLERS = {
   settle: 'settle', claim: 'claim', dispatch: 'dispatch', request: 'request', 'label-owner': 'labelOwner', void: 'void', stop: 'stop',
-  answer: 'answer', unlabel: 'unlabel', 'mac-issue': 'macIssue', done: 'done', tidy: 'tidy', 'retro-empty': 'retroEmpty', merge: 'merge', ready: 'ready', unready: 'unready',
+  answer: 'answer', unlabel: 'unlabel', 'mac-issue': 'macIssue', done: 'done', tidy: 'tidy', 'retro-empty': 'retroEmpty', merge: 'merge', ready: 'ready', unready: 'unready', 'wake-status': 'wakeStatus',
 };
 
 /** 各自能跑的指令；設定的 coordinator 不是自己時什麼都不做。 */
