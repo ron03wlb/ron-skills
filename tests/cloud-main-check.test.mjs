@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { checkStatus } from '../scripts/cloud/check-status.mjs';
+import { requestCheck } from '../scripts/cloud/request-check.mjs';
 import { requestDrill } from '../scripts/cloud/request-main-drill.mjs';
 import { BOT_LOGIN, LIMITS, TIMED_TICK } from '../scripts/cloud/lib/config.mjs';
 import { history } from '../scripts/cloud/lib/decide.mjs';
@@ -148,6 +149,132 @@ test('回答 resume 才恢復；只拿掉標籤會再掛上；恢復後同一天
   await timed(w);
   await finish(w, FAIL);
   assert.equal(reports(w).length, 2);
+});
+
+/** 記一筆已結束的回顧派工；outcome 和 reason 是結案。 */
+let extras = 0;
+const settledWork = (w, outcome, reason = 'x') => { const id = `d-20261228-${String(extras += 1).padStart(8, '9')}`; w.comment(CONTROL, format.dispatch({ id, role: 'retro', issue: CONTROL })); w.comment(CONTROL, format.settled(id, outcome, reason)); };
+const question = w => w.bodies(CONTROL).findLast(text => parse.request(text));
+const created = w => w.requests.filter(({ method, path }) => method === 'POST' && path === '/issues').map(({ body }) => body);
+
+test('別的原因的 resume 不解除「沒有跑到」：連續失敗停下、回答後，隔天 09:00 照樣停下，問的是沒有跑到', async () => {
+  const w = new World(CLOUD);
+  settledWork(w, 'failed');
+  settledWork(w, 'failed');
+  await timed(w);
+  await finish(w, NOT_RUN);
+  assert.match(question(w), /連續 3 個雲端工作失敗/);
+  w.now += 12 * HOUR;
+  w.answer(CONTROL, 'resume');
+  await w.run();
+  assert.deepEqual([stopped(w), reports(w).length], [false, 0]);
+  w.now += 11 * HOUR;
+  await timed(w);
+  assert.ok(stopped(w));
+  assert.match(question(w), /沒有跑到（不是沒過）/);
+  assert.equal(mains(w).length, 1, '沒有先派當天的');
+  assert.deepEqual(created(w).map(({ title }) => title), [TITLES.missing]);
+  assert.match(created(w)[0].body, /雲端已停下/);
+  w.answer(CONTROL, 'resume');
+  await w.run();
+  assert.deepEqual([stopped(w), mains(w).length], [false, 2], '回答它自己的問題才恢復，接著派當天的');
+  // 同一個 commit 隔天又沒有跑到：昨天的回答不能沿用。
+  await finish(w, NOT_RUN);
+  w.now += 24 * HOUR;
+  await timed(w);
+  assert.equal(mains(w)[0].sha, mains(w)[1].sha);
+  assert.ok(stopped(w));
+  assert.match(question(w), /沒有跑到（不是沒過）/);
+  assert.equal(w.bodies(reports(w)[0].number).length, 1, '補在同一張單');
+});
+
+test('「沒過」也只由回答它自己的問題解除；反過來，回答主線檢查的問題不解除主線核對和啟動被拒', async () => {
+  const bad = 'e'.repeat(40);
+  const { w } = await morning();
+  w.comment(CONTROL, `CLOUD_AUDIT_BAD ${bad}`);
+  await finish(w, FAIL);
+  assert.match(question(w), /不屬於任何合格的 PR 合併/);
+  w.answer(CONTROL, 'resume');
+  await w.run();
+  assert.ok(stopped(w));
+  assert.match(question(w), /每日主線檢查沒過/);
+  w.answer(CONTROL, 'resume');
+  await w.run();
+  assert.equal(stopped(w), false);
+
+  for (const [add, text] of [[item => item.comment(CONTROL, `CLOUD_AUDIT_BAD ${bad}`), /不屬於任何合格的 PR 合併/], [item => settledWork(item, 'failed', 'refused-429'), /啟動雲端工作被拒絕/]]) {
+    const other = (await morning()).w;
+    await finish(other, FAIL);
+    add(other);
+    other.answer(CONTROL, 'resume', { id: other.request(CONTROL).id });
+    await other.run();
+    assert.ok(stopped(other));
+    assert.match(question(other), text);
+  }
+});
+
+test('昨天整天沒有派出也算沒有跑到；從來沒有派過、只演練過的不算', async () => {
+  const w = new World(CLOUD);
+  await timed(w);
+  await finish(w, {});
+  const [d] = mains(w);
+  w.now += 24 * HOUR;
+  await w.run();
+  assert.equal(stopped(w), false, '隔天還沒派，不算');
+  w.now += 24 * HOUR;
+  await timed(w);
+  assert.deepEqual([stopped(w), mains(w).length], [true, 1]);
+  assert.match(question(w), /沒有跑到（不是沒過）/);
+  const [{ title, body }] = created(w);
+  assert.equal(title, TITLES.missing);
+  assert.match(body, new RegExp(`最近一次派工：${d.id}，commit ${d.sha}。之後至少有一整天沒有派出`));
+  assert.match(body, /雲端已停下/);
+  w.answer(CONTROL, 'resume');
+  await w.run();
+  assert.deepEqual([stopped(w), mains(w).length], [false, 2]);
+
+  const fresh = new World(CLOUD);
+  await drill(fresh);
+  await finish(fresh, NOT_RUN);
+  fresh.now += 5 * 24 * HOUR;
+  await fresh.run();
+  assert.equal(stopped(fresh), false);
+  await timed(fresh);
+  assert.deepEqual([stopped(fresh), mains(fresh).at(-1).mode], [false, null]);
+});
+
+test('停了好幾天才回答：不再多問一次，直接派；回答之後又整天沒派，才再停', async () => {
+  for (const [fields, title] of [[FAIL, TITLES.failed], [NOT_RUN, TITLES.missing]]) {
+    const { w } = await morning();
+    await finish(w, fields);
+    if (fields === NOT_RUN) { w.now += 24 * HOUR; await timed(w); }
+    w.now += 4 * 24 * HOUR;
+    await w.run();
+    w.answer(CONTROL, 'resume');
+    await w.run();
+    assert.equal(stopped(w), false, title);
+    w.now += 2 * 24 * HOUR;
+    await timed(w);
+    assert.ok(stopped(w), title);
+    assert.match(question(w), /沒有跑到（不是沒過）/);
+    assert.equal(reports(w).at(-1).title, TITLES.missing);
+    assert.equal(reports(w).length, title === TITLES.failed ? 2 : 1);
+  }
+});
+
+test('申請 PR 檢查時，先替沒人接手或逾時的每日檢查結案；還在做的照樣等', async () => {
+  const ask = (w, pr) => requestCheck(github(w), pr.number, { now: () => w.now, random: w.random, log: () => {} });
+  for (const [taken, wait, outcome] of [[false, 16 * 60_000, 'lost not-acked'], [true, 3 * HOUR + 1000, 'failed timeout']]) {
+    const w = new World(CLOUD);
+    const pr = w.otherPull();
+    await timed(w);
+    const d = running(w);
+    if (taken) w.ack(d, 5);
+    assert.equal((await ask(w, pr)).line, `CHECK_BUSY #${CONTROL} main ${d.id}`);
+    w.now += wait;
+    assert.match((await ask(w, pr)).line, /^CHECK_REQUESTED /);
+    assert.deepEqual(w.outcomes(), [outcome]);
+  }
 });
 
 test('同類的單：標籤被拿掉也找得到；別人開的同名單不算；開單後中斷，下一次不重開', async () => {
@@ -413,6 +540,7 @@ test('演練沒有任何一種結果會變成通過；沒抓到也停下並寫�
     ['平常的 fail', FAIL, 'failed drill-not-run'],
     ['沒抓到', { result: 'drill-missed', exit: 0, line: null }, 'ok drill-missed'],
     ['沒抓到但夾帶 CHECK_PASS', { result: 'drill-missed', exit: 0 }, 'ok drill-missed'],
+    ['停在別的失敗', { result: 'drill-other-fail', exit: 1, line: null }, 'ok drill-other'],
     ['沒有跑到', { result: 'drill-missing-tool', exit: undefined, line: null, log: null }, 'failed drill-not-run'],
   ]) {
     const w = new World(CLOUD);
@@ -423,20 +551,25 @@ test('演練沒有任何一種結果會變成通過；沒抓到也停下並寫�
     await w.run();
     if (!w.outcomes().length) { w.now += 4 * HOUR; await w.run(); }
     assert.deepEqual(w.outcomes(), [outcome], name);
-    const missed = outcome.endsWith('missed');
+    const missed = outcome.startsWith('ok');
     assert.deepEqual([stopped(w), reports(w).length], [missed, missed ? 1 : 0], name);
-    if (missed) assert.match(w.requests.find(({ method, path }) => method === 'POST' && path === '/issues').body.body, /\*\*沒有抓到它\*\*/);
+    if (missed) assert.match(w.requests.find(({ method, path }) => method === 'POST' && path === '/issues').body.body, outcome.endsWith('missed') ? /\*\*沒有抓到它\*\*/ : /\*\*沒有證明\*\*/);
     const h = history(await w.state());
     assert.ok(h.dispatches.every(item => mainResult(item, h)?.state !== 'pass'), name);
     if (isDrill && fields.result) assert.equal(checkPassed(parse.check(comment.body), { sha: d.sha, since: 0, at: 0 }), false, name);
   }
 });
 
-test('verify 的演練結果：任何情況都不是 pass，也不留 CHECK_PASS；只有紀錄裡看得到那個測試才算抓到', () => {
-  const log = '✖ 演練：這個測試一定會失敗 (1ms)';
+test('verify 的演練結果：任何情況都不是 pass，也不留 CHECK_PASS；只有主要的 tests 步驟帶出那個測試才算抓到', () => {
+  const name = '演練：這個測試一定會失敗';
+  const log = `✖ ${name} (1ms)\nCHECK_FAIL tests ${name}`;
   for (const [outcome, output, expected] of [
     [{ result: 'fail', exit: 1 }, log, 'drill-fail'],
-    [{ result: 'fail', exit: 1 }, '別的測試沒過', 'drill-missed'],
+    [{ result: 'fail', exit: 1 }, `CHECK_FAIL tests 別的｜${name}\n`, 'drill-fail'],
+    [{ result: 'fail', exit: 1 }, '別的測試沒過', 'drill-other-fail'],
+    [{ result: 'fail', exit: 1 }, `✖ ${name}\nCHECK_FAIL docs-rules ${name}`, 'drill-other-fail'],
+    [{ result: 'fail', exit: 1 }, `✖ ${name}\nCHECK_FAIL template-tests ${name}`, 'drill-other-fail'],
+    [{ result: 'fail', exit: 1 }, `✖ ${name}\nCHECK_FAIL tests 別的測試`, 'drill-other-fail'],
     [{ result: 'pass', exit: 0, line: 'CHECK_PASS x' }, 'CHECK_PASS x', 'drill-missed'],
     [{ result: 'pass', exit: 0, line: 'CHECK_PASS x' }, log, 'drill-missed'],
     [{ result: 'dirty', exit: 0, line: 'CHECK_PASS x' }, log, 'drill-missed'],

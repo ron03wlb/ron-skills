@@ -15,7 +15,7 @@ import { dispatchBody } from '../scripts/cloud/lib/render.mjs';
 import { sessionUsage, usageLines } from '../scripts/cloud/lib/usage.mjs';
 import { currentDispatch } from '../scripts/cloud/session.mjs';
 import { mergeReport, redact, scrub } from '../scripts/cloud/lib/public.mjs';
-import { INSTALL_TIMEOUT_MS, REAPER, checkEnv, conclude, installTools, prepareTools, unexpectedSkips, usablePath, main as verifyMain, verify } from '../scripts/cloud/verify.mjs';
+import { DRILL, INSTALL_TIMEOUT_MS, REAPER, checkEnv, conclude, installTools, prepareTools, unexpectedSkips, usablePath, main as verifyMain, verify } from '../scripts/cloud/verify.mjs';
 import { env, git, write } from './helpers/git-fixture.mjs';
 
 const HOOK = fileURLToPath(new URL('../scripts/cloud/claude-hook-protected.mjs', import.meta.url));
@@ -489,7 +489,7 @@ test('verify main：只檢查主線上的 commit；演練抓得到放進去的�
     git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'main');
     return { origin: dir, sha: git(dir, 'rev-parse', 'HEAD') };
   };
-  const honest = repo('drill-honest', 'node --test tests/*.test.mjs && echo "CHECK_PASS x"\n');
+  const honest = repo('drill-honest', `node --test tests/*.test.mjs && echo "CHECK_PASS x" || { echo "CHECK_FAIL tests ${DRILL.name}"; exit 1; }\n`);
   const blind = repo('drill-blind', 'echo "CHECK_PASS x"\n');
   const broken = repo('drill-broken', 'echo 別的問題\nexit 1\n');
   const bare = repo('drill-bare', 'echo "CHECK_PASS x"\n', false);
@@ -497,9 +497,14 @@ test('verify main：只檢查主線上的 commit；演練抓得到放進去的�
   const [real, off, caught, missed, other, none, wrong] = await Promise.all([of(honest), of({ origin, sha: shas.pass }), of(honest, { drill: true }), of(blind, { drill: true }), of(broken, { drill: true }), of(bare, { drill: true }), of(honest, { drill: true, user: 'nobody-here' })]);
   assert.deepEqual([real.result, real.line, real.sha], ['pass', 'CHECK_PASS x', honest.sha]);
   assert.deepEqual([off.result, off.note], ['sha-mismatch', '這個 commit 不在主線上'], 'PR 的 commit 不行');
-  assert.deepEqual([caught, missed, other, none, wrong].map(({ result }) => result), ['drill-fail', 'drill-missed', 'drill-missed', 'drill-setup-failed', 'drill-wrong-user']);
+  assert.deepEqual([caught, missed, other, none, wrong].map(({ result }) => result), ['drill-fail', 'drill-missed', 'drill-other-fail', 'drill-setup-failed', 'drill-wrong-user']);
   for (const item of [caught, missed, other, none, wrong]) assert.match(format.check(item), / result=drill-\S+ .* line=-$/);
   assert.equal(git(honest.origin, 'status', '--porcelain'), '');
+  // bin/check 會把只讀檔案的測試提前到前段跑；放進去的檔要引入清單外的模組，才會在主要的 tests 步驟跑。
+  const early = readFileSync(new URL('../bin/check', import.meta.url), 'utf8').match(/node:\(test\|[^)]*\)/)[0];
+  const planted = readFileSync(new URL('../scripts/cloud/verify.mjs', import.meta.url), 'utf8').match(/writeFileSync\(join\(dir, DRILL\.file\), `[^`]*`/)[0].split('\\n');
+  const modules = planted.flatMap(line => line.match(/(?:^import | from )'(node:[\w/]+)'/)?.[1] ?? []);
+  assert.ok(modules.some(name => !new RegExp(`^${early}$`).test(name)), modules.join('、'));
   assert.equal(git(honest.origin, 'rev-parse', 'main'), honest.sha);
   await assert.rejects(verify({ pr: 1, sha: shas.pass, drill: true, user, origin, env }), /演練只能用在主線檢查/);
   for (const args of [['1', SHA, '--drill'], ['main', 'x'], ['main'], ['HEAD', SHA]]) assert.equal(await verifyMain(args), 2, args.join(' '));

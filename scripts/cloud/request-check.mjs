@@ -28,8 +28,8 @@ export async function requestCheck(gh, number, { again = false, short = false, l
   const pr = await gh.get(`/pulls/${number}`);
   if (pr.state !== 'open' || pr.base.ref !== state.base || pr.head.repo?.full_name !== gh.repo) return say('CHECK_NOT_HERE PR 沒開著、目標不是主線，或來自 fork', 3);
   if (issueOfBranch(pr.head.ref)) return say('CHECK_NOT_HERE 雲端流程的 PR 由審查工作跑檢查', 3);
-  // 沒有人接手或逾時的檢查派工：由這裡照總管的規則結案，不必等下一次定時的總管。
-  for (const d of history(state).dispatches.filter(item => item.role === 'check' && !item.settled)) {
+  // 沒有人接手或逾時的檢查派工（含每日主線檢查，它占著唯一的位子）：由這裡照總管的規則結案，不必等下一次定時的總管。
+  for (const d of history(state).dispatches.filter(item => ['check', 'main'].includes(item.role) && !item.settled)) {
     const verdict = evaluate(state, history(state), d);
     if (!verdict) continue;
     await coordinator.settle({ dispatch: d, ...verdict }, state);

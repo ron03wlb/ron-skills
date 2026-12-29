@@ -3,7 +3,7 @@
 // 用法：node scripts/cloud/verify.mjs <pr> <sha> [--user <帳號，預設 ubuntu>] [--out <檔>] [--timeout-minutes <n>]
 //       node scripts/cloud/verify.mjs main <sha> [--drill] [同上的旗標]     每日主線檢查：只檢查主線上的這個 commit，不取 PR；其他規則相同
 //   --drill  演練：取出之後在 clone 的 tests/ 放一個一定會失敗的測試，再跑完整檢查，證明抓得到。結果一律是 `drill-…`，不會是 pass，exit 也不會是 0：
-//     drill-fail（檢查沒過，而且紀錄裡有那個測試）、drill-missed（沒抓到它）、drill-timeout、drill-setup-failed…。line 固定是 -。
+//     drill-fail（停在主要的 tests 步驟，`CHECK_FAIL tests …` 那一行有那個測試）、drill-other-fail（檢查沒過，但停在別的失敗，不算抓到）、drill-missed（檢查沒有不通過，沒抓到它）、drill-timeout、drill-setup-failed…。line 固定是 -。
 //   設定讀 main 上的 .github/cloud-flow.json，不讀 PR 的版本；指令照 check_command 原樣跑，不加略過參數，也清掉會改變檢查範圍的環境變數與雲端 session 自己的變數，讓環境和 GitHub 上的檢查一致。
 //   目前是 root 時以 runuser 換成 --user 跑（root 會讓權限相關的測試失準）；目前就是 --user 時直接跑；其他帳號不跑。
 //   check_requires 缺的工具，在雲端工作裡而且是 root 時，INSTALLABLE 列到的由這支自己裝，裝完才取得 PR 的內容；本機、GitHub 上和清單外的不裝。裝不起來就是 missing-tool。
@@ -142,12 +142,13 @@ export const DRILL = { file: 'tests/zz-main-check-drill.test.mjs', name: '演練
 /** 在 clone 裡放一個一定會失敗的測試；這個 repo 的測試不是 tests/*.test.mjs 時丟錯。 */
 function plantFailure(dir) {
   if (!existsSync(join(dir, 'tests')) || !readdirSync(join(dir, 'tests')).some(name => name.endsWith('.test.mjs'))) throw new Error('演練只支援測試放在 tests/*.test.mjs 的 repo');
-  writeFileSync(join(dir, DRILL.file), `import assert from 'node:assert/strict';\nimport { test } from 'node:test';\ntest('${DRILL.name}', () => assert.fail('每日主線檢查的演練'));\n`, { flag: 'wx' });
+  writeFileSync(join(dir, DRILL.file), `import assert from 'node:assert/strict';\n// bin/check 會把只讀檔案的測試提前到前段跑；多引入這一個，才會在主要的 tests 步驟跑。\nimport 'node:events';\nimport { test } from 'node:test';\ntest('${DRILL.name}', () => assert.fail('每日主線檢查的演練'));\n`, { flag: 'wx' });
 }
 /** 演練的結果一律加上 drill-，拿掉 CHECK_PASS 那一行：不論檢查說什麼，都寫不出通過。 */
 export function drillOutcome(outcome, output) {
   const ran = !['setup-failed', 'missing-tool', 'wrong-user', 'timeout'].includes(outcome.result) && Number.isInteger(outcome.exit);
-  const result = !ran ? outcome.result : outcome.result === 'fail' && output.includes(DRILL.name) ? 'fail' : 'missed';
+  const caught = output.split(/\r?\n/).some(line => line.startsWith('CHECK_FAIL tests ') && line.includes(DRILL.name));
+  const result = !ran ? outcome.result : outcome.result !== 'fail' ? 'missed' : caught ? 'fail' : 'other-fail';
   return { ...outcome, result: `drill-${result}`, line: null };
 }
 

@@ -1,6 +1,6 @@
 // 總管的判斷：輸入 Store.load() 的狀態，輸出下一個動作。純函式，不呼叫 GitHub；每做完一個動作就重讀狀態再問一次。
 import { LABELS, LIMITS, TIMED_TICK, taipeiMidnight } from './config.mjs';
-import { drillReasons, mainDue, mainPending, mainResult, mainTroubles, unreported } from './main-check.mjs';
+import { answersMain, mainDue, mainPending, mainResult, mainTroubles, resumesOf, unreported } from './main-check.mjs';
 import { ON_CONTROL, checkPassed, codeMatches, drillAllowed, format as lineOf, isCloudSession, isCoordinator, isOwner, isWorker, parse, requestId, reviewCode } from './protocol.mjs';
 
 const after = (a, b) => a.at > b.at || (a.at === b.at && a.id > b.id);
@@ -227,24 +227,24 @@ const failedStreak = settled => settled.length - 1 - settled.findLastIndex(({ ou
 
 /** 整條要不要停：原因代號，不必停時 null。擁有者回答 resume 之前的紀錄不再算。 */
 export function stopReason(state, h) {
-  const { number } = state.control;
-  const resumes = h.answered.filter(item => item.comment.number === number).map((item, round) => ({ ...item, round })).filter(item => item.kind === 'stop' && item.option === 'resume');
-  // 回答演練的那一次只解除演練：真的問題照舊要另外回答。
-  const forDrill = item => drillReasons(h).some(reason => requestId([number, 'stop', null, reason, item.round]) === item.id);
-  const resumed = resumes.findLast(item => !forDrill(item));
-  const fresh = item => !resumed || after(item.comment, resumed.comment);
+  const resumes = resumesOf(state, h);
+  // 主線檢查的問題只由回答它自己的 resume 解除（mainTroubles），那種回答也不解除主線核對和啟動被拒。
+  const before = resume => item => !resume || after(item.comment, resume.comment);
+  const fresh = before(resumes.findLast(item => !answersMain(state, h, item)));
   if (h.auditBad.some(fresh)) return `main-unverified ${h.auditBad.filter(fresh).at(-1).sha}`;
   const troubles = mainTroubles(state, h);
-  const real = troubles.find(item => item.kind !== 'drill' && fresh(item));
-  // 演練自己的成敗不算進連續失敗，也不當成啟動被拒。
-  const outcomes = h.dispatches.flatMap(d => (d.mode !== 'drill' && d.settled && fresh(d.settled) ? [{ ...d.settled, role: d.role }] : [])).sort((a, b) => (after(a.comment, b.comment) ? 1 : -1));
-  const refused = outcomes.findLast(item => item.reason.startsWith('refused-'));
+  const real = troubles.find(item => item.kind !== 'drill');
+  // 演練自己的成敗不算進連續失敗，也不當成啟動被拒。回答過演練以外的任何問題，連續失敗就重新算。
+  const settled = h.dispatches.flatMap(d => (d.mode !== 'drill' && d.settled ? [{ ...d.settled, role: d.role }] : [])).sort((a, b) => (after(a.comment, b.comment) ? 1 : -1));
+  const refused = settled.findLast(item => fresh(item) && item.reason.startsWith('refused-'));
   if (refused) return `start-${refused.reason}`;
   if (real) return real.reason;
+  const counted = before(resumes.findLast(item => !answersMain(state, h, item, ['drill'])));
+  const outcomes = settled.filter(counted);
   // 檢查工作貼得出結果就是 ok，不代表別的工作好了：不能把連續失敗歸零。它自己失敗照樣算。
   if (failedStreak(outcomes.filter(item => ['ok', 'owner', 'failed'].includes(item.outcome) && !(['check', 'main'].includes(item.role) && item.outcome === 'ok'))) >= LIMITS.consecutiveFailures) return `failures-${LIMITS.consecutiveFailures}`;
   // 演練排最後：同時有真的問題時，顯示的一定是真的那個。
-  return troubles.find(item => item.kind === 'drill' && (!resumes.length || after(item.comment, resumes.at(-1).comment)))?.reason ?? null;
+  return troubles.find(item => item.kind === 'drill')?.reason ?? null;
 }
 
 /** 該停而停止標籤、請求留言或 needs-owner 還沒到位時的動作；都到位或不必停時 null。 */

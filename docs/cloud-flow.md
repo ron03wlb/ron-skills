@@ -238,7 +238,7 @@ gh api -X DELETE $R/issues/comments/$C; gh api -X DELETE $R/issues/comments/$A; 
 
 `cloud-stop` 掛著時申請不到檢查，`cloud-check` 又是必要檢查，所以這時本機的 PR 也合併不了。兩條路，都由擁有者決定：
 
-- **流程還能跑，只是停著**：原因已經排除，或停下的原因和這個 PR 無關時，拿掉 `cloud-stop`（總管掛上的要先回答 `resume`，不然會再掛上），申請檢查，合併，需要時再掛回去。拿掉的期間總管也會派別的 `cloud` 單，不想讓它派就先拿掉那些單的 `cloud`。
+- **流程還能跑，只是停著**：原因已經排除，或停下的原因和這個 PR 無關時，拿掉 `cloud-stop`，申請檢查，合併，需要時再掛回去。總管掛上的不要自己拿掉：先回答 `resume`，再按一次定時 routine 的 **Run now**（或等下一次定時），由總管拿掉。總管還沒跑過之前，申請會一直回 `CHECK_STOPPED`。拿掉的期間總管也會派別的 `cloud` 單，不想讓它派就先拿掉那些單的 `cloud`。
 - **檢查、寫狀態的步驟或雲端本身壞了**：暫時換回 GitHub 的檢查。
   1. 備份保護規則，在必要檢查加回 `checks`（app id 15368），確認之後才拿掉 `cloud-check`。`privacy / check` 和其他規則都不動。
   2. PR 上不會自動跑 `checks`，要在 GitHub 上對 PR 最新的 commit 跑一次完整檢查：
@@ -257,11 +257,14 @@ gh api -X DELETE $R/issues/comments/$C; gh api -X DELETE $R/issues/comments/$A; 
 `coordinator` 是 `cloud` 時，總管每天派一個雲端工作（角色 [`main`](../scripts/cloud/roles/main.md)），對 `main` 最新的 commit 跑一次完整檢查。沒有新 commit 也跑，因為完整檢查會抓上游的最新版。
 
 - **什麼時候派**：當天（台北時間）第一次定時總管跑過之後，也就是平常的 09:00，排在其他派工前面。別的工作還在做就等它做完。
+- **09:00 前後要等它**：同時只能有 1 個雲端工作，它在跑的時候，本機 PR 的檢查會印 `CHECK_BUSY`。`scripts/land.mjs` 預設只等 8 分鐘，這時改用背景執行，加上 `LAND_CHECKS_TIMEOUT_MS=1800000` 或更長。它沒有人接手（超過 15 分鐘）或逾時的時候，`request-check.mjs` 會先替它結案，不必等下一次總管。
 - **沒過**：總管先掛 `cloud-stop` 和 `needs-owner`，再開一張「每日主線檢查沒過」，寫明 commit、結果和前一次通過的 commit。
 - **沒有跑到檢查**（缺工具、沒人接手、超過 3 小時沒回報、回報做不到、結果不能採信）：下一次定時總管（平常的 21:00）再派一次。還是沒有就照樣停下，開一張「每日主線檢查沒有跑到」。這不是「沒過」，單子會寫清楚。
+- **昨天整天都沒有派出**（例如名額先用完、定時總管沒跑成）也算沒有跑到，當天的檢查派出之前先停下。從來沒有派過的不算，所以剛啟用不會停。擁有者自己掛 `cloud-stop` 超過一整天再拿掉，也會這樣問一次，回答 `resume` 就會派。
 - 第二次派出後沒有人接手或沒有回報，要等下一次觸發才會發現，最晚隔天 09:00 停下。那時不會先派當天的檢查。
 - 同一類的單還開著時，補一則留言，不另開。單子不加 `cloud`，雲端不會自己去修。
-- 看過原因後，在總開關回答 `resume` 才恢復。恢復後當天不重跑，隔天 09:00 再檢查。停著時申請不到 PR 的雲端檢查，修主線的 PR 怎麼合併見「[雲端檢查壞了，怎麼合併修好它的 PR](#雲端檢查壞了怎麼合併修好它的-pr)」。
+- 看過原因後，在總開關回答 `resume` 才恢復，而且要回答主線檢查自己的那個問題：回答別的停止原因（例如連續失敗）不會解除它，總管會接著問。
+- 恢復後，當天已經派過的不重跑，隔天 09:00 再檢查。「沒有跑到」是隔天早上才判定的話，當天的檢查還沒派，恢復後就會派。停著時申請不到 PR 的雲端檢查，修主線的 PR 怎麼合併見「[雲端檢查壞了，怎麼合併修好它的 PR](#雲端檢查壞了怎麼合併修好它的-pr)」。
 - `cloud-stop` 掛著時不派。
 - 不在內的：macOS 的檢查。`checks.yml` 的 `main` 和每日排程目前照跑，等雲端這邊證明過才拿掉。
 
@@ -286,7 +289,7 @@ CLOUD_SETTLED <派工代號> ok main-pass
 | `ok main-fail` | 有跑，沒過 |
 | `failed main-not-run` | 工作有回報，但沒有跑到檢查，或結果不能採信 |
 | `lost not-acked`、`failed not-acked`、`failed timeout`、`failed blocked`、`failed no-verdict` | 沒有跑到檢查：沒人接手、逾時、做不到、沒貼結果 |
-| `ok drill-caught`、`ok drill-missed`、`failed drill-not-run` | [演練](#演練)，不是真的結果 |
+| `ok drill-caught`、`ok drill-missed`、`ok drill-other`、`failed drill-not-run` | [演練](#演練)，不是真的結果 |
 
 最近一次有跑到的結果與時間（UTC）。演練不會列出來，因為它的結案原因是 `drill-` 開頭：
 
@@ -307,7 +310,7 @@ gh api --paginate "repos/{owner}/{repo}/issues/<總開關 Issue>/comments?per_pa
 node scripts/cloud/request-main-drill.mjs
 ```
 
-印 `DRILL_REQUESTED <派工代號> <commit>` 就是派出去了。`cloud-stop` 掛著、名額用完或有別的工作在做時不會派，會印原因。那個工作在自己的 clone 裡放一個一定會失敗的測試，再跑完整檢查；不改 `main`，也不推任何東西。
+印 `DRILL_REQUESTED <派工代號> <commit>` 就是派出去了。`cloud-stop` 掛著、名額用完或有別的工作在做時不會派，會印原因。那個工作在自己的 clone 裡放一個一定會失敗的測試，再跑完整檢查，在主要的 `tests` 步驟抓到它才算數，所以要跑和平常差不多久；不改 `main`，也不推任何東西。
 
 預期依序看到：
 
@@ -318,11 +321,12 @@ node scripts/cloud/request-main-drill.mjs
 
 恢復：在總開關留言 `CLOUD_ANSWER <請求代號> resume`，再到定時 routine 按一次 **Run now**（或等下一次定時）。總管會拿掉 `cloud-stop` 和 `needs-owner`。演練的單看完就關掉。Run now 也算當天次數，先看[當天次數](#手動按-run-now-之前)。
 
+- `result=drill-other-fail`：完整檢查沒過，但停在別的失敗，或 `tests` 步驟的失敗清單裡沒有放進去的那個測試。這不算抓到。一樣停下並開單，要先查那個失敗，再演練一次。
 - `result=drill-missed`：放了失敗的測試，完整檢查卻沒抓到。一樣停下並開單，單子會寫「沒有抓到它」，要先查原因。
 - `drill-not-run`：演練自己沒有跑到檢查，不停下也不開單，修好原因再申請一次。
 - 演練的結果一律是 `drill-` 開頭，寫不出通過。它不算進每日檢查的次數和前一次通過的紀錄，也不算連續失敗。
 - 演練停著時又有真的沒過，問題會換成真的那個。回答演練的 `resume` 不會解除真的。
-- 只支援測試放在 `tests/*.test.mjs` 的 repo。
+- 只支援測試放在 `tests/*.test.mjs`、失敗時印 `CHECK_FAIL tests <測試名稱>` 的 repo。
 
 ## 上限
 
@@ -611,8 +615,9 @@ GitHub Actions 恢復時用。總管在雲端時用擁有者帳號寫紀錄，�
 2. 等進行中的工作結束：每則派工留言之後都有「這次派工已結束」，最久 3 小時。急的話直接到 routine 的執行紀錄停掉那個 session。
 3. 每張還開著的 `cloud` 單：拿掉 `cloud`、`cloud-run`、`needs-owner`，並拿掉負責人，本機才認領得到。有 PR 的，`cloud/issue-<單號>` 分支不能用 `scripts/land.mjs` 合併（它會停下），從那個分支另開一條 `issue/…` 分支接著做，再關掉原 PR。
 4. `cloud-check` 是必要檢查時，先照「[雲端檢查壞了，怎麼合併修好它的 PR](#雲端檢查壞了怎麼合併修好它的-pr)」把必要檢查換回 `checks`。不換的話，`cloud-stop` 掛著時申請不到檢查，本機的 PR 都合併不了。
-5. 打開本機的排程。
-6. 要長期停用，用 PR 把 `enabled` 改成 `false`，並在 routine 頁面關掉它。
+5. 用 PR 加回 `checks.yml` 的 `pull_request` 觸發，照「[一步改回](#一步改回)」裡 `$P` 那兩行做。不加的話，換回 `checks` 之後，每個本機 PR 都要手動推一次 `ci/` 分支才有結果；這個 PR 自己也要這樣推一次。
+6. 打開本機的排程。
+7. 要長期停用，用 PR 把 `enabled` 改成 `false`，並在 routine 頁面關掉它。
 
 只想換一張回本機，對那張做第 3 步就好；正在跑的工作會因為單子離開而作廢。
 
