@@ -23,6 +23,7 @@ const HOOK = fileURLToPath(new URL('../scripts/cloud/claude-hook-protected.mjs',
 const temp = mkdtempSync(join(realTmpdir(), 'cloud-session-'));
 after(() => rmSync(temp, { recursive: true, force: true }));
 const BOT = { login: 'github-actions[bot]', type: 'Bot' };
+const APP = { performed_via_github_app: { slug: 'claude', id: 1236702 } };
 const URL_A = 'https://claude.ai/code/session_AAAAAAAAAA';
 const ID = 'd-20261228-0000000a';
 const SHA = 'a'.repeat(40);
@@ -39,8 +40,9 @@ if (args[1].includes('/pulls/')) { console.log(JSON.stringify({ head: { ref: 'cl
 if (process.env.PULL && args[1].includes('/issues/9/')) { console.log(process.env.PULL); process.exit(0); }
 if (!args.includes('POST')) { console.log(JSON.stringify(all)); process.exit(0); }
 const { body } = JSON.parse(fs.readFileSync(0, 'utf8'));
-if (process.env.RACE) all.push({ id: 90, user: { login: process.env.RACE_BY ?? 'acme', type: 'User' }, body: process.env.RACE });
-all.push({ id: 100 + all.length, path: args.find(arg => arg.startsWith('repos/')), user: { login: 'acme', type: 'User' }, body });
+const app = process.env.NO_APP ? null : { slug: 'claude', id: 1236702 };
+if (process.env.RACE) all.push({ id: 90, user: { login: process.env.RACE_BY ?? 'acme', type: 'User' }, body: process.env.RACE, performed_via_github_app: process.env.RACE_LOCAL ? null : app });
+all.push({ id: 100 + all.length, path: args.find(arg => arg.startsWith('repos/')), user: { login: 'acme', type: 'User' }, body, performed_via_github_app: app });
 fs.writeFileSync(process.env.STORE, JSON.stringify(all));
 console.log('{}');
 ` });
@@ -63,7 +65,7 @@ test('session start：接手總管最新的派工，角色只看那一則', () =
   assert.equal(posted().body, `已接手 ${ID} session=${URL_A}`);
 });
 test('session start：沒有派工、已結束、已有人接手、代號不是目前的都 STOP（exit 4），不留言', () => {
-  const cases = [[[], []], [[dispatched, { user: BOT, body: format.settled(ID, 'ok', 'done') }], []], [[dispatched, { user: { login: 'acme', type: 'User' }, body: format.ack(ID, 'https://claude.ai/code/session_BBBBBBBBBB') }], []], [[dispatched], ['--id', 'd-20261228-0000000c']]];
+  const cases = [[[], []], [[dispatched, { user: BOT, body: format.settled(ID, 'ok', 'done') }], []], [[dispatched, { ...APP, user: { login: 'acme', type: 'User' }, body: format.ack(ID, 'https://claude.ai/code/session_BBBBBBBBBB') }], []], [[dispatched], ['--id', 'd-20261228-0000000c']]];
   for (const [comments, flags] of cases) {
     seed(...comments);
     const result = run(['start', '7', ...flags]);
@@ -85,7 +87,11 @@ test('session start：只認擁有者帳號在派工之後留的接手；外人�
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.equal(posted().body, `已接手 ${ID} session=${URL_A}`);
   }
-  seed({ user: { login: 'acme', type: 'User' }, body: other }, dispatched);
+  seed(dispatched, { user: { login: 'acme', type: 'User' }, body: other });
+  assert.equal(run(['start', '7']).status, 0, '本機貼的接手不算');
+  seed(dispatched);
+  assert.deepEqual([run(['start', '7'], { NO_APP: '1' }).stdout.trim()], [`STOP ack-not-counted ${ID}`], '自己的接手沒被標成雲端貼的');
+  seed({ ...APP, user: { login: 'acme', type: 'User' }, body: other }, dispatched);
   assert.equal(run(['start', '7']).status, 0, '派工之前的不算');
   seed(dispatched);
   assert.equal(run(['start', '7'], { RACE: other, RACE_BY: 'stranger' }).status, 0, '同時搶也一樣');
@@ -94,7 +100,7 @@ test('session findings：修正時只給擁有者帳號留的、對應這次 PR 
   const REVIEW = 'd-20261228-0000000e';
   const FIX = 'd-20261228-0000000f';
   const acme = { login: 'acme', type: 'User' };
-  const fix = (body, { user = acme, id = REVIEW, sha = SHA, verdict = 'fix' } = {}) => ({ user, body: `${format.review(id, sha, verdict, URL_A)}\n\n${body}` });
+  const fix = (body, { user = acme, id = REVIEW, sha = SHA, verdict = 'fix', app = APP } = {}) => ({ ...app, user, body: `${format.review(id, sha, verdict, URL_A)}\n\n${body}` });
   const request = 'r-0123456789ab';
   const issue = [
     { user: BOT, body: format.dispatch({ id: REVIEW, role: 'review', issue: 7, pr: 9, sha: SHA }) },
@@ -106,14 +112,14 @@ test('session findings：修正時只給擁有者帳號留的、對應這次 PR 
   ];
   const pull = [
     fix('外人的審查', { user: { login: 'stranger', type: 'User' } }), fix('別的派工', { id: 'd-20261228-000000aa' }), fix('舊版本', { sha: 'b'.repeat(40) }),
-    fix('通過的說明', { verdict: 'pass' }), fix('要改 a.mjs:3'), { user: acme, body: '一般留言' },
+    fix('通過的說明', { verdict: 'pass' }), fix('本機貼的審查', { app: {} }), fix('要改 a.mjs:3'), { user: acme, body: '一般留言' },
   ].map((comment, id) => ({ id, ...comment }));
   seed(...issue);
   const result = run(['findings', '7', FIX], { PULL: JSON.stringify(pull) });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /要改 a\.mjs:3/);
   assert.match(result.stdout, /改成乙/);
-  assert.doesNotMatch(result.stdout, /外人|別的派工|舊版本|通過的說明|舊代號|一般留言/);
+  assert.doesNotMatch(result.stdout, /外人|本機貼的|別的派工|舊版本|通過的說明|舊代號|一般留言/);
   assert.match(run(['findings', '7', FIX], { PULL: '[]' }).stdout, /^NO_REVIEW_FINDINGS$/m);
   const stale = run(['findings', '7', 'd-20261228-000000bb'], { PULL: JSON.stringify(pull) });
   assert.deepEqual([stale.status, stale.stdout.trim()], [4, 'STOP not-current d-20261228-000000bb']);
@@ -140,6 +146,24 @@ test('session result、review：組固定格式；內文夾帶固定格式、空
   assert.equal(run(['trailer'], { CLAUDE_CODE_REMOTE_SESSION_ID: '' }).status, 2);
   assert.equal(JSON.parse(readFileSync(store, 'utf8')).length, count);
   assert.equal(run(['trailer']).stdout.trim(), `Claude-Session: ${URL_A}`);
+});
+
+test('session checked：只有接手檢查派工的 session、對著派工的 PR 與 commit 才送得出結果，沒過也照貼', () => {
+  const OTHER = 'b'.repeat(40);
+  const file = join(temp, 'checked.txt');
+  writeFileSync(file, format.check({ sha: SHA, result: 'fail', exit: 1, start: '2026-12-28T00:00:00Z', end: '2026-12-28T00:01:00Z' }));
+  const as = (role, pr = 9) => {
+    const HOME = newHome();
+    seed({ user: BOT, body: dispatchBody({ id: ID, role, issue: 7, pr, sha: SHA, protected: false, files: [] }) });
+    assert.equal(run(['start', '7'], { HOME }).status, 0);
+    return (sha = SHA, n = '9') => run(['checked', n, ID, sha, '--check-file', file], { HOME });
+  };
+  const own = as('check');
+  for (const result of [own(OTHER), own(SHA, '8'), as('review')()]) assert.deepEqual([result.status, result.stdout.trim()], [4, `STOP not-my-check ${ID}`]);
+  assert.equal(parse.checked(posted().body), undefined, '什麼都沒貼');
+  const sent = as('check')();
+  assert.deepEqual([sent.status, sent.stdout.trim()], [0, `CHECKED ${ID} ${SHA} fail`]);
+  assert.deepEqual([posted().path, parse.checked(posted().body)], ['repos/{owner}/{repo}/issues/9/comments', { id: ID, sha: SHA, session: URL_A }]);
 });
 
 // ── 用量 ──
@@ -215,7 +239,7 @@ test('session review：只有接手那次審查派工的 session 能用，代號
 test('更新前就接手、本機沒有角色紀錄的工作：照 GitHub 上的接手紀錄認得，照樣回報得了', () => {
   const body = join(temp, 'old.md');
   writeFileSync(body, '做完了');
-  const ack = (id, url = URL_A) => ({ user: { login: 'acme', type: 'User' }, body: format.ack(id, url) });
+  const ack = (id, url = URL_A, app = APP) => ({ ...app, user: { login: 'acme', type: 'User' }, body: format.ack(id, url) });
   const result = extra => run(['result', '7', ID, 'done', '--body-file', body], { HOME: newHome(), ...extra });
   seed(dispatched, ack(ID));
   assert.equal(result().status, 0);
@@ -268,12 +292,16 @@ const KEYS = [
   ...['ghp', 'gho', 'ghs', 'github_pat', 'sk-ant', 'xoxb', 'AKIA', 'AIza', 'glpat'].map(head => { const text = head + (/^(gh|git)/.test(head) ? '_' : /^A/.test(head) ? '' : '-') + long; return [text, long]; }),
   [`eyJ${long}.${long}.${long}`, long], [`Authorization: Bearer ${long}`, long], [`"authorization": "token ${long}"`, long], [`bearer ${long}`, long],
   [`API_KEY=${long}`, long], [`password: '${long}'`, long], [`https://x:${long}@github.com/a/b`, long], [`http://x:${long}@proxy:3128/a`, long], [`-----BEGIN RSA ${'PRIVATE'} KEY-----\n${long}\n${long}`, long],
+  ...['npm', 'hf', 'rk_live', 'sk_test'].map(head => [`${head}_${long}`, long]), [`aws_secret_access_key = ${long}`, long], [`"accessKeyId": "${long}"`, long],
+  ['password: ab!c', 'ab!c'], ['DB_PASSWORD=x9$y', 'x9$y'], ['password = "p w!d"', 'w!d'], [`token: ${'Zz9'.repeat(4)}!@#%`, 'Zz9'], ['Cookie: sid=q1; b=2', 'q1'], ['set-cookie: sid=q1; Path=/', 'q1'],
+  ['看 https://box.tail-net.ts.net:8443/a/b', 'tail-net'], ['連 box.tail-net.ts.net', 'box'],
   [`寫信到 ${at('some.one', 'private-company.com')}。`, 'company'],
 ];
 test('每種公開回報都拿掉鑰匙與信箱；連結、檔案位置與一般說明留著', () => {
   for (const [text, hidden] of KEYS) for (const clean of [redact, scrub]) assert.ok(!clean(`前 ${text} 後`).includes(hidden), text.slice(0, 14));
-  const fine = `看 https://github.com/acme/demo/pull/9#issuecomment-1，src/a.mjs:3 的 token 沒檢查；actions/checkout@v4；/tmp/x；${SHA}\ntoken: 要換`;
+  const fine = `看 https://github.com/acme/demo/pull/9#issuecomment-1，src/a.mjs:3 的 token 沒檢查；actions/checkout@v4；/tmp/x；${SHA}\ntoken: 要換；npm_config_registry_default_url；password: 至少 8 個字；cookie: 沒設定`;
   assert.equal(redact(fine), fine);
+  for (const text of ['token: process.env.GITHUB_TOKEN', 'GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}', 'password: $DB_PASSWORD', 'api_key = os.environ["SOME_LONG_KEY_NAME"]', '用 a::b 與 std::fs::read 呼叫']) assert.deepEqual([redact(text), scrub(text)], [text, text]);
 });
 test('blocked 的回報：主機、IPv6 與各種路徑寫法', () => {
   const mac = ['', 'Users', 'me'].join('/');

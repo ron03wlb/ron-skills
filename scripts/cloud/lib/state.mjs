@@ -9,7 +9,7 @@ const FEED_MS = 14 * 86400_000;
 
 export const slimComment = (raw, number) => ({
   id: raw.id, number: number ?? Number(raw.issue_url.split('/').at(-1)), login: raw.user?.login, type: raw.user?.type,
-  app: raw.performed_via_github_app?.slug ?? null, body: raw.body ?? '', at: Date.parse(raw.created_at), url: raw.html_url,
+  app: raw.performed_via_github_app?.slug ?? null, appId: raw.performed_via_github_app?.id ?? null, body: raw.body ?? '', at: Date.parse(raw.created_at), url: raw.html_url,
   edited: Boolean(raw.updated_at) && raw.updated_at !== raw.created_at,
 });
 

@@ -12,8 +12,8 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseConfig } from './lib/config.mjs';
 import { GitHub, ghFetch } from './lib/github.mjs';
-import { checkPassed, isCoordinator, isOwner, parse } from './lib/protocol.mjs';
-import { readConfigText } from './lib/state.mjs';
+import { checkPassed, isCoordinator, isWorker, parse } from './lib/protocol.mjs';
+import { readConfigText, slimComment } from './lib/state.mjs';
 
 const GOOD = ['success', 'neutral', 'skipped'];
 /** 一個流程最多往回看這麼多次；都沒真的跑過時當成看不出來。 */
@@ -37,19 +37,18 @@ async function outcome(gh, run) {
 }
 
 /** 紀錄 { work, review … } 指到的審查有沒有跑過完整檢查並通過；通過時回傳審查代號。 */
-async function reviewed(gh, { pr, coordinator, owner }) {
-  const slim = raw => ({ login: raw.user.login, type: raw.user.type, body: raw.body ?? '', at: Date.parse(raw.created_at), edited: raw.updated_at !== raw.created_at });
+async function reviewed(gh, { pr, coordinator, startMode, owner }) {
   const from = comment => isCoordinator(comment, { owner, coordinator });
-  const onPull = (await gh.list(`/issues/${pr.number}/comments`)).map(slim);
+  const onPull = (await gh.list(`/issues/${pr.number}/comments`)).map(raw => slimComment(raw, pr.number));
   const record = onPull.filter(from).map(({ body }) => parse.merge(body) ?? parse.ready(body)).findLast(item => item?.pr === pr.number && item.sha === pr.head.sha && item.state !== 'void');
   if (!record?.review) return null;
   const n = Number(pr.head.ref.match(/^cloud\/issue-(\d+)$/)[1]);
-  const dispatched = (await gh.list(`/issues/${n}/comments`)).map(slim).filter(from)
+  const dispatched = (await gh.list(`/issues/${n}/comments`)).map(raw => slimComment(raw, n)).filter(from)
     .find(({ body }) => { const d = parse.dispatch(body); return d?.id === record.review && d.role === 'review' && d.pr === pr.number && d.sha === pr.head.sha; });
   if (!dispatched) return null;
-  const reviews = onPull.filter(comment => isOwner(comment, owner)).flatMap(comment => { const review = parse.review(comment.body); return review?.id === record.review && review.sha === pr.head.sha && review.session === record.reviewSession ? [{ ...review, comment }] : []; });
+  const reviews = onPull.filter(comment => isWorker(comment, { owner, startMode })).flatMap(comment => { const review = parse.review(comment.body); return review?.id === record.review && review.sha === pr.head.sha && review.session === record.reviewSession ? [{ ...review, comment }] : []; });
   if (reviews.some(({ verdict }) => verdict === 'fix')) return null;
-  return reviews.some(({ comment }) => !comment.edited && checkPassed(parse.check(comment.body), { sha: pr.head.sha, since: dispatched.at })) ? record.review : null;
+  return reviews.some(({ comment }) => !comment.edited && checkPassed(parse.check(comment.body), { sha: pr.head.sha, since: dispatched.at, at: comment.at })) ? record.review : null;
 }
 
 /** { sha, reason } 或通過時 { sha, pr, review }。 */
@@ -65,7 +64,7 @@ export async function mainVerdict(gh) {
   if (!found || !/^cloud\/issue-\d+$/.test(found.head.ref) || found.head.repo?.full_name !== gh.repo) return no('not-cloud-merge');
   const tree = async id => (await gh.get(`/git/commits/${id}`)).tree.sha;
   if (await tree(sha) !== await tree(found.head.sha)) return no('tree-differs');
-  const review = await reviewed(gh, { pr: found, coordinator: config.coordinator, owner });
+  const review = await reviewed(gh, { pr: found, coordinator: config.coordinator, startMode: config.start_mode, owner });
   if (!review) return no('no-review-check');
 
   for (const run of await gh.list(`/actions/runs?head_sha=${sha}`, 'workflow_runs')) if (ours(gh, run) && await outcome(gh, run) === 'bad') return no(`main-check ${run.path ?? run.id}`);

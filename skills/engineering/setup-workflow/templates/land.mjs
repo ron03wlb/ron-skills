@@ -65,9 +65,12 @@
 //   這時也不能只憑同一個 SHA 上 push（`ci/<sha>`、`pilot/stage-*`）留下的 run 判通過：workflow 有不帶條件的 pull_request 觸發時，等 PR 自己的 run 也登記了必要檢查（它驗的是和目標分支合併後的結果），
 //   期限到時 pending 列成 `<check>（PR 自己的 run）`。
 //   必要檢查是 PR 目標分支 branch protection 的 required status check contexts（不含 repository rulesets）；讀不到時把每個只有 skipping 的檢查都當成必要。
-// 必要檢查有 `cloud-check`（雲端工作跑的完整檢查寫成的 commit 狀態）而 PR 最新的 commit 還沒有它、主 checkout 又有 scripts/cloud/request-check.mjs 時，
+// 必要檢查有 `cloud-check`（雲端工作跑的完整檢查寫成的 commit 狀態）而 PR 最新的 commit 還沒有它（或是 pending）、主 checkout 又有 scripts/cloud/request-check.mjs 時，
 //   由那支申請一次雲端檢查，之後每 LAND_CLOUD_REQUEST_MS（預設 180000）再問一次；它的結果行變了就印 `CLOUD_CHECK <pr> <結果行>`。
 //   它說申請不了（exit 3：整條停下、到每日上限、落後主線……）時印 `STOP cloud-check <pr> <結果行>`，不合併；處理好原因再重跑同一行。這種 repo 一開始就讀必要檢查清單。
+//   一次申請最多跑 LAND_CLOUD_REQUEST_TIMEOUT_MS（預設 120000），也不超過等 CI 的期限；超過就中止、印 WARN，下次再問。
+//   只認 commit 狀態型的 `cloud-check`：同名的 check run 不能頂替，列成 `cloud-check（check run）`。
+//   設定檔（目標分支上的 .github/cloud-flow.json）把總管設在雲端時，讀不到必要檢查清單就一直等，不判定通過：不知道缺不缺 `cloud-check`。
 // exit：0 已合入；4 STOP；2 用法錯誤；1 其他失敗。
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -93,6 +96,8 @@ const CHECKS_TIMEOUT_MS = Number(process.env.LAND_CHECKS_TIMEOUT_MS || 480000);
 const CLOUD_CHECK = 'cloud-check';
 const CLOUD_REQUEST = 'scripts/cloud/request-check.mjs';
 const CLOUD_REQUEST_MS = Number(process.env.LAND_CLOUD_REQUEST_MS || 180000);
+const CLOUD_REQUEST_TIMEOUT_MS = Number(process.env.LAND_CLOUD_REQUEST_TIMEOUT_MS || 120000);
+const CLOUD_CONFIG = '.github/cloud-flow.json';
 /** 呼叫端沒設期限時，STOP checks-timeout 的重跑指令帶的值（30 分鐘，超過 Bash 前景上限，只能背景跑）。 */
 const BACKGROUND_CHECKS_TIMEOUT_MS = 1800000;
 /** `--local-checks` 的檢查：ron-skills 的 bin/check --upstream 實測 166 秒（#137，macOS）；420 秒之後還留 180 秒給 Bash 600 秒內的 push、合併與收尾。 */
@@ -247,6 +252,7 @@ export function rollupBucket(item) {
  * 重跑會留下同一個 run 的舊結果：同 `gh pr checks` 只留最新開始的一筆。gh 以 name、workflow、event 去重，
  * `pr view` 沒有 event，改用 Actions 網址裡的 run id 區分 push 與 pull_request 兩個 run（重跑沿用 run id）。
  * 同一個 SHA、同一種 event 有兩個 run 時（PR 重開、兩次 workflow_dispatch）gh 只留新的、這裡兩個都留：只會多報 ci-failed，不會誤合。
+ * `cloud-check` 只認 commit 狀態（StatusContext）：同名的 check run 換個名稱列出來，過了也不算那個必要檢查。
  */
 export function rollupChecks(view, head) {
   if (view.headRefOid !== head) return [];
@@ -254,7 +260,7 @@ export function rollupChecks(view, head) {
   for (const item of [...(view.statusCheckRollup ?? [])].sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''))) {
     const link = item.detailsUrl || item.targetUrl;
     const key = item.context ?? `${item.name}/${item.workflowName}/${link?.match(/\/actions\/runs\/(\d+)\//)?.[1] ?? ''}`;
-    if (!latest.has(key)) latest.set(key, { name: item.name || item.context, link, bucket: rollupBucket(item) });
+    if (!latest.has(key)) latest.set(key, { name: item.name === CLOUD_CHECK ? `${CLOUD_CHECK}（check run）` : item.name || item.context, link, bucket: rollupBucket(item) });
   }
   return [...latest.values()];
 }
@@ -468,12 +474,26 @@ function awaitingPrRun(cwd, head, checks, required, events) {
 }
 
 /** 申請一次雲端檢查，回傳它的結果行；說申請不了就 Stop，讀寫失敗只回報、下次再試。 */
-function requestCloudCheck(cwd, number, previous) {
-  const result = run('node', [join(cwd, CLOUD_REQUEST), String(number)], cwd);
-  const line = (result.stdout ?? '').trim().split('\n').pop() || `WARN ${(result.stderr ?? '').trim().split('\n').pop() || `exit ${result.status}`}`;
+function requestCloudCheck(cwd, number, previous, timeout) {
+  const result = spawnSync('node', [join(cwd, CLOUD_REQUEST), String(number)], { cwd, encoding: 'utf8', timeout, killSignal: 'SIGKILL' });
+  if (result.error && result.error.code !== 'ETIMEDOUT') throw result.error;
+  const line = result.error ? `WARN 申請超過 ${Math.round(timeout / 1000)} 秒沒有結束，已中止` : (result.stdout ?? '').trim().split('\n').pop() || `WARN ${(result.stderr ?? '').trim().split('\n').pop() || `exit ${result.status}`}`;
   if (result.status === 3) throw new Stop(`cloud-check ${number} ${line}`);
   if (line !== previous) console.log(`CLOUD_CHECK ${number} ${line}`);
   return line;
+}
+
+/** 這個 repo 的完整檢查是不是在雲端跑：目標分支上的設定檔打開了、總管在雲端。沒有設定檔就不是；讀不到或看不懂時當成是。 */
+function usesCloudChecks(cwd, branch) {
+  const shown = run('git', ['show', `origin/${branch}:${CLOUD_CONFIG}`], cwd);
+  // 沒有設定檔才算不是；連目標分支都讀不到時不知道，當成是。
+  if (shown.status !== 0) return run('git', ['rev-parse', '--verify', '--quiet', `origin/${branch}`], cwd).status !== 0;
+  try {
+    const config = JSON.parse(shown.stdout);
+    return config.enabled === true && config.coordinator === 'cloud';
+  } catch {
+    return true;
+  }
 }
 
 async function waitChecks(cwd, number, head) {
@@ -501,7 +521,8 @@ async function waitChecks(cwd, number, head) {
       // 查詢期間改了目標分支：這份清單不適用，這一輪不判定，馬上從頭再讀（每次重來都要目標分支又改一次，不會無限重來）。
       if (base !== queriedFor) continue;
     }
-    const verdict = checksVerdict(checks, required);
+    const judged = checksVerdict(checks, required);
+    const verdict = judged === 'pass' && required === null && cloud && usesCloudChecks(cwd, base) ? 'pending' : judged;
     if (verdict === 'fail') {
       const failed = checks.filter(check => check.bucket === 'fail' || check.bucket === 'cancel');
       const links = failed.map(check => check.link || check.name).join(' ');
@@ -517,12 +538,14 @@ async function waitChecks(cwd, number, head) {
     const awaiting = verdict === 'pass' ? awaitingPrRun(cwd, head, checks, required, events) : [];
     if (verdict === 'pass' && !awaiting.length && !rerunPending(cwd, checks, rerunDone)) return checks.length;
     // PR 的 head 還是舊的時不申請：會派到舊的 commit。
-    if (cloud && current && missingRequired(checks, required).includes(CLOUD_CHECK) && Date.now() - askedAt >= CLOUD_REQUEST_MS) {
-      asked = requestCloudCheck(cwd, number, asked);
+    const lacking = required?.includes(CLOUD_CHECK) && !checks.some(check => check.name === CLOUD_CHECK && check.bucket !== 'pending');
+    if (cloud && current && lacking && Date.now() - askedAt >= CLOUD_REQUEST_MS) {
+      asked = requestCloudCheck(cwd, number, asked, Math.min(CLOUD_REQUEST_TIMEOUT_MS, Math.max(1000, deadline - Date.now())));
       askedAt = Date.now();
     }
     if (Date.now() >= deadline) {
       const waiting = awaiting.map(name => ({ name: `${name}（PR 自己的 run）`, bucket: 'pending' }));
+      if (verdict !== judged) waiting.push({ name: '讀不到必要檢查清單', bucket: 'pending' });
       throw new Stop(checksTimeoutReason(number, [...checks, ...waiting], rerunCommand(), required));
     }
     await sleep(CHECKS_POLL_MS);

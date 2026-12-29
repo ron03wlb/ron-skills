@@ -1,6 +1,6 @@
 // 總管的判斷：輸入 Store.load() 的狀態，輸出下一個動作。純函式，不呼叫 GitHub；每做完一個動作就重讀狀態再問一次。
 import { LABELS, LIMITS, TIMED_TICK, taipeiMidnight } from './config.mjs';
-import { ON_CONTROL, checkPassed, codeMatches, isCoordinator, isOwner, parse, requestId, reviewCode } from './protocol.mjs';
+import { ON_CONTROL, checkPassed, codeMatches, isCloudSession, isCoordinator, isOwner, isWorker, parse, requestId, reviewCode } from './protocol.mjs';
 
 const after = (a, b) => a.at > b.at || (a.at === b.at && a.id > b.id);
 
@@ -12,12 +12,13 @@ export function history(state) {
   // 總管在 Actions 時，擁有者帳號寫的總管格式是在雲端執行的期間留下的（或冒充的）：只用來擋下與計數，不當成派工、認領或結論。
   const left = comments.filter(comment => coordinator !== 'cloud' && isOwner(comment, owner));
   const mine = comments.filter(comment => isOwner(comment, owner));
+  const workers = mine.filter(comment => isWorker(comment, { owner, startMode: state.config.start_mode }));
   const pick = (list, parser) => list.flatMap(comment => { const value = parser(comment.body); return value ? [{ ...value, comment }] : []; });
   // 派工留言所在的單就是它寫的那張，搬到別張的不算。
   const dispatches = pick(bot, parse.dispatch).filter(d => d.issue === d.comment.number);
   const settled = new Map(pick(bot, parse.settled).map(item => [item.id, item]));
-  const acks = pick(mine, parse.ack);
-  const results = pick(mine, parse.result);
+  const acks = pick(workers, parse.ack);
+  const results = pick(workers, parse.result);
   const clashes = mine.flatMap(comment => parse.reviewClash(comment.body).map(id => ({ id, number: comment.number })));
   for (const d of dispatches) {
     d.settled = settled.get(d.id) ?? null;
@@ -36,12 +37,12 @@ export function history(state) {
     requests: pick(bot, parse.request),
     answered: pick(bot, parse.answered),
     answers: pick(mine, parse.answer),
-    reviews: pick(mine, parse.review),
-    checked: pick(mine, parse.checked),
+    reviews: pick(workers, parse.review),
+    checked: pick(mine.filter(comment => isCloudSession(comment, owner)), parse.checked),
     retroRequests: pick(bot, parse.retroRequest).filter(item => item.comment.number === state.control.number),
     done: pick(bot, parse.done),
     ticks: pick(bot, parse.tick).filter(item => item.comment.number === state.control.number),
-    left: { dispatches: pick(left, parse.dispatch).filter(d => d.issue === d.comment.number), ticks: pick(left, parse.tick).filter(item => item.comment.number === state.control.number), acks },
+    left: { dispatches: pick(left, parse.dispatch).filter(d => d.issue === d.comment.number), ticks: pick(left, parse.tick).filter(item => item.comment.number === state.control.number), acks: pick(mine, parse.ack) },
     merges: pick(bot, parse.merge),
     readies: pick(bot, parse.ready),
     auditBad: bot.flatMap(comment => { const sha = parse.marker(comment.body, 'CLOUD_AUDIT_BAD'); return sha ? [{ sha, comment }] : []; }),
@@ -81,16 +82,18 @@ function leftover(h, n, pr) {
 
 const workOf = (h, issue) => h.dispatches.filter(d => d.issue === issue && d.role === 'work');
 
+/** `api` 模式的審查留言要帶對的代碼；沒有 secret 就核對不了，一律不算。其他模式沒有代碼，不看。 */
+export const codeOk = (state, d, review, secret) => state.config.start_mode !== 'api'
+  || Boolean(secret) && codeMatches(reviewCode(secret, { repo: state.repo, pr: d.pr, sha: d.sha, verdict: review.verdict }), review.code);
+
 /**
  * 一次審查派工的結論留言，沒有時 undefined；結案與合併都用這一份判斷。secret 只有 api 模式用。
  * 有效的留言：在派工的 PR 上、對同一個 SHA、出自接手的 session、在接手之後，api 模式還要代碼正確。
  * 只要有一則有效的 fix 就是 fix：不論先後，也不論派工結案了沒有。pass 只算結案前、而且沒有編輯過的。
  */
 function verdictOf(state, h, d, secret) {
-  const coded = review => state.config.start_mode !== 'api'
-    || Boolean(secret) && codeMatches(reviewCode(secret, { repo: state.repo, pr: d.pr, sha: d.sha, verdict: review.verdict }), review.code);
   const valid = h.reviews.filter(review => review.id === d.id && review.comment.number === d.pr && review.sha === d.sha
-    && review.session === d.ack?.session && after(review.comment, d.ack.comment) && coded(review));
+    && review.session === d.ack?.session && after(review.comment, d.ack.comment) && codeOk(state, d, review, secret));
   return valid.find(review => review.verdict === 'fix') ?? valid.find(review => d.live(review) && !review.comment.edited);
 }
 
@@ -121,7 +124,7 @@ export function reviewOf(state, h, issue, pr, secret) {
     .map(dispatch => ({ dispatch, verdict: verdictOf(state, h, dispatch, secret) }));
   const { dispatch, verdict } = rounds.findLast(round => round.verdict?.verdict === 'fix') ?? rounds.at(-1) ?? {};
   if (!verdict || (verdict.verdict === 'pass' && (workSessions.has(verdict.session) || dispatch.taint))) return null;
-  return { verdict: verdict.verdict, dispatch, session: verdict.session, gates: gatesOf(verdict.comment.body, pr.protectedFiles), check: parse.check(verdict.comment.body) ?? null, url: verdict.comment.url };
+  return { verdict: verdict.verdict, dispatch, session: verdict.session, gates: gatesOf(verdict.comment.body, pr.protectedFiles), check: parse.check(verdict.comment.body) ?? null, at: verdict.comment.at, url: verdict.comment.url };
 }
 
 /** PR 的 commit 是不是都出自這張單的實作工作：head 等於最近一次實作回報的 SHA，每個非合併 commit 的 Claude-Session 是實作工作自己的。 */
@@ -155,14 +158,14 @@ export function mergeGate(state, h, issue, pr, secret) {
   else if (!review.gates.valid) missing.push('gates');
   if (state.config.checks_mode === 'github') {
     if (pr.checks?.state !== 'pass' && !(pr.checks?.state === 'untrusted' && pr.changesChecks)) missing.push('checks');
-  } else if (!review || !checkPassed(review.check, { sha: pr.sha, since: review.dispatch.comment.at })) missing.push('checks');
+  } else if (!review || !checkPassed(review.check, { sha: pr.sha, since: review.dispatch.comment.at, at: review.at })) missing.push('checks');
   return missing;
 }
 
 /** 檢查與審查都過了，為什麼還要問擁有者；空陣列表示可以自動合併。每項是給人看的一行。 */
 export function ownerAsks(state, review, pr) {
   const asks = [...pr.ownerReasons.map(({ path, why }) => `${path}：${why}`), ...review.gates.asks];
-  if (pr.changesChecks && !checkPassed(review.check, { sha: pr.sha, since: review.dispatch.comment.at })) asks.push('改到流程檔或檢查入口，但審查沒有附上用主線版 verify.mjs 對這一版跑過的完整檢查');
+  if (pr.changesChecks && !checkPassed(review.check, { sha: pr.sha, since: review.dispatch.comment.at, at: review.at })) asks.push('改到流程檔或檢查入口，但審查沒有附上用主線版 verify.mjs 對這一版跑過的完整檢查');
   return asks;
 }
 
@@ -217,10 +220,11 @@ export function stopReason(state, h) {
   const resumed = h.answered.filter(item => item.comment.number === state.control.number && item.kind === 'stop' && item.option === 'resume').at(-1);
   const fresh = item => !resumed || after(item.comment, resumed.comment);
   if (h.auditBad.some(fresh)) return `main-unverified ${h.auditBad.filter(fresh).at(-1).sha}`;
-  const outcomes = h.dispatches.flatMap(d => (d.settled && fresh(d.settled) ? [d.settled] : [])).sort((a, b) => (after(a.comment, b.comment) ? 1 : -1));
+  const outcomes = h.dispatches.flatMap(d => (d.settled && fresh(d.settled) ? [{ ...d.settled, role: d.role }] : [])).sort((a, b) => (after(a.comment, b.comment) ? 1 : -1));
   const refused = outcomes.findLast(item => item.reason.startsWith('refused-'));
   if (refused) return `start-${refused.reason}`;
-  return failedStreak(outcomes.filter(item => ['ok', 'owner', 'failed'].includes(item.outcome))) >= LIMITS.consecutiveFailures ? `failures-${LIMITS.consecutiveFailures}` : null;
+  // 檢查工作貼得出結果就是 ok，不代表別的工作好了：不能把連續失敗歸零。它自己失敗照樣算。
+  return failedStreak(outcomes.filter(item => ['ok', 'owner', 'failed'].includes(item.outcome) && !(item.role === 'check' && item.outcome === 'ok'))) >= LIMITS.consecutiveFailures ? `failures-${LIMITS.consecutiveFailures}` : null;
 }
 
 /** 該停而停止標籤、請求留言或 needs-owner 還沒到位時的動作；都到位或不必停時 null。 */

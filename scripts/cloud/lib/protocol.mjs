@@ -16,11 +16,12 @@
 //   CLOUD_REVIEW <d-…> <sha> <pass|fix> session=<連結> [code=<代碼>]（留在 PR）
 //   owner_gate: <none|needed|unsure> <理由>、file_gate: <none|loosened|unsure> "<保護檔案>" <理由>（和 CLOUD_REVIEW 同一則；通過時一定要有）
 //   CLOUD_CHECKED <d-…> <sha> session=<連結>（留在 PR；只跑檢查的工作貼的，和 CLOUD_CHECK 同一則）
+//   CLOUD_CHECK_RETRY <sha>（留在 PR；結果貼了但狀態沒寫上去時，申請程式留一則叫醒寫狀態的流程檔，本身不是證據）
 //   CLOUD_USAGE <d-…> role=<角色|tick> model=<模型> input=<n> cache_read=<n> cache_write=<n> output=<n>（和 CLOUD_RESULT、CLOUD_REVIEW、CLOUD_TICK 同一則，每個模型一行；讀不到時五個值都是 unknown。只給人和外部工具看，總管不讀）
 //   CLOUD_CHECK sha=<sha> result=<pass|…> exit=<n|-> start=<ISO> end=<ISO> log_sha256=<hex|-> line=<CHECK_PASS 原文|->
 // 擁有者回答：CLOUD_ANSWER <r-…> <選項>
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { BOT_LOGIN } from './config.mjs';
+import { BOT_LOGIN, CLAUDE_APP_ID, LIMITS } from './config.mjs';
 
 export const ROLES = ['refine', 'work', 'review', 'retro', 'merge', 'check'];
 /** 派工寫在總開關 Issue、不認領任何單的角色。 */
@@ -45,6 +46,10 @@ export const isBot = comment => comment.login === BOT_LOGIN && comment.type === 
  */
 export const isCoordinator = (comment, { owner, coordinator }) => isBot(comment) || (coordinator === 'cloud' && isOwner(comment, owner));
 export const isOwner = (comment, owner) => comment.login === owner && comment.type === 'User';
+/** 是不是雲端 session 貼的：擁有者帳號，而且 GitHub 標了 Claude App。讀不到標記就不算。擋得了本機，擋不了另一個雲端 session 存心造假。 */
+export const isCloudSession = (comment, owner) => isOwner(comment, owner) && comment.appId === CLAUDE_APP_ID;
+/** 雲端工作的回報（接手、結果、審查）算不算數；總管、session.mjs、main-verdict.mjs 與寫狀態的步驟都用這一支。`api` 模式的來源另外靠審查代碼核對，不看標記。 */
+export const isWorker = (comment, { owner, startMode }) => (startMode === 'api' ? isOwner(comment, owner) : isCloudSession(comment, owner));
 
 /** body 裡符合的整行（容許行尾空白）；回傳每個 match。 */
 const lines = (body, source) => [...(body ?? '').replaceAll('\r', '').matchAll(new RegExp(`^${source}[ \\t]*$`, 'gm'))];
@@ -71,6 +76,7 @@ export const format = {
   result: (id, outcome, session, sha) => `CLOUD_RESULT ${id} ${outcome} session=${session}${sha ? ` sha=${sha}` : ''}`,
   review: (id, sha, verdict, session, code) => `CLOUD_REVIEW ${id} ${sha} ${verdict} session=${session}${code ? ` code=${code}` : ''}`,
   checked: (id, sha, session) => `CLOUD_CHECKED ${id} ${sha} session=${session}`,
+  checkRetry: sha => `CLOUD_CHECK_RETRY ${sha}`,
   check: c => `CLOUD_CHECK sha=${c.sha} result=${c.result} exit=${c.exit ?? '-'} start=${c.start} end=${c.end} log_sha256=${c.log ?? '-'} line=${c.line ?? '-'}`,
 };
 
@@ -142,9 +148,11 @@ export const parse = {
   sessionTrailers: message => lines(message, `Claude-Session: (${SESSION})`).map(m => m[1]),
 };
 
-/** 檢查結果行算不算「在 sha 上通過完整檢查」；since 是審查派工的時刻，更早跑的不算。 */
-export function checkPassed(check, { sha, since }) {
-  return Boolean(check) && check.sha === sha && check.result === 'pass' && check.exit === 0 && check.log !== null
+/** 派工超過時限才貼的結果；at 是結果留言的時刻，since 是派工的時刻。 */
+export const isLate = ({ at, since }) => !(at - since <= LIMITS.timeoutMs);
+/** 檢查結果行算不算「在 sha 上通過完整檢查」；比派工早跑的、派工超過時限才貼的都不算。 */
+export function checkPassed(check, { sha, since, at }) {
+  return Boolean(check) && !isLate({ at, since }) && check.sha === sha && check.result === 'pass' && check.exit === 0 && check.log !== null
     && check.start >= since && check.end >= check.start && /^CHECK_PASS(?: |$)/.test(check.line ?? '');
 }
 

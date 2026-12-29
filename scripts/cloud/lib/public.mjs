@@ -1,5 +1,5 @@
 // 會留在公開 Issue 或 PR 上的回報：拿掉不能公開的部分。寧可多拿掉，完整的內容在那個 session 自己的紀錄裡看。
-// 認不出來的還是要靠角色檔：沒有前後文的私人 repo 名稱與主機名、沒加引號又含空白的路徑。
+// 認不出來的還是要靠角色檔：沒有前後文的私人 repo 名稱與一般網域的主機名、沒加引號又含空白的路徑、名稱看不出是鑰匙的值、沒有固定開頭又單獨出現的鑰匙。
 
 /** 合併工作的回報只留這些固定格式的行。 */
 const MERGE_LINE = /^(?:ACTION merge(?:-skipped|-refused)? .*|MERGE_SKIPPED .*|NOT_HERE .*|TICK_BUSY|DISABLED|exit=\d+)$/;
@@ -10,15 +10,28 @@ const CHAR = String.raw`(?:\\ |[^\s/'"\`<>():，。；：、）」])`;
 const ROOTS = '(?:Users|home|root|tmp|private|var|opt|etc|mnt|srv|usr|workspace)';
 const WORD = String.raw`[^\s'"\`<>()，。；、）」]+`;
 
+/** 名稱後面接的是「從哪裡讀」而不是值本身：環境變數、`${{ secrets.X }}` 這類寫法留著。 */
+const REFERENCE = String.raw`(?!["'\x60]?(?:process\.env|import\.meta\.env|os\.environ|secrets\.|env\.|github\.token|\$\{|\$\(|\$[A-Z_][A-Z0-9_]*(?![^\s"',;)\x60])|(?:null|undefined|true|false|none|string|required)(?![\w-])))`;
+const ASSIGN = String.raw`["']?\s*[:=]\s*`;
+/** 至少 n 個 ASCII 字元的值；加了引號時含空白，整段都算。 */
+const valueOf = n => String.raw`(?:"[ !#-~]{${n},}"?|'[ -&(-~]{${n},}'?|\x60[ -_a-~]{${n},}\x60?|[!-~]{${n},})`;
+
 const SECRETS = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, KEY],
-  [/\b(?:gh[pousr]_|github_pat_|glpat-|sk-|sk_live_|xox[a-z]-|AKIA|AIza)[\w-]{12,}/g, KEY],
+  [/\b(?:gh[pousr]_|github_pat_|glpat-|sk-|[sr]k_(?:live|test)_|xox[a-z]-|AKIA|ASIA|AIza)[\w-]{12,}/g, KEY],
+  // 開頭短、容易撞到一般名稱（npm_config_…）的，要後面一長串都沒有底線才算。
+  [/\b(?:npm|hf)_[A-Za-z0-9]{20,}/g, KEY],
   [/\beyJ[\w-]{8,}\.[\w-]+(?:\.[\w-]*)?/g, KEY],
   [/\b((?:Proxy-)?Authorization["']?\s*[:=]\s*).+$/gim, `$1${KEY}`],
   [/\b((?:Bearer|Basic)\s+)[\w.~+/=-]{12,}/gi, `$1${KEY}`],
-  [/((?:token|secret|password|passwd|api[_-]?key|credential)s?["']?\s*[:=]\s*["']?)[\w.~+/=-]{16,}/gi, `$1${KEY}`],
+  [/\b((?:Set-)?Cookie["']?\s*:\s*["']?)[^\s=;]+=.+$/gim, `$1${KEY}`],
+  // 密碼可以很短、含符號；其他名稱要夠長才算，免得把說明文字也遮掉。
+  [new RegExp(`((?:password|passwd|passphrase|pwd)s?${ASSIGN})${REFERENCE}${valueOf(4)}`, 'gi'), `$1${KEY}`],
+  [new RegExp(`((?:token|secret|api[_-]?key|(?:secret[_-]?)?access[_-]?key(?:[_-]?id)?|private[_-]?key|credential)s?${ASSIGN})${REFERENCE}${valueOf(16)}`, 'gi'), `$1${KEY}`],
   [/(:\/\/)[^\s/@'"`]+@/g, `$1${KEY}@`],
   [/[\w.+-]+@(?:[\w-]+\.)+[a-z]{2,}(?![\w-])/gi, MAIL],
+  // 私人網路的裝置名稱；其他主機名只在 scrub 拿掉。
+  [/(?:\b[a-z][a-z0-9+.-]*:\/\/)?\b(?:[\w-]+\.)+ts\.net\b(?::\d+)?(?:\/[^\s'"`<>，。）」]*)?/gi, NET],
 ];
 const PRIVATE = [
   [/(?:\b(?:fatal|error|remote|hint|warning): |^git: |^\s*! \[|^\s*To (?=\S+$)).*$/gm, GIT],
@@ -29,7 +42,8 @@ const PRIVATE = [
   [new RegExp(`\\b((?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|getaddrinfo|resolve host:|resolve proxy:|connect(?:ing)? to)\\s+)(?!（|E[A-Z_]+\\b)${WORD}`, 'gi'), `$1${NET}`],
   [/\b(?:[\w-]+\.)+(?:internal|corp|local|lan|intranet)\b(?::\d+)?/gi, NET],
   [/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g, NET],
-  [/(?<![\w:])\[?(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){7}|(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*|[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*::)(?![\w:])(?:\](?::\d+)?)?/gi, NET],
+  // 至少要有一個數字：`a::b` 是程式裡的名稱，不是位址。
+  [/(?<![\w:])\[?(?=[0-9a-f:]*\d)(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){7}|(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*|[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*::)(?![\w:])(?:\](?::\d+)?)?/gi, NET],
   [/\b(repos\/)(?!\{)[\w.-]+\/[\w.-]+/g, '$1（repo）'],
   // 加了引號的整段拿掉，含空白也不會只遮一半。
   [/(['"`])(?:~\/|\/|[a-z]:\\)[^'"`\n]*\1/gi, `$1${PATH}$1`],

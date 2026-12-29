@@ -25,7 +25,7 @@ import { readRole, writeRole } from './lib/role-lock.mjs';
 import { CONFIG_PATH, LABELS, parseConfig } from './lib/config.mjs';
 import { mergeReport, redact, scrub } from './lib/public.mjs';
 import { sessionUsage, usageLines } from './lib/usage.mjs';
-import { format, isCoordinator, isDispatchId, isOwner, isSession, isSha, parse } from './lib/protocol.mjs';
+import { format, isCoordinator, isDispatchId, isOwner, isSession, isSha, isWorker, parse } from './lib/protocol.mjs';
 
 class Usage extends Error {}
 
@@ -48,7 +48,7 @@ export function commentsOf(n, api = gh) {
   for (let page = 1; ; page += 1) {
     const batch = api([`repos/{owner}/{repo}/issues/${n}/comments?per_page=100&page=${page}`]);
     comments.push(...batch);
-    if (batch.length < 100) return comments.map(raw => ({ id: raw.id, login: raw.user?.login, type: raw.user?.type, body: raw.body ?? '' }));
+    if (batch.length < 100) return comments.map(raw => ({ id: raw.id, login: raw.user?.login, type: raw.user?.type, appId: raw.performed_via_github_app?.id ?? null, body: raw.body ?? '' }));
   }
 }
 const post = (n, body, api = gh) => api(['--method', 'POST', `repos/{owner}/{repo}/issues/${n}/comments`, '--input', '-'], JSON.stringify({ body }));
@@ -67,14 +67,14 @@ export function currentDispatch(comments, wanted, who = {}) {
 const identity = () => {
   let text;
   try { text = readFileSync(new URL(`../../${CONFIG_PATH}`, import.meta.url), 'utf8'); } catch { text = ''; }
-  return { owner: ownerLogin(), coordinator: parseConfig(text).config.coordinator };
+  const { coordinator, start_mode: startMode } = parseConfig(text).config;
+  return { owner: ownerLogin(), coordinator, startMode };
 };
 const ownerLogin = () => gh(['repos/{owner}/{repo}']).owner.login;
-/** 接手了這個派工的 session，依先後。和總管同一套規則：擁有者帳號留的、在派工留言之後；別人搶先留言不算。 */
+/** 接手了這個派工的 session，依先後。和總管同一套規則（isWorker）：雲端 session 留的、在派工留言之後；別人或本機搶先留言不算。 */
 function ackers(comments, id, who) {
-  const { owner } = who;
   const from = comments.findIndex(comment => isCoordinator(comment, who) && parse.dispatch(comment.body)?.id === id);
-  return comments.slice(from + 1).filter(comment => isOwner(comment, owner)).map(comment => parse.ack(comment.body)).filter(ack => ack?.id === id).map(ack => ack.session);
+  return comments.slice(from + 1).filter(comment => isWorker(comment, who)).map(comment => parse.ack(comment.body)).filter(ack => ack?.id === id).map(ack => ack.session);
 }
 
 /**
@@ -109,7 +109,10 @@ async function start(n, wanted, session) {
   post(n, format.ack(d.id, session));
   // 同時啟動兩個時，留言較早的繼續、另一個停下。
   await sleep(Number(process.env.CLOUD_ACK_SETTLE_MS || 5000));
-  if (ackers(commentsOf(n), d.id, who)[0] !== session) return { stop: `taken ${d.id}` };
+  const [first] = ackers(commentsOf(n), d.id, who);
+  // 自己剛貼的接手不算數（GitHub 沒標成雲端 session 貼的）：做了總管也不認，現在就停。
+  if (!first) return { stop: `ack-not-counted ${d.id}` };
+  if (first !== session) return { stop: `taken ${d.id}` };
   // 總管在雲端時沒有人會因為接手而醒來拿掉 cloud-run；留著的話，之後加任何標籤都會再啟動一次。
   if (who.coordinator === 'cloud') { try { gh(['--method', 'DELETE', `repos/{owner}/{repo}/issues/${n}/labels/${LABELS.run}`]); } catch (error) { if (!/404/.test(error.message)) throw error; } }
   remember(d, session);
@@ -128,7 +131,7 @@ function findings(n, id) {
   const rounds = new Set(bot.map(comment => parse.dispatch(comment.body)).filter(item => item?.role === 'review' && item.pr === d.pr && item.sha === d.sha).map(item => item.id));
   const requests = new Set(bot.map(comment => parse.request(comment.body)?.id).filter(Boolean));
   const mine = list => list.filter(comment => isOwner(comment, owner));
-  const reviews = d.pr === null ? [] : mine(commentsOf(d.pr)).filter(comment => {
+  const reviews = d.pr === null ? [] : commentsOf(d.pr).filter(comment => isWorker(comment, who)).filter(comment => {
     const review = parse.review(comment.body);
     return review?.verdict === 'fix' && review.sha === d.sha && rounds.has(review.id);
   });

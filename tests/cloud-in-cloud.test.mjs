@@ -470,7 +470,7 @@ test('外人的留言卡不住流程，也不占名額：認領、派工、接�
     const w = new World({ ...CLOUD, coordinator });
     w.issue(7);
     const id = 'd-20261228-aaaaaaaa';
-    const say = (n, body) => w.comment(n, body, 'mallory');
+    const say = (n, body) => w.say(n, body, 'mallory');
     say(7, format.claim(7));
     say(7, format.dispatch({ id, role: 'work', issue: 7, mode: 'new' }));
     say(7, format.ack(id, session(1)));
@@ -537,7 +537,7 @@ const store = process.env.CALLS + '.json';
 const all = JSON.parse(fs.readFileSync(store, 'utf8'));
 if (args[1] === 'repos/{owner}/{repo}') console.log(JSON.stringify({ owner: { login: 'acme' } }));
 else if (args.includes('DELETE')) { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
-else if (args.includes('POST')) { all.push({ id: 9, user: { login: 'acme', type: 'User' }, body: JSON.parse(fs.readFileSync(0, 'utf8')).body }); fs.writeFileSync(store, JSON.stringify(all)); console.log('{}'); }
+else if (args.includes('POST')) { all.push({ id: 9, performed_via_github_app: { slug: 'claude', id: 1236702 }, user: { login: 'acme', type: 'User' }, body: JSON.parse(fs.readFileSync(0, 'utf8')).body }); fs.writeFileSync(store, JSON.stringify(all)); console.log('{}'); }
 else console.log(JSON.stringify(all));
 ` });
   chmodSync(join(fake, 'gh'), 0o755);
@@ -593,6 +593,8 @@ const UNVERIFIED = {
   '內容和 PR 不同': [w => w.trees.clear(), /^tree-differs$/],
   '沒有合併紀錄': [w => { w.comments = w.comments.filter(({ body }) => !parse.merge(body)); }, /^no-review-check$/],
   '審查沒跑完整檢查': [w => { const c = w.comments.find(({ body }) => parse.review(body)); c.body = c.body.replace('result=pass', 'result=timeout'); }, /^no-review-check$/],
+  '審查留言是本機貼的': [w => { Object.assign(w.comments.find(({ body }) => parse.review(body)), { app: undefined, appId: undefined }); }, /^no-review-check$/],
+  '審查超過 3 小時才貼': [w => { const c = w.comments.find(({ body }) => parse.review(body)); c.at += 4 * 3600_000; }, /^no-review-check$/],
   '審查留言被編輯': [w => { w.comments.find(({ body }) => parse.review(body)).edited = w.tick(); }, /^no-review-check$/],
   '事後補了要修正': [(w, { review }) => w.review(review, 2, 'fix'), /^no-review-check$/],
   '檢查有跑而失敗': [w => run(w, { jobs: RAN }), /^main-check /],

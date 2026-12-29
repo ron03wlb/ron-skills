@@ -133,7 +133,7 @@
     "scripts/land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/land.mjs",
       "commit": "5dc80978be197abefc21a633c47d71ba560dd4f6",
-      "sha256": "2a104ea7f194ed84427286a7a4d0037704130ad4127313fe6754c5d413c255e0"
+      "sha256": "b5edb44cd5f73cb97f7f3fee0ed702742c48147ae9f604c21425abd011d5562e"
     },
     "scripts/lib/changed-units.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/changed-units.mjs",
