@@ -234,7 +234,7 @@ export class World {
       if (path === '/actions/runs' && query.has('head_sha')) return { workflow_runs: page(this.mainRuns.filter(({ head_sha: sha }) => sha === query.get('head_sha'))) };
       if (path === '/actions/workflows') return { workflows: page([...new Set(this.mainRuns.map(({ workflow_id: id }) => id))].map(id => ({ id, path: `.github/workflows/${id}.yml` }))) };
       if ((m = at(/^\/actions\/workflows\/(\w+)\/runs$/))) return { workflow_runs: page(this.mainRuns.filter(({ workflow_id: id }) => id === m[1]).toReversed()) };
-      if ((m = at(/^\/actions\/runs\/(\d+)\/jobs$/))) return { jobs: page(this.mainRuns.find(({ id }) => id === Number(m[1])).jobs) };
+      if ((m = at(/^\/actions\/runs\/(\d+)\/jobs$/))) { const run = this.mainRuns.find(({ id }) => id === Number(m[1])); return { jobs: page(query.get('filter') === 'all' ? [...(run.earlier ?? []), ...run.jobs] : run.jobs) }; }
       if (path === '/actions/runs') return { workflow_runs: page(this.runs.filter(({ branch }) => branch === query.get('branch')).map(run => ({ path: run.path, head_sha: run.runSha, event: run.event }))) };
       if ((m = at(/^\/actions\/runs\/(\d+)$/))) { const run = this.runs.find(({ id }) => id === Number(m[1])); return { path: run.path, event: run.event, head_sha: run.runSha, head_repository: { full_name: REPO } }; }
     }

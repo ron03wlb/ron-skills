@@ -71,7 +71,9 @@ export function usablePath(path, as, run = spawnSync) {
 }
 
 /** 在獨立的 PID namespace 跑：sh 當 PID 1，會馬上收掉孤兒行程；容器原本的 PID 1 要約 2 秒。--kill-child 讓逾時時裡面的行程一起結束。 */
-const ISOLATE = ['unshare', '--pid', '--fork', '--mount-proc', '--kill-child', '--', '/bin/sh', '-c', '"$@"; exit $?', 'sh'];
+/** 後面的 exit 不能省：只有一個指令時 sh 會直接換成它，就沒有人收孤兒行程；而且要原樣傳回檢查的 exit code。 */
+export const REAPER = ['/bin/sh', '-c', '"$@"; exit $?', 'sh'];
+const ISOLATE = ['unshare', '--pid', '--fork', '--mount-proc', '--kill-child', '--', ...REAPER];
 const canIsolate = () => spawnSync(ISOLATE[0], [...ISOLATE.slice(1), 'true'], { stdio: 'ignore' }).status === 0;
 
 const must = (args, cwd) => {

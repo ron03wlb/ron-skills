@@ -10,6 +10,9 @@ export const LOCK_MS = 10 * 60_000;
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const MESSAGE = /^CLOUD_LOCK (held|free) (\S+) (\d+)$/;
 
+/** 錯誤訊息只寫哪個指令和 exit code：git 的原始輸出帶遠端網址、代理位址或本機路徑，可能被貼到公開的 Issue。 */
+const failed = (name, { status }) => `git ${name} 失敗（exit ${status ?? '-'}）`;
+
 export class Lock {
   /** owner：這次執行的 session；cwd：任何有 origin 的 clone。 */
   constructor({ owner, cwd = process.cwd(), now = Date.now, env = process.env }) {
@@ -19,7 +22,7 @@ export class Lock {
   git(args, input) { return spawnSync('git', ['-C', this.cwd, ...args], { encoding: 'utf8', input, env: { ...this.env, GIT_TERMINAL_PROMPT: '0' } }); }
   must(args, input) {
     const result = this.git(args, input);
-    if (result.status !== 0) throw new Error(`git ${args[0]} 失敗：${result.stderr.trim().split('\n')[0]}`);
+    if (result.status !== 0) throw new Error(failed(args.find(arg => /^[a-z]+(?:-[a-z]+)*$/.test(arg)), result));
     return result.stdout.trim();
   }
 
@@ -46,7 +49,7 @@ export class Lock {
       const tip = this.read()?.sha;
       if (tip === sha) break;
       if (tip !== parent) return false;
-      if (attempt === 3) throw new Error(`推不上 cloud/lock：${pushed.stderr.trim().split('\n')[0]}`);
+      if (attempt === 3) throw new Error(`推不上 cloud/lock，試了 ${attempt} 次：${failed('push', pushed)}`);
     }
     this.tip = sha;
     return true;

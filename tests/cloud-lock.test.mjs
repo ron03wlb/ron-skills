@@ -67,7 +67,8 @@ test('推送被遠端拒絕時丟錯，不當成別人拿著鎖', () => {
   const { base, clones: [a] } = setup(1);
   mkdirSync(join(base, 'hooks'), { recursive: true });
   writeFileSync(join(base, 'hooks/pre-receive'), '#!/bin/sh\necho denied >&2\nexit 1\n', { mode: 0o755 });
-  assert.throws(() => new Lock({ owner: 's', cwd: a, env }).acquire(), /推不上 cloud\/lock/);
+  // 整句比對：git 的原始輸出帶遠端位址，不能出現在可能貼到公開 Issue 的訊息裡。
+  assert.throws(() => new Lock({ owner: 's', cwd: a, env }).acquire(), { message: '推不上 cloud/lock，試了 3 次：git push 失敗（exit 1）' });
 });
 
 test('遠端讀不到或鎖的內容讀不懂時丟錯，不當成拿到', () => {
@@ -76,5 +77,5 @@ test('遠端讀不到或鎖的內容讀不懂時丟錯，不當成拿到', () =>
   git(a, 'push', '-q', 'origin', `HEAD:${LOCK_REF}`);
   assert.throws(() => new Lock({ owner: 's', cwd: a, env }).acquire(), /不是鎖的格式/);
   rmSync(base, { recursive: true });
-  assert.throws(() => new Lock({ owner: 's', cwd: a, env }).acquire(), /失敗/);
+  assert.throws(() => new Lock({ owner: 's', cwd: a, env }).acquire(), { message: 'git ls-remote 失敗（exit 128）' });
 });

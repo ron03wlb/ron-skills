@@ -4,8 +4,9 @@
 // 四項都成立才算通過，任何一項不成立或看不出來都不算：
 //   1. main 最新的 commit 是剛合併的雲端 PR，檔案內容（tree）和那個 PR 最新的 commit 完全相同。
 //   2. 那個 commit 有總管的合併紀錄，紀錄指到的審查跑過完整檢查並通過。
-//   3. main 這個 commit 的檢查沒有開始：沒有執行紀錄，或 job 一個步驟都沒跑。有跑而失敗、逾時、取消都算沒過。
+//   3. main 這個 commit 的檢查沒有開始：沒有執行紀錄，或 job 一個步驟都沒跑。有跑而失敗、逾時、取消都算沒過；重跑過的，任何一次嘗試有跑而沒過就算沒過。
 //   4. main 沒有還沒處理好的失敗：每個流程（含定時的）最近一次真的跑過的結果都不是失敗。
+// 3 和 4 只看這個 repo 自己、不是 PR 事件的執行：fork 的 main 分支開的 PR 也會列在 main 底下。
 // stdout：`MAIN_PASS <sha> pr=<n> review=<d-…>` 或 `MAIN_UNVERIFIED <sha> <原因>`。exit：0 通過、3 不算通過、2 用法錯誤、1 讀取失敗。
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -18,11 +19,20 @@ const GOOD = ['success', 'neutral', 'skipped'];
 /** 一個流程最多往回看這麼多次；都沒真的跑過時當成看不出來。 */
 const MAX_RUNS = 300;
 
-/** 一次執行的結果：good 通過、idle 沒有開始（一個步驟都沒跑）、bad 其他，還在跑的也算。 */
+/** GitHub 篩選執行紀錄時最多給這麼多筆，超過的看不到。 */
+const MAX_LISTED = 1000;
+
+/** 是不是主線自己的執行：這個 repo 的，而且不是 PR 觸發的。 */
+const ours = (gh, run) => run.head_repository?.full_name === gh.repo && !['pull_request', 'pull_request_target'].includes(run.event);
+
+/** 一次執行的結果：good 通過、idle 沒有開始（一個步驟都沒跑）、bad 其他，還在跑的也算。重跑過的連之前每一次嘗試一起看。 */
 async function outcome(gh, run) {
-  if (GOOD.includes(run.conclusion)) return 'good';
-  if (run.conclusion !== 'failure') return 'bad';
-  const jobs = await gh.list(`/actions/runs/${run.id}/jobs`, 'jobs');
+  const good = GOOD.includes(run.conclusion);
+  if (good && run.run_attempt === 1) return 'good';
+  if (!good && run.conclusion !== 'failure') return 'bad';
+  // 預設只給最後一次嘗試的 job，真的失敗會被之後沒開始的重跑蓋掉。
+  const jobs = await gh.list(`/actions/runs/${run.id}/jobs?filter=all`, 'jobs');
+  if (good) return jobs.some(job => job.steps?.length && !GOOD.includes(job.conclusion)) ? 'bad' : 'good';
   return jobs.length && jobs.every(job => job.status === 'completed' && ['failure', 'skipped'].includes(job.conclusion) && !job.steps?.length) ? 'idle' : 'bad';
 }
 
@@ -58,7 +68,7 @@ export async function mainVerdict(gh) {
   const review = await reviewed(gh, { pr: found, coordinator: config.coordinator, owner });
   if (!review) return no('no-review-check');
 
-  for (const run of await gh.list(`/actions/runs?head_sha=${sha}`, 'workflow_runs')) if (await outcome(gh, run) === 'bad') return no(`main-check ${run.path ?? run.id}`);
+  for (const run of await gh.list(`/actions/runs?head_sha=${sha}`, 'workflow_runs')) if (ours(gh, run) && await outcome(gh, run) === 'bad') return no(`main-check ${run.path ?? run.id}`);
   // 別的檢查工具不一定是 Actions：有結果而且不是通過的也算沒過。
   const others = (await gh.list(`/commits/${sha}/check-runs`, 'check_runs')).filter(item => item.app?.slug !== 'github-actions');
   if (others.some(item => !GOOD.includes(item.conclusion))) return no('main-check other');
@@ -77,14 +87,14 @@ async function latest(gh, { id }, base) {
   for (let page = 1, seen = 0; ; page += 1) {
     const { workflow_runs: runs } = await gh.get(`/actions/workflows/${id}/runs?branch=${encodeURIComponent(base)}&per_page=100&page=${page}`);
     for (const run of runs) {
-      // 略過的執行什麼都沒證明，繼續往回看。
-      if (run.conclusion === 'skipped') continue;
+      if (!ours(gh, run)) continue;
+      seen += 1;
       const result = await outcome(gh, run);
-      if (result !== 'idle') return result === 'good' ? 'good' : 'main-failure';
+      // 略過的執行什麼都沒證明，繼續往回看。
+      if (result !== 'idle' && !(result === 'good' && run.conclusion === 'skipped')) return result === 'good' ? 'good' : 'main-failure';
     }
-    seen += runs.length;
     if (runs.length < 100) return 'good';
-    if (seen >= MAX_RUNS) return 'history-unclear';
+    if (seen >= MAX_RUNS || page * 100 >= MAX_LISTED) return 'history-unclear';
   }
 }
 

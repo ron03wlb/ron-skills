@@ -8,7 +8,7 @@
 //       node scripts/cloud/coordinator.mjs request-retro   記下擁有者手動要求的回顧，由下一輪執行來做；沒有候選時印 `NO_RETRO_CANDIDATES`，不記
 //       node scripts/cloud/coordinator.mjs mode     只印 `start_mode=<label|api|off>` 與 `merge_mode=<auto|human>`，給流程檔挑 job；設定停用或有錯時是 off
 // 設定的 coordinator 決定總管在哪裡跑：actions 時只有 Actions 裡的執行有作用，cloud 時只有雲端 session 裡的有作用，另一邊印 `NOT_HERE coordinator=…`、exit 0。
-// 雲端 session 裡經 `gh api` 讀寫，不用 GITHUB_TOKEN。鎖一直被占著時印 `TICK_BUSY`、exit 0：拿著鎖的那一個會重讀狀態。
+// 雲端 session 裡經 `gh api` 讀寫，不用 GITHUB_TOKEN。鎖一直被占著時印 `TICK_BUSY`、exit 0（--timed 的紀錄改成 state=busy，照樣算進每日上限）：拿著鎖的那一個會重讀狀態。
 // 環境變數：GITHUB_TOKEN、GITHUB_REPOSITORY；start_mode 是 api 時另要 CLOUD_FIRE_URL、CLOUD_FIRE_TOKEN、CLOUD_REVIEW_SECRET。
 // stdout：每個動作一行 `ACTION <種類> …`，沒事做時 `IDLE`；`DISABLED`、`CONFIG_ERROR <原因>` 時不啟動也不合併。
 //   `READY_REFUSED PR #<n> …`：GitHub 不讓這次執行在 PR 上加標籤或留言，PR 停在可以合併，其他單照做、最後 exit 1。`MERGE_PENDING`：有 PR 等合併 job（GITHUB_OUTPUT 另寫 merge=yes）。
@@ -17,12 +17,13 @@
 import { appendFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { LABELS, LIMITS, parseConfig } from './lib/config.mjs';
-import { GitHub, ghFetch } from './lib/github.mjs';
+import { LABELS, parseConfig } from './lib/config.mjs';
+import { GitHub, HttpError, ghFetch } from './lib/github.mjs';
 import { Lock } from './lib/lock.mjs';
-import { cloudHeld, decide, dispatchesToday, history, mergeStep } from './lib/decide.mjs';
+import { cloudHeld, dailyFull, decide, history, mergeStep } from './lib/decide.mjs';
 import { format, newDispatchId } from './lib/protocol.mjs';
 import { dispatchBody, questionParts, readyBody, requestBody, settledBody, voidBody } from './lib/render.mjs';
+import { scrub } from './lib/public.mjs';
 import { readRole } from './lib/role-lock.mjs';
 import { sessionUsage, usageLines } from './lib/usage.mjs';
 import { sessionUrl } from './session.mjs';
@@ -114,7 +115,7 @@ export class Coordinator {
     const fresh = await this.store.load();
     const h = history(fresh);
     const first = h.dispatches.find(item => !item.settled);
-    if (first?.id !== d.id || dispatchesToday(fresh, h) > LIMITS.daily) {
+    if (first?.id !== d.id || dailyFull(fresh, h, 0)) {
       await this.gh.deleteComment(comment.id);
       this.log(`ACTION dispatch-lost #${d.issue} ${d.id}`);
       return 'stop';
@@ -291,6 +292,8 @@ export class Coordinator {
     const still = await this.stillMerges(step);
     const problem = await this.mergeProblem(step) ?? (still ? null : 'state-changed');
     if (problem) { this.log(`ACTION merge-skipped PR #${pr} ${problem}`); return problem; }
+    // 重讀狀態要一段時間：鎖已被別人接手時不寫也不合併。
+    if (!this.hold()) { this.log(`ACTION merge-skipped PR #${pr} lock-lost`); return 'lock-lost'; }
     await this.gh.comment(pr, `${format.merge({ pr, sha, ...from })}\n\n檢查與獨立審查都通過，合併這一版。`);
     try {
       // sha 讓 GitHub 拒絕在最後一次核對之後才推上去的內容。
@@ -330,17 +333,24 @@ async function acquire(lock, sleep) {
   return false;
 }
 
-/** 雲端 session 裡的一輪：全程拿著鎖。timed 時留一則紀錄，結束時補上做了幾個動作、幾次 GitHub 請求、幾秒。 */
+/**
+ * 雲端 session 裡的一輪：全程拿著鎖。timed 時留一則紀錄，結束時補上做了幾個動作、幾次 GitHub 請求、幾秒。
+ * 紀錄在拿鎖之前就寫，拿不到鎖或拿鎖時出錯的那一次才算得進每日上限。只新增、只改自己這一則，不影響拿著鎖的那一個。
+ */
 async function inCloud(coordinator, { command, timed, lock, session, sleep, env }) {
   const { gh, config, log, now } = coordinator;
-  if (!await acquire(lock, sleep)) { log('TICK_BUSY'); return; }
+  const start = now();
+  const tick = { id: newDispatchId(start, coordinator.random?.()), session };
+  const usage = () => usageLines({ id: tick.id, role: 'tick' }, sessionUsage(env));
+  const record = timed && await gh.comment(config.control_issue, `${format.tick({ ...tick, state: 'started' })}\n\n定時總管開始。\n\n${usage()}`);
+  if (!await acquire(lock, sleep)) {
+    log('TICK_BUSY');
+    if (record) await gh.editComment(record.id, `${format.tick({ ...tick, state: 'busy' })}\n\n定時總管拿不到鎖，這次什麼都沒做；拿著鎖的那一個會接著做。\n\n${usage()}`);
+    return;
+  }
   coordinator.hold = () => lock.renew();
   try {
     if (command === 'merge') { await coordinator.mergeOnly(); return; }
-    const start = now();
-    const tick = { id: newDispatchId(start, coordinator.random?.()), session };
-    const usage = () => usageLines({ id: tick.id, role: 'tick' }, sessionUsage(env));
-    const record = timed && await gh.comment(config.control_issue, `${format.tick({ ...tick, state: 'started' })}\n\n定時總管開始。\n\n${usage()}`);
     await coordinator.run();
     if (record && lock.renew()) await gh.editComment(record.id, `${format.tick({ ...tick, state: 'done', actions: coordinator.actions, requests: gh.requests, seconds: Math.round((now() - start) / 1000) })}\n\n定時總管結束。這個 session 用了多少 token 見下一行，額度看上面的連結。\n\n${usage()}`);
   } finally { lock.release(); }
@@ -392,5 +402,9 @@ export async function main(argv, env, { fetch = globalThis.fetch, log = console.
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { process.exitCode = await main(process.argv.slice(2), process.env); } catch (error) { console.error(error.message); process.exitCode = 1; }
+  try { process.exitCode = await main(process.argv.slice(2), process.env); } catch (error) {
+    // 輸出可能被貼到公開的 Issue：GitHub 的錯誤只帶 API 路徑與狀態碼，其他的拿掉網址與本機路徑。
+    console.error(error instanceof HttpError ? error.message : scrub(error.message));
+    process.exitCode = 1;
+  }
 }

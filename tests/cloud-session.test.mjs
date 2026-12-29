@@ -14,7 +14,8 @@ import { ROLES, format, parse } from '../scripts/cloud/lib/protocol.mjs';
 import { dispatchBody } from '../scripts/cloud/lib/render.mjs';
 import { sessionUsage, usageLines } from '../scripts/cloud/lib/usage.mjs';
 import { currentDispatch } from '../scripts/cloud/session.mjs';
-import { checkEnv, conclude, unexpectedSkips, usablePath, verify } from '../scripts/cloud/verify.mjs';
+import { mergeReport, scrub } from '../scripts/cloud/lib/public.mjs';
+import { REAPER, checkEnv, conclude, unexpectedSkips, usablePath, verify } from '../scripts/cloud/verify.mjs';
 import { env, git, write } from './helpers/git-fixture.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../scripts/cloud/session.mjs', import.meta.url));
@@ -254,7 +255,60 @@ test('currentDispatch：不認擁有者帳號寫的派工', () => {
   assert.deepEqual(currentDispatch([{ login: 'acme', type: 'User', body: dispatched.body }]), { stop: 'no-dispatch' });
 });
 
+// ── 公開的回報 ──
+// 帳號和主機分開寫：個資檢查會把連在一起的當成信箱。
+const at = (name, host) => `${name}@${host}`;
+const RAW = [
+  'git push 失敗', `fatal: unable to access 'https://${at('user', 'proxy.internal')}:3128/acme/demo.git/': 403`, 'remote: Permission denied', ' ! [remote rejected] x -> y', 'To https://github.com/acme/demo.git',
+  `看 http://10.0.0.5:3128/x 或 10.0.0.5:3128，還有 ${at('git', 'host.internal')}:acme/demo.git`, "ENOENT: open '/root/.claude/settings.json'", '在/home/ubuntu/工作/repo，或 ~/repo/x 裡',
+].join('\n');
+const PRIVATE = /proxy|internal|10\.0|denied|rejected|acme|root|ubuntu|工作|~|https?:/;
+test('公開的回報：拿掉網址、本機路徑與 git 的輸出，一般說明與 repo 內的路徑留著', () => {
+  assert.doesNotMatch(scrub(RAW), PRIVATE);
+  const fine = 'node scripts/cloud/verify.mjs 9 → exit 1\nCHECK_PASS abc 1s\nsrc/a.mjs:3 沒過，通過 3/4';
+  assert.equal(scrub(fine), fine);
+});
+test('合併工作的回報只留固定格式的行', () => {
+  const lines = ['exit=0', `ACTION merge #7 PR #9 ${SHA}`, 'ACTION merge-skipped PR #9 lock-lost', 'ACTION merge-refused PR #9 405', 'MERGE_SKIPPED 重新核對後沒有可以合併的 PR', 'TICK_BUSY'];
+  assert.equal(mergeReport([RAW, ...lines, 'ACTION merged x', '我覺得沒問題'].join('\n')), lines.join('\n'));
+  assert.doesNotMatch(mergeReport(`MERGE_SKIPPED 看 https://proxy.internal/x\n${RAW}`), PRIVATE);
+  assert.match(mergeReport(RAW), /^沒有固定格式的結果行/);
+});
+test('session result：合併工作貼整份輸出、其他工作回報 blocked 時，貼出去的都沒有原始輸出', () => {
+  const raw = join(temp, 'raw.md');
+  writeFileSync(raw, `MERGE_SKIPPED x\n${RAW}`);
+  for (const role of ['merge', 'work']) {
+    const HOME = newHome();
+    seed({ user: BOT, body: format.dispatch({ id: ID, role, issue: 7, ...(role === 'merge' ? { pr: 9, sha: SHA } : { mode: 'new' }) }) });
+    assert.equal(run(['start', '7'], { HOME }).status, 0);
+    const result = run(['result', '7', ID, 'blocked', '--body-file', raw], { HOME });
+    assert.equal(result.status, 0, result.stderr);
+    const said = posted().body.split('\n').slice(1).join('\n');
+    assert.match(said, /^MERGE_SKIPPED x$/m);
+    assert.doesNotMatch(said, PRIVATE);
+    assert.equal(/ENOENT/.test(said), role === 'work');
+  }
+});
+test('總管出錯時印的訊息沒有網址與本機路徑', () => {
+  const dir = join(temp, 'bin-bad');
+  write(dir, { gh: `#!/usr/bin/env node
+const body = process.argv.includes('repos/{owner}/{repo}') ? { get full_name() { return 'acme/demo'; } } : null;
+process.stdout.write('HTTP/2.0 200 OK\\r\\n\\r\\n' + (body ? JSON.stringify(body) : 'https://proxy.internal/x'));
+` });
+  chmodSync(join(dir, 'gh'), 0o755);
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/cloud/coordinator.mjs', import.meta.url)), 'merge'], { encoding: 'utf8', env: { ...env, PATH: `${dir}:${env.PATH}`, CLAUDE_CODE_REMOTE: 'true', CLAUDE_CODE_REMOTE_SESSION_ID: 'cse_AAAAAAAAAA' } });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /JSON/);
+  assert.doesNotMatch(result.stderr, PRIVATE);
+});
+
 // ── verify.mjs ──
+test('隔離用的 sh：原樣傳回檢查的 exit code，而且自己留著當父行程', () => {
+  const inside = command => spawnSync(REAPER[0], [...REAPER.slice(1), '/bin/sh', '-c', command], { encoding: 'utf8' });
+  for (const [command, code] of [['exit 0', 0], ['exit 3', 3], ['kill -KILL $$', 137], ['kill -TERM $$', 143]]) assert.equal(inside(command).status, code, command);
+  const result = inside('echo $PPID');
+  assert.equal(Number(result.stdout), result.pid, '被檢查的指令取代的話，沒有人收孤兒行程');
+});
 test('略過：認得三種寫法與總數，清單外的列出來', () => {
   const output = '﹣ 甲 (0.1ms) # SKIP\nok 3 - 乙 # SKIP 原因\nSKIP 丙\n\u001b[34mℹ skipped 4\u001b[39m\n';
   assert.deepEqual(unexpectedSkips(output, [{ name: '甲' }, { name: '乙' }, { name: '丙' }]), ['（1 個認不出名稱的略過）']);

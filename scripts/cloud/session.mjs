@@ -12,6 +12,7 @@
 //           [--owner-gate <none|needed|unsure> --owner-gate-reason <一句理由>] [--file-gates <JSON 檔：[{ "path", "verdict": "none|loosened|unsure", "reason" }]>]
 //         只有接手審查派工的 session 能用，代號、PR、SHA 要和派工相同。pass 一定要有 --owner-gate；有保護檔案時 --file-gates 要逐檔寫，一檔一項。
 //       node scripts/cloud/session.mjs trailer     印這個 session 的 commit trailer（Claude-Session: <連結>）
+// result 的內文：合併工作只留固定格式的結果行，blocked 拿掉網址、本機路徑與 git 的原始輸出（lib/public.mjs）。
 // result 與 review 的留言最後附 CLOUD_USAGE：這個 session 到這時用的 token，只有數字；讀不到寫 unknown，不影響回報（lib/usage.mjs）。
 // session 連結取自 CLAUDE_CODE_REMOTE_SESSION_ID；不在雲端 session 裡時 exit 2。exit：0 完成、2 用法錯誤、4 STOP、1 gh 失敗。
 import { spawnSync } from 'node:child_process';
@@ -20,6 +21,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { readRole, writeRole } from './lib/role-lock.mjs';
 import { CONFIG_PATH, LABELS, parseConfig } from './lib/config.mjs';
+import { mergeReport, scrub } from './lib/public.mjs';
 import { sessionUsage, usageLines } from './lib/usage.mjs';
 import { format, isCoordinator, isDispatchId, isOwner, isSession, isSha, parse } from './lib/protocol.mjs';
 
@@ -134,9 +136,9 @@ function findings(n, id) {
 }
 
 /** 內文自己寫了固定格式行時不送：那會讓總管讀到兩行而整則作廢，或冒充別的訊息。 */
-function bodyFrom(file) {
+function bodyFrom(file, clean = text => text) {
   if (!file) throw new Usage('要 --body-file');
-  const body = readFileSync(file, 'utf8').trim();
+  const body = clean(readFileSync(file, 'utf8')).trim();
   if (!body) throw new Usage('--body-file 是空的');
   if (/^(?:CLOUD_|認領：|釋放：|已接手 |owner_gate:|file_gate:)/m.test(body)) throw new Usage('內文不能有 CLOUD_、認領、釋放、已接手、owner_gate、file_gate 開頭的行：固定格式由這支加');
   return body;
@@ -188,7 +190,9 @@ export async function main(argv, env = process.env) {
   const mine = held?.id === id && held.session === session;
   if (command === 'result' && rest.length === 1 && ['done', 'owner', 'blocked'].includes(rest[0]) && (flags.sha === undefined || isSha(flags.sha))) {
     if (!mine || held.issue !== Number(n)) { console.log(`STOP not-mine ${id}`); return 4; }
-    post(Number(n), `${format.result(id, rest[0], session, flags.sha)}\n\n${bodyFrom(flags['body-file'])}\n\n${usageLines(held, sessionUsage(env))}`);
+    // 合併工作和做不到的回報最容易貼進指令的原始輸出；留言是公開的，由程式拿掉，不靠角色檔。
+    const body = bodyFrom(flags['body-file'], held.role === 'merge' ? mergeReport : rest[0] === 'blocked' ? scrub : text => text);
+    post(Number(n), `${format.result(id, rest[0], session, flags.sha)}\n\n${body}\n\n${usageLines(held, sessionUsage(env))}`);
     console.log(`REPORTED ${id} ${rest[0]}`);
     return 0;
   }

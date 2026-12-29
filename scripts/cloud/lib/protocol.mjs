@@ -7,7 +7,7 @@
 //   CLOUD_RETRO_REQUEST <run 編號> state=<open|empty>（擁有者手動要求回顧；之後有一次回顧完成就算做到，沒有候選時改成 empty）
 //   CLOUD_MERGE pr=<n> sha=<sha> work=<d-…> work_session=<連結> review=<d-…> review_session=<連結>（留在 PR；合併之前寫，事後核對用）
 //   CLOUD_READY pr=<n> sha=<sha> work=… work_session=… review=… review_session=… by=<auto|owner> state=<open|void>（留在 PR；可以合併，等外部工具）
-//   CLOUD_TICK <d-…> session=<連結> state=<started|done> actions=<n> requests=<n> seconds=<n>（總管在雲端定時執行一次；量用量用）
+//   CLOUD_TICK <d-…> session=<連結> state=<started|done|busy> actions=<n> requests=<n> seconds=<n>（總管在雲端定時執行一次，算進每日上限；busy 是拿不到鎖，什麼都沒做）
 //   CLOUD_DONE pr=<n>、CLOUD_MAC issue=<n>、CLOUD_AUDIT_BAD <sha>、CLOUD_MAIN_AUDIT <sha>
 //   認領：cloud／issue-<n>、釋放：cloud／issue-<n>（ADR 0003 的認領格式，整則只有這一行）
 // 雲端工作（用擁有者的帳號）寫：
@@ -127,7 +127,7 @@ export const parse = {
   },
   ownerGate(body) { const m = single(body, 'owner_gate: (none|needed|unsure) (\\S.*)'); return m && { verdict: m[1], reason: m[2].trimEnd() }; },
   fileGates: body => lines(body, 'file_gate: (none|loosened|unsure) ("(?:[^"\\\\]|\\\\.)*") (\\S.*)').flatMap(m => { try { return [{ verdict: m[1], path: JSON.parse(m[2]), reason: m[3].trimEnd() }]; } catch { return []; } }),
-  tick(body) { const m = single(body, `CLOUD_TICK (${DISPATCH_ID}) session=(${SESSION}) state=(started|done) actions=(\\d+) requests=(\\d+) seconds=(\\d+)`); return m && { id: m[1], session: m[2], state: m[3] }; },
+  tick(body) { const m = single(body, `CLOUD_TICK (${DISPATCH_ID}) session=(${SESSION}) state=(started|done|busy) actions=(\\d+) requests=(\\d+) seconds=(\\d+)`); return m && { id: m[1], session: m[2], state: m[3] }; },
   done(body) { const m = single(body, 'CLOUD_DONE pr=(\\d+)'); return m && { pr: Number(m[1]) }; },
   mac(body) { const m = single(body, 'CLOUD_MAC issue=(\\d+)'); return m && { issue: Number(m[1]) }; },
   /** commit message 的 Claude-Session trailer，全部列出。 */

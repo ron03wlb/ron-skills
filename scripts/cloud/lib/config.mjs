@@ -19,10 +19,10 @@ export const LIMITS = {
   retroAgeMs: 8 * 3600_000,
 };
 /**
- * 總管在 Claude 雲端執行時的定時總管：每幾小時一次，算不算進每日啟動上限。要改只改這裡，再到 routine 改排程。
- * 每 6 小時一次、全部都算（一天 4 次，剩 6 次給其他工作）。要不要改成不算，等量過用量由擁有者決定。
+ * 總管在 Claude 雲端執行時的定時總管：每幾小時一次、一天幾次。要改只改這裡，再到 routine 改排程。
+ * 它由 routine 啟動，程式擋不掉，所以派工要先替當天還沒跑的次數保留名額（decide.mjs 的 dailyFull）：一天最多派 daily - perDay 個，加上定時的不超過 daily。
  */
-export const TIMED_TICK = { everyHours: 6, countsDaily: true };
+export const TIMED_TICK = { everyHours: 12, perDay: 2 };
 export const LABELS = { cloud: 'cloud', run: 'cloud-run', stop: 'cloud-stop', owner: 'needs-owner', mac: 'needs-mac', ready: 'ready-to-merge' };
 /** 不論設定檔怎麼寫都受保護：設定檔、流程檔、權限與總管自己。 */
 const PROTECTED_FLOOR = ['.github/**', '.claude/settings*.json', 'scripts/cloud/**', 'bin/check'];
