@@ -22,11 +22,11 @@ const byRunner = runner => {
 // 兩個 job 只該差在 if 與 runs-on。
 const shared = block => block.replace(/^ {4}(?:if|runs-on):.*\n/gm, '');
 
-// 觸發清單少一條，等那個 run 的流程就會等到逾時：ci-run 等 ci/<sha>，pilot-land 等 pilot/stage-<key>，合入前的必要檢查等 pull_request。
-test('checks.yml：push 只列 main、ci/**、pilot/stage-*；pull_request、schedule、workflow_dispatch 都在，而且不限分支或路徑', () => {
+// 觸發清單少一條，等那個 run 的流程就會等到逾時：ci-run 等 ci/<sha>，pilot-land 等 pilot/stage-<key>。PR 不在 GitHub 跑（合入前看 cloud-check），多一條就會白開機器。
+test('checks.yml：push 只列 main、ci/**、pilot/stage-*；schedule、workflow_dispatch 都在，PR 不觸發，而且不限路徑', () => {
   const on = workflow.slice(workflow.indexOf('\non:\n'), workflow.indexOf('\npermissions:\n'));
-  assert.match(on, /^ {2}push:\n {4}branches: \[main, 'ci\/\*\*', 'pilot\/stage-\*'\]\n {2}pull_request:\n {2}schedule:\n/m);
-  assert.match(on, /^ {2}workflow_dispatch:$/m);
+  assert.match(on, /^ {2}push:\n {4}branches: \[main, 'ci\/\*\*', 'pilot\/stage-\*'\]\n {2}schedule:\n/m);
+  assert.deepEqual([...on.matchAll(/^ {2}(\w+):/gm)].map(([, name]) => name), ['push', 'schedule', 'workflow_dispatch']);
   assert.doesNotMatch(on, /paths(?:-ignore)?:/);
 });
 
@@ -42,7 +42,6 @@ const macosRuns = (event_name, ref) => {
 };
 
 for (const [name, event, ref, runs] of [
-  ['pull_request', 'pull_request', 'refs/pull/1/merge', false],
   ['對 ci/** 的 workflow_dispatch（ci-run.mjs）', 'workflow_dispatch', 'refs/heads/ci/0123456789ab', false],
   ['對 pilot/stage-* 的 workflow_dispatch（pilot-land.mjs）', 'workflow_dispatch', 'refs/heads/pilot/stage-1', false],
   ['對名稱含 main 的其他分支的 workflow_dispatch', 'workflow_dispatch', 'refs/heads/ci/main', false],

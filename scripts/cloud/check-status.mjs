@@ -3,7 +3,7 @@
 // 用法：GITHUB_TOKEN=… GITHUB_REPOSITORY=<owner>/<repo> node scripts/cloud/check-status.mjs <pr>
 // 只寫 PR 目前最新的 commit：
 //   success  最近一次派工的結果：雲端 session 留的、沒被編輯過，派工代號有效、由接手的 session 在時限內回報，CLOUD_CHECK 對著這個 commit 而且是 pass（lib/check-evidence.mjs）
-//   failure  結果不是 pass（沒過、逾時、有清單外的略過、缺工具……），或派工後超過 3 小時才貼
+//   failure  結果不是 pass（沒過、逾時、有清單外的略過、缺工具……），或派工後超過 3 小時才貼。沒有跑到檢查（缺工具、環境準備失敗）時說明另外寫，一樣不能合併
 //   pending  已經寫過 success，之後證據不成立了（留言被編輯或刪除、有第二個 session 接手……）
 //   已經是 failure 或 pending 時，只有比那個狀態更新的結果才能改成 success
 //   其他情況（沒跑、代號無效、別人的留言、commit 不同）不寫：必要檢查沒有狀態時 GitHub 不給合併。
@@ -17,6 +17,9 @@ import { CHECK_CONTEXT, parseConfig } from './lib/config.mjs';
 import { GitHub } from './lib/github.mjs';
 import { readConfigText, slimComment } from './lib/state.mjs';
 
+/** 沒過的說明：沒跑到和真的沒過要分得出來，處理方法不同。 */
+const failed = ({ result, ran }) => (result === 'late' ? '雲端完整檢查沒有通過：派工超過 3 小時才回報'
+  : ran ? `雲端完整檢查沒有通過：${result}` : `沒有跑到檢查，不是檢查沒過：${result}。處理後重新申請`);
 const TEXT = { success: '雲端完整檢查通過', pending: '先前的結果不再有效，要重新檢查' };
 
 export async function checkStatus(gh, number, log = console.log, secret) {
@@ -41,7 +44,7 @@ export async function checkStatus(gh, number, log = console.log, secret) {
   if (!state) return none(active ? 'no-evidence' : 'not-active');
   const target = latest?.url ?? pr.html_url;
   if (current?.state === state && current.target_url === target) { log(`CHECK_STATUS_SAME ${number} ${sha} ${state}`); return undefined; }
-  await gh.request('POST', `/statuses/${sha}`, { state, context: CHECK_CONTEXT, description: TEXT[state] ?? `雲端完整檢查沒有通過：${latest.result === 'late' ? '派工超過 3 小時才回報' : latest.result}`, target_url: target });
+  await gh.request('POST', `/statuses/${sha}`, { state, context: CHECK_CONTEXT, description: TEXT[state] ?? failed(latest), target_url: target });
   log(`CHECK_STATUS ${number} ${sha} ${state}`);
   return undefined;
 }

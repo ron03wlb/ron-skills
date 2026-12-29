@@ -49,6 +49,13 @@ test('五種情況：通過才寫 success；沒過、逾時寫 failure；沒跑�
     assert.equal(await write(w, pr), `CHECK_STATUS ${pr.sha} failure`, result);
     assert.match(w.statuses[0].description, new RegExp(result));
   }
+  // 沒有跑到檢查和檢查沒過，處理方法不同：說明要分得出來，但都擋合併。
+  for (const [result, exit, ran] of [['missing-tool', undefined, false], ['setup-failed', undefined, false], ['wrong-user', undefined, false], ['sha-mismatch', undefined, false], ['sha-mismatch', 0, true], ['timeout', undefined, true], ['fail', 127, true]]) {
+    const { w, pr, d } = await requested();
+    report(w, d, 5, { check: w.passLine(pr.sha, { result, exit, line: null, ...(exit === undefined ? { log: null } : {}) }) });
+    assert.equal(await write(w, pr), `CHECK_STATUS ${pr.sha} failure`, result);
+    assert.match(w.statuses[0].description, ran ? /^雲端完整檢查沒有通過：/ : /^沒有跑到檢查，不是檢查沒過：/, `${result} ${exit}`);
+  }
   const silent = await requested();
   assert.equal(await write(silent.w, silent.pr), 'CHECK_STATUS_NONE no-evidence');
   assert.equal(silent.w.statuses.length, 0);

@@ -1,11 +1,10 @@
 name: Overlay and link checks
 
 on:
-  # 只列沒有 PR 也需要結果的分支：main 是合入後的檢查，ci/** 與 pilot/stage-* 由 scripts/ci-run.mjs push 後等這個 run。
-  # 其他分支合入前都要開 PR，必要檢查 checks 由 pull_request 跑；不列就不會對同一個 SHA 多跑一次。
+  # main 是合入後的檢查，ci/** 與 pilot/stage-* 由 scripts/ci-run.mjs push 後等這個 run。
+  # PR 不在這裡跑：合入前的完整檢查是雲端工作跑的 cloud-check（docs/cloud-flow.md 的「必要檢查 cloud-check」）。雲端檢查壞了時，push 到 ci/** 就有同一個 commit 的 checks 結果。
   push:
     branches: [main, 'ci/**', 'pilot/stage-*']
-  pull_request:
   schedule:
     # 每天台北 03:00（UTC 19:00）：取代本機夜間完整檢查（Orca automation 67d557bd，CoS item 67：heavy-slot 給 ron-skills 0 個名額）。
     - cron: '0 19 * * *'

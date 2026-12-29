@@ -1,7 +1,7 @@
 name: Workflow site publish
 
 # 合入 main 後把 docs/workflow/ 部署到 Cloudflare Pages 專案 ron-skills-workflow（#11）。
-# PR 不部署：檢查（含重產比對與機密掃描）由 checks.yml 的 bin/check 跑。
+# PR 不部署：檢查（含重產比對與機密掃描）由 bin/check 跑，PR 上是雲端的 cloud-check，main 上是 checks.yml。
 # secrets 由 Operator 用 scripts/setup-workflow-site.sh 設定：CLOUDFLARE_API_TOKEN（只有 Pages 編輯權限）、CLOUDFLARE_ACCOUNT_ID。
 on:
   push:

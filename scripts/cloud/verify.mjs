@@ -3,10 +3,12 @@
 // 用法：node scripts/cloud/verify.mjs <pr> <sha> [--user <帳號，預設 ubuntu>] [--out <檔>] [--timeout-minutes <n>]
 //   設定讀 main 上的 .github/cloud-flow.json，不讀 PR 的版本；指令照 check_command 原樣跑，不加略過參數，也清掉會改變檢查範圍的環境變數與雲端 session 自己的變數，讓環境和 GitHub 上的檢查一致。
 //   目前是 root 時以 runuser 換成 --user 跑（root 會讓權限相關的測試失準）；目前就是 --user 時直接跑；其他帳號不跑。
+//   check_requires 缺的工具，在雲端工作裡而且是 root 時，INSTALLABLE 列到的由這支自己裝，裝完才取得 PR 的內容；本機、GitHub 上和清單外的不裝。裝不起來就是 missing-tool。
 //   PATH 拿掉跑檢查的帳號進不去的目錄；root 時在獨立的 PID namespace 裡跑，結束的行程馬上收掉（#1119）。開不了 namespace 時照常跑，並在 stderr 說明。
 // stdout 最後一行（格式見 lib/protocol.mjs）：
 //   CLOUD_CHECK sha=<sha> result=<結果> exit=<n|-> start=<ISO> end=<ISO> log_sha256=<hex|-> line=<CHECK_PASS 原文|->
 //   結果只有 pass 算通過。其他：fail（檢查沒過）、timeout、skipped（有清單外的略過）、no-pass-line、sha-mismatch、dirty、missing-tool、wrong-user、setup-failed。
+//   missing-tool、wrong-user、setup-failed 是沒有跑到檢查，不是檢查沒過；兩者一樣不能合併。
 //   --timeout-minutes 只能把設定檔的時限縮短，比它長時照設定檔；實測逾時用。
 //   --out 把那一行另存一份給 session.mjs review --check-file。紀錄檔路徑與略過的名稱印在 stderr。
 // exit：0 只在 pass；1 其他結果；2 用法錯誤。
@@ -77,6 +79,42 @@ export const REAPER = ['/bin/sh', '-c', '"$@"; exit $?', 'sh'];
 const ISOLATE = ['unshare', '--pid', '--fork', '--mount-proc', '--kill-child', '--', ...REAPER];
 const canIsolate = () => spawnSync(ISOLATE[0], [...ISOLATE.slice(1), 'true'], { stdio: 'ignore' }).status === 0;
 
+/**
+ * 可以自己裝的工具 → apt 套件名。寫死在這裡：設定檔只能說需要什麼，不能指定要裝的套件。
+ */
+const INSTALLABLE = new Map([['zsh', 'zsh']]);
+/** 更新套件清單加安裝合起來的時限。 */
+export const INSTALL_TIMEOUT_MS = 5 * 60_000;
+const SYSTEM_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+
+/**
+ * 雲端工作（CLAUDE_CODE_REMOTE）裡是 root 時，裝 missing 裡 INSTALLABLE 有列的；回傳試過的工具，不該裝時是空陣列。
+ * 不看結果：清單更新失敗時套件可能還裝得起來，裝好了沒有由呼叫端重查一次。
+ */
+export function installTools(missing, { env, uid, run = spawnSync, now = Date.now }) {
+  if (uid !== 0 || env.CLAUDE_CODE_REMOTE !== 'true' || env.GITHUB_ACTIONS) return [];
+  const tools = missing.filter(tool => INSTALLABLE.has(tool));
+  if (!tools.length) return [];
+  const deadline = now() + INSTALL_TIMEOUT_MS;
+  const lock = ['-o', 'DPkg::Lock::Timeout=60'];
+  for (const args of [[...lock, 'update'], [...lock, 'install', '-y', '--no-install-recommends', ...tools.map(tool => INSTALLABLE.get(tool))]]) {
+    const timeout = deadline - now();
+    if (timeout <= 0) break;
+    // 不接輸出：套件來源的錯誤訊息帶網址，而且子行程占著輸出時逾時收不掉。
+    run('apt-get', args, { cwd: '/', env: { ...checkEnv(env), PATH: SYSTEM_PATH, APT_CONFIG: undefined, DEBIAN_FRONTEND: 'noninteractive' }, stdio: 'ignore', timeout, killSignal: 'SIGKILL' });
+  }
+  return tools;
+}
+
+/** required 裡 lacks 說沒有的工具；能裝的先裝再查一次。沒有缺時 note 是 null。 */
+export function prepareTools(required, lacks, install) {
+  const before = required.filter(lacks);
+  const tried = before.length ? install(before) : [];
+  const missing = tried.length ? before.filter(lacks) : before;
+  const failed = tried.filter(tool => missing.includes(tool));
+  return { missing, note: missing.length ? `沒有跑到檢查，缺少：${missing.join('、')}${failed.length ? `（試過安裝 ${failed.join('、')}，沒有成功）` : ''}` : null };
+}
+
 const must = (args, cwd) => {
   const result = spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   if (result.status !== 0) throw new Error(`git ${args[0]} 失敗：${(result.stderr || result.error?.message || '').trim().split('\n').at(-1)}`);
@@ -96,7 +134,7 @@ function runLogged(command, { cwd, env, log, timeoutMs }) {
   });
 }
 
-export async function verify({ pr, sha, user = 'ubuntu', origin = must(['remote', 'get-url', 'origin']), env = process.env, timeoutMinutes = Infinity }) {
+export async function verify({ pr, sha, user = 'ubuntu', origin = must(['remote', 'get-url', 'origin']), env = process.env, timeoutMinutes = Infinity, install = missing => installTools(missing, { env, uid: userInfo().uid }) }) {
   const start = new Date().toISOString();
   const done = (result, extra = {}) => ({ sha, result, start, end: new Date().toISOString(), skips: [], ...extra });
   const me = userInfo();
@@ -105,12 +143,21 @@ export async function verify({ pr, sha, user = 'ubuntu', origin = must(['remote'
   const temp = mkdtempSync(join(tmpdir(), 'cloud-verify-'));
   const dir = join(temp, 'repo');
   const log = join(temp, 'check.log');
+  const childEnv = checkEnv(env, { home: asRoot ? `/home/${user}` : undefined });
+  const as = command => (asRoot ? ['runuser', '-u', user, '--', ...command] : command);
   let config;
   try {
     must(['clone', '-q', origin, dir]);
     const parsed = parseConfig(must(['show', `origin/HEAD:${CONFIG_PATH}`], dir));
     if (parsed.errors.length) return done('setup-failed', { note: parsed.errors.join('；') });
     config = parsed.config;
+    // 要在取得 PR 的內容之前：安裝用的是 root，不能和 PR 的檔案放在一起。
+    childEnv.PATH = usablePath(childEnv.PATH ?? '', as);
+    const { missing, note } = prepareTools(config.check_requires, tool => {
+      const [bin, ...args] = as(['sh', '-c', 'command -v "$1" >/dev/null', 'sh', tool]);
+      return spawnSync(bin, args, { cwd: '/', env: childEnv }).status !== 0;
+    }, install);
+    if (missing.length) return done('missing-tool', { note });
     must(['fetch', '-q', 'origin', `refs/pull/${pr}/head`], dir);
     if (must(['rev-parse', 'FETCH_HEAD'], dir) !== sha) return done('sha-mismatch', { note: 'PR 的 head 已經不是這個 SHA' });
     must(['checkout', '-q', '--detach', sha], dir);
@@ -118,16 +165,8 @@ export async function verify({ pr, sha, user = 'ubuntu', origin = must(['remote'
     if (must(['status', '--porcelain', '--untracked-files=all'], dir)) return done('dirty');
   } catch (error) { return done('setup-failed', { note: error.message }); }
 
-  const childEnv = checkEnv(env, { home: asRoot ? `/home/${user}` : undefined });
   if (asRoot && spawnSync('chown', ['-R', user, temp]).status !== 0) return done('setup-failed', { note: 'chown 失敗' });
-  const as = command => (asRoot ? ['runuser', '-u', user, '--', ...command] : command);
-  try { childEnv.PATH = usablePath(childEnv.PATH ?? '', as); } catch (error) { return done('setup-failed', { note: error.message }); }
   const isolated = asRoot && canIsolate();
-  const missing = config.check_requires.filter(tool => {
-    const [bin, ...args] = as(['sh', '-c', 'command -v "$1" >/dev/null', 'sh', tool]);
-    return spawnSync(bin, args, { cwd: dir, env: childEnv }).status !== 0;
-  });
-  if (missing.length) return done('missing-tool', { note: `缺少：${missing.join('、')}` });
 
   const { exit, timedOut } = await runLogged([...(isolated ? ISOLATE : []), ...as(config.check_command)], { cwd: dir, env: childEnv, log, timeoutMs: Math.min(config.check_timeout_minutes, timeoutMinutes) * 60_000 });
   const bytes = readFileSync(log);
