@@ -265,6 +265,18 @@ test('隔很久才輪到：先叫醒再等，不直接問擁有者；別人貼�
   held(w, pr);
 });
 
+test('正在問要不要合併時 cloud-check 變回沒寫好：照樣叫醒流程檔，問題留著', async () => {
+  const { w, pr } = await reviewed({ required: ALL, config: { merge_mode: 'human' }, before: (world, pull) => status(world, pull, 'success') });
+  await w.run();
+  const request = w.request(7);
+  assert.equal(request.kind, 'merge');
+  status(w, pr, 'pending');
+  w.now += LIMITS.wakeMs + 1000;
+  await w.run();
+  assert.equal(wakes(w, pr), 1);
+  assert.deepEqual([w.request(7).id, w.request(7).state], [request.id, 'open']);
+});
+
 test('總管在 Actions 時叫不動流程檔：只等，不留沒用的留言', async () => {
   const { w, pr } = await reviewed({ required: ALL, config: { coordinator: 'actions', start_mode: 'label' } });
   w.now += LIMITS.wakeMs + 1000;

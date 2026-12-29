@@ -31,6 +31,9 @@ const later = w => { w.now += LIMITS.timeoutMs + 60_000; };
 /** 每種問題怎麼走到；跑完最後一次總管，問題就開著。only 是只有那個模式才問得出來的。 */
 const QUESTIONS = {
   merge: { config: { merge_mode: 'human' }, async ask(w) { await w.implement(7); await review(w); } },
+  // 次數已經用完、但這一版通過了：之後不成立就不能照著合併的回答再做一次。
+  'merge（修正已用完）': { config: { merge_mode: 'human' }, async ask(w) { await w.implement(7); for (let i = 0; i < 2; i += 1) { await review(w, 'fix'); await w.run(); finish(w); } await review(w); } },
+  'merge（審查已做兩次）': { config: { merge_mode: 'human' }, async ask(w) { await w.implement(7); await review(w, 'pass', { gates: '' }); await review(w); } },
   'owner-gate': { async ask(w) { const pr = await w.implement(7); await review(w, 'pass', { gates: w.gates(pr.number, { owner: 'needed' }) }); } },
   'checks-missing': { async ask(w) {
     const pr = await w.implement(7);
@@ -84,6 +87,7 @@ const CHANGES = {
   '讀不到 403': failing(403),
   '檢查重跑中': (w, pr) => { if (pr) { pr.checks = []; w.check(pr, null); } },
   '檢查被取消': (w, pr) => { if (pr && reviewer(w)) { pr.checks = []; w.check(pr, 'cancelled'); } },
+  '檢查重跑超過 3 小時': (w, pr) => { if (pr) { pr.checks = []; w.check(pr, null); } later(w); },
   '主線前進': land,
   'GitHub 還沒算出有沒有衝突': (w, pr) => { if (pr) pr.mergeable = null; },
   '超過 3 小時': later,
@@ -169,6 +173,52 @@ test('檢查真的失敗：合併問題與 checks-missing 都作廢並派修正'
     await w.run();
     gone(w, request);
     assert.equal(roles(w).at(-1), 'work:fix', `${mode} ${name}`);
+  }
+});
+
+test('合併問題開著時次數已經用完：改問已達上限，舊代號回 merge 不收，也不再多派一次', async () => {
+  const last = w => w.dispatches().findLast(({ issue, role }) => issue === 7 && role === 'review');
+  const failed = (w, pr) => { pr.checks = []; w.check(pr, 'failure'); };
+  const refused = w => w.review(last(w), who, 'fix');
+  const lost = w => { const id = last(w).id; w.comments = w.comments.filter(({ body }) => parse.review(body)?.id !== id); };
+  const cases = [
+    ['merge（修正已用完）', failed, '修正', 'work:fix'],
+    ['merge（修正已用完）', refused, '修正', 'work:fix'],
+    ['merge（審查已做兩次）', lost, '審查', 'review'],
+  ];
+  for (const mode of Object.keys(MODES)) for (const [name, change, about, role] of cases) {
+    const { w, pr, request } = await opened(mode, name);
+    const count = () => roles(w).filter(item => item === role).length;
+    const used = count();
+    change(w, pr);
+    await w.run();
+    const now = w.request(7);
+    const label = `${mode} ${name} ${about}`;
+    assert.deepEqual([now.id === request.id, now.state, now.kind, w.labelsOf(7).includes('needs-owner')], [false, 'open', 'decision', true], label);
+    assert.ok(!now.options.includes('merge'), label);
+    w.answer(7, 'merge', { id: request.id });
+    await runs(w);
+    assert.equal(count(), used, `${label}：沒有多派一次`);
+    assert.deepEqual([w.request(7).id, w.request(7).state, w.merges().length], [now.id, 'open', 0], label);
+    assert.ok(!w.bodies(7).some(body => parse.answered(body)?.id === request.id), `${label}：舊回答不收`);
+  }
+});
+
+test('更新到上限：主線跟上了，但有衝突或還沒算出有沒有衝突時，問題留著', async () => {
+  for (const mode of Object.keys(MODES)) for (const mergeable of [false, null]) {
+    const { w, pr, request } = await opened(mode, 'update-limit');
+    Object.assign(pr, { base: w.mainSha, mergeable });
+    await runs(w);
+    assert.deepEqual([w.request(7).id, w.request(7).state], [request.id, 'open'], `${mode} ${mergeable}`);
+  }
+});
+
+test('要問擁有者的改動正在問，設定改成一律要人同意：問的是同一件事，問題留著', async () => {
+  for (const mode of Object.keys(MODES)) {
+    const { w, request } = await opened(mode, 'owner-gate');
+    w.config.merge_mode = 'human';
+    await runs(w);
+    assert.deepEqual([w.request(7).id, w.request(7).state], [request.id, 'open'], mode);
   }
 });
 

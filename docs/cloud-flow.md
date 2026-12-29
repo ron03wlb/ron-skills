@@ -292,7 +292,7 @@ gh api --paginate "repos/{owner}/{repo}/issues/comments?per_page=100&since=$(TZ=
 **開著的問題什麼時候會作廢**：只有下面這些原因，都寫在 `scripts/cloud/lib/decide.mjs` 的 `voidReason`。其他情況（`cloud-stop`、別張進行中、檢查重跑中或讀不到、主線前進、時間過了多久）都保留原代號和 `needs-owner`。
 
 - 任何問題：PR 換了 commit 或關掉、PR 已合併、單子關閉、檢查或審查真的沒過而要派修正。
-- 要不要合併：和主線有衝突、審查不再成立要重審、加了 `needs-mac` 要先在 Mac 驗證、`merge_mode` 從 `human` 改成 `auto` 而且沒有要問的改動。
+- 要不要合併：和主線有衝突、審查不再成立要重審、加了 `needs-mac` 要先在 Mac 驗證、該改問別的事（例如檢查或審查又沒過，而修正或審查的次數已經用完；同意合併不等於同意再做一次）、`merge_mode` 從 `human` 改成 `auto` 而且沒有要問的改動。
 - 其他問題，問的事已經解決：缺的檢查過了、已跟上主線、`ready-for-human` 或 `needs-info` 拿掉了、整理到上限的單標了 `ready-for-agent`、關掉的 PR 重新打開。
 
 問「必要檢查超過 3 小時」時，到 PR 的 **Checks** 頁重跑那個檢查，再回 `retry` 重新計時；重跑通過的話，不回答也會在總管下次執行時往下走。

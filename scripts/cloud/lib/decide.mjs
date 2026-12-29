@@ -277,6 +277,8 @@ function voidReason(state, h, issue, open, step, secret) {
     // 驗證前給的同意不能算數：驗證完再問一次。
     if (labels.includes(LABELS.mac)) return '要先在 Mac 上驗證';
     if (step.role === 'review') return '審查不再成立，要重審';
+    // 次數用完時問題要換成「已達上限」：同意合併不等於同意再做一次。缺檢查結果的照樣留著等。
+    if (step.type === 'request' && step.kind === 'decision' && step.reason !== 'checks-missing') return '要改問別的事';
     return is('merge') && state.config.merge_mode === 'auto' ? '設定改成自動合併' : null;
   }
   if (is('checks-missing')) return requiredPassed(state, pr) ? '必要檢查過了' : null;
