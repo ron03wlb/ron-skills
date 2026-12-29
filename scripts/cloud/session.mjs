@@ -12,6 +12,7 @@
 //           [--owner-gate <none|needed|unsure> --owner-gate-reason <一句理由>] [--file-gates <JSON 檔：[{ "path", "verdict": "none|loosened|unsure", "reason" }]>]
 //         只有接手審查派工的 session 能用，代號、PR、SHA 要和派工相同。pass 一定要有 --owner-gate；有保護檔案時 --file-gates 要逐檔寫，一檔一項。
 //       node scripts/cloud/session.mjs trailer     印這個 session 的 commit trailer（Claude-Session: <連結>）
+// result 與 review 的留言最後附 CLOUD_USAGE：這個 session 到這時用的 token，只有數字；讀不到寫 unknown，不影響回報（lib/usage.mjs）。
 // session 連結取自 CLAUDE_CODE_REMOTE_SESSION_ID；不在雲端 session 裡時 exit 2。exit：0 完成、2 用法錯誤、4 STOP、1 gh 失敗。
 import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
@@ -19,6 +20,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { readRole, writeRole } from './lib/role-lock.mjs';
 import { CONFIG_PATH, LABELS, parseConfig } from './lib/config.mjs';
+import { sessionUsage, usageLines } from './lib/usage.mjs';
 import { format, isCoordinator, isDispatchId, isOwner, isSession, isSha, parse } from './lib/protocol.mjs';
 
 class Usage extends Error {}
@@ -155,8 +157,8 @@ export function gateLines({ verdict, owner, reason, gates, files }) {
 }
 
 /** 審查留言：結論與檢查結果分開寫；沒有檢查結果行時照實寫沒有。 */
-export function reviewComment({ id, sha, verdict, session, code, body, check, gates = [] }) {
-  return [`## 審查結論`, '', format.review(id, sha, verdict, session, code), ...gates, '', body, '', '## 檢查結果', '', check ?? '這次沒有跑完整檢查。'].join('\n');
+export function reviewComment({ id, sha, verdict, session, code, body, check, gates = [], usage }) {
+  return [`## 審查結論`, '', format.review(id, sha, verdict, session, code), ...gates, '', body, '', '## 檢查結果', '', check ?? '這次沒有跑完整檢查。', ...(usage ? ['', usage] : [])].join('\n');
 }
 
 export async function main(argv, env = process.env) {
@@ -186,7 +188,7 @@ export async function main(argv, env = process.env) {
   const mine = held?.id === id && held.session === session;
   if (command === 'result' && rest.length === 1 && ['done', 'owner', 'blocked'].includes(rest[0]) && (flags.sha === undefined || isSha(flags.sha))) {
     if (!mine || held.issue !== Number(n)) { console.log(`STOP not-mine ${id}`); return 4; }
-    post(Number(n), `${format.result(id, rest[0], session, flags.sha)}\n\n${bodyFrom(flags['body-file'])}`);
+    post(Number(n), `${format.result(id, rest[0], session, flags.sha)}\n\n${bodyFrom(flags['body-file'])}\n\n${usageLines(held, sessionUsage(env))}`);
     console.log(`REPORTED ${id} ${rest[0]}`);
     return 0;
   }
@@ -201,7 +203,7 @@ export async function main(argv, env = process.env) {
     const read = path => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { throw new Usage('--file-gates 不是 JSON'); } };
     const gates = gateLines({ verdict, owner: flags['owner-gate'], reason: flags['owner-gate-reason'], gates: flags['file-gates'] && read(flags['file-gates']), files: held.files ?? [] });
     const code = flags['code-file'] && readFileSync(flags['code-file'], 'utf8').trim();
-    post(Number(n), reviewComment({ id, sha, verdict, session, code, body: bodyFrom(flags['body-file']), check, gates }));
+    post(Number(n), reviewComment({ id, sha, verdict, session, code, body: bodyFrom(flags['body-file']), check, gates, usage: usageLines(held, sessionUsage(env)) }));
     console.log(`REVIEWED ${id} ${sha} ${verdict}`);
     return 0;
   }

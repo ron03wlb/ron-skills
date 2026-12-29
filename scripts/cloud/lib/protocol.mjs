@@ -15,6 +15,7 @@
 //   CLOUD_RESULT <d-…> <done|owner|blocked> session=<連結> [sha=<sha>]
 //   CLOUD_REVIEW <d-…> <sha> <pass|fix> session=<連結> [code=<代碼>]（留在 PR）
 //   owner_gate: <none|needed|unsure> <理由>、file_gate: <none|loosened|unsure> "<保護檔案>" <理由>（和 CLOUD_REVIEW 同一則；通過時一定要有）
+//   CLOUD_USAGE <d-…> role=<角色|tick> model=<模型> input=<n> cache_read=<n> cache_write=<n> output=<n>（和 CLOUD_RESULT、CLOUD_REVIEW、CLOUD_TICK 同一則，每個模型一行；讀不到時五個值都是 unknown。只給人和外部工具看，總管不讀）
 //   CLOUD_CHECK sha=<sha> result=<pass|…> exit=<n|-> start=<ISO> end=<ISO> log_sha256=<hex|-> line=<CHECK_PASS 原文|->
 // 擁有者回答：CLOUD_ANSWER <r-…> <選項>
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -58,6 +59,7 @@ export const format = {
   merge: m => `CLOUD_MERGE pr=${m.pr} sha=${m.sha} ${origin(m)}`,
   ready: m => `CLOUD_READY pr=${m.pr} sha=${m.sha} ${origin(m)} by=${m.by} state=${m.state ?? 'open'}`,
   tick: t => `CLOUD_TICK ${t.id} session=${t.session} state=${t.state} actions=${t.actions ?? 0} requests=${t.requests ?? 0} seconds=${t.seconds ?? 0}`,
+  usage: u => `CLOUD_USAGE ${u.id} role=${u.role} model=${u.model ?? 'unknown'} input=${u.input ?? 'unknown'} cache_read=${u.cacheRead ?? 'unknown'} cache_write=${u.cacheWrite ?? 'unknown'} output=${u.output ?? 'unknown'}`,
   ownerGate: (verdict, reason) => `owner_gate: ${verdict} ${reason}`,
   fileGate: (path, verdict, reason) => `file_gate: ${verdict} ${JSON.stringify(path)} ${reason}`,
   claim: n => `認領：cloud／issue-${n}`,

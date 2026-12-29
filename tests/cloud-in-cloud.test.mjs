@@ -92,6 +92,43 @@ test('merge_mode 是 human 時不派合併工作，照樣問擁有者；同意�
   assert.ok(!w.labelsOf(CONTROL).includes('cloud-stop'), '有「可以合併」紀錄的擁有者合併算合格');
 });
 
+// ── 完整檢查擋得住 ──
+/** 審查一律寫通過，只有檢查不成立：不派合併工作，就算有人硬跑合併指令也不合併。 */
+const UNCHECKED = {
+  '沒過': (w, pr) => w.passLine(pr.sha, { result: 'fail', exit: 1, line: null }),
+  '沒跑': () => undefined,
+  '逾時': (w, pr) => w.passLine(pr.sha, { result: 'timeout', exit: undefined, line: null }),
+  'commit 對不上': w => w.passLine('e'.repeat(40)),
+  '跑到一半 PR 換了版本': (w, pr) => w.passLine(pr.sha, { result: 'sha-mismatch' }),
+};
+for (const [name, line] of Object.entries(UNCHECKED)) test(`完整檢查${name}：不派合併，也合併不了`, async () => {
+  const w = new World(CLOUD);
+  w.issue(7);
+  const pr = await w.implement(7);
+  const r = await w.startReview(7);
+  w.review(r, 2, 'pass', { check: line(w, pr) });
+  for (let i = 0; i < 3; i += 1) await w.run();
+  w.role = { ...roleOf(r, 3), role: 'merge' };
+  await w.run('merge');
+  assert.equal(w.dispatches().filter(({ role }) => role === 'merge').length, 0);
+  assert.equal(w.merges().length, 0);
+  assert.ok(!pr.labels.has('ready-to-merge'));
+});
+test('完整檢查通過後又有新 commit：舊結果不算，不派合併，也合併不了', async () => {
+  const w = new World(CLOUD);
+  w.issue(7);
+  const pr = await w.implement(7);
+  const r = await w.startReview(7);
+  w.review(r, 2, 'pass', { check: w.passLine(pr.sha) });
+  const old = roleOf({ ...r, role: 'merge' }, 3);
+  w.push(7, 1);
+  for (let i = 0; i < 3; i += 1) await w.run();
+  for (const sha of [old.sha, pr.sha]) { w.role = { ...old, sha }; await w.run('merge'); }
+  assert.notEqual(old.sha, pr.sha);
+  assert.equal(w.dispatches().filter(({ role }) => role === 'merge').length, 0);
+  assert.equal(w.merges().length, 0);
+});
+
 // ── 合併工作只合併派給它的那一個 ──
 const REFUSE = {
   '沒接手過派工': w => { w.role = null; },
@@ -241,6 +278,7 @@ test('定時總管：留一則紀錄，結束時補上動作數、請求數與�
   assert.equal(Number(actions), 0);
   assert.ok(Number(requests) > 5);
   assert.match(ticks()[0], /session=https:\/\/claude\.ai\/code\/session_0000000099 /);
+  assert.match(ticks()[0], new RegExp(`^CLOUD_USAGE ${parse.tick(ticks()[0]).id} role=tick model=unknown `, 'm'), '用量和這次 tick 同一則');
 });
 
 test('定時總管算進每日 10 次；頻率與算不算寫在同一處', async () => {

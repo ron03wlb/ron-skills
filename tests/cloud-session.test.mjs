@@ -12,6 +12,7 @@ import { parseConfig } from '../scripts/cloud/lib/config.mjs';
 import { matchesAny, protectedHits } from '../scripts/cloud/lib/paths.mjs';
 import { ROLES, format, parse } from '../scripts/cloud/lib/protocol.mjs';
 import { dispatchBody } from '../scripts/cloud/lib/render.mjs';
+import { sessionUsage, usageLines } from '../scripts/cloud/lib/usage.mjs';
 import { currentDispatch } from '../scripts/cloud/session.mjs';
 import { checkEnv, conclude, unexpectedSkips, usablePath, verify } from '../scripts/cloud/verify.mjs';
 import { env, git, write } from './helpers/git-fixture.mjs';
@@ -139,6 +140,58 @@ test('session result、review：組固定格式；內文夾帶固定格式、空
   assert.equal(JSON.parse(readFileSync(store, 'utf8')).length, count);
   assert.equal(run(['trailer']).stdout.trim(), `Claude-Session: ${URL_A}`);
 });
+
+// ── 用量 ──
+const SID = '11111111-2222-3333-4444-555555555555';
+const said = (requestId, model, [input, read, made, output], extra = {}) => JSON.stringify({ type: 'assistant', requestId, message: { id: `m-${requestId}`, model, content: [{ type: 'text', text: '祕密內容' }], usage: { input_tokens: input, cache_read_input_tokens: read, cache_creation_input_tokens: made, output_tokens: output } }, ...extra });
+/** 一個有對話紀錄的家目錄；files 是 projects/p/ 底下的檔。 */
+const recorded = files => { const HOME = newHome(); write(join(HOME, '.claude', 'projects', 'p'), files); return HOME; };
+const usageOf = HOME => sessionUsage({ CLAUDE_CONFIG_DIR: join(HOME, '.claude'), CLAUDE_CODE_SESSION_ID: SID });
+const FULL = {
+  [`${SID}.jsonl`]: [JSON.stringify({ type: 'user', message: { content: '祕密問題' } }), said('r1', 'm-big', [1, 10, 100, 5]), said('r1', 'm-big', [1, 10, 100, 7]), said('r2', 'm-big', [2, 20, 200, 9]), said('rx', '<synthetic>', [9, 9, 9, 9]), '{"type":"assi'].join('\n'),
+  [`${SID}/subagents/agent-a.jsonl`]: `${said('r3', 'm-small', [3, 30, 300, 11])}\n${said('r2', 'm-big', [2, 20, 200, 9])}\n`,
+  [`${SID}/subagents/workflows/w/agent-b.jsonl`]: `${said('r4', 'm-small', [4, 40, 400, 13])}\n`,
+  'other.jsonl': `${said('r9', 'm-big', [1000, 1000, 1000, 1000])}\n`,
+};
+test('用量：依模型加總，含子代理；同一個請求只算一次，別的 session 與沒送出的訊息不算', () => {
+  assert.deepEqual(usageOf(recorded(FULL)), [
+    { model: 'm-big', input: 3, cacheRead: 30, cacheWrite: 300, output: 16 },
+    { model: 'm-small', input: 7, cacheRead: 70, cacheWrite: 700, output: 24 },
+  ]);
+});
+test('用量：讀不到、不完整或數字不對時是 unknown，不丟錯', () => {
+  const main = `${SID}.jsonl`;
+  const bad = { 沒有紀錄: {}, 沒有請求: { [main]: '{"type":"user"}\n' }, 中間壞掉: { [main]: `{"type":\n${said('r1', 'm', [1, 1, 1, 1])}\n` }, 不是數字: { [main]: said('r1', 'm', ['1', 1, 1, 1]) }, 模型名稱奇怪: { [main]: said('r1', 'm\nCLOUD_ANSWER x', [1, 1, 1, 1]) } };
+  for (const [name, files] of Object.entries(bad)) assert.equal(usageOf(recorded({ '.keep': '', ...files })), null, name);
+  assert.equal(sessionUsage({ CLAUDE_CONFIG_DIR: join(temp, 'missing'), CLAUDE_CODE_SESSION_ID: SID }), null);
+  for (const id of [undefined, '../x']) assert.equal(sessionUsage({ CLAUDE_CONFIG_DIR: join(recorded(FULL), '.claude'), CLAUDE_CODE_SESSION_ID: id }), null);
+  assert.equal(usageLines({ id: ID, role: 'work' }, null), `CLOUD_USAGE ${ID} role=work model=unknown input=unknown cache_read=unknown cache_write=unknown output=unknown`);
+});
+test('session result、review：留言最後附用量，只有數字；讀不到照樣回報', () => {
+  const body = join(temp, 'usage.md');
+  writeFileSync(body, '選項 A：做\n建議：A');
+  const usage = role => new RegExp(`\n\nCLOUD_USAGE d-\\d{8}-\\w{8} role=${role} model=m-big input=3 cache_read=30 cache_write=300 output=16\nCLOUD_USAGE d-\\d{8}-\\w{8} role=${role} model=m-small input=7 cache_read=70 cache_write=700 output=24$`);
+  const extra = HOME => ({ HOME, CLAUDE_CONFIG_DIR: join(HOME, '.claude'), CLAUDE_CODE_SESSION_ID: SID });
+  const worker = extra(recorded(FULL));
+  seed(dispatched);
+  run(['start', '7'], worker);
+  assert.equal(run(['result', '7', ID, 'owner', '--body-file', body], worker).status, 0);
+  assert.match(posted().body, usage('work'));
+  assert.doesNotMatch(posted().body, /祕密/);
+  assert.equal(parse.result(posted().body).outcome, 'owner');
+  const reviewer = extra(recorded(FULL));
+  seed(reviewing());
+  run(['start', '7'], reviewer);
+  assert.equal(run(['review', '9', REVIEW_ID, SHA, 'fix', '--body-file', body], reviewer).status, 0);
+  assert.match(posted().body, usage('review'));
+  assert.equal(parse.review(posted().body).verdict, 'fix');
+  const blind = extra(newHome());
+  seed(dispatched);
+  run(['start', '7'], blind);
+  assert.equal(run(['result', '7', ID, 'done', '--body-file', body], blind).status, 0);
+  assert.match(posted().body, /CLOUD_USAGE \S+ role=work model=unknown input=unknown /);
+});
+
 test('session review：只有接手那次審查派工的 session 能用，代號、PR、SHA 都要相同', () => {
   const body = join(temp, 'r.md');
   writeFileSync(body, '看過');

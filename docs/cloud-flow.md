@@ -42,7 +42,7 @@ Issue 加上 `cloud` 標籤後，不需要開著電腦，一支固定程式（�
 - **雲端 PR 不要自己直接按合併**，要先有總管寫的 `CLOUD_READY` 或 `CLOUD_MERGE`。GitHub 分不出是你還是雲端工作按的，沒有紀錄就整條停下。
 - 沒有「手動要求一次回顧」的入口，只看 5 張或 8 小時的門檻。
 
-定時的 tick 會在總開關 Issue 留一則 `CLOUD_TICK`：session 連結、做了幾個動作、送出幾次 GitHub 請求、花了幾秒。程式讀不到 Claude 額度，要從 session 連結看。沒有 `CLOUD_TICK` 變成 `state=done` 的，表示那一次中途斷掉。頻率與算不算進每日上限寫在 `scripts/cloud/lib/config.mjs` 的 `TIMED_TICK`；改頻率時，routine 的排程要一起改。
+定時的 tick 會在總開關 Issue 留一則 `CLOUD_TICK`：session 連結、做了幾個動作、送出幾次 GitHub 請求、花了幾秒。程式讀不到 Claude 額度，要從 session 連結看；用了多少 token 見「[用量](#用量)」。沒有 `CLOUD_TICK` 變成 `state=done` 的，表示那一次中途斷掉。頻率與算不算進每日上限寫在 `scripts/cloud/lib/config.mjs` 的 `TIMED_TICK`；改頻率時，routine 的排程要一起改。
 
 ### 主線算不算通過
 
@@ -123,6 +123,18 @@ GitHub 讀不到 Claude 的執行紀錄，所以「審查真的是另一個 sess
 - 審查留言裡的 `CLOUD_CHECK`：檢查的 commit、結果、起訖時間與紀錄的 SHA-256。
 
 核對不符時，在總開關加 `cloud-stop` 並開單。
+
+### 用量
+
+每個雲端工作回報結果或審查時，留言最後會附這個 session 用了多少 token（含子代理），每個模型一行；合併工作和定時的 tick 也有：
+
+```text
+CLOUD_USAGE <派工代號> role=<角色|tick> model=<模型> input=<n> cache_read=<n> cache_write=<n> output=<n>
+```
+
+- 只有數字，沒有對話內容。同一個請求只算一次。
+- 讀不到時五個值都寫 `unknown`，不影響回報。總管也不讀這一行。
+- 算到留言送出為止，最後收尾的一小段不在內。中斷而沒有回報的工作也沒有這一行，要從 session 連結看。
 
 ## 上限
 

@@ -4,7 +4,7 @@
 //       node scripts/cloud/coordinator.mjs merge    只負責合併的 job 用：自己重讀設定、狀態與最新 SHA，全部條件都過才合併一個 PR；
 //                                                   merge_mode 不是 auto 或 start_mode 不是 label 時什麼都不做。不接受參數指定要合併誰
 //       node scripts/cloud/coordinator.mjs tick [--timed]   總管在 Claude 雲端執行時用：拿鎖（lib/lock.mjs）、跑一輪、放開。
-//                                                   雲端工作做完後最後跑它，接著啟動下一個；--timed 給定時的 session，另留一則 CLOUD_TICK 量用量
+//                                                   雲端工作做完後最後跑它，接著啟動下一個；--timed 給定時的 session，另留一則 CLOUD_TICK 和 CLOUD_USAGE 量用量
 //       node scripts/cloud/coordinator.mjs request-retro   記下擁有者手動要求的回顧，由下一輪執行來做；沒有候選時印 `NO_RETRO_CANDIDATES`，不記
 //       node scripts/cloud/coordinator.mjs mode     只印 `start_mode=<label|api|off>` 與 `merge_mode=<auto|human>`，給流程檔挑 job；設定停用或有錯時是 off
 // 設定的 coordinator 決定總管在哪裡跑：actions 時只有 Actions 裡的執行有作用，cloud 時只有雲端 session 裡的有作用，另一邊印 `NOT_HERE coordinator=…`、exit 0。
@@ -24,6 +24,7 @@ import { cloudHeld, decide, dispatchesToday, history, mergeStep } from './lib/de
 import { format, newDispatchId } from './lib/protocol.mjs';
 import { dispatchBody, questionParts, readyBody, requestBody, settledBody, voidBody } from './lib/render.mjs';
 import { readRole } from './lib/role-lock.mjs';
+import { sessionUsage, usageLines } from './lib/usage.mjs';
 import { sessionUrl } from './session.mjs';
 import { StartError, apiStarter, labelStarter } from './lib/start.mjs';
 import { Store, readConfigText } from './lib/state.mjs';
@@ -330,7 +331,7 @@ async function acquire(lock, sleep) {
 }
 
 /** 雲端 session 裡的一輪：全程拿著鎖。timed 時留一則紀錄，結束時補上做了幾個動作、幾次 GitHub 請求、幾秒。 */
-async function inCloud(coordinator, { command, timed, lock, session, sleep }) {
+async function inCloud(coordinator, { command, timed, lock, session, sleep, env }) {
   const { gh, config, log, now } = coordinator;
   if (!await acquire(lock, sleep)) { log('TICK_BUSY'); return; }
   coordinator.hold = () => lock.renew();
@@ -338,9 +339,10 @@ async function inCloud(coordinator, { command, timed, lock, session, sleep }) {
     if (command === 'merge') { await coordinator.mergeOnly(); return; }
     const start = now();
     const tick = { id: newDispatchId(start, coordinator.random?.()), session };
-    const record = timed && await gh.comment(config.control_issue, `${format.tick({ ...tick, state: 'started' })}\n\n定時總管開始。`);
+    const usage = () => usageLines({ id: tick.id, role: 'tick' }, sessionUsage(env));
+    const record = timed && await gh.comment(config.control_issue, `${format.tick({ ...tick, state: 'started' })}\n\n定時總管開始。\n\n${usage()}`);
     await coordinator.run();
-    if (record && lock.renew()) await gh.editComment(record.id, `${format.tick({ ...tick, state: 'done', actions: coordinator.actions, requests: gh.requests, seconds: Math.round((now() - start) / 1000) })}\n\n定時總管結束。這個 session 用了多少額度，看上面的連結。`);
+    if (record && lock.renew()) await gh.editComment(record.id, `${format.tick({ ...tick, state: 'done', actions: coordinator.actions, requests: gh.requests, seconds: Math.round((now() - start) / 1000) })}\n\n定時總管結束。這個 session 用了多少 token 見下一行，額度看上面的連結。\n\n${usage()}`);
   } finally { lock.release(); }
 }
 
@@ -382,7 +384,7 @@ export async function main(argv, env, { fetch = globalThis.fetch, log = console.
   const coordinator = new Coordinator({ gh, config, starter, secret, log, now: options.now, random: options.random, role: options.role });
   if (here === 'cloud') {
     const session = sessionUrl(env);
-    await inCloud(coordinator, { command, timed, session, lock: options.lock ?? new Lock({ owner: session, env }), sleep: options.sleep ?? (ms => new Promise(resolve => { setTimeout(resolve, ms); })) });
+    await inCloud(coordinator, { command, timed, session, env, lock: options.lock ?? new Lock({ owner: session, env }), sleep: options.sleep ?? (ms => new Promise(resolve => { setTimeout(resolve, ms); })) });
   } else if (command === 'request-retro') await coordinator.requestRetro(env.GITHUB_RUN_ID);
   else if (command === 'merge') await coordinator.mergeOnly();
   else if (await coordinator.run() && env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, 'merge=yes\n');
