@@ -252,12 +252,46 @@ export function dailyFull(state, h, more = 1) {
 
 const dispatch = (issue, role, fields = {}) => ({ type: 'dispatch', issue, role, pr: null, sha: null, mode: null, protected: false, ...fields });
 
-/** 這張單下一步：{ type: … }；要等的是 { type: 'wait', reason }。 */
-function issueStep(state, h, issue, { secret, merger, self, patient }) {
+/** 必要檢查在這一版真的過了：還在跑、讀不到都不算。 */
+const requiredPassed = (state, pr) => (state.config.checks_mode === 'github' ? ['pass', 'untrusted'].includes(pr?.checks?.state) : pr?.required?.state === 'pass');
+
+/** reviewer 模式：審查附的完整檢查說這一版沒過。 */
+const reviewCheckFailed = (state, review, pr) => state.config.checks_mode === 'reviewer' && review?.check?.sha === pr.sha && review.check.result === 'fail';
+
+/**
+ * 開著的問題能不能作廢，全部的原因都在這裡；沒有列名的原因就是 null，問題照原代號開著。step 是假如沒有這個問題時的下一步。
+ * 已回答的不在「開著」裡；單子關掉由 finishedStep 收，拿掉 cloud 的不再處理。暫時讀不到、檢查重跑中、主線前進、cloud-stop、別張進行中都不是原因。
+ */
+function voidReason(state, h, issue, open, step, secret) {
+  const { number: n, labels } = issue;
+  const pr = state.prs.get(n);
+  if (open.sha && (pr ?? state.parked.find(item => item.issue === n))?.sha !== open.sha) return 'commit 換了，或 PR 不在了';
+  if (step.type === 'done') return 'PR 已合併';
+  if (step.type === 'dispatch' && step.mode === 'fix') return '檢查或審查真的沒過，要修正';
+  // PR 是草稿或改了目標：等它改回來。
+  if (open.sha && !pr) return null;
+  const round = h.answered.filter(item => item.comment.number === n).length;
+  const is = reason => open.id === requestId([n, open.kind, open.sha, reason, round, ...(open.gen ? [open.gen] : [])]);
+  if (open.kind === 'merge') {
+    if (pr.mergeable === false) return '和主線有衝突，要更新';
+    // 驗證前給的同意不能算數：驗證完再問一次。
+    if (labels.includes(LABELS.mac)) return '要先在 Mac 上驗證';
+    if (step.role === 'review') return '審查不再成立，要重審';
+    return is('merge') && state.config.merge_mode === 'auto' ? '設定改成自動合併' : null;
+  }
+  if (is('checks-missing')) return requiredPassed(state, pr) ? '必要檢查過了' : null;
+  if (is('fix-limit-checks')) return requiredPassed(state, pr) && !reviewCheckFailed(state, reviewOf(state, h, n, pr, secret), pr) ? '檢查過了' : null;
+  if (is('update-limit')) return pr.behindBy === 0 && pr.mergeable === true ? '已跟上主線' : null;
+  if (is('ready-for-human')) return ['ready-for-human', 'needs-info'].some(label => labels.includes(label)) ? null : '標籤拿掉了';
+  if (is('refine-limit')) return labels.includes('ready-for-agent') ? '已標成可以開工' : null;
+  return is(`pr-closed-${pr?.number}`) ? 'PR 重新打開' : null;
+}
+
+/** 這張單下一步：{ type: … }；要等的是 { type: 'wait', reason }。有開著的問題時，只有 voidReason 說得出原因才往下走。 */
+function issueStep(state, h, issue, options) {
   const n = issue.number;
-  const on = list => list.filter(item => item.comment.number === n);
   const wait = reason => ({ type: 'wait', issue: n, reason });
-  if (h.dispatches.some(d => d.issue === n && !d.settled && d.id !== self)) return wait('running');
+  if (h.dispatches.some(d => d.issue === n && !d.settled && d.id !== options.self)) return wait('running');
 
   const old = leftover(h, n, state.prs.get(n));
   if (old) return { ...wait(`${old}。不派工也不合併，做法見 docs/cloud-flow.md 的「改回 GitHub Actions」`), human: true };
@@ -266,30 +300,42 @@ function issueStep(state, h, issue, { secret, merger, self, patient }) {
   // 認領不是雲端的（含雲端放開後由本機接走、之後又加回 cloud 的）：不派工、不合併，也不動它。
   if (issue.assignees.length && !claimed) return wait('別的 session 認領中，放開後才由雲端接手');
 
+  const open = h.requests.findLast(request => request.comment.number === n && request.state === 'open' && !h.answered.some(item => item.comment.number === n && item.id === request.id));
+  const step = nextStep(state, h, issue, { ...options, claimed, open });
+  // 不影響問題的小步驟照做。
+  if (!open || ['claim', 'wake-status', 'mac-issue', 'unlabel'].includes(step.type)) return step;
+  const same = step.type === 'request' && step.id === open.id;
+  if (!same && voidReason(state, h, issue, open, step, options.secret)) return step.type === 'request' ? step : { type: 'void', issue: n, request: open };
+  if (!issue.labels.includes(LABELS.owner)) return { type: 'label-owner', issue: n };
+  return wait(`needs-owner ${open.id}${step.type === 'wait' ? `（${step.reason}）` : ''}`);
+}
+
+/** 假如沒有開著的問題，這張單的下一步；要問擁有者的是 { type: 'request' }。只有「正在問要不要合併」時，主線前進不更新。 */
+function nextStep(state, h, issue, { secret, merger, self, patient, claimed, open }) {
+  const n = issue.number;
+  const on = list => list.filter(item => item.comment.number === n);
+  const wait = reason => ({ type: 'wait', issue: n, reason });
+
   const lastAnswered = on(h.answered).at(-1);
   const round = on(h.answered).length;
   const fresh = item => !lastAnswered || after(item.comment, lastAnswered.comment);
   const attempts = h.dispatches.filter(d => d.issue === n && fresh(d));
   const count = predicate => attempts.filter(d => d.settled?.outcome !== 'lost' && predicate(d)).length;
-  const open = on(h.requests).findLast(request => request.state === 'open' && !h.answered.some(item => item.id === request.id));
   const ask = (kind, reason, { sha = null, options = ['retry', 'drop'], ...facts } = {}) => {
     // 作廢過的代號不再用：同一版重問時換一個，舊回答就對不上。
     const previous = on(h.requests).at(-1);
     const gen = previous ? previous.gen + (previous.state === 'void' ? 1 : 0) : 0;
     const id = requestId([n, kind, sha, reason, round, ...(gen ? [gen] : [])]);
-    if (open?.id === id) return issue.labels.includes(LABELS.owner) ? wait(`needs-owner ${reason}`) : { type: 'label-owner', issue: n };
     return { type: 'request', issue: n, id, kind, sha, reason, gen, options, comment: previous?.comment.id ?? null, facts };
   };
-  /** 沒有要問的事了：先作廢還開著的請求，再做 step。 */
-  const go = step => (open ? { type: 'void', issue: n, request: open } : step);
 
   const last = attempts.at(-1);
   if (last?.settled?.outcome === 'owner') return ask('decision', `question-${last.id}`, { sha: state.prs.get(n)?.sha ?? null, question: last.result?.comment.body ?? '', options: null });
 
   const mac = state.mac.get(n);
   if (issue.labels.includes(LABELS.mac)) {
-    if (!mac) return go({ type: 'mac-issue', issue: n, blocking: true });
-    return mac.open ? go(wait('needs-mac')) : { type: 'unlabel', issue: n, label: LABELS.mac };
+    if (!mac) return { type: 'mac-issue', issue: n, blocking: true };
+    return mac.open ? wait('needs-mac') : { type: 'unlabel', issue: n, label: LABELS.mac };
   }
 
   if (failedStreak(attempts.flatMap(d => (['ok', 'failed'].includes(d.settled?.outcome) ? [d.settled] : []))) >= LIMITS.consecutiveFailures) return ask('decision', 'repeated-failures');
@@ -298,27 +344,27 @@ function issueStep(state, h, issue, { secret, merger, self, patient }) {
   if (pr) return prStep();
 
   // 標過可以合併之後才變成草稿或改了目標分支：等它改回來，不重做。
-  if (state.parked.some(item => item.issue === n && readyOf(h, item))) return go(wait('PR 是草稿或目標不是主線'));
+  if (state.parked.some(item => item.issue === n && readyOf(h, item))) return wait('PR 是草稿或目標不是主線');
 
   const closed = state.closed.get(n);
-  if (closed?.merged && !on(h.done).some(item => item.pr === closed.number)) return go({ type: 'done', issue: n, pr: closed.number });
+  if (closed?.merged && !on(h.done).some(item => item.pr === closed.number)) return { type: 'done', issue: n, pr: closed.number };
   if (closed && !closed.merged && (!lastAnswered || closed.closedAt > lastAnswered.comment.at)) return ask('decision', `pr-closed-${closed.number}`);
-  if (issue.hasChildren) return go(wait('parent'));
-  if (issue.blocked) return go(wait('blocked'));
+  if (issue.hasChildren) return wait('parent');
+  if (issue.blocked) return wait('blocked');
   if (issue.labels.includes('ready-for-human') || issue.labels.includes('needs-info')) return ask('decision', 'ready-for-human');
-  if (issue.labels.includes('ready-for-agent')) return go(dispatch(n, 'work', { mode: 'new' }));
+  if (issue.labels.includes('ready-for-agent')) return dispatch(n, 'work', { mode: 'new' });
   if (count(d => d.role === 'refine') >= LIMITS.refines) return ask('decision', 'refine-limit');
-  return go(dispatch(n, 'refine'));
+  return dispatch(n, 'refine');
 
   function prStep() {
     const base = { pr: pr.number, sha: pr.sha, protected: pr.protectedHits.length > 0 };
     const reviewOptions = ['merge', 'revise', 'drop'];
     const fix = reason => (count(d => d.mode === 'fix') >= LIMITS.fixes
       ? ask('decision', `fix-limit-${reason}`, { sha: pr.sha, pr })
-      : go(dispatch(n, 'work', { ...base, mode: 'fix', reason })));
+      : dispatch(n, 'work', { ...base, mode: 'fix', reason }));
     const update = () => (count(d => d.mode === 'update') >= LIMITS.updates
       ? ask('decision', 'update-limit', { sha: pr.sha, pr })
-      : go(dispatch(n, 'work', { ...base, mode: 'update' })));
+      : dispatch(n, 'work', { ...base, mode: 'update' }));
 
     if (lastAnswered?.kind === 'merge' && lastAnswered.sha === pr.sha && lastAnswered.option === 'revise' && !attempts.some(d => d.role === 'work')) return fix('owner-revise');
     const source = provenance(h, n, pr);
@@ -341,17 +387,17 @@ function issueStep(state, h, issue, { secret, merger, self, patient }) {
       if (checks === 'pending') {
         // 從實作結束、擁有者上次回答、這次檢查開始之中最晚的算起：剛重跑的不急著問。
         const since = Math.max(workOf(h, n).findLast(d => d.settled)?.settled.comment.at ?? state.now, lastAnswered?.comment.at ?? 0, pr.checks.since ?? 0);
-        return state.now - since > LIMITS.timeoutMs ? ask('decision', 'checks-missing', { sha: pr.sha, pr }) : go(wait('checks'));
+        return state.now - since > LIMITS.timeoutMs ? ask('decision', 'checks-missing', { sha: pr.sha, pr }) : wait('checks');
       }
     }
     // GitHub 的必要檢查紅了就退回修正，不必等審查。還在跑時不等，先審查，等到只差它才等。
     if (pr.required?.state === 'fail') return fix('checks');
-    if (review && state.config.checks_mode === 'reviewer' && review.check?.sha === pr.sha && review.check.result === 'fail') return fix('checks');
+    if (reviewCheckFailed(state, review, pr)) return fix('checks');
     const missing = mergeGate(state, h, issue, settledPr, secret).filter(item => item !== 'unclaimed');
     if (missing.some(item => item !== 'required')) {
       const reviewed = h.dispatches.filter(d => d.issue === n && d.role === 'review' && d.sha === pr.sha && fresh(d) && d.settled?.outcome === 'ok');
       if (reviewed.length >= LIMITS.reviewsPerSha) return ask('decision', reviewed.at(-1).settled.reason === 'gates-missing' ? 'gates-missing' : 'checks-unverified', { sha: pr.sha, pr });
-      return go(dispatch(n, 'review', { ...base, files: pr.protectedFiles }));
+      return dispatch(n, 'review', { ...base, files: pr.protectedFiles });
     }
     if (missing.length) return awaitRequired();
     if (!claimed) return { type: 'claim', issue: n };
@@ -365,31 +411,29 @@ function issueStep(state, h, issue, { secret, merger, self, patient }) {
     // 合併工作自己報告做不到（例如雲端環境不准），或同一版已經試過兩次：也交給外部工具。
     const merges = h.dispatches.filter(d => d.issue === n && d.role === 'merge' && d.sha === pr.sha && d.id !== self && d.settled?.outcome !== 'lost');
     if (merges.length >= 2 || merges.some(d => d.settled?.outcome === 'failed')) return ready('auto');
-    if (merger === 'work') return go(dispatch(n, 'merge', { pr: pr.number, sha: pr.sha }));
-    return merger === 'here' ? go({ type: 'merge', issue: n, pr: pr.number, sha: pr.sha, from: sources() }) : go({ ...wait('可以合併，交給合併 job'), merge: true });
+    if (merger === 'work') return dispatch(n, 'merge', { pr: pr.number, sha: pr.sha });
+    return merger === 'here' ? { type: 'merge', issue: n, pr: pr.number, sha: pr.sha, from: sources() } : { ...wait('可以合併，交給合併 job'), merge: true };
 
     /**
      * 只差主線的必要檢查：等，不標成可以合併。poll 讓這一輪留下來多看幾次。
      * cloud-check 遲遲沒寫好時叫醒流程檔一次；流程檔只認擁有者帳號的留言，總管在 Actions 時叫不動。
      * 從審查、擁有者上次回答、檢查開始、叫醒之中最晚的算起，超過時限才問擁有者；先在這一輪重看過幾次，一次讀不到不算。
-     * 已經在問要不要合併時，問題留著：檢查只是暫時沒過或讀不到，不能推翻等待中的決定。擁有者回答之後照樣要過才能合併。
      */
     function awaitRequired() {
       const { reason, since: started, unwritten } = pr.required;
       const from = Math.max(review.at, lastAnswered?.comment.at ?? 0, started);
       const woken = state.comments.findLast(comment => comment.number === pr.number && comment.at > from && isOwner(comment, state.owner) && comment.body.startsWith(lineOf.checkRetry(pr.sha)));
       if (unwritten && !woken && state.config.coordinator === 'cloud' && state.now - from > LIMITS.wakeMs) return { type: 'wake-status', issue: n, pr: pr.number, sha: pr.sha };
-      if (open?.kind === 'merge' && open.sha === pr.sha) return wait(`必要檢查${reason}，擁有者的合併問題照舊開著`);
       if (!patient && state.now - (woken?.at ?? from) > LIMITS.timeoutMs) return ask('decision', 'checks-missing', { sha: pr.sha, pr });
-      return go({ ...wait(`必要檢查${reason}`), poll: true });
+      return { ...wait(`必要檢查${reason}`), poll: true };
     }
     /** 事後核對用的出處。 */
     function sources() { return { work: source.dispatch.id, workSession: source.session, review: review.dispatch.id, reviewSession: review.session }; }
     /** 停在「可以合併」：標籤與留言都到位就等，沒到位就補。 */
     function ready(by) {
       const last = readyOf(h, pr);
-      if (last?.state === 'open' && last.sha === pr.sha && pr.labels.includes(LABELS.ready)) return go({ ...wait('可以合併，等外部工具'), ready: true });
-      return go({ type: 'ready', issue: n, pr: pr.number, sha: pr.sha, by, from: sources(), comment: last?.comment.id ?? null, posted: last?.state === 'open' && last.sha === pr.sha });
+      if (last?.state === 'open' && last.sha === pr.sha && pr.labels.includes(LABELS.ready)) return { ...wait('可以合併，等外部工具'), ready: true };
+      return { type: 'ready', issue: n, pr: pr.number, sha: pr.sha, by, from: sources(), comment: last?.comment.id ?? null, posted: last?.state === 'open' && last.sha === pr.sha };
     }
   }
 }
