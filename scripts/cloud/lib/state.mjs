@@ -1,5 +1,5 @@
 // 每次決定之前重新讀的全部狀態：開著的雲端單、最近關閉而還沒收尾的、留言、PR、檢查。不依賴觸發這次執行的事件內容，也不留任何本機狀態。
-import { CONFIG_PATH, LABELS } from './config.mjs';
+import { CONFIG_PATH, LABELS, guardedPaths } from './config.mjs';
 import { checkPaths, ownerReasons } from './owner-gate.mjs';
 import { classifyHits, matchesAny, namesOf } from './paths.mjs';
 import { isBot, parse } from './protocol.mjs';
@@ -175,7 +175,7 @@ export class Store {
     const { files: protectedFiles, opaque } = classifyHits({
       files, complete: complete && main !== null, mainLinks: main ?? [],
       headModes: head && new Map([...head].map(([path, { mode }]) => [path, mode])),
-    }, config.protected_paths);
+    }, guardedPaths(config));
     // 改名的檔新舊路徑都算，symlink 指到的檔用每個名稱比對；清單不完整時當成什麼都可能改到。
     const touches = globs => globs.length > 0 && (!complete || files.some(file => [file.filename, file.previous_filename].some(path => path && namesOf(path, main ?? []).some(name => matchesAny(name, globs)))));
     const checks = config.checks_mode === 'github' ? await githubChecks(gh, { sha, base, workflowOnMain: path => this.onMain(path, mainSha) }) : null;
@@ -183,7 +183,8 @@ export class Store {
     const changesChecks = touches(checkPaths(config));
     if (checks?.state === 'pass' && changesChecks) checks.state = 'untrusted';
     const read = (path, side) => this.file(path, side === 'base' ? mainSha : sha);
-    const reasons = await ownerReasons({ files, opaque, config, links: main ?? [], read: async (...args) => { const found = await read(...args); return found && found.text; } });
+    const pick = field => async (...args) => { const found = await read(...args); return found && found[field]; };
+    const reasons = await ownerReasons({ files, opaque, config, links: main ?? [], read: pick('text'), bytes: pick('bytes') });
     const strange = await this.strangeRuns(raw.head.ref, { mainSha, sha });
     reasons.push(...strange.map(path => ({ path, why: '這個分支執行過主線沒有、或內容不同的流程檔' })));
     return {
@@ -195,12 +196,12 @@ export class Store {
     };
   }
 
-  /** 某個版本的檔案 { text, blob }；沒有時 null，太大或不是檔案時 undefined。 */
+  /** 某個版本的檔案 { text, bytes, blob }；沒有時 null，太大或不是檔案時 undefined。 */
   async file(path, ref) {
     const key = `${ref}:${path}`;
     if (!this.files.has(key)) {
       const raw = await this.gh.find(`/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${ref}`);
-      this.files.set(key, raw === null ? null : typeof raw.content !== 'string' || (raw.size > 0 && !raw.content) ? undefined : { text: decodeContent(raw), blob: raw.sha });
+      this.files.set(key, raw === null ? null : typeof raw.content !== 'string' || (raw.size > 0 && !raw.content) ? undefined : { text: decodeContent(raw), bytes: Buffer.from(raw.content, 'base64'), blob: raw.sha });
     }
     return this.files.get(key);
   }

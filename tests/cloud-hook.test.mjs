@@ -1,10 +1,12 @@
 // claude-hook-protected.mjs 的 Bash 判斷：只讀的放行、真正的寫入照擋，commit／push 只看分支自己改的檔案。
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
-import { blocked } from '../scripts/cloud/claude-hook-protected.mjs';
-import { parseConfig } from '../scripts/cloud/lib/config.mjs';
+import { blocked, linksOf } from '../scripts/cloud/claude-hook-protected.mjs';
+import { hookConfig, isProtected, parseConfig } from '../scripts/cloud/lib/config.mjs';
 import { git, write } from './helpers/git-fixture.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
 
@@ -58,6 +60,23 @@ for (const [name, commands] of Object.entries(WRITES)) test(`hook：真正的寫
 });
 test('hook：repo 外的腳本看內容與參數，同一條指令裡剛寫好的也看', () => {
   for (const command of [`python3 ${out}/write.py bin/check`, `python3 ${out}/fixed.py`, `bash ${out}/edit.sh bin/check`, `${out}/direct.sh`, `. ${out}/direct.sh`, 'python3 /tmp/not-there-yet.py bin/check', "cat > /tmp/w.py <<'PY'\nopen('bin/check', 'w')\nPY\npython3 /tmp/w.py", 'echo x > /tmp/a; cat <<EOF > /tmp/w.sh\nrm bin/check\nEOF\nbash /tmp/w.sh']) assert.match(verdict(command) ?? '', /^CLOUD_PROTECTED bin\/check/, command);
+});
+test('hook：第二級的檔可以改、可以提交；同資料夾的第一級、沒列到的新檔與整個資料夾照擋', () => {
+  const tiers = parseConfig(JSON.stringify({ protected_paths: ['hooks/**', 'docs/agents/issue-tracker.md'], review_paths: ['docs/agents/guide.md'] })).config;
+  const say = command => blocked({ tool_name: 'Bash', tool_input: { command }, cwd: repo }, tiers);
+  const edit = path => blocked({ tool_name: 'Edit', tool_input: { file_path: join(repo, path) }, cwd: repo }, tiers);
+  assert.equal(edit('docs/agents/guide.md'), null);
+  for (const command of ['echo x > docs/agents/guide.md', 'sed -i s/a/b/ docs/agents/guide.md']) assert.equal(say(command), null, command);
+  for (const path of ['docs/agents/issue-tracker.md', 'docs/agents/new.md', 'docs/agents/Guide.md', 'hooks/a.sh']) assert.match(edit(path) ?? '', /^CLOUD_PROTECTED /, path);
+  for (const command of ['echo x > docs/agents/new.md', 'rm -rf docs/agents', 'sed -i s/a/b/ docs/agents/*.md', 'cp /tmp/x docs/agents/issue-tracker.md']) assert.match(say(command) ?? '', /^CLOUD_PROTECTED /, command);
+  const dir = join(temp, 'tiers');
+  git(temp, 'clone', '-q', origin, dir);
+  git(dir, 'checkout', '-q', '-b', 'cloud/issue-7');
+  const commit = () => blocked({ tool_name: 'Bash', tool_input: { command: 'git add -A && git commit -m x' }, cwd: dir }, tiers);
+  write(dir, { 'docs/agents/guide.md': 'x' });
+  assert.equal(commit(), null);
+  write(dir, { 'docs/agents/new.md': 'x' });
+  assert.match(commit() ?? '', /^CLOUD_PROTECTED docs\/agents\/new\.md/);
 });
 test('hook：引號不完整、解析不了時退回較粗的判斷，不放過', () => {
   assert.match(verdict("echo it's > bin/check"), /^CLOUD_PROTECTED bin\/check/);
@@ -130,4 +149,47 @@ test('hook：暫存、未暫存、還沒加進 git 的新檔都看；包在 sh -
   writeFileSync(join(dir, 'bin/check'), 'x');
   assert.match(verdict('git commit -am x', dir), /bin\/check/);
   assert.match(verdict('git commit -m x', join(dir, 'src')), /bin\/check/);
+});
+test('hook 整支執行：照主線上的 symlink 判斷，skill 本文放行、同資料夾的程式擋下', () => {
+  const dir = join(temp, 'linked');
+  cpSync(fileURLToPath(new URL('../scripts/cloud', import.meta.url)), join(dir, 'scripts/cloud'), { recursive: true });
+  write(dir, { '.github/cloud-flow.json': JSON.stringify({ check_command: ['x'], check_timeout_minutes: 1, check_requires: [], allowed_skips: [], needs_mac_paths: [], control_issue: null, protected_paths: ['.claude/**'] }), 'skills/run/SKILL.md': 'x', 'skills/run/x.py': 'x', '.claude/skills/.keep': '' });
+  symlinkSync('../../skills/run', join(dir, '.claude/skills/run'));
+  git(dir, 'init', '-q', '-b', 'main');
+  commitAll(dir, 'main');
+  const run = command => spawnSync(process.execPath, [join(dir, 'scripts/cloud/claude-hook-protected.mjs')], { cwd: dir, encoding: 'utf8', input: JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: dir }), env: { ...process.env, HOME: temp, CLAUDE_CODE_REMOTE: 'true' } });
+  const allowed = run('sed -i s/a/b/ skills/run/SKILL.md');
+  assert.equal(allowed.status, 0, allowed.stderr);
+  for (const command of ['sed -i s/a/b/ skills/run/x.py', 'rm -rf skills/run', 'echo x > .claude/skills/run/x.py']) assert.equal(run(command).status, 2, command);
+  // 設定寫錯：連一般檔都擋，只讀的與 repo 外的照常。
+  const valid = JSON.parse(readFileSync(join(dir, '.github/cloud-flow.json'), 'utf8'));
+  for (const wrong of ['{', JSON.stringify({ ...valid, review_paths: 'docs/agents/a.md' }), JSON.stringify({ ...valid, review_path: [] }), JSON.stringify({ ...valid, protected_paths: undefined })]) {
+    writeFileSync(join(dir, '.github/cloud-flow.json'), wrong);
+    const stopped = run('echo x > skills/run/SKILL.md');
+    assert.equal(stopped.status, 2, wrong);
+    assert.match(stopped.stderr, /判斷不了哪些檔受保護/);
+    assert.equal(run('cat skills/run/SKILL.md > /tmp/x').status, 0, wrong);
+  }
+  // 判斷中途出錯也擋：不是字串的 file_path。
+  const crashed = spawnSync(process.execPath, [join(dir, 'scripts/cloud/claude-hook-protected.mjs')], { cwd: dir, encoding: 'utf8', input: JSON.stringify({ tool_name: 'Edit', tool_input: { file_path: 1 }, cwd: dir }), env: { ...process.env, HOME: temp, CLAUDE_CODE_REMOTE: 'true' } });
+  assert.equal(crashed.status, 2);
+});
+test('hook：檔案樹超過 1 MB 仍讀得到 symlink；讀不到檔案樹或 symlink 內容時全部擋下，不當成沒有', () => {
+  const dir = join(temp, 'big');
+  git(temp, 'init', '-q', '-b', 'main', dir);
+  const blob = spawnSync('git', ['-C', dir, 'hash-object', '-w', '--stdin'], { input: 'target', encoding: 'utf8' }).stdout.trim();
+  const long = 'x'.repeat(180);
+  const index = Array.from({ length: 6000 }, (_, i) => `100644 ${blob}\t${long}/${i}\n`).join('') + `120000 ${blob}\tzz-link\n`;
+  assert.ok(index.length > 1024 * 1024);
+  assert.equal(spawnSync('git', ['-C', dir, 'update-index', '--index-info'], { input: index }).status, 0);
+  git(dir, 'commit', '-qm', 'big');
+  assert.deepEqual(linksOf(dir), [{ path: 'zz-link', target: 'target' }]);
+  assert.match(blocked({ tool_name: 'Bash', tool_input: { command: 'rm -rf */5999' }, cwd: dir }, parseConfig(JSON.stringify({ protected_paths: ['**/5999'] })).config) ?? '', /^CLOUD_PROTECTED /);
+  writeFileSync(join(dir, '.git/index'), '壞掉的索引');
+  assert.throws(() => blocked({ tool_name: 'Bash', tool_input: { command: 'rm -rf */5999' }, cwd: dir }, parseConfig(JSON.stringify({ protected_paths: ['**/5999'] })).config), /讀不到 .* 的檔案清單/);
+  const fail = name => (_, ...args) => (args[0] === name ? undefined : args[0] === 'ls-tree' ? `120000 blob ${blob}\tzz-link\0` : 'x');
+  for (const name of ['ls-tree', 'cat-file', 'rev-parse']) assert.equal(linksOf(dir, fail(name)), null, name);
+  const valid = readFileSync(fileURLToPath(new URL('../.github/cloud-flow.json', import.meta.url)), 'utf8');
+  assert.equal(isProtected('src/a.mjs', hookConfig(valid, [])), false);
+  assert.equal(isProtected('src/a.mjs', hookConfig(valid, null)), true);
 });
