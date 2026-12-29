@@ -186,7 +186,8 @@ export class Store {
     const changesChecks = touches(checkPaths(config));
     if (checks?.state === 'pass' && changesChecks) checks.state = 'untrusted';
     const read = (path, side) => this.file(path, side === 'base' ? mainSha : sha);
-    const reasons = await ownerReasons({ files, opaque, config, links: main ?? [], read: async (...args) => { const found = await read(...args); return found && found.text; } });
+    const pick = field => async (...args) => { const found = await read(...args); return found && found[field]; };
+    const reasons = await ownerReasons({ files, opaque, config, links: main ?? [], read: pick('text'), bytes: pick('bytes') });
     const strange = await this.strangeRuns(raw.head.ref, { mainSha, sha });
     reasons.push(...strange.map(path => ({ path, why: '這個分支執行過主線沒有、或內容不同的流程檔' })));
     return {
@@ -198,12 +199,12 @@ export class Store {
     };
   }
 
-  /** 某個版本的檔案 { text, blob }；沒有時 null，太大或不是檔案時 undefined。 */
+  /** 某個版本的檔案 { text, bytes, blob }；沒有時 null，太大或不是檔案時 undefined。 */
   async file(path, ref) {
     const key = `${ref}:${path}`;
     if (!this.files.has(key)) {
       const raw = await this.gh.find(`/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${ref}`);
-      this.files.set(key, raw === null ? null : typeof raw.content !== 'string' || (raw.size > 0 && !raw.content) ? undefined : { text: decodeContent(raw), blob: raw.sha });
+      this.files.set(key, raw === null ? null : typeof raw.content !== 'string' || (raw.size > 0 && !raw.content) ? undefined : { text: decodeContent(raw), bytes: Buffer.from(raw.content, 'base64'), blob: raw.sha });
     }
     return this.files.get(key);
   }
