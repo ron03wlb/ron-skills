@@ -1,12 +1,13 @@
 // 總管與雲端工作在 GitHub 留言裡交換的固定格式。只認整行開頭的格式：引用（`> `）與散文裡提到的不算。
 // 總管（github-actions[bot]）寫：
-//   CLOUD_DISPATCH <d-…> role=<refine|work|review|retro> issue=<n> pr=<n|-> sha=<sha|-> mode=<new|fix|update|-> protected=<yes|no>
+//   CLOUD_DISPATCH <d-…> role=<refine|work|review|retro|merge|check> issue=<n> pr=<n|-> sha=<sha|-> mode=<new|fix|update|short|-> protected=<yes|no>
 //   CLOUD_SETTLED <d-…> <ok|owner|failed|lost|cancelled> <原因代碼>
 //   CLOUD_OWNER_REQUEST <r-…> kind=<merge|decision|stop> sha=<sha|-> options=<a,b> state=<open|void> [gen=<n>]（作廢後重問時 gen 加 1，代號跟著換）
 //   CLOUD_ANSWERED <r-…> <選項> kind=<…> sha=<…>
 //   CLOUD_RETRO_REQUEST <run 編號> state=<open|empty>（擁有者手動要求回顧；之後有一次回顧完成就算做到，沒有候選時改成 empty）
 //   CLOUD_MERGE pr=<n> sha=<sha> work=<d-…> work_session=<連結> review=<d-…> review_session=<連結>（留在 PR；合併之前寫，事後核對用）
 //   CLOUD_READY pr=<n> sha=<sha> work=… work_session=… review=… review_session=… by=<auto|owner> state=<open|void>（留在 PR；可以合併，等外部工具）
+//   CLOUD_TICK <d-…> session=<連結> state=<started|done|busy> actions=<n> requests=<n> seconds=<n>（總管在雲端定時執行一次，算進每日上限；busy 是拿不到鎖，什麼都沒做）
 //   CLOUD_DONE pr=<n>、CLOUD_MAC issue=<n>、CLOUD_AUDIT_BAD <sha>、CLOUD_MAIN_AUDIT <sha>
 //   認領：cloud／issue-<n>、釋放：cloud／issue-<n>（ADR 0003 的認領格式，整則只有這一行）
 // 雲端工作（用擁有者的帳號）寫：
@@ -14,12 +15,17 @@
 //   CLOUD_RESULT <d-…> <done|owner|blocked> session=<連結> [sha=<sha>]
 //   CLOUD_REVIEW <d-…> <sha> <pass|fix> session=<連結> [code=<代碼>]（留在 PR）
 //   owner_gate: <none|needed|unsure> <理由>、file_gate: <none|loosened|unsure> "<保護檔案>" <理由>（和 CLOUD_REVIEW 同一則；通過時一定要有）
+//   CLOUD_CHECKED <d-…> <sha> session=<連結>（留在 PR；只跑檢查的工作貼的，和 CLOUD_CHECK 同一則）
+//   CLOUD_CHECK_RETRY <sha>（留在 PR；叫醒寫狀態的流程檔：結果貼了但狀態沒寫上去，或已經通過又要重跑時留一則，本身不是證據）
+//   CLOUD_USAGE <d-…> role=<角色|tick> model=<模型> input=<n> cache_read=<n> cache_write=<n> output=<n>（和 CLOUD_RESULT、CLOUD_REVIEW、CLOUD_TICK 同一則，每個模型一行；讀不到時五個值都是 unknown。只給人和外部工具看，總管不讀）
 //   CLOUD_CHECK sha=<sha> result=<pass|…> exit=<n|-> start=<ISO> end=<ISO> log_sha256=<hex|-> line=<CHECK_PASS 原文|->
 // 擁有者回答：CLOUD_ANSWER <r-…> <選項>
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { BOT_LOGIN } from './config.mjs';
+import { BOT_LOGIN, CLAUDE_APP_ID, LIMITS } from './config.mjs';
 
-export const ROLES = ['refine', 'work', 'review', 'retro'];
+export const ROLES = ['refine', 'work', 'review', 'retro', 'merge', 'check'];
+/** 派工寫在總開關 Issue、不認領任何單的角色。 */
+export const ON_CONTROL = ['retro', 'check'];
 const DISPATCH_ID = 'd-\\d{8}-[0-9a-f]{8}';
 const REQUEST_ID = 'r-[0-9a-f]{12}';
 const SHA = '[0-9a-f]{40}';
@@ -34,7 +40,16 @@ const origin = o => `work=${o.work} work_session=${o.workSession} review=${o.rev
 export const requestId = parts => `r-${createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 12)}`;
 
 export const isBot = comment => comment.login === BOT_LOGIN && comment.type === 'Bot';
+/**
+ * 是不是總管寫的。總管在 Actions 時只認 github-actions[bot]；在 Claude 雲端時它用擁有者的帳號寫，和雲端工作分不開，
+ * 所以那時擁有者帳號寫的總管格式都算（限制見 docs/cloud-flow.md）。
+ */
+export const isCoordinator = (comment, { owner, coordinator }) => isBot(comment) || (coordinator === 'cloud' && isOwner(comment, owner));
 export const isOwner = (comment, owner) => comment.login === owner && comment.type === 'User';
+/** 是不是雲端 session 貼的：擁有者帳號，而且 GitHub 標了 Claude App。讀不到標記就不算。擋得了本機，擋不了另一個雲端 session 存心造假。 */
+export const isCloudSession = (comment, owner) => isOwner(comment, owner) && comment.appId === CLAUDE_APP_ID;
+/** 雲端工作的回報（接手、結果、審查）算不算數；總管、session.mjs、main-verdict.mjs 與寫狀態的步驟都用這一支。`api` 模式的來源另外靠審查代碼核對，不看標記。 */
+export const isWorker = (comment, { owner, startMode }) => (startMode === 'api' ? isOwner(comment, owner) : isCloudSession(comment, owner));
 
 /** body 裡符合的整行（容許行尾空白）；回傳每個 match。 */
 const lines = (body, source) => [...(body ?? '').replaceAll('\r', '').matchAll(new RegExp(`^${source}[ \\t]*$`, 'gm'))];
@@ -51,6 +66,8 @@ export const format = {
   retroRequest: (run, state = 'open') => `CLOUD_RETRO_REQUEST ${run} state=${state}`,
   merge: m => `CLOUD_MERGE pr=${m.pr} sha=${m.sha} ${origin(m)}`,
   ready: m => `CLOUD_READY pr=${m.pr} sha=${m.sha} ${origin(m)} by=${m.by} state=${m.state ?? 'open'}`,
+  tick: t => `CLOUD_TICK ${t.id} session=${t.session} state=${t.state} actions=${t.actions ?? 0} requests=${t.requests ?? 0} seconds=${t.seconds ?? 0}`,
+  usage: u => `CLOUD_USAGE ${u.id} role=${u.role} model=${u.model ?? 'unknown'} input=${u.input ?? 'unknown'} cache_read=${u.cacheRead ?? 'unknown'} cache_write=${u.cacheWrite ?? 'unknown'} output=${u.output ?? 'unknown'}`,
   ownerGate: (verdict, reason) => `owner_gate: ${verdict} ${reason}`,
   fileGate: (path, verdict, reason) => `file_gate: ${verdict} ${JSON.stringify(path)} ${reason}`,
   claim: n => `認領：cloud／issue-${n}`,
@@ -58,12 +75,14 @@ export const format = {
   ack: (id, session) => `已接手 ${id} session=${session}`,
   result: (id, outcome, session, sha) => `CLOUD_RESULT ${id} ${outcome} session=${session}${sha ? ` sha=${sha}` : ''}`,
   review: (id, sha, verdict, session, code) => `CLOUD_REVIEW ${id} ${sha} ${verdict} session=${session}${code ? ` code=${code}` : ''}`,
+  checked: (id, sha, session) => `CLOUD_CHECKED ${id} ${sha} session=${session}`,
+  checkRetry: sha => `CLOUD_CHECK_RETRY ${sha}`,
   check: c => `CLOUD_CHECK sha=${c.sha} result=${c.result} exit=${c.exit ?? '-'} start=${c.start} end=${c.end} log_sha256=${c.log ?? '-'} line=${c.line ?? '-'}`,
 };
 
 export const parse = {
   dispatch(body) {
-    const m = single(body, `CLOUD_DISPATCH (${DISPATCH_ID}) role=(${ROLES.join('|')}) issue=(\\d+) pr=(\\d+|-) sha=(${SHA}|-) mode=(new|fix|update|-) protected=(yes|no)`);
+    const m = single(body, `CLOUD_DISPATCH (${DISPATCH_ID}) role=(${ROLES.join('|')}) issue=(\\d+) pr=(\\d+|-) sha=(${SHA}|-) mode=(new|fix|update|short|-) protected=(yes|no)`);
     return m && { id: m[1], role: m[2], issue: Number(m[3]), pr: m[4] === '-' ? null : Number(m[4]), sha: orNull(m[5]), mode: orNull(m[6]), protected: m[7] === 'yes' };
   },
   protectedFiles: body => lines(body, '- 保護檔案 `("(?:[^"\\\\]|\\\\.)*")`').map(m => JSON.parse(m[1])),
@@ -101,28 +120,39 @@ export const parse = {
     const found = (body ?? '').match(/^CLOUD_REVIEW\b.*$/gm) ?? [];
     return found.length < 2 ? [] : found.flatMap(line => line.match(new RegExp(DISPATCH_ID, 'g')) ?? []);
   },
+  checked(body) {
+    const m = single(body, `CLOUD_CHECKED (${DISPATCH_ID}) (${SHA}) session=(${SESSION})`);
+    return m && { id: m[1], sha: m[2], session: m[3] };
+  },
   check(body) {
     const m = single(body, `(CLOUD_CHECK sha=(${SHA}) result=([\\w-]+) exit=(\\d+|-) start=(\\S+) end=(\\S+) log_sha256=([0-9a-f]{64}|-) line=(.*\\S))`);
     return m && { raw: m[1], sha: m[2], result: m[3], exit: m[4] === '-' ? null : Number(m[4]), start: Date.parse(m[5]), end: Date.parse(m[6]), log: orNull(m[7]), line: orNull(m[8]) };
   },
   retroRequest(body) { const m = single(body, 'CLOUD_RETRO_REQUEST (\\d+) state=(open|empty)'); return m && { run: m[1], state: m[2] }; },
   marker: (body, name) => single(body, `${name} (${SHA})`)?.[1],
-  merge(body) { const m = single(body, `CLOUD_MERGE pr=(\\d+) sha=(${SHA})(?: .*)?`); return m && { pr: Number(m[1]), sha: m[2] }; },
+  /** 出處欄位少了也認得（第一版的格式沒有）；要用出處的地方自己確認有 review。 */
+  merge(body) {
+    const m = single(body, `CLOUD_MERGE pr=(\\d+) sha=(${SHA})(?: work=(${DISPATCH_ID}) work_session=(${SESSION}) review=(${DISPATCH_ID}) review_session=(${SESSION}))?(?: .*)?`);
+    return m && { pr: Number(m[1]), sha: m[2], ...(m[3] ? { work: m[3], workSession: m[4], review: m[5], reviewSession: m[6] } : {}) };
+  },
   ready(body) {
     const m = single(body, `CLOUD_READY pr=(\\d+) sha=(${SHA}) work=(${DISPATCH_ID}) work_session=(${SESSION}) review=(${DISPATCH_ID}) review_session=(${SESSION}) by=(auto|owner) state=(open|void)`);
     return m && { pr: Number(m[1]), sha: m[2], work: m[3], workSession: m[4], review: m[5], reviewSession: m[6], by: m[7], state: m[8] };
   },
   ownerGate(body) { const m = single(body, 'owner_gate: (none|needed|unsure) (\\S.*)'); return m && { verdict: m[1], reason: m[2].trimEnd() }; },
   fileGates: body => lines(body, 'file_gate: (none|loosened|unsure) ("(?:[^"\\\\]|\\\\.)*") (\\S.*)').flatMap(m => { try { return [{ verdict: m[1], path: JSON.parse(m[2]), reason: m[3].trimEnd() }]; } catch { return []; } }),
+  tick(body) { const m = single(body, `CLOUD_TICK (${DISPATCH_ID}) session=(${SESSION}) state=(started|done|busy) actions=(\\d+) requests=(\\d+) seconds=(\\d+)`); return m && { id: m[1], session: m[2], state: m[3] }; },
   done(body) { const m = single(body, 'CLOUD_DONE pr=(\\d+)'); return m && { pr: Number(m[1]) }; },
   mac(body) { const m = single(body, 'CLOUD_MAC issue=(\\d+)'); return m && { issue: Number(m[1]) }; },
   /** commit message 的 Claude-Session trailer，全部列出。 */
   sessionTrailers: message => lines(message, `Claude-Session: (${SESSION})`).map(m => m[1]),
 };
 
-/** 檢查結果行算不算「在 sha 上通過完整檢查」；since 是審查派工的時刻，更早跑的不算。 */
-export function checkPassed(check, { sha, since }) {
-  return Boolean(check) && check.sha === sha && check.result === 'pass' && check.exit === 0 && check.log !== null
+/** 派工超過時限才貼的結果；at 是結果留言的時刻，since 是派工的時刻。 */
+export const isLate = ({ at, since }) => !(at - since <= LIMITS.timeoutMs);
+/** 檢查結果行算不算「在 sha 上通過完整檢查」；比派工早跑的、派工超過時限才貼的都不算。 */
+export function checkPassed(check, { sha, since, at }) {
+  return Boolean(check) && !isLate({ at, since }) && check.sha === sha && check.result === 'pass' && check.exit === 0 && check.log !== null
     && check.start >= since && check.end >= check.start && /^CHECK_PASS(?: |$)/.test(check.line ?? '');
 }
 

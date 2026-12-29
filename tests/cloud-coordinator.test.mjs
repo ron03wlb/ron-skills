@@ -498,7 +498,7 @@ test('實作工作在審查派工之前寫的結論不算', async () => {
   const w = new World();
   w.issue(7);
   const pr = await w.implement(7);
-  w.comment(pr.number, format.review('d-20261228-000003ff', pr.sha, 'pass', session(1)));
+  w.say(pr.number, format.review('d-20261228-000003ff', pr.sha, 'pass', session(1)));
   w.random = () => '000003ff';
   const d = await w.startReview(7);
   assert.equal(d.id, 'd-20261228-000003ff');
@@ -565,14 +565,16 @@ const REVIEWED = {
   '中文檔名改名搬走': { files: [{ filename: 'src/甲.md', previous_filename: 'docs/agents/甲.md', status: 'renamed' }] },
   '在第二頁': { files: [...many(100), { filename: 'docs/agents/a.md' }] },
 };
-for (const [name, push] of Object.entries(REVIEWED)) test(`碰到保護檔案，審查逐檔寫沒有放寬才自動合併：${name}`, async () => {
+for (const [name, push] of Object.entries(REVIEWED)) test(`第一級保護檔案，審查怎麼寫都問擁有者：${name}`, async () => {
   const path = push.files.at(-1).previous_filename ?? push.files.at(-1).filename;
   for (const verdict of ['none', 'loosened', 'unsure']) {
     const { w, d } = await ready(auto, push);
     assert.equal(d.protected, true, '審查前就寫進派工');
     w.review(d, 2, 'pass', { gates: w.gates(d.pr, { files: { [path]: verdict } }) });
     await w.run();
-    assert.equal(w.merges().length, verdict === 'none' ? 1 : 0, verdict);
+    assert.equal(w.merges().length, 0, verdict);
+    assert.equal(w.request(7).kind, 'merge', verdict);
+    assert.ok(w.bodies(7).join('\n').includes('第一級保護檔案'), verdict);
     if (verdict !== 'none') assert.ok(w.bodies(7).join('\n').includes(`${path}：審查寫`), '請求寫明是哪個檔');
   }
 });
@@ -1030,7 +1032,7 @@ test('接手的代號不對時不算接手', async () => {
   const w = new World();
   w.issue(7);
   await w.run();
-  w.comment(7, format.ack('d-20261228-ffffffff', session(1)));
+  w.say(7, format.ack('d-20261228-ffffffff', session(1)));
   await w.run();
   assert.ok(w.labelsOf(7).includes('cloud-run'));
 });

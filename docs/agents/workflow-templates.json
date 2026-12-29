@@ -127,13 +127,13 @@
     },
     "scripts/issue-pool.mjs": {
       "template": "skills/engineering/setup-workflow/templates/issue-pool.mjs",
-      "commit": "76abd76954eb2b0545a1969bc176f03f58c0b2cd",
-      "sha256": "f1accbbb7d337f1d8e4733669d4d87012a8737de1129b22bd13f9ec353dc1f72"
+      "commit": "9524fcf701e4ebd9d0d0b895c8f0f83e0bf4630e",
+      "sha256": "c2445645afb42e142da9deb2ca4bab44c80a77927cd16bc11bf4d95c0bf881b7"
     },
     "scripts/land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/land.mjs",
-      "commit": "1822fc39721e38265f8de3e1a351f1f5748d1edc",
-      "sha256": "2f227d15a8e820935cb83450ebf84a282e5560b87b740fb59e937973d1cc792d"
+      "commit": "5dc80978be197abefc21a633c47d71ba560dd4f6",
+      "sha256": "ccddf38b4abf7d2d69c72f1711e83360c5afe4d1849f48b35d3ed946c02fd494"
     },
     "scripts/lib/changed-units.mjs": {
       "template": "skills/engineering/setup-workflow/templates/lib/changed-units.mjs",

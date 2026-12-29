@@ -180,7 +180,9 @@ else if (sub === 'view' && arg('--json').includes('statusCheckRollup')) {
   const entry = next === 'none' ? { checks: [] } : Array.isArray(next) ? { checks: next } : next;
   const { head = pr.headRefOid, base = ${JSON.stringify(prBase)} ?? pr.base, checks } = entry;
   s.lastChecks = checks; save();
-  console.log(JSON.stringify(mergeSample(SAMPLES['pr-view-checks'], { baseRefName: base, headRefOid: head, statusCheckRollup: checks }, 'pr')));
+  // rollup 混著兩種形狀：Actions 的 CheckRun 與別人寫的 StatusContext（樣本取自一個公開 repo 的 PR）。
+  const rollup = checks.map(item => (item.context ? mergeSample(SAMPLES['pr-status-context'], item, 'pr.status') : mergeSample(SAMPLES['pr-view-checks'].statusCheckRollup, [item], 'pr.statusCheckRollup')[0]));
+  console.log(JSON.stringify({ ...mergeSample(SAMPLES['pr-view-checks'], { baseRefName: base, headRefOid: head }, 'pr'), statusCheckRollup: rollup }));
 }
 else if (sub === 'view') console.log(JSON.stringify(out(find(args[2]))));
 // 真實 gh pr comment 只印新留言的網址（純文字，land.mjs 不解析）。
@@ -845,6 +847,101 @@ test('只登記了略過的非必要檢查、必要檢查 checks 還沒登記：
   assert.match(result.stdout, /^CHECKS_PASSED 40 2$/m);
   assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
   assert.equal(calls().match(CHECK_POLL).length, 3);
+});
+
+// ── 雲端完整檢查 cloud-check ──
+const PRIVACY = { status: 'COMPLETED', conclusion: 'SUCCESS', name: 'privacy' };
+const cloudStatus = state => ({ __typename: 'StatusContext', context: 'cloud-check', state, targetUrl: 'https://github.com/o/r/pull/40#issuecomment-1' });
+/** 假的申請程式：記下參數，印指定的一行並以指定的 exit code 結束。 */
+const requester = (line, code = 0) => ({ 'scripts/cloud/request-check.mjs': `import { appendFileSync } from 'node:fs';\nappendFileSync('.scratch-requests', process.argv.slice(2).join(' ') + '\\n');\n${line ? `console.log(${JSON.stringify(line)});` : "console.error('boom');"}\nprocess.exitCode = ${code};\n`, '.scratch-requests': '' });
+const requestsOf = main => readFileSync(join(main, '.scratch-requests'), 'utf8').trim().split('\n').filter(Boolean);
+const CLOUD_REQUIRED = ['cloud-check', 'privacy'];
+/** 預設一次申請要留 120 秒，比測試等檢查的期限長，不縮短就不會開始申請。 */
+const QUICK = { LAND_CLOUD_REQUEST_TIMEOUT_MS: '2000' };
+
+test('cloud-check 是 pending（先前的結果失效）：也會重新申請', t => {
+  const { main, body, land, last, prs } = fixture(t, { seed: requester('CHECK_REQUESTED 40 x d-1'), checks: [[PRIVACY, cloudStatus('PENDING')], [PRIVACY, cloudStatus('PENDING')], [PRIVACY, cloudStatus('SUCCESS')]], required: CLOUD_REQUIRED });
+  const result = land(['feature', '--keep-branch', '--body-file', body], undefined, QUICK);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+  assert.deepEqual(requestsOf(main), ['40']);
+});
+test('同名的 check run 不能頂替 cloud-check 狀態：照樣申請、不合併；它沒過時停下', t => {
+  const twin = conclusion => ({ status: 'COMPLETED', conclusion, name: 'cloud-check' });
+  const passed = fixture(t, { seed: requester('CHECK_RUNNING d-1'), checks: [[PRIVACY, twin('SUCCESS')]], required: CLOUD_REQUIRED });
+  assert.match(passed.last(passed.land(['feature', '--body-file', passed.body], undefined, { ...QUICK, LAND_CHECKS_TIMEOUT_MS: '3000' })), /^STOP checks-timeout 40 .*（pending：cloud-check）/);
+  assert.deepEqual(requestsOf(passed.main), ['40']);
+  assert.doesNotMatch(passed.calls(), /^gh pr merge /m);
+  const failed = fixture(t, { seed: requester('CHECK_RUNNING d-1'), checks: [[PRIVACY, twin('FAILURE'), cloudStatus('SUCCESS')]], required: CLOUD_REQUIRED });
+  assert.match(failed.last(failed.land(['feature', '--body-file', failed.body])), /^STOP ci-failed 40 /);
+});
+test('讀不到必要檢查清單：用雲端檢查的 repo 一直等、不合併；沒打開、總管不在雲端、沒有設定檔的照舊', t => {
+  const flow = config => ({ '.github/cloud-flow.json': config });
+  for (const config of [JSON.stringify({ enabled: true, coordinator: 'cloud' }), '{ 壞掉']) {
+    const { body, land, calls, last } = fixture(t, { seed: { ...requester('CHECK_RUNNING d-1'), ...flow(config) }, checks: [[PRIVACY]], required: 'error' });
+    assert.match(last(land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' })), /^STOP checks-timeout 40 .*（pending：讀不到必要檢查清單）/);
+    assert.doesNotMatch(calls(), /^gh pr merge /m);
+  }
+  // 目標分支在本機讀不到：不知道是不是，照樣等。
+  const unknown = fixture(t, { seed: requester('CHECK_RUNNING d-1'), checks: [[PRIVACY]], required: 'error', prBase: 'release/1' });
+  assert.match(unknown.last(unknown.land(['feature', '--body-file', unknown.body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' })), /^STOP checks-timeout 40 .*（pending：讀不到必要檢查清單）/);
+  for (const seed of [{}, flow(JSON.stringify({ enabled: false, coordinator: 'cloud' })), flow(JSON.stringify({ enabled: true, coordinator: 'actions' }))]) {
+    const { body, land } = fixture(t, { seed: { ...requester('CHECK_RUNNING d-1'), ...seed }, checks: [[PRIVACY]], required: 'error' });
+    const result = land(['feature', '--body-file', body]);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  }
+});
+test('離期限太近：不開始申請，印 WARN，等到期限', t => {
+  const { main, body, land, last } = fixture(t, { seed: requester('CHECK_REQUESTED 40 x d-1'), checks: [[PRIVACY]], required: CLOUD_REQUIRED });
+  const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500', LAND_CLOUD_REQUEST_TIMEOUT_MS: '60000' });
+  assert.deepEqual(result.stdout.match(/^CLOUD_CHECK .*$/gm), ['CLOUD_CHECK 40 WARN 離期限不到 60 秒，不再申請']);
+  assert.match(last(result), /^STOP checks-timeout 40 /);
+  assert.deepEqual(requestsOf(main), []);
+});
+test('申請程式卡住：到時限就中止、印 WARN，不會一直等下去', t => {
+  const { body, land, last } = fixture(t, { seed: { 'scripts/cloud/request-check.mjs': 'setInterval(() => {}, 1000);\n' }, checks: [[PRIVACY]], required: CLOUD_REQUIRED });
+  const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '1500', LAND_CLOUD_REQUEST_TIMEOUT_MS: '300' });
+  assert.match(result.stdout, /^CLOUD_CHECK 40 WARN 申請超過 \d+ 秒沒有結束，已中止$/m);
+  assert.match(last(result), /^STOP checks-timeout 40 /);
+});
+test('必要檢查有 cloud-check 而還沒有狀態：申請一次、等它通過才合併', t => {
+  const { main, body, land, calls, prs, last } = fixture(t, { seed: requester('CHECK_REQUESTED 40 x d-1'), checks: [[PRIVACY], [PRIVACY], [PRIVACY], [PRIVACY, cloudStatus('PENDING')], [PRIVACY, cloudStatus('SUCCESS')]], required: CLOUD_REQUIRED });
+  const result = land(['feature', '--keep-branch', '--body-file', body], undefined, QUICK);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /^CLOUD_CHECK 40 CHECK_REQUESTED 40 x d-1$/m);
+  assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
+  assert.deepEqual(requestsOf(main), ['40'], '隔一段時間才再申請');
+  assert.equal(calls().match(CHECK_POLL).length, 5);
+});
+for (const [name, required, checks, pattern] of [
+  ['一直沒有狀態', CLOUD_REQUIRED, [PRIVACY], /^STOP checks-timeout 40 .*（pending：cloud-check）/],
+  ['狀態還在 pending', CLOUD_REQUIRED, [PRIVACY, cloudStatus('PENDING')], /^STOP checks-timeout 40 .*（pending：cloud-check）/],
+  ['狀態是 failure', CLOUD_REQUIRED, [PRIVACY, cloudStatus('FAILURE')], /^STOP ci-failed 40 https:\/\/github\.com\/o\/r\/pull\/40#issuecomment-1$/],
+]) test(`cloud-check ${name}：不合併`, t => {
+  const { body, land, calls, last } = fixture(t, { seed: requester('CHECK_RUNNING d-1'), checks: [checks], required });
+  const result = land(['feature', '--body-file', body], undefined, { LAND_CHECKS_TIMEOUT_MS: '500' });
+  assert.equal(result.status, 4, result.stdout + result.stderr);
+  assert.match(last(result), pattern);
+  assert.doesNotMatch(calls(), /^gh pr merge /m);
+});
+test('申請不了雲端檢查：STOP 帶原因，不合併；申請程式暫時失敗時只印出來，到期限才停', t => {
+  const stopped = fixture(t, { seed: requester('CHECK_STOPPED cloud-stop', 3), checks: [[PRIVACY]], required: CLOUD_REQUIRED });
+  const result = stopped.land(['feature', '--body-file', stopped.body], undefined, QUICK);
+  assert.equal(result.status, 4);
+  assert.equal(stopped.last(result), 'STOP cloud-check 40 CHECK_STOPPED cloud-stop');
+  assert.doesNotMatch(stopped.calls(), /^gh pr merge /m);
+  const broken = fixture(t, { seed: requester('', 1), checks: [[PRIVACY]], required: CLOUD_REQUIRED });
+  const waited = broken.land(['feature', '--body-file', broken.body], undefined, { ...QUICK, LAND_CHECKS_TIMEOUT_MS: '3000', LAND_CLOUD_REQUEST_MS: '100' });
+  assert.match(waited.stdout, /^CLOUD_CHECK 40 WARN boom$/m);
+  assert.match(broken.last(waited), /^STOP checks-timeout 40 /);
+  assert.ok(requestsOf(broken.main).length > 1, '隔一段時間再申請');
+});
+test('必要檢查沒有 cloud-check，或 PR 的 head 還是舊的：不申請雲端檢查', t => {
+  const none = fixture(t, { seed: requester('CHECK_REQUESTED x'), checks: [PENDING, PENDING, PASS], required: ['checks'] });
+  assert.equal(none.land(['feature', '--body-file', none.body], undefined, QUICK).status, 0);
+  assert.deepEqual(requestsOf(none.main), []);
+  const stale = fixture(t, { seed: requester('CHECK_REQUESTED x'), checks: [{ head: 'e'.repeat(40), checks: [PRIVACY] }], required: CLOUD_REQUIRED });
+  assert.equal(stale.land(['feature', '--body-file', stale.body], undefined, { ...QUICK, LAND_CHECKS_TIMEOUT_MS: '3000' }).status, 4);
+  assert.deepEqual(requestsOf(stale.main), []);
 });
 
 test('必要檢查 checks 一直沒登記：期限到 STOP checks-timeout 列出 checks，不合併', t => {

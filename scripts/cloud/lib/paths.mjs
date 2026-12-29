@@ -70,6 +70,25 @@ export function namesOf(path, links) {
 }
 
 /**
+ * 保護路徑經過 symlink 時實際指到的地方：{ via, broken }。via 是 [{ from, glob }]，from 是那個 symlink 或保護樣式；broken 是解不開的。
+ * 總管（classifyHits）與雲端 hook（config.mjs 的 withLinks）都用這一支，兩邊的判斷才會一致。links：[{ path, target }]。
+ */
+export function linkedGlobs(links, protectedPaths) {
+  const map = new Map(links.map(({ path, target }) => [path, target]));
+  const via = [];
+  const broken = [];
+  const follow = from => {
+    const { paths, loop } = followLinks(from, map);
+    if (loop) broken.push(from);
+    return paths;
+  };
+  for (const { path } of links) if (matchesAny(path, protectedPaths)) for (const to of follow(path)) via.push({ from: path, glob: to }, { from: path, glob: `${to}/**` });
+  // `docs/agents/**` 而 docs 本身是 symlink：檔案實際在它指到的地方。
+  for (const glob of protectedPaths) if (links.some(({ path }) => glob.startsWith(`${path}/`))) for (const to of follow(glob)) via.push({ from: glob, glob: to });
+  return { via, broken };
+}
+
+/**
  * PR 碰到的保護檔案：files 是改到的保護路徑，opaque 是判斷不了、一定要問擁有者的情形（給人看的一行）。
  * files：REST `pulls/<n>/files` 的項目（改名時 previous_filename 是舊路徑，刪除也在列表裡）；complete：列表有沒有取完整。
  * headModes：PR head 的 路徑 → git mode；null 表示取不到完整的樹。
@@ -80,18 +99,9 @@ export function classifyHits({ files, complete, headModes, mainLinks }, protecte
   const opaque = [];
   if (!complete) opaque.push('（檔案清單不完整，無法確認）');
   if (!headModes) opaque.push('（讀不到完整的檔案樹，無法確認 symlink）');
-  const links = new Map(mainLinks.map(({ path, target }) => [path, target]));
-  const follow = (path, name) => {
-    const { paths, loop } = followLinks(path, links);
-    if (loop) opaque.push(`${name}（symlink 繞圈或太深，解不開）`);
-    return paths;
-  };
-  const viaLink = [
-    ...mainLinks.filter(({ path }) => matchesAny(path, protectedPaths)).flatMap(({ path }) => follow(path, path)).flatMap(to => [to, `${to}/**`]),
-    // `docs/agents/**` 而 docs 本身是 symlink：檔案實際在它指到的地方。
-    ...protectedPaths.filter(glob => mainLinks.some(({ path }) => glob.startsWith(`${path}/`))).flatMap(glob => follow(glob, glob)),
-  ];
-  const globs = [...protectedPaths, ...viaLink];
+  const { via, broken } = linkedGlobs(mainLinks, protectedPaths);
+  opaque.push(...broken.map(name => `${name}（symlink 繞圈或太深，解不開）`));
+  const globs = [...protectedPaths, ...via.map(({ glob }) => glob)];
   for (const file of files) {
     for (const path of new Set([file.filename, file.previous_filename].filter(Boolean))) {
       if (matchesAny(path, globs)) hits.push(path);

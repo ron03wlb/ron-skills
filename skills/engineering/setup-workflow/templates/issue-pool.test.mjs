@@ -5,7 +5,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { mentions, needsHeadingOf } from './issue-pool.mjs';
+import { mentions, needsHeadingOf, sameProject } from './issue-pool.mjs';
 import { mergeSample } from './test/fake-orca.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 import { git, run as runIn } from './test/repo-fixture.mjs';
@@ -1691,4 +1691,14 @@ test('claim 掛 cloud 的單：STOP <n> cloud、exit 4，不改 Issue', () => {
   assert.equal(result.status, 4);
   assert.equal(result.stdout, 'STOP 7 cloud\n');
   assert.deepEqual(calls().map(([, sub]) => sub), ['view']);
+});
+
+test('sameProject：整段路徑相同才是同一個專案，各種 remote 寫法都認得', () => {
+  for (const url of ['https://github.com/acme/tools', 'https://github.com/acme/tools.git', 'https://github.com/Acme/Tools/']) {
+    for (const same of ['acme/tools', 'Acme/tools', 'github.com/acme/tools']) assert.ok(sameProject(url, same), `${url} ${same}`);
+    for (const other of ['me/tools', 'tools', 'acme/tool', 'x/acme/tools', 'gitlab.com/acme/tools']) assert.ok(!sameProject(url, other), `${url} ${other}`);
+  }
+  assert.ok(sameProject('http://gl.example.com/top/group/tools.git', 'top/group/tools'));
+  for (const url of ['https://fixture@example.invalid/acme/tools.git', 'ssh://fixture@example.invalid:22/acme/tools.git', 'git@gitlab.example.com:acme/tools.git']) assert.ok(sameProject(url, 'acme/tools') && !sameProject(url, 'me/tools'), url);
+  assert.ok(!sameProject('http://gl.example.com/top/group/tools.git', 'group/tools'));
 });

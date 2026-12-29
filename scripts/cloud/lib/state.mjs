@@ -1,15 +1,15 @@
 // 每次決定之前重新讀的全部狀態：開著的雲端單、最近關閉而還沒收尾的、留言、PR、檢查。不依賴觸發這次執行的事件內容，也不留任何本機狀態。
-import { CONFIG_PATH, LABELS } from './config.mjs';
+import { CONFIG_PATH, LABELS, guardedPaths } from './config.mjs';
 import { checkPaths, ownerReasons } from './owner-gate.mjs';
 import { classifyHits, matchesAny, namesOf } from './paths.mjs';
-import { isBot, parse } from './protocol.mjs';
+import { isCoordinator, parse } from './protocol.mjs';
 
 /** 每日次數、連續失敗與進行中的工作由最近這段時間的留言重建；開著的單另外讀它的全部留言。 */
 const FEED_MS = 14 * 86400_000;
 
-const slimComment = (raw, number) => ({
+export const slimComment = (raw, number) => ({
   id: raw.id, number: number ?? Number(raw.issue_url.split('/').at(-1)), login: raw.user?.login, type: raw.user?.type,
-  app: raw.performed_via_github_app?.slug ?? null, body: raw.body ?? '', at: Date.parse(raw.created_at), url: raw.html_url,
+  app: raw.performed_via_github_app?.slug ?? null, appId: raw.performed_via_github_app?.id ?? null, body: raw.body ?? '', at: Date.parse(raw.created_at), url: raw.html_url,
   edited: Boolean(raw.updated_at) && raw.updated_at !== raw.created_at,
 });
 
@@ -87,6 +87,9 @@ export class Store {
     this.bases = new Map();
   }
 
+  /** 是不是總管寫的留言。 */
+  fromCoordinator(comment) { return isCoordinator(comment, { owner: this.gh.repo.split('/')[0], coordinator: this.config.coordinator }); }
+
   async load() {
     const { gh, config } = this;
     const now = this.now();
@@ -129,7 +132,7 @@ export class Store {
     const comments = this.comments.all();
     const mac = new Map();
     for (const { number } of issues) {
-      const marker = comments.filter(comment => comment.number === number && isBot(comment)).map(comment => parse.mac(comment.body)).findLast(Boolean);
+      const marker = comments.filter(comment => comment.number === number && this.fromCoordinator(comment)).map(comment => parse.mac(comment.body)).findLast(Boolean);
       if (marker) mac.set(number, { number: marker.issue, open: (await gh.get(`/issues/${marker.issue}`)).state === 'open' });
     }
     return { repo: gh.repo, owner, base, mainSha, now, config, control, issues, ignored, finished, prs, parked, closed, mac, comments };
@@ -148,7 +151,7 @@ export class Store {
     const mine = raws.filter(raw => !raw.pull_request).map(slim).filter(issue => issue.author === owner && issue.number !== control.number);
     const finished = [];
     for (const issue of mine) {
-      const bodies = () => this.comments.all().filter(comment => comment.number === issue.number && isBot(comment)).map(({ body }) => body);
+      const bodies = () => this.comments.all().filter(comment => comment.number === issue.number && this.fromCoordinator(comment)).map(({ body }) => body);
       const pending = issue.assignees.includes(owner) || [LABELS.run, LABELS.owner].some(label => issue.labels.includes(label))
         || (bodies().some(parse.dispatch) && !bodies().some(parse.done));
       if (!pending) continue;
@@ -162,8 +165,8 @@ export class Store {
   async pull(number, { base, mainSha }) {
     const { gh, config } = this;
     let raw = await gh.get(`/pulls/${number}`);
-    // mergeable 是 GitHub 背景算的，剛推上去時是 null。
-    for (let i = 0; raw.mergeable === null && i < 3; i += 1) { await gh.sleep(2000); raw = await gh.get(`/pulls/${number}`); }
+    // mergeable 是 GitHub 背景算的，剛推上去時是 null。總管在雲端時沒有下一個事件會叫醒它，所以等久一點。
+    for (let i = 0; raw.mergeable === null && i < (config.coordinator === 'cloud' ? 15 : 3); i += 1) { await gh.sleep(2000); raw = await gh.get(`/pulls/${number}`); }
     const sha = raw.head.sha;
     // GitHub 最多給 3000 個檔，翻頁中途有人推送也可能重複或漏掉：不重複的檔數要和 changed_files 相同才算完整。
     const files = await gh.list(`/pulls/${number}/files`);
@@ -175,7 +178,7 @@ export class Store {
     const { files: protectedFiles, opaque } = classifyHits({
       files, complete: complete && main !== null, mainLinks: main ?? [],
       headModes: head && new Map([...head].map(([path, { mode }]) => [path, mode])),
-    }, config.protected_paths);
+    }, guardedPaths(config));
     // 改名的檔新舊路徑都算，symlink 指到的檔用每個名稱比對；清單不完整時當成什麼都可能改到。
     const touches = globs => globs.length > 0 && (!complete || files.some(file => [file.filename, file.previous_filename].some(path => path && namesOf(path, main ?? []).some(name => matchesAny(name, globs)))));
     const checks = config.checks_mode === 'github' ? await githubChecks(gh, { sha, base, workflowOnMain: path => this.onMain(path, mainSha) }) : null;
@@ -183,7 +186,8 @@ export class Store {
     const changesChecks = touches(checkPaths(config));
     if (checks?.state === 'pass' && changesChecks) checks.state = 'untrusted';
     const read = (path, side) => this.file(path, side === 'base' ? mainSha : sha);
-    const reasons = await ownerReasons({ files, opaque, config, links: main ?? [], read: async (...args) => { const found = await read(...args); return found && found.text; } });
+    const pick = field => async (...args) => { const found = await read(...args); return found && found[field]; };
+    const reasons = await ownerReasons({ files, opaque, config, links: main ?? [], read: pick('text'), bytes: pick('bytes') });
     const strange = await this.strangeRuns(raw.head.ref, { mainSha, sha });
     reasons.push(...strange.map(path => ({ path, why: '這個分支執行過主線沒有、或內容不同的流程檔' })));
     return {
@@ -195,12 +199,12 @@ export class Store {
     };
   }
 
-  /** 某個版本的檔案 { text, blob }；沒有時 null，太大或不是檔案時 undefined。 */
+  /** 某個版本的檔案 { text, bytes, blob }；沒有時 null，太大或不是檔案時 undefined。 */
   async file(path, ref) {
     const key = `${ref}:${path}`;
     if (!this.files.has(key)) {
       const raw = await this.gh.find(`/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${ref}`);
-      this.files.set(key, raw === null ? null : typeof raw.content !== 'string' || (raw.size > 0 && !raw.content) ? undefined : { text: decodeContent(raw), blob: raw.sha });
+      this.files.set(key, raw === null ? null : typeof raw.content !== 'string' || (raw.size > 0 && !raw.content) ? undefined : { text: decodeContent(raw), bytes: Buffer.from(raw.content, 'base64'), blob: raw.sha });
     }
     return this.files.get(key);
   }

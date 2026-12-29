@@ -1,13 +1,26 @@
 // GitHub REST 的最小用戶端：只用 fetch，沒有外部套件。錯誤訊息只帶方法、路徑與狀態碼，不帶標頭。
+import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export class HttpError extends Error {
   constructor(status, method, path) { super(`GitHub ${method} ${path} → ${status}`); this.status = status; }
 }
 
+/** 和 fetch 同樣的介面，但經 `gh api`：雲端 session 的憑證只在 gh 的代理裡，程式拿不到 token。 */
+export const ghFetch = env => async (url, { method = 'GET', body } = {}) => {
+  const path = url.replace('https://api.github.com/', '');
+  const result = spawnSync('gh', ['api', '--include', '--method', method, path, ...(body ? ['--input', '-'] : [])], { encoding: 'utf8', input: body, env, maxBuffer: 64 * 1024 * 1024 });
+  // --include 先印狀態行與標頭，空行之後才是內容；HTTP 錯誤時 exit 1，但狀態行一樣在。
+  const m = result.stdout?.match(/^HTTP\/[\d.]+ (\d{3})[^\n]*\n(?:[^\r\n]+\r?\n)*\r?\n?([\s\S]*)$/);
+  if (!m) throw new TypeError('gh api 沒有回應');
+  const status = Number(m[1]);
+  return { ok: status >= 200 && status < 300, status, json: async () => JSON.parse(m[2]) };
+};
+
 export class GitHub {
   constructor({ token, repo, fetch = globalThis.fetch, api = 'https://api.github.com', sleep = delay }) {
-    Object.assign(this, { token, repo, fetch, api, sleep });
+    /** 送出過幾次請求，量用量用。 */
+    Object.assign(this, { token, repo, fetch, api, sleep, requests: 0 });
   }
 
   async request(method, path, body) {
@@ -15,6 +28,7 @@ export class GitHub {
     // 只有 GET 重試：寫入失敗時不知道做了沒有，下一次執行會重讀狀態再決定。
     for (let attempt = 1; ; attempt += 1) {
       let response;
+      this.requests += 1;
       try {
         response = await this.fetch(url, {
           method,

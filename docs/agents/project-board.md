@@ -33,7 +33,7 @@ node scripts/project-sync.mjs --apply    # 寫入
 | 完成 | 已關閉 |
 
 - 母單（`parent` 桶）加卡但不設 Status。
-- PR、draft 卡、其他 repo 的單不動；已關閉卻不在看板上的單不加卡。
+- PR、draft 卡、其他 repo 的單、雲端流程的總開關 Issue 不動，總開關也不算進數字；已關閉卻不在看板上的單不加卡。
 - 本 repo 沒有 `in-progress` label，處理中靠認領與開著的 PR 判斷。
 
 ## Status update

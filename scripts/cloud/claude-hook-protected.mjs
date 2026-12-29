@@ -1,22 +1,23 @@
 #!/usr/bin/env node
-// Claude Code PreToolUse hook（Edit|Write|Bash 與 mcp__github__.*）：雲端 session 不能改、也不能提交或推送保護檔案（.github/cloud-flow.json 的 protected_paths）；
+// Claude Code PreToolUse hook（Edit|Write|Bash 與 mcp__github__.*）：雲端 session 不能改、也不能提交或推送第一級保護檔案（.github/cloud-flow.json 的 protected_paths）；第二級（review_paths）可以改，由審查逐檔說明；
 // 接手派工之後另依角色擋下越界的動作（lib/role-lock.mjs）：合併、推 main、手寫固定格式，審查等角色另外不能改檔、提交、推送。
 // 只在 CLAUDE_CODE_REMOTE=true 時動作，本機行為不變。擋下時 exit 2，stderr 說明；其他 exit 0。
 // Bash 分兩層：從指令找出真正會寫入的路徑（lib/shell-writes.mjs），碰到保護檔案就擋，只讀的放行；
 // `git commit`、`git push` 看這個分支相對於主線自己改了什麼，前一層漏掉的寫法在這裡擋，合併主線帶進來的不算。
 // 這只防誤用：雲端 session 有推送權限，刻意繞過擋不住，所以總管另外核對 PR 的檔案清單，碰到就一定由擁有者合併。
-// 設定檔讀不到時仍以內建的最小清單判斷；commit、push 的差異查不出來時擋下（寧可多擋）。
+// 設定檔讀不到或有錯、主線的檔案樹讀不到、判斷中途出錯時，repo 裡的改動一律擋下；commit、push 的差異查不出來時也擋（寧可多擋）。
 import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CONFIG_PATH, isProtected, parseConfig } from './lib/config.mjs';
+import { CONFIG_PATH, hookConfig, isProtected } from './lib/config.mjs';
 import { readRole, roleReason } from './lib/role-lock.mjs';
 import { ANY, shellWrites } from './lib/shell-writes.mjs';
 
+// 預設上限是 1 MB，大的 repo 光檔案清單就會超過；超過時和失敗一樣回 undefined，由呼叫端擋下。
 const git = (cwd, ...args) => {
-  const result = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
+  const result = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
   return result.status === 0 ? result.stdout.replace(/\n$/, '') : undefined;
 };
 
@@ -30,13 +31,20 @@ function inRepo(path) {
   return relative(top, join(realpathSync(dir), relative(dir, path)));
 }
 
+/** repo 裡的檔案清單；讀不到時丟錯，不當成沒有檔案。 */
+function listed(top) {
+  const text = git(top, 'ls-files', '-z');
+  if (text === undefined) throw new Error(`讀不到 ${top} 的檔案清單`);
+  return text.split('\0').filter(Boolean);
+}
+
 /** 這個目錄所在 repo 的根，與裡面現有的保護檔案；不在 repo 裡時 undefined。 */
 function repoAt(dir, config, cache) {
   if (!cache.has(dir)) {
     let at = dir;
     while (!isDir(at) && dirname(at) !== at) at = dirname(at);
     const top = git(at, 'rev-parse', '--show-toplevel');
-    const files = top && (cache.get(`top:${top}`) ?? (git(top, 'ls-files', '-z') ?? '').split('\0').filter(path => path && isProtected(path, config)));
+    const files = top && (cache.get(`top:${top}`) ?? listed(top).filter(path => isProtected(path, config)));
     if (top) cache.set(`top:${top}`, files);
     cache.set(dir, top && { top, files, dir: join(realpathSync(at), relative(at, dir)) });
   }
@@ -118,7 +126,7 @@ function parsed(command, options) {
 
 /** 擋下的原因；放行時 null。role 是 session.mjs 接手時記下的派工，沒接手過時 null。 */
 export function blocked({ tool_name: tool, tool_input: input = {}, cwd = process.cwd() }, config, role = null) {
-  const deny = path => `CLOUD_PROTECTED ${path}：這是保護檔案，雲端工作不能改。需要改它時以 owner 結果回報，由擁有者決定；沒有要改這個檔就換個寫法再試。`;
+  const deny = path => config.broken ? `CLOUD_PROTECTED ${path}：判斷不了哪些檔受保護（${config.broken}），先全部擋下。以 owner 結果回報這個原因。` : `CLOUD_PROTECTED ${path}：這是保護檔案，雲端工作不能改。需要改它時以 owner 結果回報，由擁有者決定；沒有要改這個檔就換個寫法再試。`;
   if (tool === 'Edit' || tool === 'Write' || tool === 'NotebookEdit') {
     const target = input.file_path ?? input.notebook_path;
     const path = target && inRepo(resolve(cwd, target));
@@ -147,6 +155,15 @@ export function blocked({ tool_name: tool, tool_input: input = {}, cwd = process
   return roleReason({ tool, role, commands, writes }, roleTools);
 }
 
+/** 主線上的 symlink [{ path, target }]，和總管讀的是同一份；沒有 origin/HEAD 時看目前的 commit。讀不到檔案樹或其中一個 symlink 時 null。 */
+export function linksOf(root, run = git) {
+  const ref = ['origin/HEAD', 'origin/main', 'HEAD'].find(name => run(root, 'rev-parse', '--verify', '--quiet', `${name}^{commit}`));
+  const tree = ref && run(root, 'ls-tree', '-r', '-z', '--full-tree', ref);
+  if (!tree) return null;
+  const links = tree.split('\0').flatMap(line => { const m = line.match(/^120000 blob (\w+)\t([\s\S]+)$/); return m ? [{ path: m[2], target: run(root, 'cat-file', 'blob', m[1]) }] : []; });
+  return links.some(({ target }) => target === undefined) ? null : links;
+}
+
 /** 角色鎖要用的查詢。 */
 const roleTools = {
   repoPath(path, dir) {
@@ -163,6 +180,8 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
   try { input = JSON.parse(readFileSync(0, 'utf8')); } catch { input = {}; }
   const root = fileURLToPath(new URL('../..', import.meta.url));
   const text = git(root, 'show', `origin/HEAD:${CONFIG_PATH}`) ?? (() => { try { return readFileSync(join(root, CONFIG_PATH), 'utf8'); } catch { return ''; } })();
-  const reason = blocked(input, parseConfig(text).config, readRole());
+  let reason;
+  // 沒接住的錯誤是 exit 1，Claude Code 會照樣執行那個動作。
+  try { reason = blocked(input, hookConfig(text, linksOf(root)), readRole()); } catch (error) { reason = `CLOUD_PROTECTED 判斷時出錯，先擋下：${error.message}`; }
   if (reason) { console.error(reason); process.exitCode = 2; }
 }
