@@ -1,6 +1,6 @@
 // 總管的判斷：輸入 Store.load() 的狀態，輸出下一個動作。純函式，不呼叫 GitHub；每做完一個動作就重讀狀態再問一次。
 import { LABELS, LIMITS, TIMED_TICK, taipeiMidnight } from './config.mjs';
-import { checkPassed, codeMatches, isCoordinator, isOwner, parse, requestId, reviewCode } from './protocol.mjs';
+import { ON_CONTROL, checkPassed, codeMatches, isCoordinator, isOwner, parse, requestId, reviewCode } from './protocol.mjs';
 
 const after = (a, b) => a.at > b.at || (a.at === b.at && a.id > b.id);
 
@@ -37,6 +37,7 @@ export function history(state) {
     answered: pick(bot, parse.answered),
     answers: pick(mine, parse.answer),
     reviews: pick(mine, parse.review),
+    checked: pick(mine, parse.checked),
     retroRequests: pick(bot, parse.retroRequest).filter(item => item.comment.number === state.control.number),
     done: pick(bot, parse.done),
     ticks: pick(bot, parse.tick).filter(item => item.comment.number === state.control.number),
@@ -170,7 +171,9 @@ export function evaluate(state, h, d, secret) {
   const issue = state.issues.find(({ number }) => number === d.issue);
   // 合併工作做完時單子可能已經因 Closes 關了。
   if (d.role === 'merge' && (state.closed.get(d.issue) ?? state.finished.find(({ number }) => number === d.issue))?.merged) return { outcome: 'ok', reason: 'merged' };
-  if (d.role !== 'retro' && !issue) return { outcome: 'cancelled', reason: 'issue-left' };
+  if (!ON_CONTROL.includes(d.role) && !issue) return { outcome: 'cancelled', reason: 'issue-left' };
+  // 只跑檢查的工作：貼出結果就做完了，沒過也算做完；結果本身由狀態擋。
+  if (d.role === 'check' && h.checked.some(item => item.comment.number === d.pr && item.sha === d.sha && d.live(item))) return { outcome: 'ok', reason: 'checked' };
   const pr = state.prs.get(d.issue);
   if (d.role === 'review') {
     const verdict = verdictOf(state, h, d, secret);
@@ -187,8 +190,8 @@ export function evaluate(state, h, d, secret) {
   }
   if (d.result) {
     if (d.result.outcome === 'blocked') return { outcome: 'failed', reason: 'blocked' };
-    if (d.result.outcome === 'owner') return d.role === 'retro' ? { outcome: 'failed', reason: 'blocked' } : { outcome: 'owner', reason: 'question' };
-    if (d.role === 'review') return { outcome: 'failed', reason: 'no-verdict' };
+    if (d.result.outcome === 'owner') return ON_CONTROL.includes(d.role) ? { outcome: 'failed', reason: 'blocked' } : { outcome: 'owner', reason: 'question' };
+    if (d.role === 'review' || d.role === 'check') return { outcome: 'failed', reason: 'no-verdict' };
     if (d.role === 'work') {
       if (d.taint || d.result.comment.edited) return { outcome: 'failed', reason: d.taint ?? 'edited' };
       if (!pr) return { outcome: 'failed', reason: 'no-pr' };

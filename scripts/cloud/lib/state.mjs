@@ -7,7 +7,7 @@ import { isCoordinator, parse } from './protocol.mjs';
 /** 每日次數、連續失敗與進行中的工作由最近這段時間的留言重建；開著的單另外讀它的全部留言。 */
 const FEED_MS = 14 * 86400_000;
 
-const slimComment = (raw, number) => ({
+export const slimComment = (raw, number) => ({
   id: raw.id, number: number ?? Number(raw.issue_url.split('/').at(-1)), login: raw.user?.login, type: raw.user?.type,
   app: raw.performed_via_github_app?.slug ?? null, body: raw.body ?? '', at: Date.parse(raw.created_at), url: raw.html_url,
   edited: Boolean(raw.updated_at) && raw.updated_at !== raw.created_at,

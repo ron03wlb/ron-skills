@@ -21,7 +21,7 @@ import { LABELS, parseConfig } from './lib/config.mjs';
 import { GitHub, HttpError, ghFetch } from './lib/github.mjs';
 import { Lock } from './lib/lock.mjs';
 import { cloudHeld, dailyFull, decide, history, mergeStep } from './lib/decide.mjs';
-import { format, newDispatchId } from './lib/protocol.mjs';
+import { ON_CONTROL, format, newDispatchId } from './lib/protocol.mjs';
 import { dispatchBody, questionParts, readyBody, requestBody, settledBody, voidBody } from './lib/render.mjs';
 import { scrub } from './lib/public.mjs';
 import { readRole } from './lib/role-lock.mjs';
@@ -91,7 +91,7 @@ export class Coordinator {
     // 先拿掉 cloud-run 再做別的：它還在時加其他標籤會再啟動一次。
     await this.gh.removeLabel(d.issue, LABELS.run);
     await this.gh.comment(d.issue, settledBody(d.id, outcome, reason));
-    if ((outcome === 'failed' || outcome === 'cancelled') && d.role !== 'retro') await this.release(d.issue, state);
+    if ((outcome === 'failed' || outcome === 'cancelled') && !ON_CONTROL.includes(d.role)) await this.release(d.issue, state);
     this.log(`ACTION settle #${d.issue} ${d.role} ${d.id} ${outcome} ${reason}`);
   }
 
@@ -120,7 +120,7 @@ export class Coordinator {
       this.log(`ACTION dispatch-lost #${d.issue} ${d.id}`);
       return 'stop';
     }
-    if (d.role !== 'retro') await this.claim({ issue: d.issue }, state);
+    if (!ON_CONTROL.includes(d.role)) await this.claim({ issue: d.issue }, state);
     try {
       await this.starter.start(d);
       this.log(`ACTION dispatch #${d.issue} ${d.role} ${d.id}`);

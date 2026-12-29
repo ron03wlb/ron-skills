@@ -138,6 +138,24 @@ CLOUD_USAGE <派工代號> role=<角色|tick> model=<模型> input=<n> cache_rea
 - 讀不到時五個值都寫 `unknown`，不影響回報。總管也不讀這一行。
 - 算到留言送出為止，最後收尾的一小段不在內。中斷而沒有回報的工作也沒有這一行，要從 session 連結看。
 
+## 必要檢查 `cloud-check`
+
+不用 GitHub Actions 跑完整檢查時，主線保護的必要檢查改看 commit 狀態 `cloud-check`。檢查在雲端工作裡跑，但雲端 session 寫不了 commit 狀態（GitHub 回 403），所以由流程檔 `cloud-check-status.yml` 寫。它只在擁有者帳號的留言含 `CLOUD_CHECK` 時跑，不跑檢查、不取出也不執行 PR 的內容，除了寫狀態之外只有讀取權限（擁有者在 2026-12-29 同意加上 `statuses: write`，不含改程式與合併）。
+
+| PR 目前最新的 commit | 狀態 |
+| --- | --- |
+| 有可信的結果，而且是 `pass` | `success` |
+| 有可信的結果，但沒過、逾時、缺工具或有清單外的略過 | `failure` |
+| 寫過 `success`，之後那則留言被編輯或刪除 | `pending` |
+| 沒跑、結果對著別的 commit、剛推了新 commit | 沒有狀態，GitHub 一樣不給合併 |
+
+「可信」要全部成立：留言是擁有者帳號留的、沒有被編輯；派工代號有效、沒有被兩個 session 接手；由接手的那個 session 回報；派工、結果和檢查紀錄都對著同一個 commit；檢查在派工之後才開始。
+
+- **雲端流程的 PR**：審查工作本來就會跑完整檢查，不必另外申請。
+- **其他 PR（本機開的）**：用 `node scripts/cloud/request-check.mjs <pr>` 申請。它派一個[只跑檢查的雲端工作](../scripts/cloud/roles/check.md)，結果貼在 PR，本機不能自己說通過。`scripts/land.mjs` 發現缺這個狀態時會自己申請並等它，通常不必手動跑。申請前要先合入最新的主線。
+- 申請和其他雲端工作共用同時 1 個、每日上限和 `cloud-stop`。撞到上限時印 `CHECK_LIMIT` 並停下，不放寬。
+- 偶發的失敗要重跑：`node scripts/cloud/request-check.mjs <pr> --again`。
+
 ## 上限
 
 所有 repo 共用，寫在 `scripts/cloud/lib/config.mjs`，設定檔不能放寬。
@@ -201,7 +219,7 @@ gh api --paginate "repos/{owner}/{repo}/issues/comments?per_page=100&since=$(TZ=
 | 標籤 | 誰加 | 意思 |
 | --- | --- | --- |
 | `cloud` | 擁有者、雲端工作拆單時 | 這張交給雲端做 |
-| `cloud-run` | 總管 | 啟動雲端工作用，有人接手後由總管拿掉；不要手動加 |
+| `cloud-run` | 總管、申請檢查的程式 | 啟動雲端工作用，有人接手後由總管拿掉；不要手動加 |
 | `cloud-stop` | 擁有者或總管 | 掛在總開關 Issue 上，整條停下 |
 | `needs-owner` | 總管 | 停在這張，等擁有者決定 |
 | `ready-to-merge` | 總管 | 加在 PR 上：可以合併，等外部工具；不要手動加 |
@@ -399,6 +417,8 @@ node scripts/cloud-sync.mjs <目標 repo 的 checkout> --signal "<目標的檢�
 ## 已知限制
 
 - **session 連結是自己報的。** 總管只核對格式、先後，以及實作與審查的連結不同。`label` 模式沒有祕密代碼，擁有者決定讓它也能自動合併，代價是防不了存心冒充；合併紀錄會列出兩個 session、派工代號與 commit，供[事後核對](#事後核對)。
+- **`cloud-check` 同樣防不了存心作假。** 雲端工作和本機都用擁有者的帳號留言，所以寫狀態的步驟擋得住弄錯、漏跑、對錯 commit 和別人的留言，擋不住照格式編一份假的派工與結果。
+- **必要檢查只認得「GitHub Actions 寫的」，認不出是哪個流程檔。** 分支上的流程檔若自己要 `statuses: write`，也寫得出同名狀態。改 `.github/**` 的 PR 一定問擁有者，靠這一關擋。
 - **`verify.mjs` 防得了漏跑和對錯版本，防不了說謊。** 它不能證明審查工作真的執行過，所以 `checks_mode: reviewer` 加 `auto` 比 `github` 弱。
 - **分支上的流程檔可以假造同名檢查。** 總管會核對檢查來自主線已有的流程檔，PR 改了 `.github/**` 時不單獨採信檢查結果。防不了的是：流程檔沒變，但它呼叫的程式被 PR 改成永遠通過；這要靠獨立審查，以及把檢查入口放進 `protected_paths`。
 - **擋保護檔案的 hook 只防誤用。** 它看得懂常見的寫入指令，只讀的放行；repo 裡的腳本會寫什麼它看不到，要到提交和推送時才從差異擋下。雲端工作有心就繞得過，真正的關卡是總管在審查前與合併前各查一次。角色鎖也一樣只防誤用，沒跑過 `session.mjs start` 的 session 不受角色限制。

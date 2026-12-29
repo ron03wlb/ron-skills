@@ -24,6 +24,8 @@ export const LIMITS = {
  */
 export const TIMED_TICK = { everyHours: 12, perDay: 2 };
 export const LABELS = { cloud: 'cloud', run: 'cloud-run', stop: 'cloud-stop', owner: 'needs-owner', mac: 'needs-mac', ready: 'ready-to-merge' };
+/** 雲端完整檢查寫成的 commit 狀態名稱；和 GitHub 上的 checks 不同名，兩個才能並存。 */
+export const CHECK_CONTEXT = 'cloud-check';
 /** 不論設定檔怎麼寫都受保護：設定檔、流程檔、權限與總管自己。 */
 const PROTECTED_FLOOR = ['.github/**', '.claude/settings*.json', 'scripts/cloud/**', 'bin/check'];
 

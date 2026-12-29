@@ -11,9 +11,11 @@
 //       node scripts/cloud/session.mjs review <pr> <d-…> <sha> <pass|fix> --body-file <檔> [--check-file <verify.mjs 的輸出>] [--code-file <檔>]
 //           [--owner-gate <none|needed|unsure> --owner-gate-reason <一句理由>] [--file-gates <JSON 檔：[{ "path", "verdict": "none|loosened|unsure", "reason" }]>]
 //         只有接手審查派工的 session 能用，代號、PR、SHA 要和派工相同。pass 一定要有 --owner-gate；有保護檔案時 --file-gates 要逐檔寫，一檔一項。
+//       node scripts/cloud/session.mjs checked <pr> <d-…> <sha> --check-file <verify.mjs 的輸出>
+//         只有接手檢查派工的 session 能用：把完整檢查的結果貼在 PR，沒過也照貼。
 //       node scripts/cloud/session.mjs trailer     印這個 session 的 commit trailer（Claude-Session: <連結>）
 // result 的內文：合併工作只留固定格式的結果行，blocked 拿掉網址、本機路徑與 git 的原始輸出（lib/public.mjs）。
-// result 與 review 的留言最後附 CLOUD_USAGE：這個 session 到這時用的 token，只有數字；讀不到寫 unknown，不影響回報（lib/usage.mjs）。
+// result、review 與 checked 的留言最後附 CLOUD_USAGE：這個 session 到這時用的 token，只有數字；讀不到寫 unknown，不影響回報（lib/usage.mjs）。
 // session 連結取自 CLAUDE_CODE_REMOTE_SESSION_ID；不在雲端 session 裡時 exit 2。exit：0 完成、2 用法錯誤、4 STOP、1 gh 失敗。
 import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
@@ -158,6 +160,13 @@ export function gateLines({ verdict, owner, reason, gates, files }) {
   return [format.ownerGate(owner, reason.trim()), ...list.map(item => format.fileGate(item.path, item.verdict, item.reason.trim()))];
 }
 
+/** verify.mjs 輸出檔裡的 CLOUD_CHECK 行。 */
+function checkFrom(file) {
+  const check = parse.check(readFileSync(file, 'utf8'))?.raw;
+  if (!check) throw new Usage('--check-file 沒有恰好一行 CLOUD_CHECK');
+  return check;
+}
+
 /** 審查留言：結論與檢查結果分開寫；沒有檢查結果行時照實寫沒有。 */
 export function reviewComment({ id, sha, verdict, session, code, body, check, gates = [], usage }) {
   return [`## 審查結論`, '', format.review(id, sha, verdict, session, code), ...gates, '', body, '', '## 檢查結果', '', check ?? '這次沒有跑完整檢查。', ...(usage ? ['', usage] : [])].join('\n');
@@ -199,16 +208,20 @@ export async function main(argv, env = process.env) {
   if (command === 'review' && rest.length === 2 && isSha(rest[0]) && ['pass', 'fix'].includes(rest[1])) {
     const [sha, verdict] = rest;
     if (!mine || held.role !== 'review' || held.pr !== Number(n) || held.sha !== sha) { console.log(`STOP not-my-review ${id}`); return 4; }
-    let check;
-    if (flags['check-file']) {
-      check = parse.check(readFileSync(flags['check-file'], 'utf8'))?.raw;
-      if (!check) throw new Usage('--check-file 沒有恰好一行 CLOUD_CHECK');
-    }
+    const check = flags['check-file'] && checkFrom(flags['check-file']);
     const read = path => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { throw new Usage('--file-gates 不是 JSON'); } };
     const gates = gateLines({ verdict, owner: flags['owner-gate'], reason: flags['owner-gate-reason'], gates: flags['file-gates'] && read(flags['file-gates']), files: held.files ?? [] });
     const code = flags['code-file'] && readFileSync(flags['code-file'], 'utf8').trim();
     post(Number(n), reviewComment({ id, sha, verdict, session, code, body: bodyFrom(flags['body-file']), check, gates, usage: usageLines(held, sessionUsage(env)) }));
     console.log(`REVIEWED ${id} ${sha} ${verdict}`);
+    return 0;
+  }
+  if (command === 'checked' && rest.length === 1 && isSha(rest[0]) && flags['check-file']) {
+    const [sha] = rest;
+    if (!mine || held.role !== 'check' || held.pr !== Number(n) || held.sha !== sha) { console.log(`STOP not-my-check ${id}`); return 4; }
+    const check = checkFrom(flags['check-file']);
+    post(Number(n), ['## 雲端完整檢查', '', format.checked(id, sha, session), '', check, '', usageLines(held, sessionUsage(env))].join('\n'));
+    console.log(`CHECKED ${id} ${sha} ${parse.check(check).result}`);
     return 0;
   }
   throw new Usage('用法見檔頭');

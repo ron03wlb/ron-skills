@@ -34,6 +34,8 @@ export class World {
     this.requests = [];
     this.fires = [];
     this.deployments = [];
+    /** commit 狀態，舊的在前。 */
+    this.statuses = [];
     this.log = [];
     this.ids = 1000;
     this.shas = 0;
@@ -109,6 +111,7 @@ export class World {
   /** 不是雲端流程開的 PR。 */
   otherPull(number = 900) {
     const pr = { number, issue: number, state: 'open', sha: this.sha(), files: [], commits: [], ref: 'x', headRepo: REPO, author: OWNER, labels: new Set(), versions: new Map() };
+    Object.assign(pr, { base: this.mainSha, versions: new Map([[pr.sha, new Map()]]) });
     this.pulls.set(number, pr);
     return pr;
   }
@@ -229,6 +232,7 @@ export class World {
       }
       if ((m = at(/^\/git\/blobs\/(\w+)$/))) return encode(Buffer.from(m[1], 'hex').toString());
       if ((m = at(/^\/commits\/(\w+)\/check-runs$/))) { const pr = [...this.pulls.values()].find(({ sha }) => sha === m[1]); return { check_runs: page(pr?.checks ?? (m[1] === this.mainSha ? this.mainChecks : [])) }; }
+      if ((m = at(/^\/commits\/(\w+)\/statuses$/))) return page(this.statuses.filter(({ sha }) => sha === m[1]).toReversed());
       if ((m = at(/^\/commits\/(\w+)\/pulls$/))) return [...this.pulls.values()].filter(pr => pr.mergeSha === m[1] || (pr.merged && pr.sha === m[1])).map(pullOf);
       if ((m = at(/^\/actions\/jobs\/(\d+)$/))) { const run = this.runs.find(({ id }) => id === Number(m[1])); return run?.job ? { head_sha: run.sha, conclusion: run.conclusion, run_id: run.id } : undefined; }
       if (path === '/actions/runs' && query.has('head_sha')) return { workflow_runs: page(this.mainRuns.filter(({ head_sha: sha }) => sha === query.get('head_sha'))) };
@@ -239,6 +243,7 @@ export class World {
       if ((m = at(/^\/actions\/runs\/(\d+)$/))) { const run = this.runs.find(({ id }) => id === Number(m[1])); return { path: run.path, event: run.event, head_sha: run.runSha, head_repository: { full_name: REPO } }; }
     }
     if (method === 'POST') {
+      if ((m = at(/^\/statuses\/(\w+)$/))) { this.statuses.push({ sha: m[1], ...data }); return {}; }
       if (path === '/labels') { this.labels.add(data.name); return {}; }
       if (path === '/issues') { const n = 500 + this.issues.size; this.issue(n, { labels: data.labels, title: data.title, author: this.writer }); return { number: n }; }
       if (path === '/deployments') { this.deployments.push({ ...data, labels: [...this.issues.values()].filter(issue => issue.labels.has('needs-owner')).map(({ number }) => number) }); return { id: this.deployments.length }; }

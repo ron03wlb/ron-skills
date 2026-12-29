@@ -1,0 +1,40 @@
+name: Cloud check status
+
+# 把雲端工作跑完的完整檢查寫成 commit 狀態 `cloud-check`，讓 main 的保護規則擋得住（docs/cloud-flow.md 的「必要檢查 cloud-check」）。
+# 這裡不跑檢查，只核對 PR 留言裡的結果。issue_comment 只會跑 main 上的流程檔，PR 改不到判斷它自己的這一份；也不取出 PR 的內容。
+# 權限只有寫狀態與讀取，沒有鑰匙，不能改程式也不能合併（擁有者 2026-12-29 同意加上 statuses: write）。
+on:
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions: {}
+
+jobs:
+  status:
+    # 編輯時也看原本的內文：把結果行刪掉也要重新判斷。
+    if: >-
+      github.event.issue.pull_request && github.event.comment.user.login == github.repository_owner &&
+      (contains(github.event.comment.body, 'CLOUD_CHECK') || contains(github.event.changes.body.from, 'CLOUD_CHECK'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # 放在 job 上：被 if 擋掉的執行不會占掉等待位置。每次都從頭重讀，排隊中的被較新的取代也一樣。
+    concurrency:
+      group: cloud-check-status-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.21.0'
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.issue.number }}
+        run: node scripts/cloud/check-status.mjs "$PR"

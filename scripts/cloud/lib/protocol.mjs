@@ -1,6 +1,6 @@
 // 總管與雲端工作在 GitHub 留言裡交換的固定格式。只認整行開頭的格式：引用（`> `）與散文裡提到的不算。
 // 總管（github-actions[bot]）寫：
-//   CLOUD_DISPATCH <d-…> role=<refine|work|review|retro|merge> issue=<n> pr=<n|-> sha=<sha|-> mode=<new|fix|update|-> protected=<yes|no>
+//   CLOUD_DISPATCH <d-…> role=<refine|work|review|retro|merge|check> issue=<n> pr=<n|-> sha=<sha|-> mode=<new|fix|update|short|-> protected=<yes|no>
 //   CLOUD_SETTLED <d-…> <ok|owner|failed|lost|cancelled> <原因代碼>
 //   CLOUD_OWNER_REQUEST <r-…> kind=<merge|decision|stop> sha=<sha|-> options=<a,b> state=<open|void> [gen=<n>]（作廢後重問時 gen 加 1，代號跟著換）
 //   CLOUD_ANSWERED <r-…> <選項> kind=<…> sha=<…>
@@ -15,13 +15,16 @@
 //   CLOUD_RESULT <d-…> <done|owner|blocked> session=<連結> [sha=<sha>]
 //   CLOUD_REVIEW <d-…> <sha> <pass|fix> session=<連結> [code=<代碼>]（留在 PR）
 //   owner_gate: <none|needed|unsure> <理由>、file_gate: <none|loosened|unsure> "<保護檔案>" <理由>（和 CLOUD_REVIEW 同一則；通過時一定要有）
+//   CLOUD_CHECKED <d-…> <sha> session=<連結>（留在 PR；只跑檢查的工作貼的，和 CLOUD_CHECK 同一則）
 //   CLOUD_USAGE <d-…> role=<角色|tick> model=<模型> input=<n> cache_read=<n> cache_write=<n> output=<n>（和 CLOUD_RESULT、CLOUD_REVIEW、CLOUD_TICK 同一則，每個模型一行；讀不到時五個值都是 unknown。只給人和外部工具看，總管不讀）
 //   CLOUD_CHECK sha=<sha> result=<pass|…> exit=<n|-> start=<ISO> end=<ISO> log_sha256=<hex|-> line=<CHECK_PASS 原文|->
 // 擁有者回答：CLOUD_ANSWER <r-…> <選項>
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { BOT_LOGIN } from './config.mjs';
 
-export const ROLES = ['refine', 'work', 'review', 'retro', 'merge'];
+export const ROLES = ['refine', 'work', 'review', 'retro', 'merge', 'check'];
+/** 派工寫在總開關 Issue、不認領任何單的角色。 */
+export const ON_CONTROL = ['retro', 'check'];
 const DISPATCH_ID = 'd-\\d{8}-[0-9a-f]{8}';
 const REQUEST_ID = 'r-[0-9a-f]{12}';
 const SHA = '[0-9a-f]{40}';
@@ -67,12 +70,13 @@ export const format = {
   ack: (id, session) => `已接手 ${id} session=${session}`,
   result: (id, outcome, session, sha) => `CLOUD_RESULT ${id} ${outcome} session=${session}${sha ? ` sha=${sha}` : ''}`,
   review: (id, sha, verdict, session, code) => `CLOUD_REVIEW ${id} ${sha} ${verdict} session=${session}${code ? ` code=${code}` : ''}`,
+  checked: (id, sha, session) => `CLOUD_CHECKED ${id} ${sha} session=${session}`,
   check: c => `CLOUD_CHECK sha=${c.sha} result=${c.result} exit=${c.exit ?? '-'} start=${c.start} end=${c.end} log_sha256=${c.log ?? '-'} line=${c.line ?? '-'}`,
 };
 
 export const parse = {
   dispatch(body) {
-    const m = single(body, `CLOUD_DISPATCH (${DISPATCH_ID}) role=(${ROLES.join('|')}) issue=(\\d+) pr=(\\d+|-) sha=(${SHA}|-) mode=(new|fix|update|-) protected=(yes|no)`);
+    const m = single(body, `CLOUD_DISPATCH (${DISPATCH_ID}) role=(${ROLES.join('|')}) issue=(\\d+) pr=(\\d+|-) sha=(${SHA}|-) mode=(new|fix|update|short|-) protected=(yes|no)`);
     return m && { id: m[1], role: m[2], issue: Number(m[3]), pr: m[4] === '-' ? null : Number(m[4]), sha: orNull(m[5]), mode: orNull(m[6]), protected: m[7] === 'yes' };
   },
   protectedFiles: body => lines(body, '- 保護檔案 `("(?:[^"\\\\]|\\\\.)*")`').map(m => JSON.parse(m[1])),
@@ -109,6 +113,10 @@ export const parse = {
   reviewClash(body) {
     const found = (body ?? '').match(/^CLOUD_REVIEW\b.*$/gm) ?? [];
     return found.length < 2 ? [] : found.flatMap(line => line.match(new RegExp(DISPATCH_ID, 'g')) ?? []);
+  },
+  checked(body) {
+    const m = single(body, `CLOUD_CHECKED (${DISPATCH_ID}) (${SHA}) session=(${SESSION})`);
+    return m && { id: m[1], sha: m[2], session: m[3] };
   },
   check(body) {
     const m = single(body, `(CLOUD_CHECK sha=(${SHA}) result=([\\w-]+) exit=(\\d+|-) start=(\\S+) end=(\\S+) log_sha256=([0-9a-f]{64}|-) line=(.*\\S))`);
