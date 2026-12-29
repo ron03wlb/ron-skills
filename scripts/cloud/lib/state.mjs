@@ -1,5 +1,6 @@
 // 每次決定之前重新讀的全部狀態：開著的雲端單、最近關閉而還沒收尾的、留言、PR、檢查。不依賴觸發這次執行的事件內容，也不留任何本機狀態。
-import { CONFIG_PATH, LABELS, guardedPaths } from './config.mjs';
+import { currentStatus } from './check-evidence.mjs';
+import { CHECK_CONTEXT, CONFIG_PATH, LABELS, guardedPaths } from './config.mjs';
 import { checkPaths, ownerReasons } from './owner-gate.mjs';
 import { classifyHits, matchesAny, namesOf } from './paths.mjs';
 import { isCoordinator, parse } from './protocol.mjs';
@@ -31,22 +32,26 @@ async function treeOf(gh, sha) {
  * GitHub 檢查的結果：pass｜fail｜pending。每個必要檢查至少要有一筆成功，而且那一筆是 Actions 的 job、
  * 來自這個 repo 的 pull_request 或 push run、流程檔路徑在 main 上已經有；只看名稱會被分支上的假流程檔騙過。
  * 沒有必要檢查清單時不算通過。since 是還在跑的檢查最晚的開始時間，沒有時 0。
+ * names 是要看的檢查，沒給時讀主線的必要檢查。lenient（reviewer 模式）：沒有得出結果的當成還沒跑，不當成失敗，但也不算通過：
+ *   被取消、逾時、過期，或 job 一個步驟都沒跑（例如 GitHub 分鐘用完）；之後重跑通過才算。別的 App 建的同名檢查不看，必要檢查綁的是 GitHub Actions。
  */
-export async function githubChecks(gh, { sha, base, workflowOnMain }) {
-  const branch = await gh.get(`/branches/${encodeURIComponent(base)}`);
-  const required = branch.protection?.required_status_checks?.contexts ?? [];
+export async function githubChecks(gh, { sha, base, workflowOnMain, names, lenient = false }) {
+  const required = names ?? await requiredNames(gh, base) ?? [];
   if (!required.length) return { state: 'pending', reason: 'no-required-checks', evidence: [] };
   const runs = await gh.list(`/commits/${sha}/check-runs?filter=latest`, 'check_runs');
   const evidence = [];
   let state = 'pass';
   let since = 0;
   for (const name of required) {
-    const mine = runs.filter(run => run.name === name);
-    if (mine.some(run => run.status === 'completed' && !['success', 'skipped', 'neutral'].includes(run.conclusion))) return { state: 'fail', reason: name, evidence };
+    const mine = runs.filter(run => run.name === name && !(lenient && run.app && run.app.slug !== 'github-actions'));
+    const bad = mine.filter(run => run.status === 'completed' && !['success', 'skipped', 'neutral'].includes(run.conclusion));
+    const stalled = [];
+    if (lenient) for (const run of bad) if (['cancelled', 'timed_out', 'stale'].includes(run.conclusion) || (await gh.find(`/actions/jobs/${run.id}`))?.steps?.length === 0) stalled.push(run);
+    if (bad.length > stalled.length) return { state: 'fail', reason: name, evidence };
     const running = mine.filter(run => run.status !== 'completed');
     if (running.length) { state = 'pending'; since = Math.max(since, ...running.map(run => Date.parse(run.started_at) || 0)); continue; }
     let trusted = null;
-    for (const run of mine.filter(({ conclusion }) => conclusion === 'success')) {
+    for (const run of mine.filter(run => run.conclusion === 'success' && stalled.every(old => Date.parse(run.started_at) > Date.parse(old.started_at)))) {
       const job = await gh.find(`/actions/jobs/${run.id}`);
       if (!job || job.head_sha !== sha || job.conclusion !== 'success') continue;
       const workflow = await gh.get(`/actions/runs/${job.run_id}`);
@@ -55,9 +60,32 @@ export async function githubChecks(gh, { sha, base, workflowOnMain }) {
       if (path && await workflowOnMain(path)) { trusted = run; break; }
     }
     if (trusted) evidence.push(`${name}：${trusted.html_url ?? trusted.id}`);
-    else state = 'pending';
+    else { state = 'pending'; since = Math.max(since, ...stalled.map(run => Date.parse(run.started_at) || 0)); }
   }
   return { state, reason: state === 'pass' ? 'ok' : 'waiting', evidence, since };
+}
+
+/** 主線保護要求的檢查名稱（不含 rulesets），沒有時是空陣列；回應裡沒有這份清單時 undefined。 */
+const requiredNames = async (gh, base) => {
+  const names = (await gh.get(`/branches/${encodeURIComponent(base)}`)).protection?.required_status_checks?.contexts;
+  return Array.isArray(names) ? names : undefined;
+};
+
+/**
+ * reviewer 模式：主線的必要檢查在這一版過了沒有。通過與否的依據還是審查附的完整檢查，這裡只看 GitHub 會不會擋下合併。
+ * { state: pass｜fail｜pending, reason, since, unwritten }；讀不到就是 pending，不當成通過。主線沒有設必要檢查時沒有東西會擋，算 pass。
+ * cloud-check 只看 commit 狀態，不是 success 一律 pending：完整檢查真的沒過時審查那邊就會退回修正，這裡只剩還沒寫好或寫的是舊結果。unwritten 表示只差它。
+ */
+export async function requiredChecks(gh, { sha, base, workflowOnMain }) {
+  try {
+    const required = await requiredNames(gh, base);
+    if (!required) return { state: 'pending', reason: '讀不到主線的必要檢查', since: 0 };
+    const names = required.filter(name => name !== CHECK_CONTEXT);
+    const { state, reason, since = 0 } = names.length ? await githubChecks(gh, { sha, base, workflowOnMain, names, lenient: true }) : { state: 'pass' };
+    if (state !== 'pass') return { state, reason: state === 'fail' ? reason : `還沒有通過：${names.join('、')}`, since };
+    if (names.length < required.length && (await currentStatus(gh, sha))?.state !== 'success') return { state: 'pending', reason: `還沒有通過：${CHECK_CONTEXT}`, since, unwritten: true };
+    return { state, reason: 'ok', since };
+  } catch (error) { return { state: 'pending', reason: `讀不到必要檢查的結果（${error.status ?? error.name}）`, since: 0 }; }
 }
 
 /** 決定要用的留言：最近一段時間整個 repo 的，加上開著的單各自的全部；同一次執行裡只補抓新的。 */
@@ -182,6 +210,7 @@ export class Store {
     // 改名的檔新舊路徑都算，symlink 指到的檔用每個名稱比對；清單不完整時當成什麼都可能改到。
     const touches = globs => globs.length > 0 && (!complete || files.some(file => [file.filename, file.previous_filename].some(path => path && namesOf(path, main ?? []).some(name => matchesAny(name, globs)))));
     const checks = config.checks_mode === 'github' ? await githubChecks(gh, { sha, base, workflowOnMain: path => this.onMain(path, mainSha) }) : null;
+    const required = config.checks_mode === 'reviewer' ? await requiredChecks(gh, { sha, base, workflowOnMain: path => this.onMain(path, mainSha) }) : null;
     // PR 改了流程檔或檢查入口時，那些檢查跑的就是它自己改過的版本，不能單獨當證據。
     const changesChecks = touches(checkPaths(config));
     if (checks?.state === 'pass' && changesChecks) checks.state = 'untrusted';
@@ -191,7 +220,7 @@ export class Store {
     const strange = await this.strangeRuns(raw.head.ref, { mainSha, sha });
     reasons.push(...strange.map(path => ({ path, why: '這個分支執行過主線沒有、或內容不同的流程檔' })));
     return {
-      number, sha, url: raw.html_url, mergeable: raw.mergeable, behindBy, checks, changesChecks,
+      number, sha, url: raw.html_url, mergeable: raw.mergeable, behindBy, checks, required, changesChecks,
       protectedFiles, protectedHits: [...opaque, ...protectedFiles], ownerReasons: reasons, labels: (raw.labels ?? []).map(({ name }) => name),
       commits: commits.map(({ sha: id, commit, parents }) => ({ sha: id, message: commit.message, merge: parents.length > 1 })),
       commitsComplete: commits.length === raw.commits,

@@ -5,7 +5,7 @@ import { chmodSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { main } from '../scripts/cloud/coordinator.mjs';
-import { LIMITS, TIMED_TICK, parseConfig } from '../scripts/cloud/lib/config.mjs';
+import { LIMITS, POLL, TIMED_TICK, parseConfig } from '../scripts/cloud/lib/config.mjs';
 import { ghFetch, GitHub } from '../scripts/cloud/lib/github.mjs';
 import { format, isCoordinator, parse } from '../scripts/cloud/lib/protocol.mjs';
 import { roleReason } from '../scripts/cloud/lib/role-lock.mjs';
@@ -146,6 +146,297 @@ test('完整檢查通過後又有新 commit：舊結果不算，不派合併，�
   assert.equal(w.dispatches().filter(({ role }) => role === 'merge').length, 0);
   for (const sha of [r.sha, pr.sha]) { w.comments = structuredClone(forced); await forceMerge(w, r, sha); }
   assert.equal(w.merges().length, 0);
+});
+
+// ── 主線的必要檢查（reviewer 模式也要看）──
+const ALL = ['checks', 'privacy / check', 'cloud-check'];
+/** 走到審查通過；要求哪些必要檢查、GitHub 的檢查結果由測試決定。 */
+const reviewed = async ({ required = ['checks'], conclusion = 'success', config = {}, before = () => {} } = {}) => {
+  const w = new World({ ...CLOUD, ...config });
+  w.required = required;
+  w.issue(7);
+  const pr = await w.implement(7, { conclusion });
+  if (required.includes('privacy / check')) w.check(pr, 'success', { name: 'privacy / check' });
+  const r = await w.startReview(7);
+  await before(w, pr, r);
+  w.review(r, 2, 'pass', { check: w.passLine(pr.sha) });
+  return { w, pr, r };
+};
+const status = (w, pr, state) => w.statuses.push({ sha: pr.sha, context: 'cloud-check', state, created_at: new Date(w.tick()).toISOString() });
+const rolesOf = w => w.dispatches().map(({ role, mode }) => (mode ? `${role}:${mode}` : role));
+const wakes = (w, pr) => w.bodies(pr.number).filter(body => body.startsWith(`CLOUD_CHECK_RETRY ${pr.sha}\n`)).length;
+const held = (w, pr) => { assert.ok(!rolesOf(w).includes('merge'), '沒有派合併'); assert.ok(!pr.labels.has('ready-to-merge'), '沒有標成可以合併'); };
+
+test('必要檢查紅了：派修正，不標成可以合併；審查前就紅了也一樣，不浪費一次審查', async () => {
+  const late = await reviewed({ before: (w, pr) => w.check(pr, 'failure') });
+  await late.w.run();
+  held(late.w, late.pr);
+  assert.deepEqual(rolesOf(late.w), ['work:new', 'review', 'work:fix']);
+  const early = new World(CLOUD);
+  early.issue(7);
+  await early.implement(7, { conclusion: 'failure' });
+  await early.run();
+  assert.deepEqual(rolesOf(early), ['work:new', 'work:fix']);
+});
+
+test('必要檢查還在跑：照樣先審查；審查通過後等它，跑完就在同一輪派合併', async () => {
+  const { w, pr } = await reviewed({ conclusion: null });
+  w.issue(8);
+  let naps = 0;
+  w.onSleep = () => { naps += 1; held(w, pr); assert.equal(w.active().length, 0, '等的時候不先開別張'); if (naps === 3) { pr.checks = []; w.check(pr, 'success'); } };
+  await w.run();
+  assert.equal(naps, 3);
+  assert.match(w.log.join('\n'), /^WAITING #7 等待：必要檢查還沒有通過：checks$/m);
+  assert.equal(only(w).role, 'merge');
+});
+
+test('必要檢查一直沒跑完：等幾次就先做別張，之後過了再合併；超過 3 小時才問擁有者', async () => {
+  const { w, pr } = await reviewed({ conclusion: null });
+  w.issue(8);
+  await w.run();
+  held(w, pr);
+  assert.equal(w.slept, POLL.everyMs * POLL.times);
+  assert.deepEqual([only(w).role, only(w).issue], ['work', 8]);
+  const slow = await reviewed({ conclusion: null });
+  await slow.w.run();
+  const later = structuredClone({ comments: slow.w.comments, now: slow.w.now });
+  slow.pr.checks = [];
+  slow.w.check(slow.pr, 'success');
+  await slow.w.run();
+  assert.equal(only(slow.w).role, 'merge');
+  Object.assign(slow.w, later);
+  slow.w.now += LIMITS.timeoutMs + 60_000;
+  slow.pr.checks = [];
+  slow.w.check(slow.pr, null);
+  await slow.w.run();
+  assert.equal(slow.w.request(7), undefined, '剛重跑的重新計時');
+  slow.w.now += LIMITS.timeoutMs + 60_000;
+  await slow.w.run();
+  assert.match(slow.w.bodies(7).join('\n'), /必要檢查超過 3 小時沒有可信的結果/);
+  held(slow.w, slow.pr);
+});
+
+test('必要檢查是 cloud-check：狀態寫得比審查慢時等它，寫好就在同一輪派合併，不必叫醒', async () => {
+  for (const required of [['cloud-check', 'privacy / check'], ALL]) {
+    const { w, pr } = await reviewed({ required });
+    let naps = 0;
+    w.onSleep = ms => { w.now += ms; naps += 1; if (naps === 2) status(w, pr, 'success'); };
+    await w.run();
+    assert.deepEqual([naps, only(w).role, wakes(w, pr)], [2, 'merge', 0], required.join());
+  }
+});
+
+test('cloud-check 還留著舊的沒過：不派修正；叫醒流程檔一次，寫好就合併', async () => {
+  for (const old of ['failure', 'pending']) {
+    const { w, pr } = await reviewed({ required: ALL, before: (world, pull) => status(world, pull, old) });
+    w.onSleep = ms => { w.now += ms; if (wakes(w, pr) && w.statuses.at(-1).state !== 'success') status(w, pr, 'success'); };
+    await w.run();
+    assert.deepEqual([wakes(w, pr), only(w).role], [1, 'merge'], old);
+    assert.ok(!rolesOf(w).includes('work:fix'));
+  }
+});
+
+test('cloud-check 一直寫不上去：只叫醒一次，之後問擁有者；回答再試就重新叫醒', async () => {
+  const { w, pr } = await reviewed({ required: ALL });
+  w.onSleep = ms => { w.now += ms; };
+  await w.run();
+  assert.equal(wakes(w, pr), 1);
+  held(w, pr);
+  assert.equal(w.request(7), undefined);
+  w.now += LIMITS.timeoutMs + 1000;
+  await w.run();
+  assert.equal(wakes(w, pr), 1);
+  assert.equal(w.request(7).kind, 'decision');
+  w.answer(7, 'retry');
+  await w.run();
+  assert.equal(wakes(w, pr), 2);
+  status(w, pr, 'success');
+  await w.run();
+  assert.equal(only(w).role, 'merge');
+});
+
+test('隔很久才輪到：先叫醒再等，不直接問擁有者；別人貼的叫醒不算', async () => {
+  const { w, pr } = await reviewed({ required: ALL });
+  w.comment(pr.number, format.checkRetry(pr.sha), 'mallory');
+  w.now += LIMITS.timeoutMs + 1000;
+  await w.run();
+  assert.equal(w.request(7), undefined);
+  assert.equal(wakes(w, pr) + w.bodies(pr.number).filter(body => body === format.checkRetry(pr.sha)).length, 2);
+  held(w, pr);
+});
+
+test('正在問要不要合併時 cloud-check 變回沒寫好：照樣叫醒流程檔，問題留著', async () => {
+  const { w, pr } = await reviewed({ required: ALL, config: { merge_mode: 'human' }, before: (world, pull) => status(world, pull, 'success') });
+  await w.run();
+  const request = w.request(7);
+  assert.equal(request.kind, 'merge');
+  status(w, pr, 'pending');
+  w.now += LIMITS.wakeMs + 1000;
+  await w.run();
+  assert.equal(wakes(w, pr), 1);
+  assert.deepEqual([w.request(7).id, w.request(7).state], [request.id, 'open']);
+});
+
+test('總管在 Actions 時叫不動流程檔：只等，不留沒用的留言', async () => {
+  const { w, pr } = await reviewed({ required: ALL, config: { coordinator: 'actions', start_mode: 'label' } });
+  w.now += LIMITS.wakeMs + 1000;
+  await w.run();
+  assert.equal(wakes(w, pr), 0);
+  assert.notEqual(w.log.at(-1), 'MERGE_PENDING');
+  held(w, pr);
+});
+
+test('讀不到必要檢查：等，不當成通過；讀得到之後照常合併', async () => {
+  const cases = {
+    '回應裡沒有清單': w => { w.required = undefined; },
+    '讀檢查被拒': w => w.failures.push({ method: 'GET', path: /check-runs$/, status: 403 }),
+    '讀狀態被拒': w => w.failures.push({ method: 'GET', path: /\/statuses$/, status: 403 }),
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const { w, pr } = await reviewed({ required: ALL });
+    status(w, pr, 'success');
+    change(w);
+    await w.run();
+    held(w, pr);
+    assert.equal(w.active().length, 0, name);
+    assert.match(w.log.join('\n'), /^WAITING #7 等待：必要檢查讀不到/m, name);
+    Object.assign(w, { required: ALL, failures: [] });
+    await w.run();
+    assert.equal(only(w).role, 'merge', name);
+  }
+});
+
+test('job 一個步驟都沒跑（GitHub 分鐘用完）：等，不派修正；有跑而失敗照樣派', async () => {
+  for (const [steps, wanted] of [[[], false], [[{ name: 'x' }], true]]) {
+    const { w, pr } = await reviewed({ before: (world, pull) => { pull.checks = []; world.check(pull, 'failure'); world.runs.at(-1).steps = steps; } });
+    await w.run();
+    held(w, pr);
+    assert.equal(rolesOf(w).includes('work:fix'), wanted);
+  }
+});
+
+test('擁有者的合併問題開著時，必要檢查暫時沒過或讀不到：問題照舊、代號不變，主線前進也不派更新', async () => {
+  const cases = {
+    'GitHub 回 500': w => w.failures.push({ method: 'GET', path: /check-runs$/, status: 500 }),
+    'GitHub 回 403': w => w.failures.push({ method: 'GET', path: /check-runs$/, status: 403 }),
+    '讀不到狀態': w => w.failures.push({ method: 'GET', path: /\/statuses$/, status: 500 }),
+    '重跑中': (w, pr) => w.check(pr, null),
+    '被取消': (w, pr) => { w.tick(); w.check(pr, 'cancelled'); },
+    'cloud-check 變成 pending': (w, pr) => status(w, pr, 'pending'),
+  };
+  for (const [name, change] of Object.entries(cases)) for (const ahead of [false, true]) for (const wait of [0, LIMITS.timeoutMs * 2]) {
+    const { w, pr } = await reviewed({ required: ALL, config: { merge_mode: 'human' }, before: (world, pull) => status(world, pull, 'success') });
+    await w.run();
+    const { id } = w.request(7);
+    const saved = { checks: [...pr.checks], statuses: [...w.statuses] };
+    if (ahead) w.land(w.otherPull());
+    w.now += wait;
+    change(w, pr);
+    const at = `${name} ahead=${ahead} wait=${wait}`;
+    for (let i = 0; i < 2; i += 1) await w.run();
+    assert.deepEqual([w.request(7).id, w.request(7).state, w.labelsOf(7).includes('needs-owner'), w.active().length], [id, 'open', true, 0], at);
+    // 這時回答同意：檢查沒過之前不放行，過了才標成可以合併。
+    w.answer(7, 'merge', { id });
+    await w.run();
+    held(w, pr);
+    w.failures = [];
+    pr.checks = saved.checks;
+    status(w, pr, 'success');
+    await w.run();
+    assert.ok(pr.labels.has('ready-to-merge'), at);
+    assert.ok(!rolesOf(w).includes('work:update'), at);
+  }
+});
+
+test('合併問題開著時必要檢查真的失敗：作廢問題，派修正', async () => {
+  const { w, pr } = await reviewed({ config: { merge_mode: 'human' } });
+  await w.run();
+  w.check(pr, 'failure');
+  await w.run();
+  assert.equal(w.request(7).state, 'void');
+  assert.equal(only(w).mode, 'fix');
+});
+
+test('必要檢查被取消、逾時、過期：等，不派修正也不放行；重跑通過就合併；超過 3 小時才問，不算失敗', async () => {
+  for (const conclusion of ['cancelled', 'timed_out', 'stale']) {
+    const { w, pr } = await reviewed({ before: (world, pull) => { world.tick(); world.check(pull, conclusion); } });
+    await w.run();
+    held(w, pr);
+    assert.deepEqual([rolesOf(w), w.active().length], [['work:new', 'review'], 0], `${conclusion}：先前的通過比較舊，不算`);
+    w.tick();
+    w.check(pr, 'success');
+    await w.run();
+    assert.equal(only(w).role, 'merge', conclusion);
+    const late = await reviewed({ before: (world, pull) => { world.tick(); world.check(pull, conclusion); } });
+    late.w.now += LIMITS.timeoutMs + 60_000;
+    await late.w.run();
+    assert.equal(late.w.slept, POLL.everyMs * POLL.times, '先重看幾次');
+    assert.match(late.w.bodies(7).join('\n'), /必要檢查超過 3 小時沒有可信的結果/);
+    assert.ok(!late.w.outcomes().some(line => line.startsWith('failed')));
+    held(late.w, late.pr);
+  }
+});
+
+test('重跑後又被取消：從那次重跑開始重新算 3 小時', async () => {
+  const { w, pr } = await reviewed({ conclusion: 'cancelled' });
+  w.now += LIMITS.timeoutMs + 60_000;
+  pr.checks = [];
+  w.check(pr, 'cancelled');
+  await w.run();
+  assert.equal(w.request(7), undefined);
+  held(w, pr);
+});
+
+test('別的 App 的同名檢查不看：失敗不派修正，通過也不算數', async () => {
+  const foreign = conclusion => (w, pr) => { w.tick(); w.check(pr, conclusion, { job: false }); pr.checks.at(-1).app = { slug: 'other-app' }; };
+  const good = await reviewed({ before: foreign('failure') });
+  await good.w.run();
+  assert.equal(only(good.w).role, 'merge');
+  const { w, pr } = await reviewed({ conclusion: 'none', before: foreign('success') });
+  await w.run();
+  held(w, pr);
+  assert.equal(w.active().length, 0);
+});
+
+test('過了 3 小時才遇到一次讀不到：先重看，讀得到就照常合併，不問擁有者', async () => {
+  const { w } = await reviewed();
+  w.now += LIMITS.timeoutMs * 2;
+  w.failures.push({ method: 'GET', path: /check-runs$/, status: 403 });
+  w.onSleep = () => { w.failures = []; };
+  await w.run();
+  assert.equal(only(w).role, 'merge');
+  assert.equal(w.request(7), undefined);
+});
+
+test('主線沒有必要檢查：沒有東西會擋，審查附的完整檢查通過就合併', async () => {
+  const { w } = await reviewed({ required: [], conclusion: 'none' });
+  await w.run();
+  assert.equal(only(w).role, 'merge');
+  assert.equal(w.slept, undefined);
+});
+
+test('標成可以合併之後必要檢查變紅：收回標籤', async () => {
+  const { w, pr } = await reviewed({ config: { merge_mode: 'human' } });
+  await w.run();
+  w.answer(7, 'merge');
+  await w.run();
+  assert.ok(pr.labels.has('ready-to-merge'));
+  w.check(pr, 'failure');
+  await w.run();
+  held(w, pr);
+});
+
+test('等必要檢查時鎖被別人接手：馬上停；硬塞的合併派工也合併不了', async () => {
+  const lost = await reviewed({ conclusion: null });
+  lost.w.onSleep = () => { lost.w.lock.lost = () => true; };
+  await lost.w.run();
+  assert.equal(lost.w.log.at(-1), 'LOCK_LOST');
+  assert.equal(lost.w.slept, POLL.everyMs);
+  for (const conclusion of [null, 'failure']) {
+    const { w, r } = await reviewed({ before: (world, pr) => { pr.checks = []; world.check(pr, conclusion); } });
+    await forceMerge(w, r);
+    assert.equal(w.merges().length, 0);
+  }
 });
 
 // ── 合併工作只合併派給它的那一個 ──

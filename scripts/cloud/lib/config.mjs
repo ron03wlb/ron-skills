@@ -19,6 +19,8 @@ export const LIMITS = {
   ackMs: 15 * 60_000,
   /** 檢查結果貼出後，等 GitHub 把它寫成狀態的時間。 */
   statusMs: 10 * 60_000,
+  /** 審查通過後，總管等這麼久還看不到 cloud-check 通過，就叫醒寫狀態的流程檔一次；平常約一分鐘內寫好。 */
+  wakeMs: 90_000,
   retroCount: 5,
   retroAgeMs: 8 * 3600_000,
 };
@@ -27,6 +29,8 @@ export const LIMITS = {
  * 它由 routine 啟動，程式擋不掉，所以派工要先替當天還沒跑的次數保留名額（decide.mjs 的 dailyFull）：一天最多派 daily - perDay 個，加上定時的不超過 daily。
  */
 export const TIMED_TICK = { everyHours: 12, perDay: 2 };
+/** 只差必要檢查就能合併時，這一輪留下來每隔多久重看一次、最多幾次：狀態寫好不會叫醒總管，直接結束要等到下一次 tick。 */
+export const POLL = { everyMs: 20_000, times: 10 };
 export const LABELS = { cloud: 'cloud', run: 'cloud-run', stop: 'cloud-stop', owner: 'needs-owner', mac: 'needs-mac', ready: 'ready-to-merge' };
 /** 雲端完整檢查寫成的 commit 狀態名稱；和 GitHub 上的 checks 不同名，兩個才能並存。 */
 export const CHECK_CONTEXT = 'cloud-check';
