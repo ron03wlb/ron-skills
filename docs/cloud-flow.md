@@ -184,7 +184,7 @@ CLOUD_USAGE <派工代號> role=<角色|tick> model=<模型> input=<n> cache_rea
 3. 在必要檢查**加上** `cloud-check`，來源一定要指定 GitHub Actions（app id 15368）。沒指定的話，任何拿得到擁有者權限的程式，包括本機的 `gh`，都能直接寫一個通過的狀態。
 4. 重讀一次，確認 `cloud-check`、`checks`、`privacy / check` 三項的 `app_id` 都是 15368：`gh api repos/<owner>/<repo>/branches/main/protection/required_status_checks --jq .checks`。
 5. 用一個還沒檢查的 PR 確認真的不能合併，再**只拿掉** `checks`，保留 `privacy / check`。
-6. 最後才用另一個 PR 拿掉 `checks.yml` 的 `pull_request` 觸發。`ci/**` 和手動觸發留著，下面退回時要用。
+6. 最後才用另一個 PR 拿掉 `checks.yml` 的 `pull_request` 觸發。這個 PR 自己就不會有 `checks` 結果，所以第 5 步一定要先做完，不然它永遠合併不了。`main`、每天的排程、`ci/**` 和手動觸發留著，下面退回時要用。
 
 ### 換必要檢查之前的實測
 
@@ -241,7 +241,7 @@ gh api -X DELETE $R/issues/comments/$C; gh api -X DELETE $R/issues/comments/$A; 
 - **流程還能跑，只是停著**：原因已經排除，或停下的原因和這個 PR 無關時，拿掉 `cloud-stop`（總管掛上的要先回答 `resume`，不然會再掛上），申請檢查，合併，需要時再掛回去。拿掉的期間總管也會派別的 `cloud` 單，不想讓它派就先拿掉那些單的 `cloud`。
 - **檢查、寫狀態的步驟或雲端本身壞了**：暫時換回 GitHub 的檢查。
   1. 備份保護規則，在必要檢查加回 `checks`（app id 15368），確認之後才拿掉 `cloud-check`。`privacy / check` 和其他規則都不動。
-  2. 在 GitHub 上對 PR 最新的 commit 跑一次完整檢查：`git push origin <commit>:refs/heads/ci/<名稱>`。它會在同一個 commit 留下 `checks` 結果。
+  2. PR 上不會自動跑 `checks`，要在 GitHub 上對 PR 最新的 commit 跑一次完整檢查：`git push origin <commit>:refs/heads/ci/<名稱>`。它會在同一個 commit 留下 `checks` 結果。
   3. 通過後照常合併，刪掉那條 `ci/` 分支。
   4. 確認雲端檢查好了，再照上面的第 3 到第 5 步換回 `cloud-check`。
 
@@ -502,7 +502,12 @@ C=<換設定的 commit>
 git fetch origin
 git switch -c issue/cloud-settings-revert origin/main
 git diff $C $C^ -- .github/cloud-flow.json tests/cloud-session.test.mjs | git apply --3way --index
+# 總管在 GitHub Actions 時要讀 PR 上的 checks：把 checks.yml 的 pull_request 觸發也加回來
+P=<拿掉 pull_request 觸發的 commit>
+git diff $P $P^ -- .github/workflows/checks.yml tests/ci-workflow-jobs.test.mjs | git apply --3way --index
 ```
+
+少了後半段，雲端流程的 PR 永遠等不到 `checks`，每張都會停下來問擁有者。`$P` 用 `git log --format='%h %s' -- .github/workflows/checks.yml` 找。
 
 ron-skills 換設定的 PR（#1126）是用 merge commit 合併的，所以 `$C` 就是裡面的 `7f76832c`，同一個 PR 的修正會留著。用 squash 合併的 PR 沒有這個單獨的 commit，不能這樣退。不要用 `git revert` 退整個 commit：文件後來又改過，會衝突。文件留著，README 的「目前是雲端」順手改掉。
 
@@ -514,7 +519,7 @@ GitHub Actions 恢復時用。總管在雲端時用擁有者帳號寫紀錄，�
 
 1. 在總開關加 `cloud-stop`，再關掉定時 routine。
 2. 等進行中的工作結束：每則 `CLOUD_DISPATCH` 之後都有同代號的 `CLOUD_SETTLED`。最後一個工作可能沒人收尾；從它的 session 連結看，確定已經停了就可以往下。
-3. 用 PR 把 `coordinator` 改回 `actions`、`checks_mode` 改回 `github`（做法見「[一步改回](#一步改回)」），合併後 `gh variable delete CLOUD_FLOW`，不然 GitHub 上的總管不會跑。
+3. 用 PR 把 `coordinator` 改回 `actions`、`checks_mode` 改回 `github`，並加回 `checks.yml` 的 `pull_request` 觸發（做法見「[一步改回](#一步改回)」），合併後 `gh variable delete CLOUD_FLOW`，不然 GitHub 上的總管不會跑。
 4. 逐張處理還開著的 `cloud` 單，只要符合一項就要處理：最近一則認領是 `認領：cloud／issue-<單號>`，或遠端還有 `cloud/issue-<單號>` 分支（`git ls-remote --heads origin 'cloud/issue-*'` 列得出來，工作失敗時認領可能已經放開）：
    - **有分支、沒有 PR**：先刪掉那條分支，再做下一項。不刪的話，新的工作會從舊 commit 接著做，開出來的 PR 又要人處理，白花一次派工。
    - **沒有 PR**：拿掉負責人、`cloud-run` 和 `needs-owner`，再留言一行 `釋放：cloud／issue-<單號>`。只拿掉負責人不算處理好。

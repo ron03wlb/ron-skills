@@ -985,7 +985,7 @@ test('workflow 的 pull_request 觸發有條件（PR 可能沒有 run）：不�
   assert.equal(last(result), `LANDED 40 ${prs()[0].mergeCommit.oid}`);
 });
 
-test('runsOnEveryPr：只認不帶條件的 pull_request；本 repo 的 checks.yml 這類寫法是 true', () => {
+test('runsOnEveryPr：只認不帶條件的 pull_request；沒有這個觸發時是 false', () => {
   assert.equal(runsOnEveryPr(EVERY_PR), true);
   assert.equal(runsOnEveryPr('on:\n  pull_request:\n    # 註解\n  push:\n'), true);
   assert.equal(runsOnEveryPr('on:\n  pull_request:\n    branches: [main]\n'), false);
