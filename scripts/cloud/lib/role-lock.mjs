@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
 export const roleFile = () => join(homedir(), '.cloud-flow', 'role.json');
-/** 接手的派工 { id, role, issue, pr, sha, session, files }；沒接手過時 null，讀不懂時 role 是 null（當成什麼都不准改）。 */
+/** 接手的派工 { id, role, issue, pr, sha, mode, session, files }；沒接手過時 null，讀不懂時 role 是 null（當成什麼都不准改）。 */
 export function readRole() {
   let text;
   try { text = readFileSync(roleFile(), 'utf8'); } catch { return null; }

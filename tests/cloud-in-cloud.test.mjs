@@ -626,11 +626,22 @@ const busyDay = (w, { started = 0, ticks = 0, day = '20261228' } = {}) => {
 /** 今天總共啟動了幾個雲端 session：派工加定時總管。 */
 const startedToday = w => w.dispatches().length + w.bodies(CONTROL).filter(parse.tick).length;
 
-test('每日上限：替還沒跑的定時總管保留名額', async () => {
-  const left = LIMITS.daily - TIMED_TICK.perDay;
+/** 已經做完並通過的每日主線檢查。 */
+const mainChecked = w => {
+  const d = { id: 'd-20261228-000000cc', role: 'main', issue: CONTROL, sha: w.mainSha };
+  w.comment(CONTROL, format.dispatch(d));
+  w.ack(d, 90);
+  w.say(CONTROL, `${format.mainChecked(d.id, d.sha, { drill: false, session: session(90) })}\n\n${w.passLine(d.sha)}`);
+  w.comment(CONTROL, format.settled(d.id, 'ok', 'main-pass'));
+};
+
+test('每日上限：替還沒跑的定時總管和每日主線檢查保留名額', async () => {
+  const left = LIMITS.daily - TIMED_TICK.perDay - 1;
   for (const [day, goes] of [[{ started: left - 1 }, true], [{ started: left }, false], [{ started: left, ticks: 1 }, false], [{ started: left - 1, ticks: 1 }, true], [{ started: left - 1, ticks: TIMED_TICK.perDay }, true], [{ started: left, ticks: TIMED_TICK.perDay }, false]]) {
     const w = new World(CLOUD);
     busyDay(w, day);
+    // 定時總管跑過的話，每日主線檢查也做完了。
+    if (day.ticks) mainChecked(w);
     w.issue(7);
     await w.run();
     assert.equal(w.active().length, goes ? 1 : 0, JSON.stringify(day));
@@ -644,8 +655,13 @@ test('一整天一直有事做：派工加定時總管，總數不超過 10；�
     for (let round = 0; round < 32; round += 1) {
       if (at.includes(round)) { if (w.lock) w.lock.busy = busy; await w.run('tick', '--timed'); w.lock.busy = false; }
       await w.run();
-      for (const d of w.active()) { w.ack(d, 60 + round); w.result(d, 60 + round, 'owner'); }
+      for (const d of w.active()) {
+        w.ack(d, 60 + round);
+        if (d.role === 'main') w.say(CONTROL, `${format.mainChecked(d.id, d.sha, { drill: false, session: session(60 + round) })}\n\n${w.passLine(d.sha)}`);
+        else w.result(d, 60 + round, 'owner');
+      }
     }
+    assert.equal(w.dispatches().filter(({ role }) => role === 'main').length, 1);
     assert.equal(startedToday(w), LIMITS.daily, `定時在第 ${at} 輪，占著 ${busy}`);
   }
 });
@@ -661,7 +677,7 @@ test('定時總管拿不到鎖也留紀錄並計數；接力的 tick 拿不到�
 
 test('派工留言寫好後重讀，發現名額已滿：收回，不啟動', async () => {
   const w = new World(CLOUD);
-  busyDay(w, { started: LIMITS.daily - TIMED_TICK.perDay - 1 });
+  busyDay(w, { started: LIMITS.daily - TIMED_TICK.perDay - 2 });
   w.issue(7);
   w.onComment = entry => { if (parse.dispatch(entry.body)) { w.onComment = undefined; busyDay(w, { started: 1, day: '20261229' }); } };
   await w.run();

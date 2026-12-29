@@ -1,6 +1,7 @@
 // 總管的判斷：輸入 Store.load() 的狀態，輸出下一個動作。純函式，不呼叫 GitHub；每做完一個動作就重讀狀態再問一次。
 import { LABELS, LIMITS, TIMED_TICK, taipeiMidnight } from './config.mjs';
-import { ON_CONTROL, checkPassed, codeMatches, format as lineOf, isCloudSession, isCoordinator, isOwner, isWorker, parse, requestId, reviewCode } from './protocol.mjs';
+import { drillReasons, mainDue, mainPending, mainResult, mainTroubles, unreported } from './main-check.mjs';
+import { ON_CONTROL, checkPassed, codeMatches, drillAllowed, format as lineOf, isCloudSession, isCoordinator, isOwner, isWorker, parse, requestId, reviewCode } from './protocol.mjs';
 
 const after = (a, b) => a.at > b.at || (a.at === b.at && a.id > b.id);
 
@@ -15,7 +16,7 @@ export function history(state) {
   const workers = mine.filter(comment => isWorker(comment, { owner, startMode: state.config.start_mode }));
   const pick = (list, parser) => list.flatMap(comment => { const value = parser(comment.body); return value ? [{ ...value, comment }] : []; });
   // 派工留言所在的單就是它寫的那張，搬到別張的不算。
-  const dispatches = pick(bot, parse.dispatch).filter(d => d.issue === d.comment.number);
+  const dispatches = pick(bot, parse.dispatch).filter(d => d.issue === d.comment.number && drillAllowed(d, d.comment));
   const settled = new Map(pick(bot, parse.settled).map(item => [item.id, item]));
   const acks = pick(workers, parse.ack);
   const results = pick(workers, parse.result);
@@ -39,6 +40,8 @@ export function history(state) {
     answers: pick(mine, parse.answer),
     reviews: pick(workers, parse.review),
     checked: pick(mine.filter(comment => isCloudSession(comment, owner)), parse.checked),
+    mainChecked: pick(mine.filter(comment => isCloudSession(comment, owner)), parse.mainChecked),
+    mainIssues: pick(bot, parse.mainIssue).filter(item => item.comment.number === state.control.number),
     retroRequests: pick(bot, parse.retroRequest).filter(item => item.comment.number === state.control.number),
     done: pick(bot, parse.done),
     ticks: pick(bot, parse.tick).filter(item => item.comment.number === state.control.number),
@@ -179,6 +182,11 @@ export function evaluate(state, h, d, secret) {
   if (!ON_CONTROL.includes(d.role) && !issue) return { outcome: 'cancelled', reason: 'issue-left' };
   // 只跑檢查的工作：貼出結果就做完了，沒過也算做完；結果本身由狀態擋。
   if (d.role === 'check' && h.checked.some(item => item.comment.number === d.pr && item.sha === d.sha && d.live(item))) return { outcome: 'ok', reason: 'checked' };
+  // 每日主線檢查：貼出結果就做完了，沒過也算做完，要不要停由 mainTroubles 決定；沒有跑到檢查才算這次派工失敗。
+  if (d.role === 'main') {
+    const result = mainResult(d, h);
+    if (result) return result.state === 'none' ? { outcome: 'failed', reason: d.mode === 'drill' ? 'drill-not-run' : 'main-not-run' } : { outcome: 'ok', reason: d.mode === 'drill' ? `drill-${result.state}` : `main-${result.state}` };
+  }
   const pr = state.prs.get(d.issue);
   if (d.role === 'review') {
     const verdict = verdictOf(state, h, d, secret);
@@ -196,7 +204,7 @@ export function evaluate(state, h, d, secret) {
   if (d.result) {
     if (d.result.outcome === 'blocked') return { outcome: 'failed', reason: 'blocked' };
     if (d.result.outcome === 'owner') return ON_CONTROL.includes(d.role) ? { outcome: 'failed', reason: 'blocked' } : { outcome: 'owner', reason: 'question' };
-    if (d.role === 'review' || d.role === 'check') return { outcome: 'failed', reason: 'no-verdict' };
+    if (['review', 'check', 'main'].includes(d.role)) return { outcome: 'failed', reason: 'no-verdict' };
     if (d.role === 'work') {
       if (d.taint || d.result.comment.edited) return { outcome: 'failed', reason: d.taint ?? 'edited' };
       if (!pr) return { outcome: 'failed', reason: 'no-pr' };
@@ -219,14 +227,24 @@ const failedStreak = settled => settled.length - 1 - settled.findLastIndex(({ ou
 
 /** 整條要不要停：原因代號，不必停時 null。擁有者回答 resume 之前的紀錄不再算。 */
 export function stopReason(state, h) {
-  const resumed = h.answered.filter(item => item.comment.number === state.control.number && item.kind === 'stop' && item.option === 'resume').at(-1);
+  const { number } = state.control;
+  const resumes = h.answered.filter(item => item.comment.number === number).map((item, round) => ({ ...item, round })).filter(item => item.kind === 'stop' && item.option === 'resume');
+  // 回答演練的那一次只解除演練：真的問題照舊要另外回答。
+  const forDrill = item => drillReasons(h).some(reason => requestId([number, 'stop', null, reason, item.round]) === item.id);
+  const resumed = resumes.findLast(item => !forDrill(item));
   const fresh = item => !resumed || after(item.comment, resumed.comment);
   if (h.auditBad.some(fresh)) return `main-unverified ${h.auditBad.filter(fresh).at(-1).sha}`;
-  const outcomes = h.dispatches.flatMap(d => (d.settled && fresh(d.settled) ? [{ ...d.settled, role: d.role }] : [])).sort((a, b) => (after(a.comment, b.comment) ? 1 : -1));
+  const troubles = mainTroubles(state, h);
+  const real = troubles.find(item => item.kind !== 'drill' && fresh(item));
+  // 演練自己的成敗不算進連續失敗，也不當成啟動被拒。
+  const outcomes = h.dispatches.flatMap(d => (d.mode !== 'drill' && d.settled && fresh(d.settled) ? [{ ...d.settled, role: d.role }] : [])).sort((a, b) => (after(a.comment, b.comment) ? 1 : -1));
   const refused = outcomes.findLast(item => item.reason.startsWith('refused-'));
   if (refused) return `start-${refused.reason}`;
+  if (real) return real.reason;
   // 檢查工作貼得出結果就是 ok，不代表別的工作好了：不能把連續失敗歸零。它自己失敗照樣算。
-  return failedStreak(outcomes.filter(item => ['ok', 'owner', 'failed'].includes(item.outcome) && !(item.role === 'check' && item.outcome === 'ok'))) >= LIMITS.consecutiveFailures ? `failures-${LIMITS.consecutiveFailures}` : null;
+  if (failedStreak(outcomes.filter(item => ['ok', 'owner', 'failed'].includes(item.outcome) && !(['check', 'main'].includes(item.role) && item.outcome === 'ok'))) >= LIMITS.consecutiveFailures) return `failures-${LIMITS.consecutiveFailures}`;
+  // 演練排最後：同時有真的問題時，顯示的一定是真的那個。
+  return troubles.find(item => item.kind === 'drill' && (!resumes.length || after(item.comment, resumes.at(-1).comment)))?.reason ?? null;
 }
 
 /** 該停而停止標籤、請求留言或 needs-owner 還沒到位時的動作；都到位或不必停時 null。 */
@@ -244,9 +262,9 @@ function stopStep(state, h) {
 const today = (state, list) => list.filter(item => item.comment.at >= taipeiMidnight(state.now)).length;
 /** 今天啟動了幾個雲端工作：派工加定時總管；改回 actions 後，雲端期間啟動的也算。 */
 export const startedToday = (state, h) => today(state, [...h.dispatches, ...h.ticks, ...h.left.dispatches, ...h.left.ticks]);
-/** 今天還不能再啟動 more 個：總管在雲端時，先替今天還沒跑的定時總管保留名額。 */
+/** 今天還不能再啟動 more 個：總管在雲端時，先替今天還沒跑的定時總管和每日主線檢查保留名額。 */
 export function dailyFull(state, h, more = 1) {
-  const reserved = state.config.coordinator === 'cloud' ? Math.max(0, TIMED_TICK.perDay - today(state, h.ticks)) : 0;
+  const reserved = state.config.coordinator === 'cloud' ? Math.max(0, TIMED_TICK.perDay - today(state, h.ticks)) + (mainPending(state, h) ? 1 : 0) : 0;
   return startedToday(state, h) + reserved + more > LIMITS.daily;
 }
 
@@ -528,6 +546,9 @@ export function decide(state, { secret, merger = 'job', refused = new Set(), pat
   const stopped = state.control.labels.includes(LABELS.stop);
   const stop = stopStep(state, h);
   if (stop) return { action: stop, notes };
+  // 先停下、問好了，才開單：開到一半中斷也不會繼續派工。
+  const report = unreported(state, h);
+  if (report) return { action: { type: 'main-issue', issue: state.control.number, id: report.dispatch.id, report }, notes };
 
   const requested = retroRequested(h);
   if (requested) notes.push('擁有者要求的回顧已記下，還沒啟動');
@@ -557,8 +578,10 @@ export function decide(state, { secret, merger = 'job', refused = new Set(), pat
   const candidates = steps.filter(step => step.type === 'dispatch');
   if (requested && !retroCandidates(state).length) return { action: { type: 'retro-empty', issue: state.control.number, id: requested.comment.id, run: requested.run }, notes };
   if (requested || retroDue(state, h)) candidates.push(dispatch(state.control.number, 'retro'));
+  // 用的是替它保留的那個名額，排在所有派工之前。
+  if (mainDue(state, h) && !dailyFull(state, h, 0)) return { action: dispatch(state.control.number, 'main', { sha: state.mainSha }), notes };
   if (!candidates.length) return { action: null, notes };
-  if (dailyFull(state, h)) { notes.push(`今天已啟動 ${startedToday(state, h)} 個，加上保留給定時總管的，到每日上限 ${LIMITS.daily} 個`); return { action: null, notes }; }
+  if (dailyFull(state, h)) { notes.push(`今天已啟動 ${startedToday(state, h)} 個，加上保留給定時總管和每日主線檢查的，到每日上限 ${LIMITS.daily} 個`); return { action: null, notes }; }
   candidates.sort((a, b) => rank(state, h, a) - rank(state, h, b) || a.issue - b.issue);
   return { action: candidates[0], notes };
 }

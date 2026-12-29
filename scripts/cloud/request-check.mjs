@@ -6,7 +6,7 @@
 // 有結果但狀態 10 分鐘還沒寫上去時，在 PR 留一則 CLOUD_CHECK_RETRY 叫醒寫狀態的流程檔一次；再 10 分鐘還是沒有就停下。先前的通過已經失效（狀態是 pending 或 failure）時重派一次。
 // 和其他雲端工作共用同時 1 個、每日上限與 `cloud-stop`，不能放寬。
 // stdout 最後一行。exit 0：`CHECK_REQUESTED <pr> <sha> <d-…>`、`CHECK_RUNNING <d-…>`、`CHECK_REPORTED <success|failure> <連結>`（狀態也寫好了）、`CHECK_WRITING <連結>`（有結果，等 GitHub 寫狀態）、`CHECK_BUSY <正在做的工作>`（等一下再跑一次）；
-//   exit 3，要先處理原因：`CHECK_STOPPED <原因>`、`CHECK_LIMIT <今天啟動幾個>`（另外替定時總管保留名額，不到 10 也可能到上限）、`CHECK_BEHIND <落後幾個 commit>`（先合入主線）、`CHECK_NOT_WRITTEN <連結> <原因>`、`CHECK_NO_RESULT <d-…> <結案> <原因>`（上一次派工結束卻沒有結果，不自動重派）、`CHECK_NOT_HERE <原因>`；1 讀寫失敗；2 用法錯誤。
+//   exit 3，要先處理原因：`CHECK_STOPPED <原因>`、`CHECK_LIMIT <今天啟動幾個>`（另外替定時總管和每日主線檢查保留名額，不到 10 也可能到上限）、`CHECK_BEHIND <落後幾個 commit>`（先合入主線）、`CHECK_NOT_WRITTEN <連結> <原因>`、`CHECK_NO_RESULT <d-…> <結案> <原因>`（上一次派工結束卻沒有結果，不自動重派）、`CHECK_NOT_HERE <原因>`；1 讀寫失敗；2 用法錯誤。
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Coordinator, loadConfig } from './coordinator.mjs';

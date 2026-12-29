@@ -1,7 +1,7 @@
 // 雲端工作自己用的三支：session.mjs（接手與回報）、verify.mjs（審查跑完整檢查）、claude-hook-protected.mjs（擋保護檔案）。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,7 @@ import { dispatchBody } from '../scripts/cloud/lib/render.mjs';
 import { sessionUsage, usageLines } from '../scripts/cloud/lib/usage.mjs';
 import { currentDispatch } from '../scripts/cloud/session.mjs';
 import { mergeReport, redact, scrub } from '../scripts/cloud/lib/public.mjs';
-import { INSTALL_TIMEOUT_MS, REAPER, checkEnv, conclude, installTools, prepareTools, unexpectedSkips, usablePath, verify } from '../scripts/cloud/verify.mjs';
+import { INSTALL_TIMEOUT_MS, REAPER, checkEnv, conclude, installTools, prepareTools, unexpectedSkips, usablePath, main as verifyMain, verify } from '../scripts/cloud/verify.mjs';
 import { env, git, write } from './helpers/git-fixture.mjs';
 
 const HOOK = fileURLToPath(new URL('../scripts/cloud/claude-hook-protected.mjs', import.meta.url));
@@ -167,6 +167,36 @@ test('session checked：只有接手檢查派工的 session、對著派工的 PR
   const sent = as('check')();
   assert.deepEqual([sent.status, sent.stdout.trim()], [0, `CHECKED ${ID} ${SHA} fail`]);
   assert.deepEqual([posted().path, parse.checked(posted().body)], ['repos/{owner}/{repo}/issues/9/comments', { id: ID, sha: SHA, session: URL_A }]);
+});
+
+test('session main-checked：結果貼在總開關；演練和平常的不能混用；演練的派工不是擁有者在本機寫的就停下', () => {
+  const flow = join(temp, 'own/.github/cloud-flow.json');
+  const before = readFileSync(flow, 'utf8');
+  writeFileSync(flow, JSON.stringify({ ...JSON.parse(before), coordinator: 'cloud', checks_mode: 'reviewer' }));
+  try {
+    const acme = { login: 'acme', type: 'User' };
+    const at = { start: '2026-12-28T00:00:00Z', end: '2026-12-28T00:01:00Z' };
+    const file = (result, sha = SHA) => { const path = join(temp, `main-${result}-${sha[0]}.txt`); writeFileSync(path, format.check({ sha, result, exit: 1, ...at })); return path; };
+    const as = (mode, role = 'main', extra = {}) => {
+      const HOME = newHome();
+      seed({ ...extra, user: acme, body: dispatchBody({ id: ID, role, issue: 7, pr: null, sha: SHA, mode, protected: false, files: [] }) });
+      return { start: run(['start', '7'], { HOME }), send: (path, { n = '7', sha = SHA } = {}) => run(['main-checked', n, ID, sha, '--check-file', path], { HOME }) };
+    };
+    for (const [mode, result, wrong] of [[null, 'fail', 'drill-fail'], ['drill', 'drill-fail', 'pass']]) {
+      const { start, send } = as(mode);
+      assert.equal(start.stdout.trim(), `CLOUD_SESSION ${ID} role=main issue=7 pr=- sha=${SHA} mode=${mode ?? '-'} protected=no`);
+      assert.equal(send(file(wrong)).status, 2, `${mode} 不收 ${wrong}`);
+      assert.equal(send(file(result, 'b'.repeat(40))).status, 2, '別的 commit');
+      for (const other of [{ n: '8' }, { sha: 'b'.repeat(40) }]) assert.equal(send(file(result), other).status, 4);
+      assert.equal(parse.mainChecked(posted().body), undefined, '什麼都沒貼');
+      assert.equal(send(file(result)).stdout.trim(), `CHECKED ${ID} ${SHA} ${result}`);
+      const { check, ...rest } = parse.mainChecked(posted().body);
+      assert.deepEqual([rest, check.result, /【演練】/.test(posted().body)], [{ id: ID, sha: SHA, drill: mode === 'drill', session: URL_A }, result, mode === 'drill']);
+      assert.equal(posted().path, 'repos/{owner}/{repo}/issues/7/comments');
+    }
+    assert.equal(as(null, 'check').send(file('fail')).status, 4, '別的角色');
+    assert.equal(as('drill', 'main', APP).start.stdout.trim(), `STOP drill-not-from-owner ${ID}`);
+  } finally { writeFileSync(flow, before); }
 });
 
 // ── 用量 ──
@@ -451,6 +481,30 @@ test('verify：在乾淨 clone 跑指定的 SHA，結果照實寫，指令取自
   for (const item of [fail, dirty, slow, moved, wrong, other]) assert.notEqual(parse.check(format.check(item)).result, 'pass');
 });
 
+test('verify main：只檢查主線上的 commit；演練抓得到放進去的失敗，不動來源，任何情況都不是通過', async () => {
+  const repo = (name, script, tests = true) => {
+    const dir = join(temp, name);
+    git(temp, 'init', '-q', '-b', 'main', dir);
+    write(dir, { 'check.sh': script, '.github/cloud-flow.json': config(['sh', 'check.sh']), ...(tests ? { 'tests/a.test.mjs': "import { test } from 'node:test';\ntest('甲', () => {});\n" } : {}) });
+    git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'main');
+    return { origin: dir, sha: git(dir, 'rev-parse', 'HEAD') };
+  };
+  const honest = repo('drill-honest', 'node --test tests/*.test.mjs && echo "CHECK_PASS x"\n');
+  const blind = repo('drill-blind', 'echo "CHECK_PASS x"\n');
+  const broken = repo('drill-broken', 'echo 別的問題\nexit 1\n');
+  const bare = repo('drill-bare', 'echo "CHECK_PASS x"\n', false);
+  const of = ({ origin: from, sha }, extra = {}) => verify({ pr: null, sha, user, origin: from, env, ...extra });
+  const [real, off, caught, missed, other, none, wrong] = await Promise.all([of(honest), of({ origin, sha: shas.pass }), of(honest, { drill: true }), of(blind, { drill: true }), of(broken, { drill: true }), of(bare, { drill: true }), of(honest, { drill: true, user: 'nobody-here' })]);
+  assert.deepEqual([real.result, real.line, real.sha], ['pass', 'CHECK_PASS x', honest.sha]);
+  assert.deepEqual([off.result, off.note], ['sha-mismatch', '這個 commit 不在主線上'], 'PR 的 commit 不行');
+  assert.deepEqual([caught, missed, other, none, wrong].map(({ result }) => result), ['drill-fail', 'drill-missed', 'drill-missed', 'drill-setup-failed', 'drill-wrong-user']);
+  for (const item of [caught, missed, other, none, wrong]) assert.match(format.check(item), / result=drill-\S+ .* line=-$/);
+  assert.equal(git(honest.origin, 'status', '--porcelain'), '');
+  assert.equal(git(honest.origin, 'rev-parse', 'main'), honest.sha);
+  await assert.rejects(verify({ pr: 1, sha: shas.pass, drill: true, user, origin, env }), /演練只能用在主線檢查/);
+  for (const args of [['1', SHA, '--drill'], ['main', 'x'], ['main'], ['HEAD', SHA]]) assert.equal(await verifyMain(args), 2, args.join(' '));
+});
+
 test('verify：check_requires 缺任何一個就不是通過', async () => {
   const real = readFileSync(join(origin, '.github/cloud-flow.json'), 'utf8');
   const outcome = async tools => {
@@ -505,6 +559,28 @@ test('自己裝工具：只在雲端工作裡、是 root、程式寫死的清單
     assert.deepEqual([options.cwd, options.stdio, options.killSignal, options.env.GITHUB_TOKEN, options.env.APT_CONFIG, options.env.https_proxy], ['/', 'ignore', 'SIGKILL', undefined, undefined, 'http://proxy']);
     assert.ok(!options.env.PATH.includes('evil'));
     assert.ok(options.timeout > 0 && options.timeout <= INSTALL_TIMEOUT_MS);
+  }
+});
+test('自己裝工具：verify 沒有另外指定時真的會裝，裝好照常檢查；不是 root 時不裝', async () => {
+  const from = join(temp, 'install-origin');
+  git(temp, 'init', '-q', '-b', 'main', from);
+  write(from, { 'check.sh': 'echo "CHECK_PASS x"\n', '.github/cloud-flow.json': JSON.stringify({ ...JSON.parse(config(['sh', 'check.sh'])), check_requires: ['sh', 'zsh'] }) });
+  git(from, 'add', '-A'); git(from, 'commit', '-qm', 'main');
+  const sha = git(from, 'rev-parse', 'HEAD');
+  for (const [uid, result, commands] of [[0, 'pass', ['update', 'install']], [1000, 'missing-tool', []]]) {
+    // PATH 只有 sh，zsh 要等假的安裝放進去才有。
+    const tools = join(temp, `install-tools-${uid}`);
+    mkdirSync(tools);
+    symlinkSync('/bin/sh', join(tools, 'sh'));
+    const calls = [];
+    const fake = (command, args) => {
+      calls.push([command, args.find(arg => ['update', 'install'].includes(arg))]);
+      if (args.includes('install')) symlinkSync('/bin/sh', join(tools, 'zsh'));
+      return { status: 0 };
+    };
+    const outcome = await verify({ pr: null, sha, user, origin: from, env: { ...env, CLAUDE_CODE_REMOTE: 'true', GITHUB_ACTIONS: undefined, PATH: tools }, uid, run: fake });
+    assert.equal(outcome.result, result, outcome.note);
+    assert.deepEqual(calls, commands.map(name => ['apt-get', name]));
   }
 });
 test('自己裝工具：更新和安裝共用一個時限，用完就不再試', () => {

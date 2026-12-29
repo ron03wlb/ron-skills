@@ -22,9 +22,10 @@ import { currentStatus } from './lib/check-evidence.mjs';
 import { LABELS, POLL, parseConfig } from './lib/config.mjs';
 import { GitHub, HttpError, ghFetch } from './lib/github.mjs';
 import { Lock } from './lib/lock.mjs';
+import { lastMainPass } from './lib/main-check.mjs';
 import { cloudHeld, dailyFull, decide, history, mergeStep } from './lib/decide.mjs';
 import { ON_CONTROL, format, newDispatchId } from './lib/protocol.mjs';
-import { checkRetryBody, dispatchBody, questionParts, readyBody, requestBody, settledBody, voidBody } from './lib/render.mjs';
+import { MAIN_TITLES, checkRetryBody, dispatchBody, mainIssueBody, questionParts, readyBody, requestBody, settledBody, voidBody } from './lib/render.mjs';
 import { scrub } from './lib/public.mjs';
 import { readRole } from './lib/role-lock.mjs';
 import { sessionUsage, usageLines } from './lib/usage.mjs';
@@ -219,6 +220,22 @@ export class Coordinator {
     this.log(`ACTION mac-issue #${issue} → #${created.number}`);
   }
 
+  /** 主線檢查沒過、沒有跑到或演練完：開一張單；同類的單還開著就補一則留言。總開關上的紀錄最後才寫，中斷時下一次會接著補。 */
+  async mainIssue({ issue, report }, state) {
+    const { gh } = this;
+    const h = history(state);
+    const title = MAIN_TITLES[report.kind];
+    const body = mainIssueBody(report, { control: issue, lastPass: lastMainPass(h, report.dispatch) });
+    const mine = raw => raw?.state === 'open' && !raw.pull_request && raw.title === title && raw.user.login === state.owner;
+    // 開過的編號記在總開關；另外照標題找一次，補上開了單、還沒來得及記下的。
+    let found = (await gh.list('/issues?state=open&labels=needs-triage')).find(mine);
+    for (const { issue: number } of found ? [] : h.mainIssues.toReversed()) { const raw = await gh.find(`/issues/${number}`); if (mine(raw)) { found = raw; break; } }
+    if (found) await gh.comment(found.number, body);
+    else found = await gh.request('POST', '/issues', { title, body, labels: ['needs-triage'] });
+    await gh.comment(issue, `${format.mainIssue(report.dispatch.id, found.number)}\n\n${title}：#${found.number}`);
+    this.log(`ACTION main-issue ${report.kind} #${found.number} ${report.dispatch.sha}`);
+  }
+
   async done({ issue, pr }, state) {
     // 先關單再留完成紀錄：中斷時由已關閉單的收尾接著做，不會把做完的單再派一次。
     if (state.issues.some(({ number }) => number === issue)) await this.gh.request('PATCH', `/issues/${issue}`, { state: 'closed', state_reason: 'completed' });
@@ -383,7 +400,7 @@ async function inCloud(coordinator, { command, timed, lock, session, sleep, env 
 
 const HANDLERS = {
   settle: 'settle', claim: 'claim', dispatch: 'dispatch', request: 'request', 'label-owner': 'labelOwner', void: 'void', stop: 'stop',
-  answer: 'answer', unlabel: 'unlabel', 'mac-issue': 'macIssue', done: 'done', tidy: 'tidy', 'retro-empty': 'retroEmpty', merge: 'merge', ready: 'ready', unready: 'unready', 'wake-status': 'wakeStatus',
+  answer: 'answer', unlabel: 'unlabel', 'mac-issue': 'macIssue', 'main-issue': 'mainIssue', done: 'done', tidy: 'tidy', 'retro-empty': 'retroEmpty', merge: 'merge', ready: 'ready', unready: 'unready', 'wake-status': 'wakeStatus',
 };
 
 /** 各自能跑的指令；設定的 coordinator 不是自己時什麼都不做。 */

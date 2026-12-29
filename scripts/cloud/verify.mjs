@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // 審查工作跑完整檢查：在全新的 clone 取得 PR head，核對 SHA 與工作樹，跑設定檔的 check_command，再核對一次，最後印一行 CLOUD_CHECK。
 // 用法：node scripts/cloud/verify.mjs <pr> <sha> [--user <帳號，預設 ubuntu>] [--out <檔>] [--timeout-minutes <n>]
+//       node scripts/cloud/verify.mjs main <sha> [--drill] [同上的旗標]     每日主線檢查：只檢查主線上的這個 commit，不取 PR；其他規則相同
+//   --drill  演練：取出之後在 clone 的 tests/ 放一個一定會失敗的測試，再跑完整檢查，證明抓得到。結果一律是 `drill-…`，不會是 pass，exit 也不會是 0：
+//     drill-fail（檢查沒過，而且紀錄裡有那個測試）、drill-missed（沒抓到它）、drill-timeout、drill-setup-failed…。line 固定是 -。
 //   設定讀 main 上的 .github/cloud-flow.json，不讀 PR 的版本；指令照 check_command 原樣跑，不加略過參數，也清掉會改變檢查範圍的環境變數與雲端 session 自己的變數，讓環境和 GitHub 上的檢查一致。
 //   目前是 root 時以 runuser 換成 --user 跑（root 會讓權限相關的測試失準）；目前就是 --user 時直接跑；其他帳號不跑。
 //   check_requires 缺的工具，在雲端工作裡而且是 root 時，INSTALLABLE 列到的由這支自己裝，裝完才取得 PR 的內容；本機、GitHub 上和清單外的不裝。裝不起來就是 missing-tool。
@@ -15,7 +18,7 @@
 // 限制：這能防止漏跑、跑錯版本與看漏略過，不能證明審查 session 沒有說謊；checks_mode reviewer 加 merge_mode auto 是最弱的組合，見 docs/cloud-flow.md 的已知限制。
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -134,7 +137,30 @@ function runLogged(command, { cwd, env, log, timeoutMs }) {
   });
 }
 
-export async function verify({ pr, sha, user = 'ubuntu', origin = must(['remote', 'get-url', 'origin']), env = process.env, timeoutMinutes = Infinity, install = missing => installTools(missing, { env, uid: userInfo().uid }) }) {
+/** 演練放進 clone 的測試：檔名與測試名稱。 */
+export const DRILL = { file: 'tests/zz-main-check-drill.test.mjs', name: '演練：這個測試一定會失敗' };
+/** 在 clone 裡放一個一定會失敗的測試；這個 repo 的測試不是 tests/*.test.mjs 時丟錯。 */
+function plantFailure(dir) {
+  if (!existsSync(join(dir, 'tests')) || !readdirSync(join(dir, 'tests')).some(name => name.endsWith('.test.mjs'))) throw new Error('演練只支援測試放在 tests/*.test.mjs 的 repo');
+  writeFileSync(join(dir, DRILL.file), `import assert from 'node:assert/strict';\nimport { test } from 'node:test';\ntest('${DRILL.name}', () => assert.fail('每日主線檢查的演練'));\n`, { flag: 'wx' });
+}
+/** 演練的結果一律加上 drill-，拿掉 CHECK_PASS 那一行：不論檢查說什麼，都寫不出通過。 */
+export function drillOutcome(outcome, output) {
+  const ran = !['setup-failed', 'missing-tool', 'wrong-user', 'timeout'].includes(outcome.result) && Number.isInteger(outcome.exit);
+  const result = !ran ? outcome.result : outcome.result === 'fail' && output.includes(DRILL.name) ? 'fail' : 'missed';
+  return { ...outcome, result: `drill-${result}`, line: null };
+}
+
+/** pr 是 null 時檢查主線上的 sha；drill 只能用在這時候。 */
+export async function verify({ drill = false, ...options }) {
+  if (!drill) return check(options);
+  if (options.pr !== null) throw new Error('演練只能用在主線檢查');
+  const outcome = await check({ ...options, plant: plantFailure });
+  return drillOutcome(outcome, outcome.logPath ? readFileSync(outcome.logPath, 'utf8') : '');
+}
+
+/** uid 與 run 只給安裝工具用，測試代入。 */
+async function check({ pr, sha, plant, uid = userInfo().uid, run = spawnSync, user = 'ubuntu', origin = must(['remote', 'get-url', 'origin']), env = process.env, timeoutMinutes = Infinity, install = missing => installTools(missing, { env, uid, run }) }) {
   const start = new Date().toISOString();
   const done = (result, extra = {}) => ({ sha, result, start, end: new Date().toISOString(), skips: [], ...extra });
   const me = userInfo();
@@ -158,11 +184,14 @@ export async function verify({ pr, sha, user = 'ubuntu', origin = must(['remote'
       return spawnSync(bin, args, { cwd: '/', env: childEnv }).status !== 0;
     }, install);
     if (missing.length) return done('missing-tool', { note });
-    must(['fetch', '-q', 'origin', `refs/pull/${pr}/head`], dir);
-    if (must(['rev-parse', 'FETCH_HEAD'], dir) !== sha) return done('sha-mismatch', { note: 'PR 的 head 已經不是這個 SHA' });
+    if (pr === null) {
+      if (spawnSync('git', ['merge-base', '--is-ancestor', sha, 'origin/HEAD'], { cwd: dir, stdio: 'ignore' }).status !== 0) return done('sha-mismatch', { note: '這個 commit 不在主線上' });
+    } else must(['fetch', '-q', 'origin', `refs/pull/${pr}/head`], dir);
+    if (pr !== null && must(['rev-parse', 'FETCH_HEAD'], dir) !== sha) return done('sha-mismatch', { note: 'PR 的 head 已經不是這個 SHA' });
     must(['checkout', '-q', '--detach', sha], dir);
     if (must(['rev-parse', 'HEAD'], dir) !== sha) return done('sha-mismatch');
     if (must(['status', '--porcelain', '--untracked-files=all'], dir)) return done('dirty');
+    plant?.(dir);
   } catch (error) { return done('setup-failed', { note: error.message }); }
 
   if (asRoot && spawnSync('chown', ['-R', user, temp]).status !== 0) return done('setup-failed', { note: 'chown 失敗' });
@@ -185,9 +214,12 @@ export async function main(argv) {
     const at = args.indexOf(name);
     if (at >= 0) { options[name.slice(2)] = args[at + 1]; args.splice(at, 2); }
   }
-  const [pr, sha] = args;
-  if (args.length !== 2 || !/^[1-9]\d*$/.test(pr) || !isSha(sha) || Object.values(options).includes(undefined) || !(Number(options['timeout-minutes'] ?? 1) > 0)) { console.error('用法：node scripts/cloud/verify.mjs <pr> <40 碼 sha> [--user <帳號>] [--out <檔>] [--timeout-minutes <n>]'); return 2; }
-  const outcome = await verify({ pr, sha, user: options.user, ...(options['timeout-minutes'] ? { timeoutMinutes: Number(options['timeout-minutes']) } : {}) });
+  const drill = args.includes('--drill');
+  if (drill) args.splice(args.indexOf('--drill'), 1);
+  const [target, sha] = args;
+  const pr = target === 'main' ? null : target;
+  if (args.length !== 2 || (pr === null ? false : drill || !/^[1-9]\d*$/.test(pr)) || !isSha(sha) || Object.values(options).includes(undefined) || !(Number(options['timeout-minutes'] ?? 1) > 0)) { console.error('用法：node scripts/cloud/verify.mjs <pr>|main <40 碼 sha> [--drill（只給 main）] [--user <帳號>] [--out <檔>] [--timeout-minutes <n>]'); return 2; }
+  const outcome = await verify({ pr, sha, drill, user: options.user, ...(options['timeout-minutes'] ? { timeoutMinutes: Number(options['timeout-minutes']) } : {}) });
   if (outcome.note) console.error(outcome.note);
   if (outcome.logPath) console.error(`紀錄：${outcome.logPath}`);
   for (const skip of outcome.skips) console.error(`清單外的略過：${skip}`);
