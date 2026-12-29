@@ -11,9 +11,11 @@
 //       node scripts/cloud/session.mjs review <pr> <d-…> <sha> <pass|fix> --body-file <檔> [--check-file <verify.mjs 的輸出>] [--code-file <檔>]
 //           [--owner-gate <none|needed|unsure> --owner-gate-reason <一句理由>] [--file-gates <JSON 檔：[{ "path", "verdict": "none|loosened|unsure", "reason" }]>]
 //         只有接手審查派工的 session 能用，代號、PR、SHA 要和派工相同。pass 一定要有 --owner-gate；有保護檔案時 --file-gates 要逐檔寫，一檔一項。
+//       node scripts/cloud/session.mjs checked <pr> <d-…> <sha> --check-file <verify.mjs 的輸出>
+//         只有接手檢查派工的 session 能用：把完整檢查的結果貼在 PR，沒過也照貼。
 //       node scripts/cloud/session.mjs trailer     印這個 session 的 commit trailer（Claude-Session: <連結>）
-// result 的內文：合併工作只留固定格式的結果行，blocked 拿掉網址、本機路徑與 git 的原始輸出（lib/public.mjs）。
-// result 與 review 的留言最後附 CLOUD_USAGE：這個 session 到這時用的 token，只有數字；讀不到寫 unknown，不影響回報（lib/usage.mjs）。
+// result 的內文：合併工作只留固定格式的結果行，blocked 拿掉網址、本機路徑與 git 的原始輸出；其他結果與審查留言拿掉鑰匙與信箱（lib/public.mjs）。
+// result、review 與 checked 的留言最後附 CLOUD_USAGE：這個 session 到這時用的 token，只有數字；讀不到寫 unknown，不影響回報（lib/usage.mjs）。
 // session 連結取自 CLAUDE_CODE_REMOTE_SESSION_ID；不在雲端 session 裡時 exit 2。exit：0 完成、2 用法錯誤、4 STOP、1 gh 失敗。
 import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
@@ -21,9 +23,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { readRole, writeRole } from './lib/role-lock.mjs';
 import { CONFIG_PATH, LABELS, parseConfig } from './lib/config.mjs';
-import { mergeReport, scrub } from './lib/public.mjs';
+import { mergeReport, redact, scrub } from './lib/public.mjs';
 import { sessionUsage, usageLines } from './lib/usage.mjs';
-import { format, isCoordinator, isDispatchId, isOwner, isSession, isSha, parse } from './lib/protocol.mjs';
+import { format, isCoordinator, isDispatchId, isOwner, isSession, isSha, isWorker, parse } from './lib/protocol.mjs';
 
 class Usage extends Error {}
 
@@ -46,7 +48,7 @@ export function commentsOf(n, api = gh) {
   for (let page = 1; ; page += 1) {
     const batch = api([`repos/{owner}/{repo}/issues/${n}/comments?per_page=100&page=${page}`]);
     comments.push(...batch);
-    if (batch.length < 100) return comments.map(raw => ({ id: raw.id, login: raw.user?.login, type: raw.user?.type, body: raw.body ?? '' }));
+    if (batch.length < 100) return comments.map(raw => ({ id: raw.id, login: raw.user?.login, type: raw.user?.type, appId: raw.performed_via_github_app?.id ?? null, body: raw.body ?? '' }));
   }
 }
 const post = (n, body, api = gh) => api(['--method', 'POST', `repos/{owner}/{repo}/issues/${n}/comments`, '--input', '-'], JSON.stringify({ body }));
@@ -65,14 +67,14 @@ export function currentDispatch(comments, wanted, who = {}) {
 const identity = () => {
   let text;
   try { text = readFileSync(new URL(`../../${CONFIG_PATH}`, import.meta.url), 'utf8'); } catch { text = ''; }
-  return { owner: ownerLogin(), coordinator: parseConfig(text).config.coordinator };
+  const { coordinator, start_mode: startMode } = parseConfig(text).config;
+  return { owner: ownerLogin(), coordinator, startMode };
 };
 const ownerLogin = () => gh(['repos/{owner}/{repo}']).owner.login;
-/** 接手了這個派工的 session，依先後。和總管同一套規則：擁有者帳號留的、在派工留言之後；別人搶先留言不算。 */
+/** 接手了這個派工的 session，依先後。和總管同一套規則（isWorker）：雲端 session 留的、在派工留言之後；別人或本機搶先留言不算。 */
 function ackers(comments, id, who) {
-  const { owner } = who;
   const from = comments.findIndex(comment => isCoordinator(comment, who) && parse.dispatch(comment.body)?.id === id);
-  return comments.slice(from + 1).filter(comment => isOwner(comment, owner)).map(comment => parse.ack(comment.body)).filter(ack => ack?.id === id).map(ack => ack.session);
+  return comments.slice(from + 1).filter(comment => isWorker(comment, who)).map(comment => parse.ack(comment.body)).filter(ack => ack?.id === id).map(ack => ack.session);
 }
 
 /**
@@ -107,7 +109,10 @@ async function start(n, wanted, session) {
   post(n, format.ack(d.id, session));
   // 同時啟動兩個時，留言較早的繼續、另一個停下。
   await sleep(Number(process.env.CLOUD_ACK_SETTLE_MS || 5000));
-  if (ackers(commentsOf(n), d.id, who)[0] !== session) return { stop: `taken ${d.id}` };
+  const [first] = ackers(commentsOf(n), d.id, who);
+  // 自己剛貼的接手不算數（GitHub 沒標成雲端 session 貼的）：做了總管也不認，現在就停。
+  if (!first) return { stop: `ack-not-counted ${d.id}` };
+  if (first !== session) return { stop: `taken ${d.id}` };
   // 總管在雲端時沒有人會因為接手而醒來拿掉 cloud-run；留著的話，之後加任何標籤都會再啟動一次。
   if (who.coordinator === 'cloud') { try { gh(['--method', 'DELETE', `repos/{owner}/{repo}/issues/${n}/labels/${LABELS.run}`]); } catch (error) { if (!/404/.test(error.message)) throw error; } }
   remember(d, session);
@@ -126,7 +131,7 @@ function findings(n, id) {
   const rounds = new Set(bot.map(comment => parse.dispatch(comment.body)).filter(item => item?.role === 'review' && item.pr === d.pr && item.sha === d.sha).map(item => item.id));
   const requests = new Set(bot.map(comment => parse.request(comment.body)?.id).filter(Boolean));
   const mine = list => list.filter(comment => isOwner(comment, owner));
-  const reviews = d.pr === null ? [] : mine(commentsOf(d.pr)).filter(comment => {
+  const reviews = d.pr === null ? [] : commentsOf(d.pr).filter(comment => isWorker(comment, who)).filter(comment => {
     const review = parse.review(comment.body);
     return review?.verdict === 'fix' && review.sha === d.sha && rounds.has(review.id);
   });
@@ -136,7 +141,7 @@ function findings(n, id) {
 }
 
 /** 內文自己寫了固定格式行時不送：那會讓總管讀到兩行而整則作廢，或冒充別的訊息。 */
-function bodyFrom(file, clean = text => text) {
+function bodyFrom(file, clean = redact) {
   if (!file) throw new Usage('要 --body-file');
   const body = clean(readFileSync(file, 'utf8')).trim();
   if (!body) throw new Usage('--body-file 是空的');
@@ -155,7 +160,14 @@ export function gateLines({ verdict, owner, reason, gates, files }) {
   if (new Set(paths).size !== paths.length) throw new Usage('--file-gates 同一個檔寫了兩次');
   const missing = files.filter(path => !paths.includes(path.normalize('NFC')));
   if (verdict === 'pass' && missing.length) throw new Usage(`--file-gates 漏了保護檔案：${missing.join('、')}`);
-  return [format.ownerGate(owner, reason.trim()), ...list.map(item => format.fileGate(item.path, item.verdict, item.reason.trim()))];
+  return [format.ownerGate(owner, redact(reason.trim())), ...list.map(item => format.fileGate(item.path, item.verdict, redact(item.reason.trim())))];
+}
+
+/** verify.mjs 輸出檔裡的 CLOUD_CHECK 行。 */
+function checkFrom(file) {
+  const check = parse.check(readFileSync(file, 'utf8'))?.raw;
+  if (!check) throw new Usage('--check-file 沒有恰好一行 CLOUD_CHECK');
+  return check;
 }
 
 /** 審查留言：結論與檢查結果分開寫；沒有檢查結果行時照實寫沒有。 */
@@ -191,7 +203,7 @@ export async function main(argv, env = process.env) {
   if (command === 'result' && rest.length === 1 && ['done', 'owner', 'blocked'].includes(rest[0]) && (flags.sha === undefined || isSha(flags.sha))) {
     if (!mine || held.issue !== Number(n)) { console.log(`STOP not-mine ${id}`); return 4; }
     // 合併工作和做不到的回報最容易貼進指令的原始輸出；留言是公開的，由程式拿掉，不靠角色檔。
-    const body = bodyFrom(flags['body-file'], held.role === 'merge' ? mergeReport : rest[0] === 'blocked' ? scrub : text => text);
+    const body = bodyFrom(flags['body-file'], held.role === 'merge' ? mergeReport : rest[0] === 'blocked' ? scrub : redact);
     post(Number(n), `${format.result(id, rest[0], session, flags.sha)}\n\n${body}\n\n${usageLines(held, sessionUsage(env))}`);
     console.log(`REPORTED ${id} ${rest[0]}`);
     return 0;
@@ -199,16 +211,20 @@ export async function main(argv, env = process.env) {
   if (command === 'review' && rest.length === 2 && isSha(rest[0]) && ['pass', 'fix'].includes(rest[1])) {
     const [sha, verdict] = rest;
     if (!mine || held.role !== 'review' || held.pr !== Number(n) || held.sha !== sha) { console.log(`STOP not-my-review ${id}`); return 4; }
-    let check;
-    if (flags['check-file']) {
-      check = parse.check(readFileSync(flags['check-file'], 'utf8'))?.raw;
-      if (!check) throw new Usage('--check-file 沒有恰好一行 CLOUD_CHECK');
-    }
+    const check = flags['check-file'] && checkFrom(flags['check-file']);
     const read = path => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { throw new Usage('--file-gates 不是 JSON'); } };
     const gates = gateLines({ verdict, owner: flags['owner-gate'], reason: flags['owner-gate-reason'], gates: flags['file-gates'] && read(flags['file-gates']), files: held.files ?? [] });
     const code = flags['code-file'] && readFileSync(flags['code-file'], 'utf8').trim();
     post(Number(n), reviewComment({ id, sha, verdict, session, code, body: bodyFrom(flags['body-file']), check, gates, usage: usageLines(held, sessionUsage(env)) }));
     console.log(`REVIEWED ${id} ${sha} ${verdict}`);
+    return 0;
+  }
+  if (command === 'checked' && rest.length === 1 && isSha(rest[0]) && flags['check-file']) {
+    const [sha] = rest;
+    if (!mine || held.role !== 'check' || held.pr !== Number(n) || held.sha !== sha) { console.log(`STOP not-my-check ${id}`); return 4; }
+    const check = checkFrom(flags['check-file']);
+    post(Number(n), ['## 雲端完整檢查', '', format.checked(id, sha, session), '', check, '', usageLines(held, sessionUsage(env))].join('\n'));
+    console.log(`CHECKED ${id} ${sha} ${parse.check(check).result}`);
     return 0;
   }
   throw new Usage('用法見檔頭');

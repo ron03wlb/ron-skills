@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // 審查工作跑完整檢查：在全新的 clone 取得 PR head，核對 SHA 與工作樹，跑設定檔的 check_command，再核對一次，最後印一行 CLOUD_CHECK。
-// 用法：node scripts/cloud/verify.mjs <pr> <sha> [--user <帳號，預設 ubuntu>] [--out <檔>]
+// 用法：node scripts/cloud/verify.mjs <pr> <sha> [--user <帳號，預設 ubuntu>] [--out <檔>] [--timeout-minutes <n>]
 //   設定讀 main 上的 .github/cloud-flow.json，不讀 PR 的版本；指令照 check_command 原樣跑，不加略過參數，也清掉會改變檢查範圍的環境變數與雲端 session 自己的變數，讓環境和 GitHub 上的檢查一致。
 //   目前是 root 時以 runuser 換成 --user 跑（root 會讓權限相關的測試失準）；目前就是 --user 時直接跑；其他帳號不跑。
 //   PATH 拿掉跑檢查的帳號進不去的目錄；root 時在獨立的 PID namespace 裡跑，結束的行程馬上收掉（#1119）。開不了 namespace 時照常跑，並在 stderr 說明。
 // stdout 最後一行（格式見 lib/protocol.mjs）：
 //   CLOUD_CHECK sha=<sha> result=<結果> exit=<n|-> start=<ISO> end=<ISO> log_sha256=<hex|-> line=<CHECK_PASS 原文|->
 //   結果只有 pass 算通過。其他：fail（檢查沒過）、timeout、skipped（有清單外的略過）、no-pass-line、sha-mismatch、dirty、missing-tool、wrong-user、setup-failed。
+//   --timeout-minutes 只能把設定檔的時限縮短，比它長時照設定檔；實測逾時用。
 //   --out 把那一行另存一份給 session.mjs review --check-file。紀錄檔路徑與略過的名稱印在 stderr。
 // exit：0 只在 pass；1 其他結果；2 用法錯誤。
 // 限制：這能防止漏跑、跑錯版本與看漏略過，不能證明審查 session 沒有說謊；checks_mode reviewer 加 merge_mode auto 是最弱的組合，見 docs/cloud-flow.md 的已知限制。
@@ -95,7 +96,7 @@ function runLogged(command, { cwd, env, log, timeoutMs }) {
   });
 }
 
-export async function verify({ pr, sha, user = 'ubuntu', origin = must(['remote', 'get-url', 'origin']), env = process.env }) {
+export async function verify({ pr, sha, user = 'ubuntu', origin = must(['remote', 'get-url', 'origin']), env = process.env, timeoutMinutes = Infinity }) {
   const start = new Date().toISOString();
   const done = (result, extra = {}) => ({ sha, result, start, end: new Date().toISOString(), skips: [], ...extra });
   const me = userInfo();
@@ -128,7 +129,7 @@ export async function verify({ pr, sha, user = 'ubuntu', origin = must(['remote'
   });
   if (missing.length) return done('missing-tool', { note: `缺少：${missing.join('、')}` });
 
-  const { exit, timedOut } = await runLogged([...(isolated ? ISOLATE : []), ...as(config.check_command)], { cwd: dir, env: childEnv, log, timeoutMs: config.check_timeout_minutes * 60_000 });
+  const { exit, timedOut } = await runLogged([...(isolated ? ISOLATE : []), ...as(config.check_command)], { cwd: dir, env: childEnv, log, timeoutMs: Math.min(config.check_timeout_minutes, timeoutMinutes) * 60_000 });
   const bytes = readFileSync(log);
   // root 讀別人擁有的 repo 時 git 會拒絕，這裡只讀、不執行它的設定以外的東西。
   const inspect = args => must(['-c', `safe.directory=${dir}`, '-c', 'core.fsmonitor=false', ...args], dir);
@@ -141,13 +142,13 @@ export async function verify({ pr, sha, user = 'ubuntu', origin = must(['remote'
 export async function main(argv) {
   const args = [...argv];
   const options = {};
-  for (const name of ['--user', '--out']) {
+  for (const name of ['--user', '--out', '--timeout-minutes']) {
     const at = args.indexOf(name);
     if (at >= 0) { options[name.slice(2)] = args[at + 1]; args.splice(at, 2); }
   }
   const [pr, sha] = args;
-  if (args.length !== 2 || !/^[1-9]\d*$/.test(pr) || !isSha(sha) || Object.values(options).includes(undefined)) { console.error('用法：node scripts/cloud/verify.mjs <pr> <40 碼 sha> [--user <帳號>] [--out <檔>]'); return 2; }
-  const outcome = await verify({ pr, sha, user: options.user });
+  if (args.length !== 2 || !/^[1-9]\d*$/.test(pr) || !isSha(sha) || Object.values(options).includes(undefined) || !(Number(options['timeout-minutes'] ?? 1) > 0)) { console.error('用法：node scripts/cloud/verify.mjs <pr> <40 碼 sha> [--user <帳號>] [--out <檔>] [--timeout-minutes <n>]'); return 2; }
+  const outcome = await verify({ pr, sha, user: options.user, ...(options['timeout-minutes'] ? { timeoutMinutes: Number(options['timeout-minutes']) } : {}) });
   if (outcome.note) console.error(outcome.note);
   if (outcome.logPath) console.error(`紀錄：${outcome.logPath}`);
   for (const skip of outcome.skips) console.error(`清單外的略過：${skip}`);

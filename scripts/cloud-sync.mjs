@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// 把雲端流程（docs/cloud-flow.md）要用的檔案產生到一個 repo：流程程式與角色檔、兩個流程檔、固定版本的 skill（上游 skill 套好 overlay，附上游授權文字），
+// 把雲端流程（docs/cloud-flow.md）要用的檔案產生到一個 repo：流程程式與角色檔、三個流程檔、固定版本的 skill（上游 skill 套好 overlay，附上游授權文字），
 // 並寫清單 .claude/cloud-flow-sync.json（來源 commit、套用的 overlay 與每個檔的 SHA-256）。雲端 session 沒有使用者層的 skill，只讀得到 repo 裡的 .claude/skills。
 // 用法：node scripts/cloud-sync.mjs <目標 repo 的 checkout> [--signal <完成後要叫醒總管的流程名稱>]...
 //   目標是 ron-skills 自己時：流程程式本來就在這裡、不複製；自家 skill 以 symlink 指到 skills/，改了不必重跑；只有上游 skill 是複製的。
 //   --signal 沒帶時沿用清單上次記的；目標的檢查流程（GitHub Actions 的 workflow name）完成時會叫醒總管。
-//   兩個流程檔只在目標的設定檔已打開（enabled 是 true）而且 coordinator 是 actions 時產生，否則拿掉並印一行 NEXT：留著會定時和每次 push 白開機器。
+//   三個流程檔只在目標的設定檔已打開（enabled 是 true）而且 coordinator 是 actions 時產生，否則拿掉並印一行 NEXT：留著會定時和每次 push 白開機器。
 //     設定檔改了這兩項要重跑；check-sync.mjs 會檢查有沒有對上。
 //   不產生 .github/cloud-flow.json（每個 repo 自己寫，欄位見 docs/cloud-flow.md），也不改 .claude/settings.json：目標沒有設定檔、沒掛保護檔案的 hook 時各印一行 NEXT。
 //   目標裡同名、但不在上次清單裡的 skill 目錄不覆寫：印 `STOP foreign-skill <路徑>`、exit 4，什麼都不寫。
@@ -24,7 +24,7 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '');
 /** 流程用到的 skill：角色檔直接用的，加上 issue-run 與 retro-collect 會用到的；其他不放，免得每個 session 多讀。 */
 const OWN = ['issue-run', 'retro-collect'];
 const UPSTREAM = ['code-review', 'codebase-design', 'diagnosing-bugs', 'domain-modeling', 'implement', 'pr', 'retro', 'tdd', 'triage', 'writing-for-agents'];
-const WORKFLOWS = ['cloud-coordinator', 'cloud-pr-signal'].map(name => `.github/workflows/${name}.yml`);
+const WORKFLOWS = ['cloud-coordinator', 'cloud-pr-signal', 'cloud-check-status'].map(name => `.github/workflows/${name}.yml`);
 const LICENSE = '.claude/cloud-skills-LICENSE.txt';
 const LINKS = join(ROOT, 'skills/engineering/setup-workflow/templates/check-markdown-links.mjs');
 const SOURCE_URL = 'https://github.com/ron03wlb/ron-skills/blob/main';

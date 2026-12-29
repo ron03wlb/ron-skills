@@ -35,7 +35,7 @@
 結果只用 `session.mjs` 回報，內文寫在檔案裡，用 `--body-file` 帶入。回報後不再推送，只剩最後一步：跑一次 `node scripts/cloud/coordinator.mjs tick`，照它印的結束，不自己判斷下一步。它印 `NOT_HERE` 或 `TICK_BUSY` 都是正常的；失敗時把輸出寫進最後的回覆，不重試。
 
 - `done`：做完了。
-- `blocked`：環境或工具的問題讓你做不完。寫明指令、exit code 與原因；程式會拿掉網址、路徑和 git 的輸出。
+- `blocked`：環境或工具的問題讓你做不完。寫明指令、exit code 與原因；程式會拿掉認得出的網址、路徑、主機名和 git 的輸出（含 `git: ` 開頭的行）。私人 repo 名稱和一般寫法的主機名它認不出來，自己不要寫。
 - `owner`：遇到只有擁有者能決定的事（範圍依 repo 的 adapter 與 `issue-run` skill 的 Decisions、Stops）。內文每行一項，用這些開頭，寫白話：
 
   ```text

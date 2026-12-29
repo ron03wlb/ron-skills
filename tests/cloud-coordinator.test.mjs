@@ -498,7 +498,7 @@ test('實作工作在審查派工之前寫的結論不算', async () => {
   const w = new World();
   w.issue(7);
   const pr = await w.implement(7);
-  w.comment(pr.number, format.review('d-20261228-000003ff', pr.sha, 'pass', session(1)));
+  w.say(pr.number, format.review('d-20261228-000003ff', pr.sha, 'pass', session(1)));
   w.random = () => '000003ff';
   const d = await w.startReview(7);
   assert.equal(d.id, 'd-20261228-000003ff');
@@ -1032,7 +1032,7 @@ test('接手的代號不對時不算接手', async () => {
   const w = new World();
   w.issue(7);
   await w.run();
-  w.comment(7, format.ack('d-20261228-ffffffff', session(1)));
+  w.say(7, format.ack('d-20261228-ffffffff', session(1)));
   await w.run();
   assert.ok(w.labelsOf(7).includes('cloud-run'));
 });

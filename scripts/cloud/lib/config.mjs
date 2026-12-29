@@ -4,6 +4,8 @@ import { linkedGlobs, matchesAny, validGlob } from './paths.mjs';
 
 export const CONFIG_PATH = '.github/cloud-flow.json';
 export const BOT_LOGIN = 'github-actions[bot]';
+/** 雲端 session 貼的留言，GitHub 會標上這個 App（`performed_via_github_app.id`，slug 是 claude）；貼的人改不了，本機的 gh 貼的沒有。寫死在受保護的程式裡，不收設定或環境變數。 */
+export const CLAUDE_APP_ID = 1236702;
 /** 所有 repo 共用、不能由設定檔放寬的上限。 */
 export const LIMITS = {
   concurrent: 1,
@@ -15,6 +17,8 @@ export const LIMITS = {
   reviewsPerSha: 2,
   timeoutMs: 3 * 3600_000,
   ackMs: 15 * 60_000,
+  /** 檢查結果貼出後，等 GitHub 把它寫成狀態的時間。 */
+  statusMs: 10 * 60_000,
   retroCount: 5,
   retroAgeMs: 8 * 3600_000,
 };
@@ -24,6 +28,8 @@ export const LIMITS = {
  */
 export const TIMED_TICK = { everyHours: 12, perDay: 2 };
 export const LABELS = { cloud: 'cloud', run: 'cloud-run', stop: 'cloud-stop', owner: 'needs-owner', mac: 'needs-mac', ready: 'ready-to-merge' };
+/** 雲端完整檢查寫成的 commit 狀態名稱；和 GitHub 上的 checks 不同名，兩個才能並存。 */
+export const CHECK_CONTEXT = 'cloud-check';
 /** 不論設定檔怎麼寫都受保護：設定檔、流程檔、權限與總管自己。 */
 const PROTECTED_FLOOR = ['.github/**', '.claude/settings*.json', 'scripts/cloud/**', 'bin/check'];
 
@@ -93,7 +99,7 @@ export function parseConfig(text) {
   return { config, errors };
 }
 
-/** 這個 repo 要不要有 GitHub Actions 的兩個流程檔：流程打開、而且總管在 Actions 執行時才要，其他情況留著只會白開機器。text 是設定檔內容，沒有時 null。 */
+/** 這個 repo 要不要有 GitHub Actions 的三個流程檔：流程打開、而且總管在 Actions 執行時才要，其他情況留著只會白開機器。text 是設定檔內容，沒有時 null。 */
 export function wantsWorkflows(text) {
   const { config } = parseConfig(text);
   return config.enabled && config.coordinator === 'actions';

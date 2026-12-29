@@ -370,7 +370,7 @@ test('symlink 的別名：一層、多層、資料夾裡面都解得到，繞圈
 test('同一則審查寫了兩種結論：那次派工作廢重審，之後補一則乾淨的通過也不算', async () => {
   for (const order of ['before', 'after', 'only']) {
     const { w, d, pr } = await ready();
-    const both = () => w.comment(pr.number, `${format.review(d.id, pr.sha, 'pass', session(2))}\n${format.review(d.id, pr.sha, 'fix', session(2))}\n${w.gates(pr.number)}`);
+    const both = () => w.say(pr.number, `${format.review(d.id, pr.sha, 'pass', session(2))}\n${format.review(d.id, pr.sha, 'fix', session(2))}\n${w.gates(pr.number)}`);
     if (order !== 'after') both();
     if (order !== 'only') w.review(d, 2, 'pass');
     if (order === 'after') both();
