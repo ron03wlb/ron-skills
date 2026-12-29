@@ -33,7 +33,7 @@ test('同步到別的 repo：檔案齊全、重跑沿用 --signal、走樣抓得
   const target = join(temp, 'target');
   mkdirSync(target);
   spawnSync('git', ['init', '-q', target]);
-  const config = fields => { mkdirSync(join(target, '.github'), { recursive: true }); writeFileSync(join(target, '.github/cloud-flow.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(ROOT, '.github/cloud-flow.json'), 'utf8')), ...fields })); };
+  const config = fields => { mkdirSync(join(target, '.github'), { recursive: true }); writeFileSync(join(target, '.github/cloud-flow.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(ROOT, '.github/cloud-flow.json'), 'utf8')), coordinator: 'actions', checks_mode: 'github', ...fields })); };
   const first = node('scripts/cloud-sync.mjs', target, '--signal', 'My checks');
   assert.equal(first.status, 0, first.stderr);
   assert.match(lines(first)[0], /^SYNCED \d+ /);

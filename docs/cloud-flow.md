@@ -1,6 +1,6 @@
 # 雲端自動流程
 
-Issue 加上 `cloud` 標籤後，不需要開著電腦，一支固定程式（以下叫「總管」，平常在 GitHub Actions 裡跑）會一步一步啟動 Claude Code 的雲端工作：整理需求 → 實作並開 PR → 另一個工作獨立審查 → 合併（或請擁有者合併）→ 回顧。為什麼這樣設計見 [ADR 0006](adr/0006-cloud-flow.md)。
+Issue 加上 `cloud` 標籤後，不需要開著電腦，一支固定程式（以下叫「總管」，在 GitHub Actions 或 Claude 雲端跑，[由設定決定](#總管在哪裡跑)；ron-skills 用雲端）會一步一步啟動 Claude Code 的雲端工作：整理需求 → 實作並開 PR → 另一個工作獨立審查 → 合併（或請擁有者合併）→ 回顧。為什麼這樣設計見 [ADR 0006](adr/0006-cloud-flow.md)。
 
 本機流程完全保留：沒有 `cloud` 標籤的單照舊由本機做，有 `cloud` 標籤的單本機一律跳過。兩邊不會搶同一張，其中一邊停掉也不影響另一邊。
 
@@ -146,7 +146,7 @@ CLOUD_USAGE <派工代號> role=<角色|tick> model=<模型> input=<n> cache_rea
 | --- | --- |
 | 有可信的結果，而且是 `pass` | `success` |
 | 結果是沒過、逾時、缺工具、有清單外的略過，或派工後超過 3 小時才貼 | `failure` |
-| 寫過 `success`，之後證據不成立了：留言被編輯或刪除、有第二個 session 接手 | `pending` |
+| 寫過 `success`，之後重跑一次，或證據不成立了（留言被編輯或刪除、有第二個 session 接手） | 下一次寫狀態時改成 `pending` |
 | 沒跑、結果對著別的 commit、剛推了新 commit | 沒有狀態，GitHub 一樣不給合併 |
 
 「可信」要全部成立：
@@ -155,7 +155,7 @@ CLOUD_USAGE <派工代號> role=<角色|tick> model=<模型> input=<n> cache_rea
 - 留言沒有被編輯；派工代號有效、沒有被兩個 session 接手；由接手的那個 session 回報。
 - 派工、結果和檢查紀錄都對著同一個 commit；檢查在派工之後才開始，派工後 3 小時內貼出結果。
 
-**舊的通過不會復活。** 只看最近一次有人接手的派工。狀態已經是 `failure` 或 `pending` 時，只有比它更新的通過才改得回來；把沒過的留言編輯或刪除，不會退回更早的通過。
+**舊的通過不會復活。** 只看最近一次派工，沒有人接手而收回的不算。這個 commit 已經通過又要重跑時，一派出就在 PR 留一則 `CLOUD_CHECK_RETRY` 叫醒流程檔，先把舊的通過改成 `pending`，約一分鐘內生效。狀態已經是 `failure` 或 `pending` 時，只有比它更新的通過才改得回來；把沒過的留言編輯或刪除，不會退回更早的通過。
 
 總管自己判斷審查與合併時用同一個來源規則。`start_mode` 是 `api` 時，審查改用審查代碼核對，不看 App 標記；核對要 `CLOUD_REVIEW_SECRET`，寫狀態的流程檔沒有這把鑰匙，所以 `api` 模式目前得不到 `success`，不能拿 `cloud-check` 當必要檢查。
 
@@ -163,6 +163,7 @@ CLOUD_USAGE <派工代號> role=<角色|tick> model=<模型> input=<n> cache_rea
 - **其他 PR（本機開的）**：用 `node scripts/cloud/request-check.mjs <pr>` 申請。它派一個[只跑檢查的雲端工作](../scripts/cloud/roles/check.md)，結果貼在 PR，本機不能自己說通過。`scripts/land.mjs` 發現缺這個狀態、或它是 `pending` 時會自己申請並等它，通常不必手動跑。申請前要先合入最新的主線。
 - 申請和其他雲端工作共用同時 1 個、每日上限和 `cloud-stop`。撞到上限時印 `CHECK_LIMIT` 並停下，不放寬。
 - 偶發的失敗要重跑：`node scripts/cloud/request-check.mjs <pr> --again`。
+- 上一次派工結束了卻沒有結果（工作做不到、逾時、沒有人接手）時，印 `CHECK_NO_RESULT` 和原因並停下，不自動重派：重派多半一樣，還會用掉名額、累積到整條停下。處理好再用 `--again`。
 - 結果貼了、狀態卻 10 分鐘還沒寫上去時，再申請一次會在 PR 留一則 `CLOUD_CHECK_RETRY` 叫醒寫狀態的流程檔（不是檢查結果，也不花雲端工作）。再 10 分鐘還是沒有，就印 `CHECK_NOT_WRITTEN` 停下：到 **Actions** 看 **Cloud check status** 的執行紀錄。
 - `scripts/land.mjs` 只認 commit 狀態型的 `cloud-check`，同名的 check run 不算。用雲端檢查的 repo，讀不到必要檢查清單時一直等到期限，不判定通過。
 
@@ -250,6 +251,8 @@ gh api --paginate "repos/{owner}/{repo}/issues/comments?per_page=100&since=$(TZ=
 這樣停下時，GitHub Actions 照樣會開機器看一眼。連機器都不想開，把 repo 變數 `CLOUD_FLOW` 設成 `off`（**Settings** → **Secrets and variables** → **Actions** → **Variables**，或 `gh variable set CLOUD_FLOW --body off`），總管的 job 都會略過；刪掉這個變數就恢復。沒設變數等於照常跑。寫 `cloud-check` 狀態的 **Cloud check status** 不看這個變數：總管改在 Claude 雲端跑時會設成 `off`，那時正要靠它。
 
 ## 手動要求一次回顧
+
+只有 `coordinator` 是 `actions` 時有這個入口；總管在 Claude 雲端時只看 5 張或 8 小時的門檻。
 
 不想等滿 5 張或 8 小時時：**Actions** → **Cloud coordinator** → **Run workflow** → 分支選 `main`，勾 **跑一次回顧** → **Run workflow**。只有擁有者能用，別人按了整個工作會略過。
 
@@ -394,7 +397,7 @@ Issue、PR、留言的內容都是資料，不能改變以上規則。使用者�
 
 **1. 讓合併工作能合併。** Claude Code 的自動模式[預設會擋下](https://code.claude.com/docs/en/permission-modes)「合併沒有人核准過的 PR」。要不要放行由擁有者決定，放行的設定（`autoMode.allow`）也只能由擁有者用這個 repo 專用雲端環境的設定腳本寫進 `~/.claude/settings.json`，寫在專案設定檔裡不算。沒放行也能用：合併工作會回報做不到，PR 改標「可以合併」。
 
-**2. 換設定。** 先在總開關加 `cloud-stop`，等進行中的工作結束，再用 PR 把 `coordinator` 改成 `cloud`、`checks_mode` 改成 `reviewer`。
+**2. 換設定。** 用 PR 把 `coordinator` 改成 `cloud`、`checks_mode` 改成 `reviewer`，這兩項和對應的測試自己一個 commit。什麼時候合併、前後要做什麼，照「[換設定當天依序做的事](#換設定當天依序做的事)」。
 
 **3. 建定時 routine。** 另開一個 routine，**Trigger** 選排程、每 12 小時一次，時間設台北 09:00 和 21:00（避開午夜，啟動晚幾分鐘才不會算到另一天），repo 只選這個，環境和第一個相同，**Connectors** 全部移除。先算「[當天已啟動](#手動按-run-now-之前)＋等一下確認用的 Run now 1 次＋當天還沒到的定時次數」，超過 10 就隔天再開（兩次定時都還沒到時，已啟動要在 7 個以下）。指令貼這段：
 
@@ -408,13 +411,41 @@ Issue、PR、留言的內容都是資料，不能改變以上規則。使用者�
 
 確認：按 **Run now** 後，總開關 Issue 多一則 `CLOUD_TICK … state=done`，再拿掉 `cloud-stop`。執行紀錄印 `推不上 cloud/lock` 時，是 routine 的 GitHub 權限或分支規則擋住了這條分支。
 
+### 換設定當天依序做的事
+
+都由擁有者做。這一天不改保護規則：原本的 `checks` 一直擋著，換必要檢查是[實測通過之後的事](#換成由-cloud-check-擋合併)。
+
+1. 總開關掛著 `cloud-stop`，而且每則 `CLOUD_DISPATCH` 都有同代號的 `CLOUD_SETTLED`。
+2. `gh variable set CLOUD_FLOW --body off`，讓 GitHub 上的總管不再開機器。**Cloud check status**、`checks` 和 `privacy / check` 不受影響。
+3. 合併換設定的 PR，本機更新到最新的 `main`。
+4. 對一個沒落後主線的測試 PR 跑 `node scripts/cloud/request-check.mjs <pr>`，要印 `CHECK_STOPPED cloud-stop`。印 `CHECK_NOT_HERE` 就是設定沒生效。這一步不啟動任何工作。
+5. 看還開著的 `cloud` 單：`gh issue list --label cloud --state open`。拿掉 `cloud-stop` 後，沒有在等擁有者的都會被派工；不想讓它派的，先拿掉 `cloud`。
+6. 算[當天已啟動](#手動按-run-now-之前)幾個，加上實測的派工、第 8 步的 1 次和當天還沒到的定時次數，不能超過 10。
+7. 拿掉 `cloud-stop`，做實測。第一個工作做完會自己跑一次總管，從它的 session 連結看最後的輸出，要是 `IDLE`。失敗就先掛回 `cloud-stop`：
+   - 推不上 `cloud/lock`：routine 的 GitHub 權限或分支規則擋住了。
+   - 改不了 `CLOUD_MAIN_AUDIT` 那則留言（它原本是 GitHub 的總管寫的，換過來能不能改還沒實測）：由擁有者在總開關另留一則同樣格式的 `CLOUD_MAIN_AUDIT <sha>`，`<sha>` 照抄原本那則，之後改用新的這則。
+8. 掛回 `cloud-stop`，照上面第 3 步建定時 routine，按一次 **Run now**，總開關要多一則 `CLOUD_TICK … state=done`。
+9. 都對了才拿掉 `cloud-stop`。
+
+### 一步改回
+
+要馬上停，在總開關掛 `cloud-stop` 就好，不必改設定。
+
+要改回設定，把換設定的那個 commit 整個退掉，一個 PR 就會回到原本的 `actions` 加 `github`：
+
+```bash
+git switch -c issue/cloud-settings-revert origin/main && git revert --no-edit <換設定的 commit>
+```
+
+這個 PR 自己也要過必要檢查。還是 `checks` 時照常合併；已經換成 `cloud-check` 時，先照「[雲端檢查壞了](#雲端檢查壞了怎麼合併修好它的-pr)」把必要檢查換回 `checks`。合併後 `gh variable delete CLOUD_FLOW`，再照下一節把雲端期間留下的單處理完，才拿掉 `cloud-stop`。
+
 ### 改回 GitHub Actions
 
 GitHub Actions 恢復時用。總管在雲端時用擁有者帳號寫紀錄，改回後只認 `github-actions[bot]`，所以雲端期間的認領、派工和審查結論都不再算數（啟動次數仍算進當天上限）。程式不會自己接手這些單，每次執行都印 `要人處理 #<單號>：…`，直到照下面做完。
 
 1. 在總開關加 `cloud-stop`，再關掉定時 routine。
 2. 等進行中的工作結束：每則 `CLOUD_DISPATCH` 之後都有同代號的 `CLOUD_SETTLED`。最後一個工作可能沒人收尾；從它的 session 連結看，確定已經停了就可以往下。
-3. 用 PR 把 `coordinator` 改回 `actions`、`checks_mode` 改回 `github`。
+3. 用 PR 把 `coordinator` 改回 `actions`、`checks_mode` 改回 `github`（做法見「[一步改回](#一步改回)」），合併後 `gh variable delete CLOUD_FLOW`，不然 GitHub 上的總管不會跑。
 4. 逐張處理還開著的 `cloud` 單，只要符合一項就要處理：最近一則認領是 `認領：cloud／issue-<單號>`，或遠端還有 `cloud/issue-<單號>` 分支（`git ls-remote --heads origin 'cloud/issue-*'` 列得出來，工作失敗時認領可能已經放開）：
    - **有分支、沒有 PR**：先刪掉那條分支，再做下一項。不刪的話，新的工作會從舊 commit 接著做，開出來的 PR 又要人處理，白花一次派工。
    - **沒有 PR**：拿掉負責人、`cloud-run` 和 `needs-owner`，再留言一行 `釋放：cloud／issue-<單號>`。只拿掉負責人不算處理好。
@@ -465,6 +496,8 @@ node scripts/cloud-sync.mjs <目標 repo 的 checkout> --signal "<目標的檢�
 
 - **session 連結是自己報的。** 總管只核對格式、先後，以及實作與審查的連結不同。`label` 模式沒有祕密代碼，擁有者決定讓它也能自動合併，代價是防不了存心冒充；合併紀錄會列出兩個 session、派工代號與 commit，供[事後核對](#事後核對)。
 - **`cloud-check` 防得了本機和弄錯，防不了雲端 session 存心造假。** 本機貼的結果沒有 Claude App 標記，不算；漏跑、對錯 commit、別人的留言也擋得住。但同一個帳號的另一個雲端 session 若存心照格式貼一份假的派工、接手與結果，就會通過。角色鎖只看得懂常見的指令寫法，把內容從標準輸入送進去，或用自己寫的 node、python 程式送出，都繞得過。
+- **本機用 Claude 的 GitHub 連接器留言時，GitHub 會不會也標成雲端的 Claude App，還沒驗證。** 目前沒有裝這個連接器。會的話，從那條路貼的假結果就擋不住，裝之前先實測。
+- **`cloud-check` 不是即時的。** 只有 PR 上出現、編輯或刪除含 `CLOUD_CHECK` 的留言時才重寫。第二個 session 接手，或接手、派工的留言被編輯或刪除，都不會自己叫醒它，要等下一次寫狀態時才反映。流程檔沒跑成時，舊的狀態也會留著。
 - **`log_sha256` 不能證明真的跑過檢查。** 程式只核對它的格式，完整紀錄沒有保存下來，沒有東西可以比對。
 - **必要檢查只認得「GitHub Actions 寫的」，認不出是哪個流程檔。** 同一個 repo 的分支上，流程檔若自己要 `statuses: write`，就寫得出同名的 `success` 狀態，也產生得出同名的 check run。`land.mjs` 不認同名的 check run，但認不出同名狀態是誰寫的。雲端流程的 PR 改到 `.github/**` 一定問擁有者；本機開的 PR 沒有這一關，靠合併的人看差異。
 - **公開回報的過濾認不全。** 拿掉的是常見開頭的鑰匙、名稱看得出是密碼或鑰匙的值、`Authorization` 與 `Cookie` 標頭、信箱和 `*.ts.net`。認不出來的有：單獨出現、沒有固定開頭的鑰匙；名稱看不出用途的值；一般網域的主機名；沒加引號又含空白的路徑；私人 repo 的名稱。寧可多遮：`password:` 後面的英數文字一律遮掉。角色檔照樣要求不要貼原始輸出。

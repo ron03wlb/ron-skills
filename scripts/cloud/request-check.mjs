@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // 替不是雲端流程開的 PR 申請雲端完整檢查：派一個只跑檢查的雲端工作（roles/check.md），結果由它貼在 PR。本機不能自己說通過。
 // 用法：node scripts/cloud/request-check.mjs <pr> [--again] [--short]     本機用，經 `gh api` 讀寫，gh 要登入 repo 擁有者的帳號
-//   可以重複跑：同一版已經在檢查、或已經有結果時不會再派一次。`scripts/land.mjs` 等狀態時會自己呼叫它。
-//   --again  這一版已經有結果時也再派一次（例如偶發的失敗）；--short  只給實測逾時用：檢查最多跑 1 分鐘
+//   可以重複跑：同一版已經在檢查、已經有結果、或上一次沒有結果時不會再派一次。`scripts/land.mjs` 等狀態時會自己呼叫它。
+//   --again  上面幾種情況也再派一次（例如偶發的失敗）；先前是通過時，派出後會先改成 pending；--short  只給實測逾時用：檢查最多跑 1 分鐘
 // 有結果但狀態 10 分鐘還沒寫上去時，在 PR 留一則 CLOUD_CHECK_RETRY 叫醒寫狀態的流程檔一次；再 10 分鐘還是沒有就停下。先前的通過已經失效（狀態是 pending 或 failure）時重派一次。
 // 和其他雲端工作共用同時 1 個、每日上限與 `cloud-stop`，不能放寬。
 // stdout 最後一行。exit 0：`CHECK_REQUESTED <pr> <sha> <d-…>`、`CHECK_RUNNING <d-…>`、`CHECK_REPORTED <success|failure> <連結>`（狀態也寫好了）、`CHECK_WRITING <連結>`（有結果，等 GitHub 寫狀態）、`CHECK_BUSY <正在做的工作>`（等一下再跑一次）；
-//   exit 3，要先處理原因：`CHECK_STOPPED <原因>`、`CHECK_LIMIT <今天啟動幾個>`（另外替定時總管保留名額，不到 10 也可能到上限）、`CHECK_BEHIND <落後幾個 commit>`（先合入主線）、`CHECK_NOT_WRITTEN <連結> <原因>`、`CHECK_NOT_HERE <原因>`；1 讀寫失敗；2 用法錯誤。
+//   exit 3，要先處理原因：`CHECK_STOPPED <原因>`、`CHECK_LIMIT <今天啟動幾個>`（另外替定時總管保留名額，不到 10 也可能到上限）、`CHECK_BEHIND <落後幾個 commit>`（先合入主線）、`CHECK_NOT_WRITTEN <連結> <原因>`、`CHECK_NO_RESULT <d-…> <結案> <原因>`（上一次派工結束卻沒有結果，不自動重派）、`CHECK_NOT_HERE <原因>`；1 讀寫失敗；2 用法錯誤。
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Coordinator, loadConfig } from './coordinator.mjs';
@@ -15,6 +15,7 @@ import { LABELS, LIMITS } from './lib/config.mjs';
 import { dailyFull, evaluate, history, startedToday, stopReason } from './lib/decide.mjs';
 import { GitHub, ghFetch } from './lib/github.mjs';
 import { isOwner, format } from './lib/protocol.mjs';
+import { checkRetryBody } from './lib/render.mjs';
 import { labelStarter } from './lib/start.mjs';
 
 /** { line, code }。 */
@@ -45,9 +46,12 @@ export async function requestCheck(gh, number, { again = false, short = false, l
     const retry = state.comments.findLast(comment => comment.number === number && isOwner(comment, state.owner) && comment.at > latest.at && comment.body.startsWith(format.checkRetry(sha)));
     if (state.now - (retry ?? latest).at <= LIMITS.statusMs) return say(`CHECK_WRITING ${latest.url}`);
     if (retry) return say(`CHECK_NOT_WRITTEN ${latest.url} 重新觸發後狀態仍然沒有寫上去，看 Actions 的 Cloud check status 執行紀錄；修好後在那裡重跑，或用 --again 重新檢查`, 3);
-    await gh.request('POST', `/issues/${number}/comments`, { body: `${format.checkRetry(sha)}\n\n檢查結果已經貼出，但 commit 狀態還沒寫上去，重新觸發一次。這一則不是檢查結果。` });
+    await gh.comment(number, checkRetryBody(sha, '檢查結果已經貼出，但 commit 狀態還沒寫上去，重新觸發一次。'));
     return say(`CHECK_WRITING ${latest.url}`);
   }
+  // 上一次派工結束了卻沒有結果：再派多半一樣，還會用掉名額、累積到整條停下，所以交給人。
+  const last = dispatches.at(-1)?.settled;
+  if (last && last.outcome !== 'ok' && !again) return say(`CHECK_NO_RESULT ${last.id} ${last.outcome} ${last.reason} 上一次檢查沒有結果，看總開關 Issue 上這個代號的留言；處理好用 --again 重跑`, 3);
   const { behind_by: behind } = await gh.get(`/compare/${state.mainSha}...${sha}?per_page=1`);
   if (behind) return say(`CHECK_BEHIND ${behind}`, 3);
   const reason = stopReason(state, h);

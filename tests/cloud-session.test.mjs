@@ -18,10 +18,13 @@ import { mergeReport, redact, scrub } from '../scripts/cloud/lib/public.mjs';
 import { REAPER, checkEnv, conclude, unexpectedSkips, usablePath, verify } from '../scripts/cloud/verify.mjs';
 import { env, git, write } from './helpers/git-fixture.mjs';
 
-const SCRIPT = fileURLToPath(new URL('../scripts/cloud/session.mjs', import.meta.url));
 const HOOK = fileURLToPath(new URL('../scripts/cloud/claude-hook-protected.mjs', import.meta.url));
 const temp = mkdtempSync(join(realTmpdir(), 'cloud-session-'));
 after(() => rmSync(temp, { recursive: true, force: true }));
+// session.mjs 讀它自己所在 repo 的設定：在副本裡跑，設定固定，不受這個 repo 現在怎麼設影響。
+const SCRIPT = join(temp, 'own/scripts/cloud/session.mjs');
+cpSync(new URL('../scripts/cloud', import.meta.url), join(temp, 'own/scripts/cloud'), { recursive: true });
+write(join(temp, 'own'), { '.github/cloud-flow.json': JSON.stringify({ ...JSON.parse(readFileSync(new URL('../.github/cloud-flow.json', import.meta.url), 'utf8')), coordinator: 'actions', checks_mode: 'github' }) });
 const BOT = { login: 'github-actions[bot]', type: 'Bot' };
 const APP = { performed_via_github_app: { slug: 'claude', id: 1236702 } };
 const URL_A = 'https://claude.ai/code/session_AAAAAAAAAA';
@@ -682,7 +685,8 @@ test('流程檔：只有 api job 拿得到 secrets，而且只在 main', () => {
 test('本 repo 的設定：有效；啟用時一定有總開關 Issue', () => {
   const { config: own, errors } = parseConfig(readFileSync(new URL('../.github/cloud-flow.json', import.meta.url), 'utf8'));
   assert.deepEqual(errors, []);
-  assert.deepEqual([own.merge_mode, own.start_mode], ['auto', 'label']);
+  // 要換回 GitHub Actions 時，照 docs/cloud-flow.md 的「一步改回」把換設定的那個 commit 整個 revert，這一行會一起回去。
+  assert.deepEqual([own.coordinator, own.checks_mode, own.merge_mode, own.start_mode], ['cloud', 'reviewer', 'auto', 'label']);
   assert.ok(!own.enabled || own.control_issue !== null, 'enabled 是 true 時要有 control_issue');
 });
 test('角色檔：每個角色都有，提到的腳本都在', () => {

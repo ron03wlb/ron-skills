@@ -228,8 +228,8 @@ test('重跑的派工有第二個 session 接手：更早的通過也不算；�
   assert.equal(await write(w, pr), `CHECK_STATUS ${pr.sha} failure`);
 });
 
-test('已經是 failure 或 pending：比那個狀態舊的通過寫不進去，看不懂時間也不寫', async () => {
-  for (const state of ['failure', 'pending']) for (const [created, expected] of [[1, `CHECK_STATUS_NONE older-than-${state}`], [null, `CHECK_STATUS_NONE older-than-${state}`], [-60_000, 'success']]) {
+test('已經是 failure 或 pending：比那個狀態舊、或同一秒的通過寫不進去，看不懂時間也不寫', async () => {
+  for (const state of ['failure', 'pending']) for (const [created, expected] of [[1, `CHECK_STATUS_NONE older-than-${state}`], [0, `CHECK_STATUS_NONE older-than-${state}`], [null, `CHECK_STATUS_NONE older-than-${state}`], [-60_000, 'success']]) {
     const { w, pr, d } = await requested();
     const entry = report(w, d, 5);
     w.statuses.push({ sha: pr.sha, context: 'cloud-check', state, created_at: created === null ? undefined : new Date(entry.at + created).toISOString() });
@@ -237,7 +237,7 @@ test('已經是 failure 或 pending：比那個狀態舊的通過寫不進去，
   }
 });
 
-test('重跑沒有人接手而收回：先前的通過照樣算', async () => {
+test('重跑沒有人接手而收回、狀態還沒改過：先前的通過照樣算', async () => {
   const { w, pr, d } = await requested();
   report(w, d, 5);
   await write(w, pr);
@@ -372,6 +372,52 @@ test('申請：有結果但狀態沒寫上去，10 分鐘後叫醒流程檔一�
   }
 });
 
+test('申請：檢查工作做不到時停下，不管再問幾次都不自動重派，也不會把整條流程停掉', async () => {
+  const { w, pr, d } = await requested();
+  w.result(d, 5, 'blocked');
+  for (let i = 0; i < 5; i += 1) {
+    const { line, code } = await request(w, pr);
+    assert.match(line, new RegExp(`^CHECK_NO_RESULT ${d.id} failed blocked `));
+    assert.equal(code, 3);
+  }
+  assert.equal(w.dispatches().length, 1);
+  assert.match((await request(w, pr, { again: true })).line, /^CHECK_REQUESTED /);
+});
+
+test('重跑一派出就叫醒流程檔，舊的通過改成 pending；重跑沒有人接手也不會自己變回來', async () => {
+  const { w, pr, d } = await requested();
+  const wakes = () => w.bodies(pr.number).filter(body => body.startsWith(`CLOUD_CHECK_RETRY ${pr.sha}\n`)).length;
+  report(w, d, 5);
+  await write(w, pr);
+  await w.run();
+  assert.equal(wakes(), 0);
+  await request(w, pr, { again: true });
+  assert.equal(wakes(), 1);
+  assert.equal(await write(w, pr), `CHECK_STATUS ${pr.sha} pending`, '還沒有人接手');
+  w.now += 16 * 60_000;
+  assert.match((await request(w, pr)).line, /^CHECK_NO_RESULT d-\S+ lost /);
+  assert.equal(await write(w, pr), 'CHECK_STATUS_NONE older-than-pending');
+  // 狀態不是通過時不必叫醒；叫醒失敗也照樣重跑。
+  await request(w, pr, { again: true });
+  assert.equal(wakes(), 1);
+  const broken = await requested();
+  report(broken.w, broken.d, 5);
+  await write(broken.w, broken.pr);
+  await broken.w.run();
+  broken.w.failures.push({ method: 'POST', path: new RegExp(`^/issues/${broken.pr.number}/comments$`), status: 500 });
+  assert.match((await request(broken.w, broken.pr, { again: true })).line, /^CHECK_REQUESTED /);
+  assert.match(broken.w.log.join('\n'), /^WARN recheck /m);
+});
+
+test('申請：別人貼的 CLOUD_CHECK_RETRY 不算已經叫醒過', async () => {
+  const { w, pr, d } = await requested();
+  report(w, d, 5);
+  w.comment(pr.number, format.checkRetry(pr.sha), 'mallory');
+  w.now += LIMITS.statusMs + 1000;
+  assert.match((await request(w, pr)).line, /^CHECK_WRITING /);
+  assert.equal(w.bodies(pr.number).filter(body => body.startsWith('CLOUD_CHECK_RETRY')).length, 2);
+});
+
 test('申請：通過失效而狀態是 pending 時，不必 --again 也會重派；舊的通過比 failure 舊時也一樣', async () => {
   const edited = await requested();
   const entry = report(edited.w, edited.d, 5);
@@ -418,7 +464,9 @@ test('申請：沒有人接手時由申請程式照同一套規則結案再派�
   const pr = w.otherPull();
   await request(w, pr);
   w.now += 16 * 60_000;
-  assert.match((await request(w, pr)).line, /^CHECK_REQUESTED /);
+  assert.match((await request(w, pr)).line, /^CHECK_NO_RESULT d-\S+ lost not-acked /);
+  assert.equal(w.active().length, 0);
+  assert.match((await request(w, pr, { again: true })).line, /^CHECK_REQUESTED /);
   assert.deepEqual(w.outcomes(), ['lost not-acked']);
   assert.equal(w.active().length, 1);
 });
@@ -451,8 +499,11 @@ test('申請不放寬任何上限：停止、每日上限、落後主線、別�
 test('檢查工作逾時 3 小時：算失敗，不留著占名額', async () => {
   const { w, pr } = await requested();
   w.now += 3 * HOUR + 1000;
-  assert.match((await request(w, pr)).line, /^CHECK_REQUESTED /);
+  const { line, code } = await request(w, pr);
+  assert.match(line, /^CHECK_NO_RESULT d-\S+ failed timeout /);
+  assert.equal(code, 3);
   assert.deepEqual(w.outcomes(), ['failed timeout']);
+  assert.equal(w.active().length, 0);
 });
 
 test('角色鎖：只跑檢查的工作不能合併、改檔、推送', () => {

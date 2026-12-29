@@ -17,12 +17,13 @@
 import { appendFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { currentStatus } from './lib/check-evidence.mjs';
 import { LABELS, parseConfig } from './lib/config.mjs';
 import { GitHub, HttpError, ghFetch } from './lib/github.mjs';
 import { Lock } from './lib/lock.mjs';
 import { cloudHeld, dailyFull, decide, history, mergeStep } from './lib/decide.mjs';
 import { ON_CONTROL, format, newDispatchId } from './lib/protocol.mjs';
-import { dispatchBody, questionParts, readyBody, requestBody, settledBody, voidBody } from './lib/render.mjs';
+import { checkRetryBody, dispatchBody, questionParts, readyBody, requestBody, settledBody, voidBody } from './lib/render.mjs';
 import { scrub } from './lib/public.mjs';
 import { readRole } from './lib/role-lock.mjs';
 import { sessionUsage, usageLines } from './lib/usage.mjs';
@@ -121,6 +122,7 @@ export class Coordinator {
       return 'stop';
     }
     if (!ON_CONTROL.includes(d.role)) await this.claim({ issue: d.issue }, state);
+    if (['check', 'review'].includes(d.role)) await this.recheck(d);
     try {
       await this.starter.start(d);
       this.log(`ACTION dispatch #${d.issue} ${d.role} ${d.id}`);
@@ -132,6 +134,13 @@ export class Coordinator {
       if (!error.reason.startsWith('refused-')) return 'stop';
     }
     return undefined;
+  }
+
+  /** 這一版已經是 cloud-check 通過、又要重跑：叫醒寫狀態的流程檔，先把舊的通過改成 pending。只有它寫得了狀態；叫不醒時照樣重跑。 */
+  async recheck({ pr, sha }) {
+    try {
+      if ((await currentStatus(this.gh, sha))?.state === 'success') await this.gh.comment(pr, checkRetryBody(sha, '這個 commit 重新檢查中，先前的通過不再算數。'));
+    } catch (error) { this.log(`WARN recheck ${error.message}`); }
   }
 
   async request(step) {
