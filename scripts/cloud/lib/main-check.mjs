@@ -49,6 +49,12 @@ export const resumesOf = (state, h) => h.answered.filter(item => item.comment.nu
 /** 這個 resume 回答的是不是 reasons 其中一個問題：請求代號由原因算出來，換一個原因就對不上。 */
 const answers = (state, item, reasons) => reasons.some(reason => requestId([state.control.number, 'stop', null, reason, item.round]) === item.id);
 const reasonOf = (kind, sha) => `main-check-${kind} ${sha}`;
+/** 總開關上有還沒回答的停止問題，而且問的不是 reason。 */
+const otherStopOpen = (state, h, reason) => {
+  const on = list => list.filter(item => item.comment.number === state.control.number);
+  const request = on(h.requests).at(-1);
+  return request?.kind === 'stop' && request.state === 'open' && !on(h.answered).some(item => item.id === request.id) && !answers(state, { id: request.id, round: on(h.answered).length }, [reason]);
+};
 /** 這個 resume 回答的是不是主線檢查自己的問題（kinds 是哪幾種）；不是的話，就是連續失敗、啟動被拒之類別的原因。 */
 export const answersMain = (state, h, item, kinds = ['failed', 'missing', 'drill']) => {
   const shas = [...new Set(h.dispatches.filter(d => d.role === 'main').map(({ sha }) => sha))];
@@ -57,7 +63,7 @@ export const answersMain = (state, h, item, kinds = ['failed', 'missing', 'drill
 
 /**
  * 要停下並開單、擁有者還沒回答的狀況，真的在前、演練在後；沒有時是空陣列。kind：failed 沒過；missing 沒有跑到；drill 演練跑完了。
- * 只看最近有派工的那一天：派滿次數都沒有跑到，或那天已經過去，才算沒有跑到。另外，昨天整天沒有派出也算（gap）；從來沒有派過的不算，才不會剛啟用就停。
+ * 只看最近有派工的那一天：派滿次數都沒有跑到，或那天已經過去，才算沒有跑到。另外，昨天整天沒有派出也算（gap），因為別的停止問題而停著的不算；從來沒有派過的不算，才不會剛啟用就停。
  * comment 是判定依據的那一則。只有回答的就是這個問題、而且比那一則晚，才算處理過：擁有者回答別的原因時沒有看過這一件。
  */
 export function mainTroubles(state, h) {
@@ -72,11 +78,11 @@ export function mainTroubles(state, h) {
     if (failed) found.push(trouble('failed', failed, h));
     else if (!runs.some(d => ran(d, h)) && (runs.length >= MAIN_CHECK.attempts || !sameDay(last.comment.at, state.now))) found.push({ ...trouble('missing', last, h), runs });
     if (!found.some(open)) {
-      // 回答過主線檢查的問題，就從那一天重新算起：停著的那幾天本來就不派，不必再問一次。
-      const known = runs.flatMap(d => ['failed', 'missing'].map(kind => reasonOf(kind, d.sha)));
-      const answered = resumes.findLast(item => later(item.comment, last.settled.comment) && answers(state, item, known));
+      // 停著的那幾天本來就不派：回答過任何停止問題，就從那一天重新算起；別的停止問題還沒回答時也不算，才不會蓋掉它。
+      const answered = resumes.findLast(item => later(item.comment, last.settled.comment));
+      const reason = reasonOf('missing', last.sha);
       const from = answered?.comment ?? last.settled.comment;
-      if (taipeiMidnight(answered ? from.at : last.comment.at) < taipeiMidnight(state.now) - DAY_MS) found.push({ kind: 'missing', gap: true, dispatch: last, result: null, runs: [], comment: from, reason: reasonOf('missing', last.sha) });
+      if (!otherStopOpen(state, h, reason) && taipeiMidnight(answered ? from.at : last.comment.at) < taipeiMidnight(state.now) - DAY_MS) found.push({ kind: 'missing', gap: true, dispatch: last, result: null, runs: [], comment: from, reason });
     }
   }
   const drill = drills(h).at(-1);

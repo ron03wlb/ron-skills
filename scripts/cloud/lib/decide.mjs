@@ -256,7 +256,7 @@ function stopStep(state, h) {
   const id = requestId([number, 'stop', null, reason, on(h.answered).length]);
   const request = on(h.requests).at(-1);
   if (labels.includes(LABELS.stop) && labels.includes(LABELS.owner) && request?.id === id) return null;
-  return { type: 'stop', issue: number, id, kind: 'stop', sha: null, reason, options: ['resume'], comment: request?.comment.id ?? null, exists: request?.id === id, facts: {} };
+  return { type: 'stop', issue: number, id, kind: 'stop', sha: null, reason, options: ['resume'], comment: request?.comment.id ?? null, exists: request?.id === id, facts: { drill: mainTroubles(state, h).find(item => item.reason === reason)?.result?.state } };
 }
 
 const today = (state, list) => list.filter(item => item.comment.at >= taipeiMidnight(state.now)).length;

@@ -55,19 +55,19 @@ const REASONS = [
   [/^start-refused-([\w-]+)$/, m => [`啟動雲端工作被拒絕（${m[1]}），整條已停下。可能是額度用完、鑰匙失效或 routine 暫停。`, '處理完原因後，要不要恢復？', 'resume']],
   [/^main-check-failed (\w+)$/, m => [`每日主線檢查沒過：主線的 commit ${m[1]} 沒有通過完整檢查，整條已停下。細節在另外開的單「${MAIN_TITLES.failed}」。`, '修好主線之後，要不要恢復？', 'resume']],
   [/^main-check-missing (\w+)$/, m => [`每日主線檢查沒有跑到（不是沒過）：最近一次派工的 commit 是 ${m[1]}，主線現在好不好還不知道，整條已停下。細節在另外開的單「${MAIN_TITLES.missing}」。`, '看過沒有跑到的原因後，要不要恢復？', 'resume']],
-  [/^main-check-drill (\w+)$/, m => [`【演練】這是擁有者申請的每日主線檢查演練（用的 commit 是 ${m[1]}），不是主線真的沒過。整條已照規則停下。`, '確認停下和開單都有做到之後，要不要恢復？', 'resume']],
+  [/^main-check-drill (\w+)$/, (m, { drill }) => [`【演練】這是擁有者申請的每日主線檢查演練（用的 commit 是 ${m[1]}），不是主線真的沒過。整條已照規則停下。${drill === 'caught' ? '' : `這次**沒有證明抓得到**${drill === 'missed' ? '：放進去的測試沒有被檢查抓到' : '：檢查停在別的失敗'}，細節在另外開的單「${MAIN_TITLES.drill}」。`}`, drill === 'caught' ? '確認停下和開單都有做到之後，要不要恢復？' : '查出這次沒有證明抓得到的原因之後，要不要恢復？', 'resume']],
   [/^main-unverified (\w+)$/, m => [`主線的 commit ${m[1]} 不屬於任何合格的 PR 合併，整條已停下。`, '確認這個變動沒有問題後，要不要恢復？', 'resume']],
 ];
 
-function describe(reason) {
-  for (const [pattern, text] of REASONS) { const m = reason.match(pattern); if (m) return text(m); }
+function describe(reason, facts) {
+  for (const [pattern, text] of REASONS) { const m = reason.match(pattern); if (m) return text(m, facts); }
   return [`需要擁有者決定（${reason}）。`, '要怎麼處理？', undefined];
 }
 
 /** 請求留言；step.options 是最後採用的選項代碼。 */
 export function requestBody(step) {
-  const [happened, decide, suggest] = describe(step.reason);
   const { facts = {} } = step;
+  const [happened, decide, suggest] = describe(step.reason, facts);
   const question = facts.question ? questionParts(facts.question) : null;
   const own = new Map(question?.options ?? []);
   const pr = facts.pr;

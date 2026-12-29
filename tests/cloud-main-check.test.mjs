@@ -7,7 +7,7 @@ import { requestDrill } from '../scripts/cloud/request-main-drill.mjs';
 import { BOT_LOGIN, LIMITS, TIMED_TICK } from '../scripts/cloud/lib/config.mjs';
 import { history } from '../scripts/cloud/lib/decide.mjs';
 import { GitHub } from '../scripts/cloud/lib/github.mjs';
-import { mainResult } from '../scripts/cloud/lib/main-check.mjs';
+import { mainResult, mainTroubles } from '../scripts/cloud/lib/main-check.mjs';
 import { checkPassed, format, parse } from '../scripts/cloud/lib/protocol.mjs';
 import { roleReason } from '../scripts/cloud/lib/role-lock.mjs';
 import { drillOutcome } from '../scripts/cloud/verify.mjs';
@@ -259,6 +259,154 @@ test('停了好幾天才回答：不再多問一次，直接派；回答之後�
     assert.match(question(w), /沒有跑到（不是沒過）/);
     assert.equal(reports(w).at(-1).title, TITLES.missing);
     assert.equal(reports(w).length, title === TITLES.failed ? 2 : 1);
+  }
+});
+
+test('流程因為別的原因停超過一天：問題不換成「沒有跑到」，也不開那張單；回答一次就恢復並派當天的檢查', async () => {
+  const failures = async w => { for (let i = 0; i < 3; i += 1) settledWork(w, 'failed'); await w.run(); };
+  const cases = {
+    連續失敗: [failures, /連續 3 個雲端工作失敗/, []],
+    演練: [async w => { await drill(w); await finish(w, CAUGHT, 8); }, /【演練】/, [TITLES.drill]],
+    啟動被拒: [async w => { settledWork(w, 'failed', 'refused-429'); await w.run(); }, /啟動雲端工作被拒絕/, []],
+  };
+  for (const [name, [stop, text, titles]] of Object.entries(cases)) {
+    const { w } = await morning();
+    await finish(w, {});
+    w.now += 10 * HOUR;
+    await stop(w);
+    const { id } = w.request(CONTROL);
+    const count = mains(w).length;
+    for (let day = 0; day < 4; day += 1) {
+      w.now += 12 * HOUR;
+      await timed(w);
+      assert.equal(w.request(CONTROL).id, id, `${name}：問題沒有換`);
+      assert.match(question(w), text, name);
+    }
+    assert.deepEqual([stopped(w), created(w).map(({ title }) => title)], [true, titles], name);
+    w.answer(CONTROL, 'resume');
+    await timed(w);
+    assert.deepEqual([stopped(w), mains(w).length, running(w).mode], [false, count + 1, null], `${name}：只問一次`);
+    await finish(w, {});
+    // 回答之後又整天沒派，照樣算沒有跑到；它自己的問題開著時不會自己消失。
+    w.now += 2 * 24 * HOUR;
+    for (let i = 0; i < 2; i += 1) { await timed(w); assert.match(question(w), /沒有跑到（不是沒過）/, name); }
+    assert.ok(stopped(w), name);
+  }
+});
+
+test('別張單回答過問題，不影響總開關的問題解得開', async () => {
+  const { w } = await morning();
+  await finish(w, {});
+  w.issue(7, { labels: ['cloud', 'ready-for-human'] });
+  await w.run();
+  w.answer(7, 'retry');
+  await w.run();
+  assert.equal(history(await w.state()).answered.filter(({ comment }) => comment.number === 7).length, 1);
+  w.issues.get(7).labels.delete('cloud');
+  w.now += 24 * HOUR;
+  await timed(w);
+  await finish(w, FAIL);
+  assert.ok(stopped(w));
+  w.answer(CONTROL, 'resume');
+  await w.run();
+  assert.equal(stopped(w), false);
+});
+
+/** 主線核對不合格、啟動被拒：加上去的方法與問題的文字。 */
+const OTHERS = [[w => w.comment(CONTROL, `CLOUD_AUDIT_BAD ${'e'.repeat(40)}`), /不屬於任何合格的 PR 合併/], [w => settledWork(w, 'failed', 'refused-429'), /啟動雲端工作被拒絕/]];
+
+test('回答「沒有跑到」或演練的問題，都不解除主線核對、啟動被拒；之後主線有新的派工也一樣', async () => {
+  const missing = async () => { const { w } = await morning(); await finish(w, NOT_RUN); w.now += 24 * HOUR; await timed(w); return w; };
+  const drilled = async () => { const w = new World(CLOUD); await drill(w); await finish(w, CAUGHT); return w; };
+  for (const [name, stop] of Object.entries({ missing, drilled })) for (const [add, text] of OTHERS) {
+    const w = await stop();
+    const { id } = w.request(CONTROL);
+    add(w);
+    w.answer(CONTROL, 'resume', { id });
+    // 主線往前、又派了一次：那個回答仍然是主線檢查的回答。
+    w.comment(CONTROL, format.dispatch({ id: 'd-20261228-000000cc', role: 'main', issue: CONTROL, sha: 'd'.repeat(40) }));
+    w.comment(CONTROL, format.settled('d-20261228-000000cc', 'ok', 'main-pass'));
+    await w.run();
+    assert.ok(stopped(w), name);
+    assert.match(question(w), text, name);
+  }
+});
+
+test('連續失敗：回答演練不會歸零；回答每日主線檢查的問題會重新算', async () => {
+  const w = new World(CLOUD);
+  settledWork(w, 'failed');
+  settledWork(w, 'failed');
+  await drill(w);
+  await finish(w, CAUGHT);
+  w.answer(CONTROL, 'resume');
+  await w.run();
+  assert.equal(stopped(w), false);
+  settledWork(w, 'failed');
+  await w.run();
+  assert.match(question(w), /連續 3 個雲端工作失敗/);
+
+  const { w: real } = await morning();
+  settledWork(real, 'failed');
+  settledWork(real, 'failed');
+  await finish(real, FAIL);
+  real.answer(CONTROL, 'resume');
+  await real.run();
+  settledWork(real, 'failed');
+  await real.run();
+  assert.equal(stopped(real), false, '回答之前的兩次不再算');
+});
+
+test('演練和連續失敗同時在：先問連續失敗，回答後才問演練', async () => {
+  const w = new World(CLOUD);
+  await drill(w);
+  const d = running(w);
+  w.ack(d, 5);
+  for (let i = 0; i < 3; i += 1) settledWork(w, 'failed');
+  report(w, d, 5, { fields: CAUGHT });
+  await w.run();
+  assert.match(question(w), /連續 3 個雲端工作失敗/);
+  w.answer(CONTROL, 'resume');
+  await w.run();
+  assert.ok(stopped(w));
+  assert.match(question(w), /【演練】/);
+});
+
+test('整天沒派從派工那天起算，不看結案那天；已有主線問題開著時不再多算一件', async () => {
+  const { w, d } = await morning();
+  report(w, d);
+  // 隔天才結案，再隔天早上：昨天沒有派出。
+  w.now += 24 * HOUR;
+  await w.run();
+  assert.equal(w.outcomes().length, 1);
+  w.now += 24 * HOUR;
+  await timed(w);
+  assert.ok(stopped(w));
+  assert.match(question(w), /沒有跑到（不是沒過）/);
+
+  for (const fields of [FAIL, NOT_RUN]) {
+    const other = (await morning()).w;
+    await finish(other, fields);
+    other.now += 3 * 24 * HOUR;
+    await timed(other);
+    await timed(other);
+    assert.equal(mainTroubles(await other.state(), history(await other.state())).length, 1);
+    assert.equal(created(other).length, 1);
+  }
+});
+
+test('演練的問題寫出結果：沒抓到、停在別的失敗，都寫明沒有證明抓得到；兩種結果都貼時不算抓到', async () => {
+  const other = { result: 'drill-other-fail', exit: 1, line: null };
+  for (const [posts, proven] of [[[CAUGHT], true], [[{ result: 'drill-missed', exit: 0, line: null }], false], [[other], false], [[other, CAUGHT], false], [[CAUGHT, other], false]]) {
+    const w = new World(CLOUD);
+    await drill(w);
+    const d = running(w);
+    w.ack(d, 5);
+    for (const fields of posts) report(w, d, 5, { fields });
+    await w.run();
+    const name = posts.map(({ result }) => result).join('、');
+    assert.match(question(w), /【演練】.*不是主線真的沒過/, name);
+    assert.equal(/這次\*\*沒有證明抓得到\*\*/.test(question(w)), !proven, name);
+    assert.equal(/\*\*沒有證明\*\*|\*\*沒有抓到它\*\*/.test(created(w)[0].body), !proven, name);
   }
 });
 
