@@ -685,7 +685,8 @@ test('流程檔：只有 api job 拿得到 secrets，而且只在 main', () => {
 test('本 repo 的設定：有效；啟用時一定有總開關 Issue', () => {
   const { config: own, errors } = parseConfig(readFileSync(new URL('../.github/cloud-flow.json', import.meta.url), 'utf8'));
   assert.deepEqual(errors, []);
-  assert.deepEqual([own.merge_mode, own.start_mode], ['auto', 'label']);
+  // 要換回 GitHub Actions 時，照 docs/cloud-flow.md 的「一步改回」把換設定的那個 commit 整個 revert，這一行會一起回去。
+  assert.deepEqual([own.coordinator, own.checks_mode, own.merge_mode, own.start_mode], ['cloud', 'reviewer', 'auto', 'label']);
   assert.ok(!own.enabled || own.control_issue !== null, 'enabled 是 true 時要有 control_issue');
 });
 test('角色檔：每個角色都有，提到的腳本都在', () => {
