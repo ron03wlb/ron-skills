@@ -32,9 +32,10 @@ async function treeOf(gh, sha) {
  * GitHub 檢查的結果：pass｜fail｜pending。每個必要檢查至少要有一筆成功，而且那一筆是 Actions 的 job、
  * 來自這個 repo 的 pull_request 或 push run、流程檔路徑在 main 上已經有；只看名稱會被分支上的假流程檔騙過。
  * 沒有必要檢查清單時不算通過。since 是還在跑的檢查最晚的開始時間，沒有時 0。
- * names 是要看的檢查，沒給時讀主線的必要檢查；idleWaits：job 一個步驟都沒跑（例如 GitHub 分鐘用完）時當成還沒跑，不當成失敗。
+ * names 是要看的檢查，沒給時讀主線的必要檢查。lenient（reviewer 模式）：沒有得出結果的當成還沒跑，不當成失敗，但也不算通過：
+ *   被取消、逾時、過期，或 job 一個步驟都沒跑（例如 GitHub 分鐘用完）；之後重跑通過才算。別的 App 建的同名檢查不看，必要檢查綁的是 GitHub Actions。
  */
-export async function githubChecks(gh, { sha, base, workflowOnMain, names, idleWaits = false }) {
+export async function githubChecks(gh, { sha, base, workflowOnMain, names, lenient = false }) {
   const required = names ?? await requiredNames(gh, base) ?? [];
   if (!required.length) return { state: 'pending', reason: 'no-required-checks', evidence: [] };
   const runs = await gh.list(`/commits/${sha}/check-runs?filter=latest`, 'check_runs');
@@ -42,16 +43,15 @@ export async function githubChecks(gh, { sha, base, workflowOnMain, names, idleW
   let state = 'pass';
   let since = 0;
   for (const name of required) {
-    const mine = runs.filter(run => run.name === name);
+    const mine = runs.filter(run => run.name === name && !(lenient && run.app && run.app.slug !== 'github-actions'));
     const bad = mine.filter(run => run.status === 'completed' && !['success', 'skipped', 'neutral'].includes(run.conclusion));
-    let idle = 0;
-    if (idleWaits) for (const run of bad) idle += (await gh.find(`/actions/jobs/${run.id}`))?.steps?.length === 0;
-    if (bad.length > idle) return { state: 'fail', reason: name, evidence };
-    if (bad.length) { state = 'pending'; continue; }
+    const stalled = [];
+    if (lenient) for (const run of bad) if (['cancelled', 'timed_out', 'stale'].includes(run.conclusion) || (await gh.find(`/actions/jobs/${run.id}`))?.steps?.length === 0) stalled.push(run);
+    if (bad.length > stalled.length) return { state: 'fail', reason: name, evidence };
     const running = mine.filter(run => run.status !== 'completed');
     if (running.length) { state = 'pending'; since = Math.max(since, ...running.map(run => Date.parse(run.started_at) || 0)); continue; }
     let trusted = null;
-    for (const run of mine.filter(({ conclusion }) => conclusion === 'success')) {
+    for (const run of mine.filter(run => run.conclusion === 'success' && stalled.every(old => Date.parse(run.started_at) > Date.parse(old.started_at)))) {
       const job = await gh.find(`/actions/jobs/${run.id}`);
       if (!job || job.head_sha !== sha || job.conclusion !== 'success') continue;
       const workflow = await gh.get(`/actions/runs/${job.run_id}`);
@@ -60,7 +60,7 @@ export async function githubChecks(gh, { sha, base, workflowOnMain, names, idleW
       if (path && await workflowOnMain(path)) { trusted = run; break; }
     }
     if (trusted) evidence.push(`${name}：${trusted.html_url ?? trusted.id}`);
-    else state = 'pending';
+    else { state = 'pending'; since = Math.max(since, ...stalled.map(run => Date.parse(run.started_at) || 0)); }
   }
   return { state, reason: state === 'pass' ? 'ok' : 'waiting', evidence, since };
 }
@@ -81,7 +81,7 @@ export async function requiredChecks(gh, { sha, base, workflowOnMain }) {
     const required = await requiredNames(gh, base);
     if (!required) return { state: 'pending', reason: '讀不到主線的必要檢查', since: 0 };
     const names = required.filter(name => name !== CHECK_CONTEXT);
-    const { state, reason, since = 0 } = names.length ? await githubChecks(gh, { sha, base, workflowOnMain, names, idleWaits: true }) : { state: 'pass' };
+    const { state, reason, since = 0 } = names.length ? await githubChecks(gh, { sha, base, workflowOnMain, names, lenient: true }) : { state: 'pass' };
     if (state !== 'pass') return { state, reason: state === 'fail' ? reason : `還沒有通過：${names.join('、')}`, since };
     if (names.length < required.length && (await currentStatus(gh, sha))?.state !== 'success') return { state: 'pending', reason: `還沒有通過：${CHECK_CONTEXT}`, since, unwritten: true };
     return { state, reason: 'ok', since };

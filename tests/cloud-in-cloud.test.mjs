@@ -303,6 +303,99 @@ test('job 一個步驟都沒跑（GitHub 分鐘用完）：等，不派修正；
   }
 });
 
+test('擁有者的合併問題開著時，必要檢查暫時沒過或讀不到：問題照舊、代號不變，主線前進也不派更新', async () => {
+  const cases = {
+    'GitHub 回 500': w => w.failures.push({ method: 'GET', path: /check-runs$/, status: 500 }),
+    'GitHub 回 403': w => w.failures.push({ method: 'GET', path: /check-runs$/, status: 403 }),
+    '讀不到狀態': w => w.failures.push({ method: 'GET', path: /\/statuses$/, status: 500 }),
+    '重跑中': (w, pr) => w.check(pr, null),
+    '被取消': (w, pr) => { w.tick(); w.check(pr, 'cancelled'); },
+    'cloud-check 變成 pending': (w, pr) => status(w, pr, 'pending'),
+  };
+  for (const [name, change] of Object.entries(cases)) for (const ahead of [false, true]) for (const wait of [0, LIMITS.timeoutMs * 2]) {
+    const { w, pr } = await reviewed({ required: ALL, config: { merge_mode: 'human' }, before: (world, pull) => status(world, pull, 'success') });
+    await w.run();
+    const { id } = w.request(7);
+    const saved = { checks: [...pr.checks], statuses: [...w.statuses] };
+    if (ahead) w.land(w.otherPull());
+    w.now += wait;
+    change(w, pr);
+    const at = `${name} ahead=${ahead} wait=${wait}`;
+    for (let i = 0; i < 2; i += 1) await w.run();
+    assert.deepEqual([w.request(7).id, w.request(7).state, w.labelsOf(7).includes('needs-owner'), w.active().length], [id, 'open', true, 0], at);
+    // 這時回答同意：檢查沒過之前不放行，過了才標成可以合併。
+    w.answer(7, 'merge', { id });
+    await w.run();
+    held(w, pr);
+    w.failures = [];
+    pr.checks = saved.checks;
+    status(w, pr, 'success');
+    await w.run();
+    assert.ok(pr.labels.has('ready-to-merge'), at);
+    assert.ok(!rolesOf(w).includes('work:update'), at);
+  }
+});
+
+test('合併問題開著時必要檢查真的失敗：作廢問題，派修正', async () => {
+  const { w, pr } = await reviewed({ config: { merge_mode: 'human' } });
+  await w.run();
+  w.check(pr, 'failure');
+  await w.run();
+  assert.equal(w.request(7).state, 'void');
+  assert.equal(only(w).mode, 'fix');
+});
+
+test('必要檢查被取消、逾時、過期：等，不派修正也不放行；重跑通過就合併；超過 3 小時才問，不算失敗', async () => {
+  for (const conclusion of ['cancelled', 'timed_out', 'stale']) {
+    const { w, pr } = await reviewed({ before: (world, pull) => { world.tick(); world.check(pull, conclusion); } });
+    await w.run();
+    held(w, pr);
+    assert.deepEqual([rolesOf(w), w.active().length], [['work:new', 'review'], 0], `${conclusion}：先前的通過比較舊，不算`);
+    w.tick();
+    w.check(pr, 'success');
+    await w.run();
+    assert.equal(only(w).role, 'merge', conclusion);
+    const late = await reviewed({ before: (world, pull) => { world.tick(); world.check(pull, conclusion); } });
+    late.w.now += LIMITS.timeoutMs + 60_000;
+    await late.w.run();
+    assert.equal(late.w.slept, POLL.everyMs * POLL.times, '先重看幾次');
+    assert.match(late.w.bodies(7).join('\n'), /必要檢查超過 3 小時沒有可信的結果/);
+    assert.ok(!late.w.outcomes().some(line => line.startsWith('failed')));
+    held(late.w, late.pr);
+  }
+});
+
+test('重跑後又被取消：從那次重跑開始重新算 3 小時', async () => {
+  const { w, pr } = await reviewed({ conclusion: 'cancelled' });
+  w.now += LIMITS.timeoutMs + 60_000;
+  pr.checks = [];
+  w.check(pr, 'cancelled');
+  await w.run();
+  assert.equal(w.request(7), undefined);
+  held(w, pr);
+});
+
+test('別的 App 的同名檢查不看：失敗不派修正，通過也不算數', async () => {
+  const foreign = conclusion => (w, pr) => { w.tick(); w.check(pr, conclusion, { job: false }); pr.checks.at(-1).app = { slug: 'other-app' }; };
+  const good = await reviewed({ before: foreign('failure') });
+  await good.w.run();
+  assert.equal(only(good.w).role, 'merge');
+  const { w, pr } = await reviewed({ conclusion: 'none', before: foreign('success') });
+  await w.run();
+  held(w, pr);
+  assert.equal(w.active().length, 0);
+});
+
+test('過了 3 小時才遇到一次讀不到：先重看，讀得到就照常合併，不問擁有者', async () => {
+  const { w } = await reviewed();
+  w.now += LIMITS.timeoutMs * 2;
+  w.failures.push({ method: 'GET', path: /check-runs$/, status: 403 });
+  w.onSleep = () => { w.failures = []; };
+  await w.run();
+  assert.equal(only(w).role, 'merge');
+  assert.equal(w.request(7), undefined);
+});
+
 test('主線沒有必要檢查：沒有東西會擋，審查附的完整檢查通過就合併', async () => {
   const { w } = await reviewed({ required: [], conclusion: 'none' });
   await w.run();
