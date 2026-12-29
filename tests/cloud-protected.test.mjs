@@ -92,18 +92,21 @@ test('本 repo 的分級：只有這三個檔在第二級，其他 docs/agents/ 
 // ── 範本副本 ──
 const OWN = parseConfig(readFileSync(join(ROOT, '.github/cloud-flow.json'), 'utf8')).config;
 const COPIES = JSON.parse(readFileSync(join(ROOT, 'docs/agents/workflow-templates.json'), 'utf8')).copies;
-test('每個範本副本都有分級：可以自動更新的逐檔列在 auto_copies，其他的副本與正本都是第一級', () => {
-  assert.deepEqual(OWN.auto_copies, ['scripts/agent-model-audit.mjs', 'scripts/token-usage.mjs'], '名單變了要由擁有者決定');
+test('每個範本副本都有分級：目前沒有能自動更新的，副本與正本都是第一級', () => {
+  assert.deepEqual(OWN.auto_copies, [], '名單變了要由擁有者決定');
   for (const [path, { template }] of Object.entries(COPIES)) for (const item of [path, template]) {
     assert.equal(tierOf(item, OWN), OWN.auto_copies.includes(path) ? null : 'owner', `${item}：加進 protected_paths；要讓雲端自動更新，另由擁有者決定放進 auto_copies`);
   }
   for (const path of OWN.auto_copies) assert.ok(Object.hasOwn(COPIES, path), `${path} 不是範本副本`);
 });
-test('受保護的程式匯入的、檢查入口與流程檔執行的程式，一路跟到底都受保護', () => {
+test('Claude 設定放行的程式，以及受保護的程式匯入或執行的，一路跟到底都受保護', () => {
   const all = spawnSync('git', ['-C', ROOT, 'ls-files', '-z'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).stdout.split('\0').filter(Boolean);
   const isTest = path => /\.test\.|(?:^|\/)fixtures\//.test(path);
   const isProgram = path => !isTest(path) && (/\.(?:mjs|js|sh|bash|zsh|yml)$/.test(path) || /^(?:bin|hooks|\.githooks)\/[\w-]+$/.test(path));
-  const queue = all.filter(path => isProgram(path) && isProtected(path, OWN)).map(path => [path, 'protected_paths']);
+  // 放行清單裡的指令執行時不會問人：`Bash(node scripts/x.mjs:*)`、`Bash(bin/check:*)`。
+  const allowed = JSON.parse(readFileSync(join(ROOT, '.claude/settings.json'), 'utf8')).permissions.allow.flatMap(rule => rule.match(/^Bash\((?:\w+ )?([\w.-]+\/[\w./-]+)/)?.[1] ?? []);
+  assert.ok(allowed.includes('scripts/project-sync.mjs') && allowed.includes('bin/check'), '讀得到放行清單');
+  const queue = [...allowed.map(path => [path, '.claude/settings.json 的放行清單']), ...all.filter(path => isProgram(path) && isProtected(path, OWN)).map(path => [path, 'protected_paths'])];
   const seen = new Set();
   const missing = [];
   while (queue.length) {
@@ -120,6 +123,12 @@ test('受保護的程式匯入的、檢查入口與流程檔執行的程式，�
   }
   assert.ok(seen.has('scripts/lib/protected-paths.mjs') && seen.has('scripts/sync-skills.mjs') && seen.has('scripts/ci-run.mjs') && seen.has('scripts/restamp.mjs'), '真的有跟著走');
   assert.deepEqual(missing, []);
+});
+test('檢查的放行清單、上限與測試隔離的輔助檔都是第一級', () => {
+  for (const path of ['.privacy-check-allow', 'scripts/adapter-size-budget.json', 'scripts/git-bypass-diff.mjs', ...['claude', 'git', 'heavy-slot', 'orca'].map(name => `skills/engineering/setup-workflow/templates/test/isolate-${name}-env.mjs`)]) {
+    assert.ok(existsSync(join(ROOT, path)), path);
+    assert.equal(tierOf(path, OWN), 'owner', path);
+  }
 });
 test('第二級的檔寫著擁有者決定範圍、或不存在時檢查失敗', () => {
   const files = { 'tools/hook.mjs': '', 'docs/agents/a.md': '一般說明\n' };

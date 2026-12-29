@@ -183,17 +183,25 @@
     "skills/engineering/setup-workflow/scripts/skill-brings.mjs",
     "skills/engineering/setup-workflow/templates/check-markdown-links.mjs",
     "skills/engineering/setup-workflow/templates/lib/node-test-count-preload.mjs",
-    "skills/engineering/setup-workflow/templates/node-test-guarded.mjs"
+    "skills/engineering/setup-workflow/templates/node-test-guarded.mjs",
+    ".privacy-check-allow",
+    "scripts/adapter-size-budget.json",
+    "scripts/agent-model-audit.mjs",
+    "scripts/git-bypass-diff.mjs",
+    "scripts/token-usage.mjs",
+    "skills/engineering/setup-workflow/templates/agent-model-audit.mjs",
+    "skills/engineering/setup-workflow/templates/test/isolate-*.mjs",
+    "skills/engineering/setup-workflow/templates/token-usage.mjs",
+    "scripts/project-sync.mjs",
+    "skills/engineering/setup-workflow/templates/test/real-tmpdir.mjs",
+    "skills/engineering/setup-workflow/templates/test/yield-between-tests.mjs"
   ],
   "review_paths": [
     "docs/agents/domain.md",
     "docs/agents/issue-run-tab-state.md",
     "docs/agents/workflow-templates.json"
   ],
-  "auto_copies": [
-    "scripts/agent-model-audit.mjs",
-    "scripts/token-usage.mjs"
-  ],
+  "auto_copies": [],
   "needs_mac_paths": [],
   "control_issue": 1110
 }
