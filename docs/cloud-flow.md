@@ -152,7 +152,8 @@ CLOUD_USAGE <派工代號> role=<角色|tick> model=<模型> input=<n> cache_rea
 | PR 目前最新的 commit | 狀態 |
 | --- | --- |
 | 有可信的結果，而且是 `pass` | `success` |
-| 結果是沒過、逾時、缺工具、有清單外的略過，或派工後超過 3 小時才貼 | `failure` |
+| 結果是沒過、逾時、有清單外的略過，或派工後超過 3 小時才貼 | `failure`，說明寫「沒有通過」 |
+| 檢查沒有開始：缺工具、環境準備失敗、不是指定的帳號、commit 已經換了 | `failure`，說明寫「沒有跑到檢查，不是檢查沒過」；處理後用 `--again` 重新申請 |
 | 寫過 `success`，之後重跑一次，或證據不成立了（留言被編輯或刪除、有第二個 session 接手） | 下一次寫狀態時改成 `pending` |
 | 沒跑、結果對著別的 commit、剛推了新 commit | 沒有狀態，GitHub 一樣不給合併 |
 
@@ -350,7 +351,7 @@ gh api --paginate "repos/{owner}/{repo}/issues/comments?per_page=100&since=$(TZ=
 | `start_mode` | `label` 加標籤啟動，不用鑰匙；`api` 呼叫 routine 的網址啟動，要鑰匙。兩種都能搭配 `auto` |
 | `check_command` | 完整檢查的指令，字串陣列 |
 | `check_timeout_minutes` | 完整檢查最多跑幾分鐘 |
-| `check_requires` | 檢查需要的指令，例如 `["zsh", "python3"]`；缺任何一個就是沒通過 |
+| `check_requires` | 檢查需要的指令，例如 `["zsh", "python3"]`；缺任何一個就不跑檢查（`missing-tool`），一樣不能合併。雲端工作裡缺 `zsh` 時，`verify.mjs` 會在取得 PR 內容之前自己裝，最多 5 分鐘；可以裝的工具寫死在程式裡，設定檔不能指定套件。本機和 GitHub 上不裝 |
 | `allowed_skips` | 允許略過的測試 `[{ "name", "reason" }]`；清單外的略過不算通過 |
 | `protected_paths` | 第一級保護檔案的樣式，雲端工作不能改，合併一律問擁有者，見「[保護檔案分兩級](#保護檔案分兩級)」。`**` 包含根目錄與點開頭的檔案，不分大小寫；樣式無效時當成碰到 |
 | `review_paths` | 可以不寫。第二級保護檔案，見「[保護檔案分兩級](#保護檔案分兩級)」 |

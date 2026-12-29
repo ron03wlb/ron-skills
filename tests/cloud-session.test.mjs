@@ -1,7 +1,7 @@
 // 雲端工作自己用的三支：session.mjs（接手與回報）、verify.mjs（審查跑完整檢查）、claude-hook-protected.mjs（擋保護檔案）。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,7 @@ import { dispatchBody } from '../scripts/cloud/lib/render.mjs';
 import { sessionUsage, usageLines } from '../scripts/cloud/lib/usage.mjs';
 import { currentDispatch } from '../scripts/cloud/session.mjs';
 import { mergeReport, redact, scrub } from '../scripts/cloud/lib/public.mjs';
-import { REAPER, checkEnv, conclude, unexpectedSkips, usablePath, verify } from '../scripts/cloud/verify.mjs';
+import { INSTALL_TIMEOUT_MS, REAPER, checkEnv, conclude, installTools, prepareTools, unexpectedSkips, usablePath, verify } from '../scripts/cloud/verify.mjs';
 import { env, git, write } from './helpers/git-fixture.mjs';
 
 const HOOK = fileURLToPath(new URL('../scripts/cloud/claude-hook-protected.mjs', import.meta.url));
@@ -462,8 +462,60 @@ test('verify：check_requires 缺任何一個就不是通過', async () => {
   for (const tools of [['no-such-tool-a', 'sh'], ['sh', 'no-such-tool-b']]) {
     const result = await outcome(tools);
     assert.equal(result.result, 'missing-tool');
-    assert.match(result.note, /^缺少：no-such-tool-[ab]$/);
+    assert.match(result.note, /^沒有跑到檢查，缺少：no-such-tool-[ab]$/);
   }
+  // 安裝在取得 PR 的內容之前；裝好就照常跑，裝不起來就停。
+  const seen = [];
+  for (const [works, expected] of [[true, 'pass'], [false, 'missing-tool']]) {
+    const bin = join(temp, `bin-${works}`);
+    mkdirSync(bin);
+    writeFileSync(join(origin, '.github/cloud-flow.json'), JSON.stringify({ ...JSON.parse(real), check_requires: ['sh', 'no-such-tool-c'] }));
+    if (works) git(origin, 'commit', '-qam', 'requires c');
+    const from = join(temp, `from-${works}`);
+    const tmp = process.env.TMPDIR;
+    mkdirSync(from);
+    process.env.TMPDIR = from;
+    try {
+      const outcome = await verify({ pr: 1, sha: shas.pass, user, origin, env: { ...env, PATH: `${bin}:${env.PATH ?? process.env.PATH}` }, install: missing => {
+        const repo = join(from, readdirSync(from)[0], 'repo');
+        seen.push([missing, existsSync(join(repo, '.git/FETCH_HEAD')), readFileSync(join(repo, 'check.sh'), 'utf8')]);
+        if (works) writeFileSync(join(bin, 'no-such-tool-c'), '#!/bin/sh\n', { mode: 0o755 });
+        return missing;
+      } });
+      assert.equal(outcome.result, expected, outcome.note);
+      if (!works) assert.match(outcome.note, /沒有跑到檢查，缺少：no-such-tool-c（試過安裝 no-such-tool-c，沒有成功）/);
+    } finally { if (tmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = tmp; }
+  }
+  assert.deepEqual(seen, [true, false].map(() => [['no-such-tool-c'], false, 'echo "CHECK_PASS main"\n']));
+});
+
+const CLOUD_ENV = { CLAUDE_CODE_REMOTE: 'true', PATH: '/evil', GITHUB_TOKEN: 't', https_proxy: 'http://proxy', APT_CONFIG: '/evil' };
+test('自己裝工具：只在雲端工作裡、是 root、程式寫死的清單內；其他情況一條指令都不跑', () => {
+  const calls = [];
+  const run = (...call) => { calls.push(call); return { status: 1 }; };
+  const refused = [
+    [['zsh'], { env: {}, uid: 0 }], [['zsh'], { env: { CLAUDE_CODE_REMOTE: 'false' }, uid: 0 }], [['zsh'], { env: { ...CLOUD_ENV, GITHUB_ACTIONS: 'true' }, uid: 0 }],
+    [['zsh'], { env: CLOUD_ENV, uid: 1000 }], [['python3', 'curl', 'zsh-dev', '--reinstall', 'constructor'], { env: CLOUD_ENV, uid: 0 }], [[], { env: CLOUD_ENV, uid: 0 }],
+  ];
+  for (const [missing, options] of refused) assert.deepEqual(installTools(missing, { ...options, run }), []);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(installTools(['curl', 'zsh'], { env: CLOUD_ENV, uid: 0, run }), ['zsh'], '清單更新失敗也試著裝');
+  assert.deepEqual(calls.map(([command, args]) => [command, args.filter(arg => !/^-o$|^DPkg/.test(arg)).join(' ')]), [['apt-get', 'update'], ['apt-get', 'install -y --no-install-recommends zsh']]);
+  for (const [, , options] of calls) {
+    assert.deepEqual([options.cwd, options.stdio, options.killSignal, options.env.GITHUB_TOKEN, options.env.APT_CONFIG, options.env.https_proxy], ['/', 'ignore', 'SIGKILL', undefined, undefined, 'http://proxy']);
+    assert.ok(!options.env.PATH.includes('evil'));
+    assert.ok(options.timeout > 0 && options.timeout <= INSTALL_TIMEOUT_MS);
+  }
+});
+test('自己裝工具：更新和安裝共用一個時限，用完就不再試', () => {
+  let at = 0;
+  const spent = [];
+  const tried = installTools(['zsh'], { env: CLOUD_ENV, uid: 0, now: () => at, run: (_, args, { timeout }) => { spent.push(timeout); at += INSTALL_TIMEOUT_MS; } });
+  assert.deepEqual([tried, spent], [['zsh'], [INSTALL_TIMEOUT_MS]]);
+  assert.deepEqual(prepareTools(['git', 'zsh'], tool => tool === 'zsh', () => ['zsh']), { missing: ['zsh'], note: '沒有跑到檢查，缺少：zsh（試過安裝 zsh，沒有成功）' });
+  let installed = false;
+  assert.deepEqual(prepareTools(['git', 'zsh'], tool => tool === 'zsh' && !installed, () => { installed = true; return ['zsh']; }), { missing: [], note: null });
+  assert.deepEqual(prepareTools(['git'], () => false, () => assert.fail('沒有缺就不裝')), { missing: [], note: null });
 });
 
 // ── 路徑比對 ──

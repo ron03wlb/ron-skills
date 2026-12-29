@@ -150,6 +150,8 @@ export const parse = {
 
 /** 派工超過時限才貼的結果；at 是結果留言的時刻，since 是派工的時刻。 */
 export const isLate = ({ at, since }) => !(at - since <= LIMITS.timeoutMs);
+/** 這次有沒有真的跑完整檢查：缺工具、環境準備失敗等在開始前就停下的，沒有 exit code（逾時也沒有，但它跑過）。 */
+export const checkRan = check => check.exit !== null || check.result === 'timeout';
 /** 檢查結果行算不算「在 sha 上通過完整檢查」；比派工早跑的、派工超過時限才貼的都不算。 */
 export function checkPassed(check, { sha, since, at }) {
   return Boolean(check) && !isLate({ at, since }) && check.sha === sha && check.result === 'pass' && check.exit === 0 && check.log !== null
