@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { IDLE_MS, STATE_FILE, coordinatorHandle, inMain, lastDoneAt, releaseSession, rosterRows, screenBusy, sweep } from './tab-sweep.mjs';
+import { IDLE_MS, STATE_FILE, coordinatorHandle, inMain, landingOf, lastDoneAt, releaseSession, rosterRows, screenBusy, sweep } from './tab-sweep.mjs';
 import { ORCA_SAMPLES, mergeSample, orcaReplySource } from './test/fake-orca.mjs';
 import { scriptClosure } from './test/script-deps.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
@@ -423,6 +423,74 @@ test('關成功或 stale 時釋出帳本的 session 列；其他關閉失敗與 
     ['WARN capacity term_close EACCES: 帳本寫不進去 → node scripts/pilot-capacity.mjs close term_close']);
 });
 
+/** 假的 /proc：每個程序一個 pid 目錄，cmdline 與 environ 以 NUL 分隔；comm 含空白與括號，確認狀態欄取得對。argv 是 null 時目錄還在、檔案已讀不到。 */
+function fakeProc(root, processes) {
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'uptime'), '1 1\n');
+  for (const [pid, { argv, handle = 'term_close', state = 'S' }] of Object.entries(processes)) {
+    mkdirSync(join(root, pid));
+    if (!argv) continue;
+    writeFileSync(join(root, pid, 'stat'), `${pid} (node (x) Z) ${state} 1 1 1 0\n`);
+    writeFileSync(join(root, pid, 'cmdline'), argv.map(arg => `${arg}\0`).join(''));
+    writeFileSync(join(root, pid, 'environ'), `PATH=/usr/bin\0ORCA_TERMINAL_HANDLE=${handle}\0`);
+  }
+  return root;
+}
+const MERGE = ['node', 'scripts/batch-merge.mjs', 'tooling', '/x/state.md', '--wait'];
+
+// retro spay2 31e709b6#1：#1488 的合入（batch-merge.mjs tooling … --wait）掛在退役 coordinator 的待關閉分頁底下兩小時以上，清掃會關掉該分頁。
+test('待關閉分頁底下有活著的落地程序：TAB_SKIP landing 不關，dry-run 也是；程序結束後的下一輪照常關', async () => {
+  const main = fixture();
+  try {
+    const cases = [
+      ['batch-merge.mjs', MERGE],
+      ['batch-land.mjs', ['/opt/node/bin/node', '--no-warnings', '/x/scripts/batch-land.mjs', 'a']],
+      ['fix-land.mjs', ['node', 'scripts/fix-land.mjs']],
+      ['land.mjs', ['node', './land.mjs', '--wait']],
+    ];
+    for (const [index, [script, argv]] of cases.entries()) {
+      const proc = fakeProc(join(main, `proc-${index}`), { 31: { argv: ['bash', '-c', MERGE.join(' ')] }, 979848: { argv } });
+      const landing = handle => landingOf(handle, proc);
+      for (const dryRun of [true, false]) {
+        const { lines, calls } = await run(main, { landing, dryRun });
+        assert.ok(lines.includes(`TAB_SKIP term_close landing ${script} pid=979848`), lines.join('\n'));
+        assert.ok(!calls.some(call => call.startsWith('terminal close')), script);
+        assert.match(lines.at(-1), / closed=0 .* failed=0 /);
+      }
+      rmSync(join(proc, '979848'), { recursive: true });
+      const after = await run(main, { landing, dryRun: true });
+      assert.ok(after.lines.includes('TAB_CLOSED term_close 待關閉｜issue-queue 1125 dry-run'), after.lines.join('\n'));
+    }
+  } finally {
+    rmSync(main, { recursive: true, force: true });
+  }
+});
+
+test('不是這個分頁的落地就照常關：別的 handle、程序已不在、只提到檔名、node --check、殭屍、沒有 /proc', async () => {
+  const main = fixture();
+  try {
+    const cases = {
+      別的分頁: { argv: MERGE, handle: 'term_other' },
+      handle只是字首相同: { argv: MERGE, handle: 'term_close_busy' },
+      程序已不在: { argv: null },
+      grep: { argv: ['grep', '-n', 'x', 'scripts/batch-merge.mjs'] },
+      bash文字: { argv: ['/bin/bash', '-c', 'node scripts/batch-merge.mjs tooling'] },
+      檢查語法: { argv: ['node', '--check', 'scripts/batch-merge.mjs'] },
+      檔名是別支腳本的參數: { argv: ['node', 'scripts/issue-queue.mjs', 'scripts/batch-merge.mjs'] },
+      檔名只是結尾相同: { argv: ['node', 'scripts/pilot-land.mjs'] },
+      殭屍: { argv: MERGE, state: 'Z' },
+    };
+    const roots = Object.entries(cases).map(([name, item], index) => [name, fakeProc(join(main, `proc-${index}`), { 42: item })]);
+    for (const [name, proc] of [...roots, ['沒有 /proc', join(main, 'missing')]]) {
+      const { lines, calls } = await run(main, { landing: handle => landingOf(handle, proc) });
+      assert.ok(lines.includes('TAB_CLOSED term_close 待關閉｜issue-queue 1125'), `${name}\n${lines.join('\n')}`);
+      assert.ok(calls.includes('terminal close --terminal term_close --tab'), name);
+    }
+  } finally {
+    rmSync(main, { recursive: true, force: true });
+  }
+});
+
 test('inMain、coordinatorHandle、rosterRows', () => {
   assert.ok(inMain(MAIN, MAIN));
   assert.ok(inMain(`${MAIN}/`, MAIN));
@@ -477,6 +545,10 @@ else fail('unknown');
     const kept = `spay2\t2\t${time}\nsession\tspay2\tretro\tterm_r\t${time}\n`;
     mkdirSync(join(temp, 'state'));
     writeFileSync(ledger, `${kept}session\tspay2\tretro\tterm_c\t${time}\n`);
+    // CLI 有接上 landingOf（retro spay2 31e709b6#1）。
+    const proc = fakeProc(join(temp, 'proc'), { 77: { argv: MERGE, handle: 'term_c' } });
+    const landing = cli({ ORCA_CLI_COMMAND: join(bin, 'orca'), ORCA_TERMINAL_HANDLE: 'term_me', TAB_SWEEP_PROC_ROOT: proc }, '--dry-run');
+    assert.match(landing.stdout, /^TAB_SKIP term_c landing batch-merge\.mjs pid=77$/m, landing.stderr);
     const result = cli({ ORCA_CLI_COMMAND: join(bin, 'orca'), ORCA_TERMINAL_HANDLE: 'term_me' });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(readFileSync(ledger, 'utf8'), kept);

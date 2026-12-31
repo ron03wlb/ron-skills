@@ -28,7 +28,9 @@
 //        launchPrompts：openSession、pilot-handoff `--to` 送達後記，本腳本送 `/retro` 後也記）、而且最後一行 `❯` 提示列是空的，就當殘留不算草稿；
 //        沒有記錄時退一步：draft 是 `/` 開頭的單行、最後一行 `❯` 是空的才當殘留。
 //     6. 待關閉另外要：--roster 有給時，它的輸出沒有這個 handle 的 DONE／PENDING 列（spay2 這類宣告 roster 的專案：retro 檔還沒收就不關）；
-//        同一分頁沒有其他 pane（`terminal close --tab` 會一起關）。
+//        同一分頁沒有其他 pane（`terminal close --tab` 會一起關）；最後看 /proc：沒有存活的落地程序（node 執行 batch-merge.mjs、batch-land.mjs、
+//        fix-land.mjs、land.mjs）帶著這個分頁的 ORCA_TERMINAL_HANDLE（landingOf），有就跳過，下一輪再處理。沒有 /proc（macOS）時不檢查。
+//        來源：retro spay2 31e709b6#1：#1488 的合入掛在退役 coordinator 分頁底下兩小時以上，清掃會關掉該分頁。「關分頁會中止落地」未實測，略過是保守做法。
 //   通過後：待 Retro → `terminal send --text /retro --enter`，記 sent[handle]（同一 handle 只送一次）；待關閉 → `terminal close --terminal <handle> --tab`。
 //   關成功、或 close 回 `terminal_handle_stale`（分頁已不在，結果行仍是 TAB_FAILED）時刪掉 tab-state 的標題記錄（tab-state.mjs 的 forgetTitleRecord）：
 //   沒刪的記錄會讓 `/retro-collect` 的關來源分頁把早已關掉的分頁當成待關閉再關一次（retro 1208a，#843 第 1 項）。
@@ -42,7 +44,8 @@
 //   TAB_CLOSED <handle> <標題>
 //   SESSION_CLOSED <handle>（接在 TAB_CLOSED 或 stale 的 TAB_FAILED 後：全機名額已釋出；不需處理，不記進 decisions.md，不計入 SUMMARY）
 //   TAB_SKIP <handle> <原因>：self、coordinator、working、no-state、split-pane、already-sent <ISO>、not-idle <分>m、idle-unknown、
-//     screen-busy、screen-no-prompt、screen-draft <draft 前 40 字>、not-idle <分>m <畫面原因>、screen-unreadable <錯誤>、retro-uncollected <DONE|PENDING> <session8>、roster-failed、shared-tab <handle,…>
+//     screen-busy、screen-no-prompt、screen-draft <draft 前 40 字>、not-idle <分>m <畫面原因>、screen-unreadable <錯誤>、retro-uncollected <DONE|PENDING> <session8>、roster-failed、shared-tab <handle,…>、
+//     landing <script> pid=<pid>（分頁底下還在落地；不需處理，程序結束後的下一輪會關）
 //   TAB_FAILED <handle> <retro-send|close> <原因>（沒記入 sent，下個 tick 再試）
 //   TAB_SWEEP_FAILED <原因>（no-orca、terminal-list、roster、coordinator-unknown；exit 0。state <錯誤>：tab-sweep.json 寫不進去，印在 SUMMARY 前；
 //     sessions <錯誤>：sessions.md 讀不到，不動任何分頁，其後印全為 0 的 SUMMARY，#660）
@@ -57,11 +60,12 @@
 //     也記一列，同一 handle 同一原因只記一次（noted）。
 //   `.scratch/pilot/tab-sweep.json`：`{ "enabled": true|false, "sent": { "<handle>": { "at", "title" } }, "noted": { "<handle>": "<原因>" } }`；
 //     不存在時當作 enabled；已不在 terminal list 的 handle 從 sent、noted 移除。
-// 環境變數：ORCA_CLI_COMMAND（沒有時 TAB_SWEEP_FAILED no-orca）、ORCA_TERMINAL_HANDLE（自己）、TAB_SWEEP_NOW（ISO，測試固定現在時刻）。
+// 環境變數：ORCA_CLI_COMMAND（沒有時 TAB_SWEEP_FAILED no-orca）、ORCA_TERMINAL_HANDLE（自己）、TAB_SWEEP_NOW（ISO，測試固定現在時刻）、
+//   TAB_SWEEP_PROC_ROOT（代替 /proc 的目錄，測試用）。
 // exit：0 完成（含只記錄的失敗）；1 有一列沒記進 decisions.md（TAB_RECORD_FAILED）；2 用法錯誤。
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { orca as orcaCall } from './orca-session-send.mjs';
 import { closeSession, ledgerPath, readLedger, sessionRows } from './pilot-capacity.mjs';
@@ -83,6 +87,7 @@ const CLOSE = '待關閉｜';
 const STALE = 'terminal_handle_stale';
 const STATE_PREFIX = /^(?:處理中|待 Retro|待關閉)｜/;
 const SCREEN_LINES = 40;
+const LANDING_SCRIPTS = ['batch-merge.mjs', 'batch-land.mjs', 'fix-land.mjs', 'land.mjs'];
 const ORCA_MS = 15_000;
 const USAGE = '用法：node scripts/tab-sweep.mjs <主 checkout> [--roster <指令>] [--dry-run]';
 
@@ -180,6 +185,36 @@ function tabOf(node, handle) {
 /** 分頁擁有者（第一個 pane）；讀不到時 null，當作擁有者。 */
 export const ownerOf = (layouts, handle) => firstPane(tabOf(layouts, handle)?.panes);
 
+/** argv 是 node 執行落地腳本時回腳本檔名，否則 null；只在參數裡提到檔名（grep、bash -c）或只檢查語法（node --check）的不算。 */
+function landingScript(argv) {
+  if (basename(argv[0] ?? '') !== 'node') return null;
+  const at = argv.findIndex((arg, index) => index > 0 && !arg.startsWith('-'));
+  if (at < 0 || argv.slice(1, at).some(flag => flag === '--check' || flag === '-c')) return null;
+  const script = basename(argv[at]);
+  return LANDING_SCRIPTS.includes(script) ? script : null;
+}
+
+/**
+ * 分頁底下還活著的落地程序（retro spay2 31e709b6#1）；沒有時 null。子孫程序都繼承 ORCA_TERMINAL_HANDLE，所以看 environ，不沿 ppid 往上查。
+ * 殭屍與讀不到的程序（剛結束、別的使用者的）略過；沒有 /proc（macOS）時回 null。batch-merge.mjs 的唯讀用法不區分，多略過一輪無害。
+ * @returns {{ pid: number, script: string } | null}
+ */
+export function landingOf(handle, root = process.env.TAB_SWEEP_PROC_ROOT ?? '/proc') {
+  let pids;
+  try { pids = readdirSync(root).filter(name => /^\d+$/.test(name)); } catch { return null; }
+  for (const pid of pids) {
+    try {
+      const read = name => readFileSync(join(root, pid, name), 'utf8');
+      const script = landingScript(read('cmdline').split('\0'));
+      if (!script || !read('environ').split('\0').includes(`ORCA_TERMINAL_HANDLE=${handle}`)) continue;
+      const stat = read('stat');
+      // comm 可能含空白與括號，狀態是最後一個 `)` 之後的第一欄
+      if (stat.slice(stat.lastIndexOf(')') + 1).trim()[0] !== 'Z') return { pid: Number(pid), script };
+    } catch { /* 程序剛結束或沒有權限讀 */ }
+  }
+  return null;
+}
+
 /**
  * 不讀畫面的判斷（純函式）：每個主 checkout 分頁回 skip，或候選動作 retro／close（之後還要過畫面與 roster）。
  * @returns {{ actions: {kind: 'retro'|'close'|'skip', handle: string, title?: string, reason?: string, terminal: object}[], other: number }}
@@ -224,13 +259,14 @@ export function readState(file) {
  * @param {{ main: string, orca: (...args: string[]) => Promise<any>, roster?: (() => string) | null, record?: (line: string, reason: string) => void,
  *   self?: string|null, now: number, dryRun?: boolean, log?: (line: string) => void, recorded?: (handle: string) => string|null,
  *   launched?: (handle: string) => string[], remember?: (handle: string, prompt: string) => void, forget?: (handle: string) => void,
- *   release?: (handle: string) => boolean }} ctx
+ *   release?: (handle: string) => boolean, landing?: (handle: string) => { pid: number, script: string } | null }} ctx
  *   launched／remember：讀、記這個分頁的啟動 prompt（CLI 用 tab-state.mjs 的 launchPrompts／recordLaunchPrompt；缺省不讀不寫）。
  *   forget：關掉（或 stale）之後刪這個 handle 的標題記錄（CLI 用 tab-state.mjs 的 forgetTitleRecord；缺省不刪）；刪不掉只在 stderr 說，不影響結果行。
  *   release：同樣時機釋出這個 handle 的全機名額，有釋出時回 true（CLI 用 releaseSession；缺省不動帳本）；失敗只在 stderr 印 WARN。
+ *   landing：關閉前查這個分頁底下還活著的落地程序，有就跳過（CLI 用 landingOf；缺省當作沒有）。
  */
 export async function sweep({ main, orca, roster = null, record = () => {}, self = null, now, dryRun = false, log = () => {}, recorded = () => null,
-  launched = () => [], remember = () => {}, forget = () => {}, release = () => false }) {
+  launched = () => [], remember = () => {}, forget = () => {}, release = () => false, landing = () => null }) {
   const lines = [];
   const emit = (line, reason) => {
     const out = dryRun && /^TAB_(RETRO_SENT|CLOSED)/.test(line) ? `${line} dry-run` : line;
@@ -332,6 +368,8 @@ export async function sweep({ main, orca, roster = null, record = () => {}, self
       if (open) { skip(handle, `retro-uncollected ${open.state} ${open.session.slice(0, 8)}`); continue; }
       const shared = terminals.filter(o => o.handle !== handle && o.tabId != null && o.tabId === action.terminal.tabId).map(o => o.handle);
       if (shared.length) { skip(handle, `shared-tab ${shared.join(',')}`); continue; }
+      const live = landing(handle);
+      if (live) { skip(handle, `landing ${live.script} pid=${live.pid}`); continue; }
     }
     const step = action.kind === 'retro' ? 'retro-send' : 'close';
     try {
@@ -441,7 +479,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       await sweep({
         main, roster, record, now, dryRun, self: process.env.ORCA_TERMINAL_HANDLE || null,
         orca: (...rest) => orcaCall({ cli, signal: AbortSignal.timeout(ORCA_MS) }, ...rest),
-        recorded: recordedTitle, launched: launchPrompts, remember: recordLaunchPrompt, forget: forgetTitleRecord, release: releaseSession, log: line => console.log(line),
+        recorded: recordedTitle, launched: launchPrompts, remember: recordLaunchPrompt, forget: forgetTitleRecord, release: releaseSession, landing: landingOf, log: line => console.log(line),
       });
     } finally {
       finish(); // sweep 意外拋錯時，先前漏記的列也要報
