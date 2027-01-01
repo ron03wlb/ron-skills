@@ -4,6 +4,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSy
 import { basename, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
+import { noDesktop } from '../skills/engineering/setup-workflow/templates/test/no-desktop.mjs';
 import { hasSystemBash, systemBashPath } from '../skills/engineering/setup-workflow/templates/test/bash32.mjs';
 
 const root = new URL('..', import.meta.url).pathname.replace(/\/$/, '');
@@ -170,11 +171,11 @@ test('pre-commit：bin/check 失敗時把 stdout 的 CHECK_FAIL 印到 stderr；
   const hook = join(root, '.githooks/pre-commit');
   const fake = script => writeFileSync(join(repo, 'bin/check'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
   fake('echo noise; echo CHECK_FAIL step; exit 1');
-  const failed = spawnSync('bash', [hook], { cwd: repo, env, encoding: 'utf8' });
+  const failed = spawnSync(...noDesktop('bash', [hook]), { cwd: repo, env, encoding: 'utf8' });
   assert.equal(failed.status, 1);
   assert.match(failed.stderr, /CHECK_FAIL step/);
   fake('echo noise; echo CHECK_PASS tests 1');
-  const passed = spawnSync('bash', [hook], { cwd: repo, env, encoding: 'utf8' });
+  const passed = spawnSync(...noDesktop('bash', [hook]), { cwd: repo, env, encoding: 'utf8' });
   assert.equal(passed.status, 0);
   assert.equal(passed.stdout, '');
   assert.equal(passed.stderr, 'CHECK_PASS tests 1\n', '只印 bin/check 的最後一行，前面的輸出不印');

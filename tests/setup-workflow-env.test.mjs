@@ -5,11 +5,12 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { env as baseEnv, write } from './helpers/git-fixture.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
+import { noDesktop } from '../skills/engineering/setup-workflow/templates/test/no-desktop.mjs';
 
 // 環境站（detect.mjs --env）：平台以 DETECT_PLATFORM、DETECT_PROC_VERSION 注入，Node 版本以 DETECT_NODE_VERSION 注入，
 // 其他工具以子行程的 PATH 控制（暫存 bin 目錄只放測試要的指令）。
 const script = new URL('../skills/engineering/setup-workflow/scripts/detect.mjs', import.meta.url).pathname;
-const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+const realGit = spawnSync(...noDesktop('sh', ['-c', 'command -v git']), { encoding: 'utf8' }).stdout.trim();
 
 const CI = "jobs:\n  check:\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: '24.21.0'\n";
 

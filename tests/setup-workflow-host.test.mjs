@@ -5,12 +5,13 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { env as baseEnv, git, write } from './helpers/git-fixture.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
+import { noDesktop } from '../skills/engineering/setup-workflow/templates/test/no-desktop.mjs';
 import { CI_FILES, COMMANDS } from '../skills/engineering/setup-workflow/templates/lib/hosts.mjs';
 
 // Host 站（detect.mjs --host）：tracker host 讀 docs/agents/issue-tracker.md，程式碼 host 讀 origin。
 // gh／glab 是暫存 bin 目錄裡的假腳本：`auth status --hostname <h>` 在 h 列於 FAKE_LOGGED_IN 時 exit 0，否則 exit 1。
 const script = new URL('../skills/engineering/setup-workflow/scripts/detect.mjs', import.meta.url).pathname;
-const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+const realGit = spawnSync(...noDesktop('sh', ['-c', 'command -v git']), { encoding: 'utf8' }).stdout.trim();
 
 const GH_DOC = 'Read an Issue: `gh issue view <n> --json body`\n';
 const GLAB_DOC = 'Read an Issue: `glab issue view <n> --comments`\n';

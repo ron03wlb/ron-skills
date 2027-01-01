@@ -9,6 +9,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { noDesktop } from './test/no-desktop.mjs';
 import { realTmpdir } from './test/real-tmpdir.mjs';
 
 const TEMPLATE = name => fileURLToPath(new URL(`./${name}`, import.meta.url));
@@ -93,7 +94,7 @@ function fixture(t, { land, close } = {}) {
     left: () => readdirSync(pilot).filter(name => name.startsWith('land-main')).sort(),
     calls: () => (existsSync(join(stub, 'calls.log')) ? readFileSync(join(stub, 'calls.log'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []),
     run: (...args) => {
-      const result = spawnSync(process.execPath, [f.script, ...args], { cwd: repo, encoding: 'utf8', env: f.env });
+      const result = spawnSync(...noDesktop(process.execPath, [f.script, ...args]), { cwd: repo, encoding: 'utf8', env: f.env });
       return { ...result, lines: result.stdout.trimEnd().split('\n'), last: result.stdout.trimEnd().split('\n').at(-1) };
     },
   };
@@ -236,7 +237,7 @@ test('用法錯誤與沒有 ORCA_CLI_COMMAND：exit 2 印用法，落地之前�
 async function hangingChain(t, f) {
   const release = join(f.temp, 'release');
   f.plan({ land: { first: 'PR_BODY x batches 2 closes 2', wait: release, lines: [f.landed], code: 0 } });
-  const caller = spawn(process.execPath, [f.script, '--title', 'x', ...REPO], { cwd: f.repo, env: f.env, stdio: 'ignore', detached: true });
+  const caller = spawn(...noDesktop(process.execPath, [f.script, '--title', 'x', ...REPO]), { cwd: f.repo, env: f.env, stdio: 'ignore', detached: true });
   t.after(() => caller.kill());
   const exited = new Promise(resolve => caller.on('exit', (code, signal) => resolve({ code, signal })));
   let holder;
@@ -310,7 +311,7 @@ test('鏈自己出錯（batch checkpoint 讀不了）：照樣印 STOP push erro
 function fakePs(f, mode) {
   const dir = join(f.temp, 'fake-ps');
   mkdirSync(dir);
-  const real = spawnSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim();
+  const real = spawnSync(...noDesktop('sh', ['-c', 'command -v ps']), { encoding: 'utf8' }).stdout.trim();
   const count = join(dir, 'count');
   const trace = join(dir, 'trace');
   const polls = join(dir, 'polls');

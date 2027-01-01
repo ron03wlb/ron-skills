@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { mergeSample, orcaReplySource } from './helpers/fake-orca.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
+import { noDesktop } from '../skills/engineering/setup-workflow/templates/test/no-desktop.mjs';
 
 const samplesDir = new URL('./helpers/fixtures/gh/', import.meta.url).pathname;
 const GH_SAMPLES = Object.fromEntries(['issue-view', 'issue', 'issue-parent', 'issue-parent-404', 'sub-issues']
@@ -561,7 +562,7 @@ for (const [title, row, value] of [
   test(`done 成員的 ${title}：STOP branch-malformed，不跑任何 git 寫入、不留言`, t => {
     const f = fixture(t, { pushed: true });
     const gitLog = join(f.temp, 'git.log');
-    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8', env }).stdout.trim();
+    const realGit = spawnSync(...noDesktop('sh', ['-c', 'command -v git']), { encoding: 'utf8', env }).stdout.trim();
     writeFileSync(join(f.temp, 'bin/git'), `#!/bin/sh\necho "$*" >> '${gitLog}'\nexec '${realGit}' "$@"\n`);
     chmodSync(join(f.temp, 'bin/git'), 0o755);
     writeFileSync(join(f.repo, '.scratch/pilot/batch-76.md'), f.checkpoint().replace(`| 76 | ${BRANCH} |`, row));
