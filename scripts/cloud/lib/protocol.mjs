@@ -1,6 +1,6 @@
 // 總管與雲端工作在 GitHub 留言裡交換的固定格式。只認整行開頭的格式：引用（`> `）與散文裡提到的不算。
 // 總管（github-actions[bot]）寫：
-//   CLOUD_DISPATCH <d-…> role=<refine|work|review|retro|merge|check> issue=<n> pr=<n|-> sha=<sha|-> mode=<new|fix|update|short|-> protected=<yes|no>
+//   CLOUD_DISPATCH <d-…> role=<refine|work|review|retro|merge|check|main> issue=<n> pr=<n|-> sha=<sha|-> mode=<new|fix|update|short|drill|-> protected=<yes|no>
 //   CLOUD_SETTLED <d-…> <ok|owner|failed|lost|cancelled> <原因代碼>
 //   CLOUD_OWNER_REQUEST <r-…> kind=<merge|decision|stop> sha=<sha|-> options=<a,b> state=<open|void> [gen=<n>]（作廢後重問時 gen 加 1，代號跟著換）
 //   CLOUD_ANSWERED <r-…> <選項> kind=<…> sha=<…>
@@ -8,6 +8,7 @@
 //   CLOUD_MERGE pr=<n> sha=<sha> work=<d-…> work_session=<連結> review=<d-…> review_session=<連結>（留在 PR；合併之前寫，事後核對用）
 //   CLOUD_READY pr=<n> sha=<sha> work=… work_session=… review=… review_session=… by=<auto|owner> state=<open|void>（留在 PR；可以合併，等外部工具）
 //   CLOUD_TICK <d-…> session=<連結> state=<started|done|busy> actions=<n> requests=<n> seconds=<n>（總管在雲端定時執行一次，算進每日上限；busy 是拿不到鎖，什麼都沒做）
+//   CLOUD_MAIN_ISSUE <d-…> issue=<n>（留在總開關；這次主線檢查的狀況已經寫在那張單）
 //   CLOUD_DONE pr=<n>、CLOUD_MAC issue=<n>、CLOUD_AUDIT_BAD <sha>、CLOUD_MAIN_AUDIT <sha>
 //   認領：cloud／issue-<n>、釋放：cloud／issue-<n>（ADR 0003 的認領格式，整則只有這一行）
 // 雲端工作（用擁有者的帳號）寫：
@@ -16,6 +17,7 @@
 //   CLOUD_REVIEW <d-…> <sha> <pass|fix> session=<連結> [code=<代碼>]（留在 PR）
 //   owner_gate: <none|needed|unsure> <理由>、file_gate: <none|loosened|unsure> "<保護檔案>" <理由>（和 CLOUD_REVIEW 同一則；通過時一定要有）
 //   CLOUD_CHECKED <d-…> <sha> session=<連結>（留在 PR；只跑檢查的工作貼的，和 CLOUD_CHECK 同一則）
+//   CLOUD_MAIN_CHECK <d-…> <sha> mode=<daily|drill> session=<連結>（留在總開關；每日主線檢查的結果，和 CLOUD_CHECK 同一則；drill 是演練，result 一律 drill-…）
 //   CLOUD_CHECK_RETRY <sha>（留在 PR；叫醒寫狀態的流程檔：結果貼了但狀態沒寫上去，或已經通過又要重跑時留一則，本身不是證據）
 //   CLOUD_USAGE <d-…> role=<角色|tick> model=<模型> input=<n> cache_read=<n> cache_write=<n> output=<n>（和 CLOUD_RESULT、CLOUD_REVIEW、CLOUD_TICK 同一則，每個模型一行；讀不到時五個值都是 unknown。只給人和外部工具看，總管不讀）
 //   CLOUD_CHECK sha=<sha> result=<pass|…> exit=<n|-> start=<ISO> end=<ISO> log_sha256=<hex|-> line=<CHECK_PASS 原文|->
@@ -23,9 +25,9 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { BOT_LOGIN, CLAUDE_APP_ID, LIMITS } from './config.mjs';
 
-export const ROLES = ['refine', 'work', 'review', 'retro', 'merge', 'check'];
+export const ROLES = ['refine', 'work', 'review', 'retro', 'merge', 'check', 'main'];
 /** 派工寫在總開關 Issue、不認領任何單的角色。 */
-export const ON_CONTROL = ['retro', 'check'];
+export const ON_CONTROL = ['retro', 'check', 'main'];
 const DISPATCH_ID = 'd-\\d{8}-[0-9a-f]{8}';
 const REQUEST_ID = 'r-[0-9a-f]{12}';
 const SHA = '[0-9a-f]{40}';
@@ -45,6 +47,8 @@ export const isBot = comment => comment.login === BOT_LOGIN && comment.type === 
  * 所以那時擁有者帳號寫的總管格式都算（限制見 docs/cloud-flow.md）。
  */
 export const isCoordinator = (comment, { owner, coordinator }) => isBot(comment) || (coordinator === 'cloud' && isOwner(comment, owner));
+/** 演練的派工只由擁有者在本機申請：雲端 session 寫的不算數。其他派工不看。 */
+export const drillAllowed = (d, comment) => d.mode !== 'drill' || (d.role === 'main' && comment.type === 'User' && comment.appId !== CLAUDE_APP_ID);
 export const isOwner = (comment, owner) => comment.login === owner && comment.type === 'User';
 /** 是不是雲端 session 貼的：擁有者帳號，而且 GitHub 標了 Claude App。讀不到標記就不算。擋得了本機，擋不了另一個雲端 session 存心造假。 */
 export const isCloudSession = (comment, owner) => isOwner(comment, owner) && comment.appId === CLAUDE_APP_ID;
@@ -76,13 +80,15 @@ export const format = {
   result: (id, outcome, session, sha) => `CLOUD_RESULT ${id} ${outcome} session=${session}${sha ? ` sha=${sha}` : ''}`,
   review: (id, sha, verdict, session, code) => `CLOUD_REVIEW ${id} ${sha} ${verdict} session=${session}${code ? ` code=${code}` : ''}`,
   checked: (id, sha, session) => `CLOUD_CHECKED ${id} ${sha} session=${session}`,
+  mainChecked: (id, sha, { drill, session }) => `CLOUD_MAIN_CHECK ${id} ${sha} mode=${drill ? 'drill' : 'daily'} session=${session}`,
+  mainIssue: (id, issue) => `CLOUD_MAIN_ISSUE ${id} issue=${issue}`,
   checkRetry: sha => `CLOUD_CHECK_RETRY ${sha}`,
   check: c => `CLOUD_CHECK sha=${c.sha} result=${c.result} exit=${c.exit ?? '-'} start=${c.start} end=${c.end} log_sha256=${c.log ?? '-'} line=${c.line ?? '-'}`,
 };
 
 export const parse = {
   dispatch(body) {
-    const m = single(body, `CLOUD_DISPATCH (${DISPATCH_ID}) role=(${ROLES.join('|')}) issue=(\\d+) pr=(\\d+|-) sha=(${SHA}|-) mode=(new|fix|update|short|-) protected=(yes|no)`);
+    const m = single(body, `CLOUD_DISPATCH (${DISPATCH_ID}) role=(${ROLES.join('|')}) issue=(\\d+) pr=(\\d+|-) sha=(${SHA}|-) mode=(new|fix|update|short|drill|-) protected=(yes|no)`);
     return m && { id: m[1], role: m[2], issue: Number(m[3]), pr: m[4] === '-' ? null : Number(m[4]), sha: orNull(m[5]), mode: orNull(m[6]), protected: m[7] === 'yes' };
   },
   protectedFiles: body => lines(body, '- 保護檔案 `("(?:[^"\\\\]|\\\\.)*")`').map(m => JSON.parse(m[1])),
@@ -124,6 +130,12 @@ export const parse = {
     const m = single(body, `CLOUD_CHECKED (${DISPATCH_ID}) (${SHA}) session=(${SESSION})`);
     return m && { id: m[1], sha: m[2], session: m[3] };
   },
+  /** 每日主線檢查的結果，check 是同一則裡的 CLOUD_CHECK，沒有時 undefined。 */
+  mainChecked(body) {
+    const m = single(body, `CLOUD_MAIN_CHECK (${DISPATCH_ID}) (${SHA}) mode=(daily|drill) session=(${SESSION})`);
+    return m && { id: m[1], sha: m[2], drill: m[3] === 'drill', session: m[4], check: parse.check(body) };
+  },
+  mainIssue(body) { const m = single(body, `CLOUD_MAIN_ISSUE (${DISPATCH_ID}) issue=(\\d+)`); return m && { id: m[1], issue: Number(m[2]) }; },
   check(body) {
     const m = single(body, `(CLOUD_CHECK sha=(${SHA}) result=([\\w-]+) exit=(\\d+|-) start=(\\S+) end=(\\S+) log_sha256=([0-9a-f]{64}|-) line=(.*\\S))`);
     return m && { raw: m[1], sha: m[2], result: m[3], exit: m[4] === '-' ? null : Number(m[4]), start: Date.parse(m[5]), end: Date.parse(m[6]), log: orNull(m[7]), line: orNull(m[8]) };

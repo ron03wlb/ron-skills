@@ -29,6 +29,8 @@ export const LIMITS = {
  * 它由 routine 啟動，程式擋不掉，所以派工要先替當天還沒跑的次數保留名額（decide.mjs 的 dailyFull）：一天最多派 daily - perDay 個，加上定時的不超過 daily。
  */
 export const TIMED_TICK = { everyHours: 12, perDay: 2 };
+/** 每日主線檢查（main-check.mjs）：沒有跑到時當天再派一次，一天最多派幾次；還要跑的那一次先保留名額。 */
+export const MAIN_CHECK = { attempts: 2 };
 /** 只差必要檢查就能合併時，這一輪留下來每隔多久重看一次、最多幾次：狀態寫好不會叫醒總管，直接結束要等到下一次 tick。 */
 export const POLL = { everyMs: 20_000, times: 10 };
 export const LABELS = { cloud: 'cloud', run: 'cloud-run', stop: 'cloud-stop', owner: 'needs-owner', mac: 'needs-mac', ready: 'ready-to-merge' };

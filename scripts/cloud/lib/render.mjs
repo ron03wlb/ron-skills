@@ -13,6 +13,27 @@ export function questionParts(body) {
   return { happened: get('發生'), decide: get('要決定'), options: [...new Map(options)], suggest: get('建議') };
 }
 
+/** 主線檢查開的單。標題就是同一類的依據，演練和真的分開。 */
+export const MAIN_TITLES = { failed: '每日主線檢查沒過', missing: '每日主線檢查沒有跑到', drill: '【演練】每日主線檢查' };
+const MAIN_WHAT = {
+  failed: '主線這個 commit 沒有通過完整檢查。',
+  missing: '每日主線檢查**沒有跑到**，不是沒過：主線現在好不好還不知道。',
+  caught: '這是**演練**，不是主線真的沒過。程式在 clone 裡放了一個一定會失敗的測試，完整檢查有抓到。',
+  other: '這是**演練**，不是主線真的沒過。完整檢查沒過，但停在別的失敗，紀錄裡沒有看到放進去的那個測試在 `tests` 步驟失敗：這次**沒有證明**抓得到，要先查那個失敗。',
+  missed: '這是**演練**。程式在 clone 裡放了一個一定會失敗的測試，但完整檢查**沒有抓到它**：每日主線檢查現在不可靠，要先查原因。',
+};
+/** 主線檢查開的單，或補在同一張單上的內容。report 來自 mainTroubles，lastPass 是前一次通過。 */
+export function mainIssueBody({ kind, dispatch: d, result, runs = [d], gap = false }, { control, lastPass }) {
+  const lines = [MAIN_WHAT[kind === 'drill' ? result.state : kind], '', gap ? `- 最近一次派工：${d.id}，commit ${d.sha}。之後至少有一整天沒有派出每日主線檢查。` : `- 檢查的 commit：${d.sha}`];
+  if (kind === 'missing') lines.push(...runs.map((run, at) => `- 第 ${at + 1} 次派工：${run.id}，${run.settled.outcome} ${run.settled.reason}`));
+  else lines.push(`- 派工：${d.id}`);
+  if (result?.check) lines.push(`- 結果：\`${result.check.result}\`（exit ${result.check.exit ?? '-'}）`, `- 紀錄的 SHA-256：${result.check.log ?? '（沒有）'}`);
+  if (result) lines.push(`- 結果留言：${result.comment.url}`);
+  if (kind !== 'drill') lines.push(`- 前一次通過的 commit：${lastPass ? `${lastPass.sha}（${lastPass.comment.url}）` : '還沒有紀錄'}`);
+  lines.push('', kind === 'drill' ? `看完就可以關掉這張單。要恢復，到總開關 #${control} 回答 \`resume\`。` : `雲端已停下：不派工也不合併。處理好之後，到總開關 #${control} 回答 \`resume\` 才會恢復。`);
+  return lines.join('\n');
+}
+
 const OPTION_TEXT = {
   retry: '再試一輪（修正與重試的次數重新計算）', drop: '這張不交給雲端做（拿掉 cloud 標籤，回到本機流程）', resume: '恢復運作',
   merge: '同意合併這一版（由外部工具核對同一個 commit 後合併，你也可以自己按）', revise: '退回修正（把要改的寫在回答的說明裡）',
@@ -32,18 +53,21 @@ const REASONS = [
   [/^pr-closed-(\d+)$/, m => [`PR #${m[1]} 沒有合併就關掉了。`, '要重做，還是不交給雲端？', 'drop']],
   [/^failures-(\d+)$/, m => [`連續 ${m[1]} 個雲端工作失敗，整條已停下。`, '看過原因後，要不要恢復？', 'resume']],
   [/^start-refused-([\w-]+)$/, m => [`啟動雲端工作被拒絕（${m[1]}），整條已停下。可能是額度用完、鑰匙失效或 routine 暫停。`, '處理完原因後，要不要恢復？', 'resume']],
+  [/^main-check-failed (\w+)$/, m => [`每日主線檢查沒過：主線的 commit ${m[1]} 沒有通過完整檢查，整條已停下。細節在另外開的單「${MAIN_TITLES.failed}」。`, '修好主線之後，要不要恢復？', 'resume']],
+  [/^main-check-missing (\w+)$/, m => [`每日主線檢查沒有跑到（不是沒過）：最近一次派工的 commit 是 ${m[1]}，主線現在好不好還不知道，整條已停下。細節在另外開的單「${MAIN_TITLES.missing}」。`, '看過沒有跑到的原因後，要不要恢復？', 'resume']],
+  [/^main-check-drill (\w+)$/, (m, { drill }) => [`【演練】這是擁有者申請的每日主線檢查演練（用的 commit 是 ${m[1]}），不是主線真的沒過。整條已照規則停下。${drill === 'caught' ? '' : `這次**沒有證明抓得到**${drill === 'missed' ? '：放進去的測試沒有被檢查抓到' : '：檢查停在別的失敗'}，細節在另外開的單「${MAIN_TITLES.drill}」。`}`, drill === 'caught' ? '確認停下和開單都有做到之後，要不要恢復？' : '查出這次沒有證明抓得到的原因之後，要不要恢復？', 'resume']],
   [/^main-unverified (\w+)$/, m => [`主線的 commit ${m[1]} 不屬於任何合格的 PR 合併，整條已停下。`, '確認這個變動沒有問題後，要不要恢復？', 'resume']],
 ];
 
-function describe(reason) {
-  for (const [pattern, text] of REASONS) { const m = reason.match(pattern); if (m) return text(m); }
+function describe(reason, facts) {
+  for (const [pattern, text] of REASONS) { const m = reason.match(pattern); if (m) return text(m, facts); }
   return [`需要擁有者決定（${reason}）。`, '要怎麼處理？', undefined];
 }
 
 /** 請求留言；step.options 是最後採用的選項代碼。 */
 export function requestBody(step) {
-  const [happened, decide, suggest] = describe(step.reason);
   const { facts = {} } = step;
+  const [happened, decide, suggest] = describe(step.reason, facts);
   const question = facts.question ? questionParts(facts.question) : null;
   const own = new Map(question?.options ?? []);
   const pr = facts.pr;
@@ -77,8 +101,8 @@ export const readyBody = r => `${format.ready(r)}\n\n${r.state === 'void' ? '這
 
 export const voidBody = request => `${format.request({ ...request, state: 'void' })}\n\n情況已改變，這個請求（${request.id}）作廢，不用回答。`;
 
-const MODE = { new: '實作', fix: '修正', update: '跟上主線', short: '完整檢查（實測逾時）' };
-const ROLE = { refine: '整理需求', work: '實作', review: '獨立審查', retro: '回顧', merge: '合併', check: '完整檢查' };
+const MODE = { new: '實作', fix: '修正', update: '跟上主線', short: '完整檢查（實測逾時）', drill: '【演練】每日主線檢查' };
+const ROLE = { refine: '整理需求', work: '實作', review: '獨立審查', retro: '回顧', merge: '合併', check: '完整檢查', main: '每日主線檢查' };
 /** 叫醒寫 cloud-check 狀態的流程檔；它看到就從頭重讀。 */
 export const checkRetryBody = (sha, why) => `${format.checkRetry(sha)}\n\n${why}這一則不是檢查結果。`;
 export const dispatchBody = d => `${format.dispatch(d)}\n\n派工：${d.mode ? MODE[d.mode] : ROLE[d.role]}。規則在 \`scripts/cloud/roles/${d.role}.md\`。${d.reason ? `原因代碼：\`${d.reason}\`。` : ''}${d.files?.length ? `\n\n通過時每個檔都要寫一行 \`file_gate\`（共 ${d.files.length} 個）：\n\n${d.files.slice(0, 300).map(format.protectedFile).join('\n')}` : ''}`;

@@ -13,9 +13,11 @@
 //         只有接手審查派工的 session 能用，代號、PR、SHA 要和派工相同。pass 一定要有 --owner-gate；有保護檔案時 --file-gates 要逐檔寫，一檔一項。
 //       node scripts/cloud/session.mjs checked <pr> <d-…> <sha> --check-file <verify.mjs 的輸出>
 //         只有接手檢查派工的 session 能用：把完整檢查的結果貼在 PR，沒過也照貼。
+//       node scripts/cloud/session.mjs main-checked <總開關 Issue> <d-…> <sha> --check-file <verify.mjs 的輸出>
+//         只有接手每日主線檢查派工的 session 能用：把結果貼在總開關，沒過也照貼。演練只收 `drill-…` 的結果，平常只收不是 `drill-…` 的。
 //       node scripts/cloud/session.mjs trailer     印這個 session 的 commit trailer（Claude-Session: <連結>）
 // result 的內文：合併工作只留固定格式的結果行，blocked 拿掉網址、本機路徑與 git 的原始輸出；其他結果與審查留言拿掉鑰匙與信箱（lib/public.mjs）。
-// result、review 與 checked 的留言最後附 CLOUD_USAGE：這個 session 到這時用的 token，只有數字；讀不到寫 unknown，不影響回報（lib/usage.mjs）。
+// result、review、checked 與 main-checked 的留言最後附 CLOUD_USAGE：這個 session 到這時用的 token，只有數字；讀不到寫 unknown，不影響回報（lib/usage.mjs）。
 // session 連結取自 CLAUDE_CODE_REMOTE_SESSION_ID；不在雲端 session 裡時 exit 2。exit：0 完成、2 用法錯誤、4 STOP、1 gh 失敗。
 import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
@@ -25,7 +27,7 @@ import { readRole, writeRole } from './lib/role-lock.mjs';
 import { CONFIG_PATH, LABELS, parseConfig } from './lib/config.mjs';
 import { mergeReport, redact, scrub } from './lib/public.mjs';
 import { sessionUsage, usageLines } from './lib/usage.mjs';
-import { format, isCoordinator, isDispatchId, isOwner, isSession, isSha, isWorker, parse } from './lib/protocol.mjs';
+import { drillAllowed, format, isCoordinator, isDispatchId, isOwner, isSession, isSha, isWorker, parse } from './lib/protocol.mjs';
 
 class Usage extends Error {}
 
@@ -59,6 +61,7 @@ export function currentDispatch(comments, wanted, who = {}) {
   const comment = bot.findLast(item => parse.dispatch(item.body));
   if (!comment) return { stop: 'no-dispatch' };
   const d = { ...parse.dispatch(comment.body), files: parse.protectedFiles(comment.body) };
+  if (!drillAllowed(d, comment)) return { stop: `drill-not-from-owner ${d.id}` };
   if (wanted && d.id !== wanted) return { stop: `not-current ${wanted}` };
   if (bot.some(comment => parse.settled(comment.body)?.id === d.id)) return { stop: `settled ${d.id}` };
   return { dispatch: d };
@@ -92,7 +95,7 @@ function adopt(command, n, id, session) {
 }
 /** 把接手的派工記在本機給 hook 用。 */
 function remember(d, session) {
-  const role = { id: d.id, role: d.role, issue: d.issue, pr: d.pr, sha: d.sha, session, files: d.files };
+  const role = { id: d.id, role: d.role, issue: d.issue, pr: d.pr, sha: d.sha, mode: d.mode, session, files: d.files };
   writeRole(role);
   return role;
 }
@@ -225,6 +228,17 @@ export async function main(argv, env = process.env) {
     const check = checkFrom(flags['check-file']);
     post(Number(n), ['## 雲端完整檢查', '', format.checked(id, sha, session), '', check, '', usageLines(held, sessionUsage(env))].join('\n'));
     console.log(`CHECKED ${id} ${sha} ${parse.check(check).result}`);
+    return 0;
+  }
+  if (command === 'main-checked' && rest.length === 1 && isSha(rest[0]) && flags['check-file']) {
+    const [sha] = rest;
+    if (!mine || held.role !== 'main' || held.issue !== Number(n) || held.sha !== sha) { console.log(`STOP not-my-check ${id}`); return 4; }
+    const drill = held.mode === 'drill';
+    const raw = checkFrom(flags['check-file']);
+    const check = parse.check(raw);
+    if (check.sha !== sha || check.result.startsWith('drill-') !== drill) throw new Usage(drill ? '這是演練：--check-file 要是 verify.mjs main <sha> --drill 對這個 commit 的輸出' : '--check-file 要是 verify.mjs main <sha> 對這個 commit 的輸出，不能是演練的');
+    post(Number(n), [drill ? '## 【演練】每日主線檢查' : '## 每日主線檢查', '', format.mainChecked(id, sha, { drill, session }), '', raw, '', usageLines(held, sessionUsage(env))].join('\n'));
+    console.log(`CHECKED ${id} ${sha} ${check.result}`);
     return 0;
   }
   throw new Usage('用法見檔頭');
