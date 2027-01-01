@@ -7,6 +7,7 @@
 //   設定讀 main 上的 .github/cloud-flow.json，不讀 PR 的版本；指令照 check_command 原樣跑，不加略過參數，也清掉會改變檢查範圍的環境變數與雲端 session 自己的變數，讓環境和 GitHub 上的檢查一致。
 //   目前是 root 時以 runuser 換成 --user 跑（root 會讓權限相關的測試失準）；目前就是 --user 時直接跑；其他帳號不跑。
 //   check_requires 缺的工具，在雲端工作裡而且是 root 時，INSTALLABLE 列到的由這支自己裝，裝完才取得 PR 的內容；本機、GitHub 上和清單外的不裝。裝不起來就是 missing-tool。
+//   換帳號時，憑證變數（CERT_VARS）指到那個帳號讀不到的檔，就把裡面的公開憑證複製到這次的暫存資料夾，再改那幾個變數；檔案裡有私鑰，或找不到憑證時停下（setup-failed）。
 //   PATH 拿掉跑檢查的帳號進不去的目錄；root 時在獨立的 PID namespace 裡跑，結束的行程馬上收掉（#1119）。開不了 namespace 時照常跑，並在 stderr 說明。
 // stdout 最後一行（格式見 lib/protocol.mjs）：
 //   CLOUD_CHECK sha=<sha> result=<結果> exit=<n|-> start=<ISO> end=<ISO> log_sha256=<hex|-> line=<CHECK_PASS 原文|->
@@ -18,9 +19,9 @@
 // 限制：這能防止漏跑、跑錯版本與看漏略過，不能證明審查 session 沒有說謊；checks_mode reviewer 加 merge_mode auto 是最弱的組合，見 docs/cloud-flow.md 的已知限制。
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CONFIG_PATH, parseConfig } from './lib/config.mjs';
 import { format, isSha } from './lib/protocol.mjs';
@@ -74,6 +75,40 @@ export function usablePath(path, as, run = spawnSync) {
   const answers = (result.stdout ?? '').trim().split('\n');
   if (result.status !== 0 || answers.length !== dirs.length) throw new Error('查不出 PATH 裡哪些目錄進得去');
   return dirs.filter((_, at) => answers[at] === '1').join(':');
+}
+
+/** 值是 CA 憑證檔路徑的環境變數。寫死在這裡：不在清單上的變數指到什麼檔都不讀、不複製。 */
+export const CERT_VARS = ['SSL_CERT_FILE', 'PIP_CERT', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS', 'AWS_CA_BUNDLE', 'CARGO_HTTP_CAINFO', 'DENO_CERT', 'BUNDLE_SSL_CA_CERT', 'NPM_CONFIG_CAFILE', 'npm_config_cafile', 'CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE', 'GRPC_DEFAULT_SSL_ROOTS_FILE_PATH'];
+const CERT = /-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----/g;
+const MAX_CERT_BYTES = 16 * 1024 * 1024;
+
+/**
+ * 換帳號之後讀不到的憑證：把公開憑證複製到 dir，回傳要改的變數，沒有要改的是空物件。as(command) 同 usablePath。
+ * 只寫出 CERTIFICATE 區塊，檔案裡的其他文字不帶出去；有私鑰或沒有憑證時丟錯，什麼都不寫。不關 TLS 驗證，也不改原本那個檔和它上層目錄的權限。
+ * 檔案本來就不存在、不是檔案或不是絕對路徑時照舊。錯誤訊息只寫變數名稱，不寫路徑。
+ */
+export function shareCerts(env, { as, dir, run = spawnSync }) {
+  const named = CERT_VARS.filter(name => isAbsolute(env[name] ?? '') && statSync(env[name], { throwIfNoEntry: false })?.isFile());
+  const files = [...new Set(named.map(name => env[name]))];
+  if (!files.length) return {};
+  const [bin, ...args] = as(['/bin/sh', '-c', 'for f do if [ -r "$f" ]; then echo 1; else echo 0; fi; done', 'sh', ...files]);
+  const result = run(bin, args, { cwd: '/', encoding: 'utf8', env });
+  const answers = (result.stdout ?? '').trim().split('\n');
+  if (result.status !== 0 || answers.length !== files.length) throw new Error('查不出憑證檔讀不讀得到');
+  const copies = files.filter((_, at) => answers[at] !== '1').map((file, at) => {
+    const names = named.filter(name => env[name] === file);
+    const stop = why => { throw new Error(`${names.join('、')} 指到的檔${why}，不複製，沒有跑到檢查`); };
+    if (statSync(file).size > MAX_CERT_BYTES) stop('太大，不像憑證');
+    const text = readFileSync(file, 'latin1');
+    // 只認大寫的 PEM 標記：憑證的說明文字會有「X509v3 Private Key Usage Period」。
+    if (/PRIVATE KEY/.test(text)) stop('裡面有私鑰');
+    const certs = text.match(CERT);
+    if (!certs) stop('裡面找不到憑證');
+    return { names, path: join(dir, `ca-${at + 1}.pem`), text: `${certs.join('\n')}\n` };
+  });
+  // 全部看過都沒有問題才寫。
+  for (const { path, text } of copies) writeFileSync(path, text, { flag: 'wx', mode: 0o644 });
+  return Object.fromEntries(copies.flatMap(({ names, path }) => names.map(name => [name, path])));
 }
 
 /** 在獨立的 PID namespace 跑：sh 當 PID 1，會馬上收掉孤兒行程；容器原本的 PID 1 要約 2 秒。--kill-child 讓逾時時裡面的行程一起結束。 */
@@ -160,11 +195,10 @@ export async function verify({ drill = false, ...options }) {
   return drillOutcome(outcome, outcome.logPath ? readFileSync(outcome.logPath, 'utf8') : '');
 }
 
-/** uid 與 run 只給安裝工具用，測試代入。 */
-async function check({ pr, sha, plant, uid = userInfo().uid, run = spawnSync, user = 'ubuntu', origin = must(['remote', 'get-url', 'origin']), env = process.env, timeoutMinutes = Infinity, install = missing => installTools(missing, { env, uid, run }) }) {
+/** uid 與 run 只給安裝工具用，me 是目前的帳號，都由測試代入。 */
+async function check({ pr, sha, plant, me = userInfo(), uid = userInfo().uid, run = spawnSync, user = 'ubuntu', origin = must(['remote', 'get-url', 'origin']), env = process.env, timeoutMinutes = Infinity, install = missing => installTools(missing, { env, uid, run }) }) {
   const start = new Date().toISOString();
   const done = (result, extra = {}) => ({ sha, result, start, end: new Date().toISOString(), skips: [], ...extra });
-  const me = userInfo();
   const asRoot = me.uid === 0 && user !== me.username;
   if (!asRoot && me.username !== user) return done('wrong-user', { note: `目前是 ${me.username}，要 ${user}` });
   const temp = mkdtempSync(join(tmpdir(), 'cloud-verify-'));
@@ -180,6 +214,7 @@ async function check({ pr, sha, plant, uid = userInfo().uid, run = spawnSync, us
     config = parsed.config;
     // 要在取得 PR 的內容之前：安裝用的是 root，不能和 PR 的檔案放在一起。
     childEnv.PATH = usablePath(childEnv.PATH ?? '', as);
+    if (asRoot) Object.assign(childEnv, shareCerts(childEnv, { as, dir: temp }));
     const { missing, note } = prepareTools(config.check_requires, tool => {
       const [bin, ...args] = as(['sh', '-c', 'command -v "$1" >/dev/null', 'sh', tool]);
       return spawnSync(bin, args, { cwd: '/', env: childEnv }).status !== 0;
