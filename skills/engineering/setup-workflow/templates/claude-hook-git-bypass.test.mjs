@@ -2330,6 +2330,41 @@ test('#1034 執行引數的指令後面接長空白仍擋', () => {
   }
 });
 
+// retro spay2 7ae22cca#1（session 7ae22cca jsonl 175～178）：後面另一行 grep 的 -n 帶引號參數時，被算成前面 commit 的 -n
+const GREP_AFTER_COMMIT = "cat > a.txt <<'EOF'\n內文\nEOF\ngit commit -q -F a.txt\nbash scripts/check.sh\ngrep -n \"a\" f.md\n";
+for (const command of [GREP_AFTER_COMMIT, GREP_AFTER_COMMIT.replace('grep -n "a"', "egrep -n 'a|b'"), GREP_AFTER_COMMIT.replace('\nbash', '; bash').replace('\ngrep', ' && grep')]) {
+  test(`commit 之後另一個指令自己的 -n（有引號）不算 commit -n：${JSON.stringify(command)}`, () => {
+    assert.equal(bypassReason(command), null);
+    const result = hook(JSON.stringify({ tool_input: { command } }));
+    assert.equal(result.status, 0, result.stderr);
+  });
+}
+for (const command of [
+  "cat > x.sh <<'EOF'\ngit commit -n -m x\nEOF\nbash x.sh\n",
+  "bash <<'EOF'\ngit commit -n -m x\ngrep -n \"a\" f\nEOF\n",
+  "cat > a.txt <<'EOF'\nx\nEOF\ngit commit -m \"a; grep \"b\"\" -n\nbash x.sh\n",
+  "cat > a.txt <<'EOF'\nx\nEOF\ngit commit -m 'a\ngrep \"b' -n\nbash x.sh\n",
+  "cat > x.sh <<'EOF'\ngit commit \\\n  -n -m \"x\"\nEOF\nbash x.sh\n",
+  "cat > x.sh <<'EOF'\ngit commit -F a\nxargs \"git\" commit -n\nEOF\nbash x.sh\n",
+  "cat > x.sh <<'EOF'\ngit commit -F a\ngrep \"a\" f; git commit \"-n\"\nEOF\nbash x.sh\n",
+  // 審查找到的放寬（retro 0101a）：引號裡的 -n 寫進腳本、交給 commit，或指令名稱其實是檔名、函式
+  "cat > x.sh <<'EOF'\ngit commit -F a\nEOF\nsed -i \"s/$/ -n/\" x.sh\nbash x.sh\n",
+  "cat > x.sh <<'EOF'\ngit commit $A\nEOF\nA=$(echo \"-F a -n\") bash x.sh\n",
+  "cat > x.sh <<'EOF'\ngit commit >& cat -n -m \"x\"\nEOF\nbash x.sh\n",
+  "cat > x.sh <<'EOF'\ngit commit >& grep -n -m \"x\"\nEOF\nbash x.sh\n",
+  "cat > x.sh <<'EOF'\ngit commit >| grep -n -m \"x\"\nEOF\nbash x.sh\n",
+  "cat > x.sh <<'EOF'\ngrep() { git commit $@; }\ngrep -n -m \"x\"\nEOF\nbash x.sh\n",
+  "cat > x.sh <<'EOF'\nalias grep='git commit'\ngrep -n -m \"x\"\nEOF\nbash x.sh\n",
+  "cat > x.sh <<'EOF'\ngit commit -F a \\\nEOF\necho \" -n\" >> x.sh\nbash x.sh\n",
+  "cat > x.sh <<'EOF'\ngit commit -F a \\\nEOF\ngrep \" -n\" f >> x.sh\nbash x.sh\n",
+  "cat > x.sh <<'EOF'\ngit commit -F a\necho \"-m x -n\" | xargs git commit\nEOF\nbash x.sh\n",
+]) {
+  test(`commit -n 近似反例仍擋：${JSON.stringify(command)}`, () => {
+    assert.notEqual(bypassReason(command), null);
+    assert.equal(hook(JSON.stringify({ tool_input: { command } })).status, 2);
+  });
+}
+
 // ---- 底線（hook-floor/）：舊版會擋的，新版一定擋
 
 const gitBlob = file => {

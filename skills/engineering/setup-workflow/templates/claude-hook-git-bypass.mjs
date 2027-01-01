@@ -1139,11 +1139,21 @@ export const UNCERTAIN_SHAPE = '讀法不明的 shell 形狀裡有繞過 git hoo
 // 段落以這些指令開頭時，裡面的 -n 是它自己的旗標。
 const OWN_DASH_N = /^\s*(?:\S*\/)?(?:head|tail|sed|grep|egrep|rg|sort|echo|cat|nl|xargs|zsh|bash|sh|ssh|sudo|journalctl|git\s+(?:log|show|branch|tag|diff|status|fetch|push|merge|rebase|clean|add|rm|mv)\b)/;
 const DASH_N = /\s-[a-zA-Z]*n[a-zA-Z]*(?![-\w=])/;
+/**
+ * 這一段有引號時，-n 也算它自己的指令（其他條件見 rawBypass）。只列 grep：sed、echo 能把引號裡的 -n 寫進腳本或交給 commit
+ * （`sed -i "s/$/ -n/" x.sh`、`echo "-m x -n" | xargs git commit`），rg 有 --pre；有 `>` 的段落也不算。
+ */
+const GREP_DASH_N = /^\s*e?grep\s[^>]*$/;
+/** 重新定義指令名稱的寫法：`grep() { git commit $@; }` 之後的 grep 不是 grep。 */
+const REDEFINES = /\(\s*\)|\b(?:function|alias)\b/;
 
 /**
  * 原文裡有沒有繞過的字樣，不管它在引號、註解還是 here-doc 裡：只在讀法不確定時用，寧可多攔。
  * 引號與跳脫拿掉再比對（`"git" push '--no-verify'`）；-n 太常見，`git … commit` 之後的段落若是別的指令（OWN_DASH_N）就不算。
- * 分隔符可能在引號裡（`commit -m "a; head x" -n`），那樣旗標所在的段落一定含收尾引號，所以只有完全沒有引號的段落才能這樣放過。
+ * 分隔符可能在引號裡（`commit -m "a; head x" -n`），那樣旗標所在的段落一定含收尾引號，所以段落要完全沒有引號才能這樣放過；
+ * 或者 commit 那段起到這段之前都沒有引號（分隔符不可能在 commit 之後才開的引號裡），這段是 GREP_DASH_N、沒有 commit 字樣，
+ * 前一段不以 `>` 結尾（`commit >& grep -n -m "x"` 的 grep 是檔名），整條沒有 REDEFINES
+ * （retro spay2 7ae22cca#1：`git commit -q -F <檔>` 換行 `bash x.sh` 換行 `grep -n "a" f.md`，旁邊有 here-doc 時整個呼叫被擋）。
  * 只掃一遍，不寫 `git[\s\S]*…` 這種從每個 git 重掃的 regex。
  */
 function rawBypass(command) {
@@ -1157,6 +1167,9 @@ function rawBypass(command) {
   if (!N_FLAG.test(bare) && !/core\.hookspath/i.test(bare)) return false;
   let started = false;
   let commit = false;
+  let quoted = false;
+  let last = '';
+  const redefines = REDEFINES.test(command);
   for (const part of text.split(/[;&|()\n`]/)) {
     const segment = unquote(part);
     started ||= /\bgit\b/.test(segment);
@@ -1164,9 +1177,12 @@ function rawBypass(command) {
     const hooks = segment.search(/\score\.hookspath[ \t]+[^\s<>]/i);
     if (hooks >= 0 && /\bconfig\b/.test(segment.slice(0, hooks))) return true;
     const at = segment.search(COMMIT_WORD);
-    const own = !/["']/.test(part) && OWN_DASH_N.test(segment);
+    const quotes = /["']/.test(part);
+    const own = quotes ? commit && !quoted && !redefines && at < 0 && !/>\s*$/.test(last) && GREP_DASH_N.test(part) : OWN_DASH_N.test(segment);
     if ((commit || at >= 0) && !own && DASH_N.test(commit ? segment : segment.slice(at))) return true;
     commit ||= at >= 0;
+    quoted ||= commit && quotes;
+    last = part;
   }
   return false;
 }
