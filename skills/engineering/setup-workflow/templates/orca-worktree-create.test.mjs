@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { noDesktop } from './test/no-desktop.mjs';
 import { source, run, git, repoFixture } from './test/repo-fixture.mjs';
 
 const script = join(source, 'orca-worktree-create.mjs');
@@ -32,7 +33,7 @@ function fixture(t, mode) {
   const log = join(f.temp, 'orca.log');
   // parent 預設帶 --no-parent，讓其他測試的呼叫紀錄不受預設 parent 影響；parent 測試傳 noParent: false 與 cwd。
   const create = (extra = {}, name = NAME, args = [], { noParent = true, cwd = f.repo } = {}) => {
-    const result = run(cwd, ['node', script, '--name', name, '--base-branch', 'main', ...(noParent ? ['--no-parent'] : []), ...args], { timeout: 60000, env: {
+    const result = run(cwd, noDesktop('node', [script, '--name', name, '--base-branch', 'main', ...(noParent ? ['--no-parent'] : []), ...args]).flat(), { timeout: 60000, env: {
       ORCA_BIN: bin, ORCA_CLI_COMMAND: '', FAKE_ORCA_MODE: mode, FAKE_ORCA_LOG: log, FAKE_ORCA_REPO: f.repo,
       FAKE_ORCA_ROOT: join(f.temp, 'workspaces'), ORCA_POLL_SECONDS: '5', ORCA_WORKTREE_PARENT: '', ...extra } });
     return { ...result, json: result.stdout.trim() ? JSON.parse(result.stdout) : null };
@@ -111,13 +112,13 @@ test('先前已存在的同名 worktree 不算新建；Orca 改名為 -2 時照�
 
 test('沒有 Orca CLI：參數錯誤 exit 2', t => {
   const f = fixture(t, 'ok');
-  const r = run(f.repo, ['node', script, '--name', NAME], { env: { ORCA_BIN: '', ORCA_CLI_COMMAND: '' } });
+  const r = run(f.repo, noDesktop('node', [script, '--name', NAME]).flat(), { env: { ORCA_BIN: '', ORCA_CLI_COMMAND: '' } });
   assert.equal(r.status, 2);
 });
 
 test('帶 --repo：exit 2 並提示省略，不呼叫 orca', t => {
   const f = fixture(t, 'ok');
-  const r = run(f.repo, ['node', script, '--name', NAME, '--repo', 'path:/x'], { env: {
+  const r = run(f.repo, noDesktop('node', [script, '--name', NAME, '--repo', 'path:/x']).flat(), { env: {
     ORCA_BIN: join(f.temp, 'orca'), ORCA_CLI_COMMAND: '', FAKE_ORCA_MODE: 'ok', FAKE_ORCA_LOG: join(f.temp, 'orca.log') } });
   assert.equal(r.status, 2, r.stdout + r.stderr);
   assert.match(r.stderr, /不要帶 --repo/);
@@ -131,7 +132,7 @@ test('測試環境清掉繼承的 ORCA_CLI_COMMAND，假 Orca 失效時不會碰
   // 重現情況：測試設的假 Orca 變數沒有被腳本認得，只剩 session 繼承來的 ORCA_CLI_COMMAND
   const isolate = join(source, 'test/isolate-git-env.mjs');
   const env = { ...process.env, ORCA_BIN: '', ORCA_CLI_COMMAND: bin, NODE_OPTIONS: `--import ${isolate}` };
-  const result = spawnSync('node', [script, '--name', NAME], { cwd: f.repo, encoding: 'utf8', env });
+  const result = spawnSync(...noDesktop('node', [script, '--name', NAME]), { cwd: f.repo, encoding: 'utf8', env });
   assert.equal(result.status, 2, result.stdout + result.stderr);
   assert.equal(existsSync(log), false);
 });

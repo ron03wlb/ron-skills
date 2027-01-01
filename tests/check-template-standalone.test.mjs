@@ -8,6 +8,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, re
 import { join } from 'node:path';
 import { env as baseEnv, git, write } from './helpers/git-fixture.mjs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
+import { noDesktop } from '../skills/engineering/setup-workflow/templates/test/no-desktop.mjs';
 import { copyCopier } from './helpers/fake-setup-workflow.mjs';
 
 const root = new URL('..', import.meta.url).pathname;
@@ -313,7 +314,7 @@ test('STANDALONE_TOTAL_MS、STANDALONE_IDLE_MS 大過計時器上限（2^31-1 �
 // 最後一輪 review-only：延後回收子行程的環境裡，被中止的測試行程會以殭屍留一陣子，`process.kill(pid, 0)` 對它照樣成功，「不留行程」就誤報。
 test('「不留行程」的判斷：已終止、還沒被回收的殭屍行程算已結束', async t => {
   // sh 在背景開 true、印出它的 pid，再 exec 成 sleep：sleep 不會 wait，true 結束後就是殭屍。
-  const parent = spawn('sh', ['-c', 'true & echo $!; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const parent = spawn(...noDesktop('sh', ['-c', 'true & echo $!; exec sleep 30']), { stdio: ['ignore', 'pipe', 'ignore'] });
   t.after(() => parent.kill('SIGKILL'));
   const [chunk] = await once(parent.stdout, 'data');
   const zombie = Number(String(chunk).trim());
@@ -353,7 +354,7 @@ test('中止途中測試又另開子行程：先停住整棵樹再找，找到�
   // 包裝 ps：檢查器第一次列行程時（測試已經寫下 pid），先取真的快照，再放出 go、等一秒才把快照交回去，固定走到「快照之後才開」的時序。
   const bin = join(trace, 'bin');
   mkdirSync(bin);
-  const realPs = spawnSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim();
+  const realPs = spawnSync(...noDesktop('sh', ['-c', 'command -v ps']), { encoding: 'utf8' }).stdout.trim();
   writeFileSync(join(bin, 'ps'), `#!/bin/sh\nout=$("${realPs}" "$@"); code=$?\nif [ -e "$STANDALONE_TRACE/pid" ] && [ ! -e "$STANDALONE_TRACE/go" ]; then : > "$STANDALONE_TRACE/go"; sleep 1; fi\nprintf '%s\\n' "$out"\nexit $code\n`);
   chmodSync(join(bin, 'ps'), 0o755);
   const result = spawnSync('node', [script, '--templates', dir, 'racy', 'ok'], { cwd: root, encoding: 'utf8', env: { ...env, PATH: `${bin}:${env.PATH}`, STANDALONE_TRACE: trace, STANDALONE_TOTAL_MS: '3000' }, timeout: 60_000, killSignal: 'SIGTERM' });
@@ -384,7 +385,7 @@ function heldPipe(t) {
   writeFileSync(preload, "const { appendFileSync } = require('node:fs');\nconst { join } = require('node:path');\nconst kill = process.kill;\nprocess.kill = function (pid, signal) { appendFileSync(join(process.env.STANDALONE_TRACE, 'signals'), `${signal} ${pid}\\n`); return kill.apply(this, arguments); };\n");
   const bin = join(trace, 'bin');
   mkdirSync(bin);
-  const realPs = spawnSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim();
+  const realPs = spawnSync(...noDesktop('sh', ['-c', 'command -v ps']), { encoding: 'utf8' }).stdout.trim();
   writeFileSync(join(bin, 'ps'), `#!/bin/sh\necho "$*" >> "$STANDALONE_TRACE/ps-calls"\nexec "${realPs}" "$@"\n`);
   chmodSync(join(bin, 'ps'), 0o755);
   const args = ['--require', preload, script, '--templates', dir, 'pipe', 'ok'];
