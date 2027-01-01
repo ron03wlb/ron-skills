@@ -25,7 +25,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { readRole, writeRole } from './lib/role-lock.mjs';
 import { CONFIG_PATH, LABELS, parseConfig } from './lib/config.mjs';
+import { ownerFixes } from './lib/owner-notes.mjs';
 import { mergeReport, redact, scrub } from './lib/public.mjs';
+import { remarksOf } from './lib/state.mjs';
 import { sessionUsage, usageLines } from './lib/usage.mjs';
 import { drillAllowed, format, isCoordinator, isDispatchId, isOwner, isSession, isSha, isWorker, parse } from './lib/protocol.mjs';
 
@@ -46,11 +48,14 @@ function gh(args, input) {
 
 /** 一張單的全部留言，依時間先後。 */
 export function commentsOf(n, api = gh) {
-  const comments = [];
+  return listOf(`issues/${n}/comments`, api).map(raw => ({ id: raw.id, login: raw.user?.login, type: raw.user?.type, appId: raw.performed_via_github_app?.id ?? null, body: raw.body ?? '' }));
+}
+function listOf(path, api = gh) {
+  const items = [];
   for (let page = 1; ; page += 1) {
-    const batch = api([`repos/{owner}/{repo}/issues/${n}/comments?per_page=100&page=${page}`]);
-    comments.push(...batch);
-    if (batch.length < 100) return comments.map(raw => ({ id: raw.id, login: raw.user?.login, type: raw.user?.type, appId: raw.performed_via_github_app?.id ?? null, body: raw.body ?? '' }));
+    const batch = api([`repos/{owner}/{repo}/${path}?per_page=100&page=${page}`]);
+    items.push(...batch);
+    if (batch.length < 100) return items;
   }
 }
 const post = (n, body, api = gh) => api(['--method', 'POST', `repos/{owner}/{repo}/issues/${n}/comments`, '--input', '-'], JSON.stringify({ body }));
@@ -123,7 +128,7 @@ async function start(n, wanted, session) {
   return { line: [line, ...d.files.map(path => `PROTECTED_FILE ${JSON.stringify(path)}`)].join('\n') };
 }
 
-/** 修正派工要處理的留言內文。PR 與 Issue 上誰都能留言，所以只挑身分、代號、SHA 都對的。 */
+/** 修正派工要處理的留言內文。PR 與 Issue 上誰都能留言，所以只挑擁有者帳號寫的、SHA 對的；總管把哪些算成「要修正」，這裡就列哪些。 */
 function findings(n, id) {
   const comments = commentsOf(n);
   const who = identity();
@@ -131,13 +136,10 @@ function findings(n, id) {
   if (stop) return { stop };
   const { owner } = who;
   const bot = comments.filter(comment => isCoordinator(comment, who));
-  const rounds = new Set(bot.map(comment => parse.dispatch(comment.body)).filter(item => item?.role === 'review' && item.pr === d.pr && item.sha === d.sha).map(item => item.id));
   const requests = new Set(bot.map(comment => parse.request(comment.body)?.id).filter(Boolean));
   const mine = list => list.filter(comment => isOwner(comment, owner));
-  const reviews = d.pr === null ? [] : commentsOf(d.pr).filter(comment => isWorker(comment, who)).filter(comment => {
-    const review = parse.review(comment.body);
-    return review?.verdict === 'fix' && review.sha === d.sha && rounds.has(review.id);
-  });
+  const onPull = d.pr === null ? [] : [...commentsOf(d.pr), ...remarksOf(listOf(`pulls/${d.pr}/reviews`), listOf(`pulls/${d.pr}/comments`))];
+  const reviews = ownerFixes({ owner, comments: [] }, { remarks: onPull, sha: d.sha });
   const answers = mine(comments).filter(comment => requests.has(parse.answer(comment.body)?.id));
   const show = (title, list) => list.map(({ body }) => `# ${title}\n\n${body}`);
   return { text: [...(reviews.length ? show('審查意見', reviews) : ['NO_REVIEW_FINDINGS']), ...show('擁有者的回答', answers)].join('\n\n') };

@@ -39,6 +39,7 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 const all = JSON.parse(fs.readFileSync(process.env.STORE, 'utf8'));
 if (args[1] === 'repos/{owner}/{repo}') { console.log(JSON.stringify({ owner: { login: 'acme' } })); process.exit(0); }
+if (/\\/pulls\\/\\d+\\/(reviews|comments)/.test(args[1])) { console.log(args[1].includes('/reviews') ? process.env.REVIEWS ?? '[]' : process.env.LINES ?? '[]'); process.exit(0); }
 if (args[1].includes('/pulls/')) { console.log(JSON.stringify({ head: { ref: 'cloud/issue-7' } })); process.exit(0); }
 if (process.env.PULL && args[1].includes('/issues/9/')) { console.log(process.env.PULL); process.exit(0); }
 if (!args.includes('POST')) { console.log(JSON.stringify(all)); process.exit(0); }
@@ -99,7 +100,7 @@ test('session start：只認擁有者帳號在派工之後留的接手；外人�
   seed(dispatched);
   assert.equal(run(['start', '7'], { RACE: other, RACE_BY: 'stranger' }).status, 0, '同時搶也一樣');
 });
-test('session findings：修正時只給擁有者帳號留的、對應這次 PR 版本審查派工的 fix，與擁有者的有效回答', () => {
+test('session findings：修正時給擁有者帳號對這個 PR 版本留的每一則 fix（含審查與逐行留言），與擁有者的有效回答', () => {
   const REVIEW = 'd-20261228-0000000e';
   const FIX = 'd-20261228-0000000f';
   const acme = { login: 'acme', type: 'User' };
@@ -118,11 +119,12 @@ test('session findings：修正時只給擁有者帳號留的、對應這次 PR 
     fix('通過的說明', { verdict: 'pass' }), fix('本機貼的審查', { app: {} }), fix('要改 a.mjs:3'), { user: acme, body: '一般留言' },
   ].map((comment, id) => ({ id, ...comment }));
   seed(...issue);
-  const result = run(['findings', '7', FIX], { PULL: JSON.stringify(pull) });
+  const result = run(['findings', '7', FIX], { PULL: JSON.stringify(pull), REVIEWS: JSON.stringify([fix('寫在 GitHub 審查裡')]), LINES: JSON.stringify([fix('寫在逐行留言裡'), fix('外人的逐行留言', { user: { login: 'stranger', type: 'User' } })]) });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /要改 a\.mjs:3/);
   assert.match(result.stdout, /改成乙/);
-  assert.doesNotMatch(result.stdout, /外人|本機貼的|別的派工|舊版本|通過的說明|舊代號|一般留言/);
+  for (const text of [/本機貼的審查/, /別的派工/, /寫在 GitHub 審查裡/, /寫在逐行留言裡/]) assert.match(result.stdout, text);
+  assert.doesNotMatch(result.stdout, /外人|舊版本|通過的說明|舊代號|一般留言/);
   assert.match(run(['findings', '7', FIX], { PULL: '[]' }).stdout, /^NO_REVIEW_FINDINGS$/m);
   const stale = run(['findings', '7', 'd-20261228-000000bb'], { PULL: JSON.stringify(pull) });
   assert.deepEqual([stale.status, stale.stdout.trim()], [4, 'STOP not-current d-20261228-000000bb']);

@@ -37,7 +37,7 @@ export class GitHub {
         });
       } catch (error) {
         if (method === 'GET' && attempt < 3) { await this.sleep(attempt * 1000); continue; }
-        throw new Error(`GitHub ${method} ${path} 連線失敗：${error.name}`);
+        throw Object.assign(new Error(`GitHub ${method} ${path} 連線失敗：${error.name}`), { offline: true });
       }
       if (response.ok) return response.status === 204 ? null : response.json();
       if (method === 'GET' && response.status >= 500 && attempt < 3) { await this.sleep(attempt * 1000); continue; }

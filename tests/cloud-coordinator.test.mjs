@@ -460,13 +460,14 @@ test('結案後補的 fix：等擁有者合併的請求作廢，擁有者已同�
   }
 });
 
-test('無效的 fix 擋不了合併：外人留的、代碼錯、別的 session', async () => {
-  for (const [who, fields] of [[2, { login: 'stranger' }], [2, { code: 'b'.repeat(64) }], [3, {}]]) {
+test('fix 只看是不是擁有者帳號寫的：外人留的擋不了，代碼錯、別的 session 的照樣擋', async () => {
+  for (const [who, fields, merges] of [[2, { login: 'stranger' }, 1], [2, { code: 'b'.repeat(64) }, 0], [3, {}, 0]]) {
     const { w, d } = await ready(auto);
     w.review(d, who, 'fix', fields);
     w.review(d, 2, 'pass');
     await w.run();
-    assert.equal(w.merges().length, 1, JSON.stringify([who, fields]));
+    assert.equal(w.merges().length, merges, JSON.stringify([who, fields]));
+    if (!merges) assert.equal(w.active()[0].mode, 'fix');
   }
 });
 
@@ -1009,6 +1010,8 @@ test('有停止標籤時 decide 不給合併動作', async () => {
   // 審查派工先結束，否則第一個動作是收結果。
   const review = history(state).dispatches.at(-1);
   state.comments.push({ id: 9e6, number: 7, login: BOT_LOGIN, type: 'Bot', body: format.settled(review.id, 'ok', 'pass'), at: state.now });
+  assert.equal(decide(state, { secret: SECRET, merger: 'here' }).action, null, '沒有讀過主線的檢查結果，不合併');
+  state.main = { state: 'pass' };
   assert.equal(decide(state, { secret: SECRET, merger: 'here' }).action.type, 'merge');
   state.control.labels.push('cloud-stop');
   assert.equal(decide(state, { secret: SECRET, merger: 'here' }).action, null);

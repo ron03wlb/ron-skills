@@ -11,8 +11,15 @@ const FEED_MS = 14 * 86400_000;
 export const slimComment = (raw, number) => ({
   id: raw.id, number: number ?? Number(raw.issue_url.split('/').at(-1)), login: raw.user?.login, type: raw.user?.type,
   app: raw.performed_via_github_app?.slug ?? null, appId: raw.performed_via_github_app?.id ?? null, body: raw.body ?? '', at: Date.parse(raw.created_at), url: raw.html_url,
-  edited: Boolean(raw.updated_at) && raw.updated_at !== raw.created_at,
+  edited: Boolean(raw.updated_at) && raw.updated_at !== raw.created_at, touched: Date.parse(raw.updated_at ?? raw.created_at),
 });
+
+/** PR 上的審查（review）或逐行留言（line），欄位和 slimComment 相同；sha 是寫的時候對著的 commit。還沒送出的審查沒有時間。 */
+const slimRemark = (raw, kind) => ({
+  kind, id: `${kind}-${raw.id}`, login: raw.user?.login, type: raw.user?.type, body: raw.body ?? '', state: raw.state ?? null, sha: raw.original_commit_id ?? raw.commit_id ?? null, url: raw.html_url,
+  at: Date.parse(raw.submitted_at ?? raw.created_at), edited: Boolean(raw.updated_at) && raw.updated_at !== raw.created_at, touched: Date.parse(raw.submitted_at ?? raw.updated_at ?? raw.created_at),
+});
+export const remarksOf = (reviews, lines) => [...reviews.map(raw => slimRemark(raw, 'review')), ...lines.map(raw => slimRemark(raw, 'line'))];
 
 export const decodeContent = file => Buffer.from(file.content, 'base64').toString('utf8');
 
@@ -224,6 +231,8 @@ export class Store {
       protectedFiles, protectedHits: [...opaque, ...protectedFiles], ownerReasons: reasons, labels: (raw.labels ?? []).map(({ name }) => name),
       commits: commits.map(({ sha: id, commit, parents }) => ({ sha: id, message: commit.message, merge: parents.length > 1 })),
       commitsComplete: commits.length === raw.commits,
+      headAt: Date.parse(commits.find(({ sha: id }) => id === sha)?.commit.committer?.date),
+      remarks: remarksOf(await gh.list(`/pulls/${number}/reviews`), await gh.list(`/pulls/${number}/comments`)),
       needsMac: touches(config.needs_mac_paths),
     };
   }

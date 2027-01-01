@@ -24,11 +24,12 @@ import { GitHub, HttpError, ghFetch } from './lib/github.mjs';
 import { Lock } from './lib/lock.mjs';
 import { lastMainPass } from './lib/main-check.mjs';
 import { cloudHeld, dailyFull, decide, history, mergeStep } from './lib/decide.mjs';
-import { ON_CONTROL, format, newDispatchId } from './lib/protocol.mjs';
+import { ON_CONTROL, format, newDispatchId, parse } from './lib/protocol.mjs';
 import { MAIN_TITLES, checkRetryBody, dispatchBody, mainIssueBody, questionParts, readyBody, requestBody, settledBody, voidBody } from './lib/render.mjs';
 import { scrub } from './lib/public.mjs';
 import { readRole } from './lib/role-lock.mjs';
 import { sessionUsage, usageLines } from './lib/usage.mjs';
+import { mainGate } from './main-verdict.mjs';
 import { sessionUrl } from './session.mjs';
 import { StartError, apiStarter, labelStarter } from './lib/start.mjs';
 import { Store, readConfigText } from './lib/state.mjs';
@@ -49,6 +50,9 @@ export class Coordinator {
   async load() {
     const state = await this.store.load();
     if (this.config.start_mode === 'label' && state.control.author !== state.owner) throw new Error('總開關 Issue 要由 repo 擁有者開，不然 routine 的作者過濾擋下回顧');
+    // 每次都重讀主線的檢查結果，派合併前和送出合併前看的就是同一份判斷。只有審查寫過通過的 PR 才可能走到合併，其他時候不讀。
+    const passed = pr => state.comments.some(({ number, body }) => number === pr.number && body.includes(pr.sha) && parse.review(body)?.verdict === 'pass');
+    if (this.config.merge_mode === 'auto' && [...state.prs.values()].some(passed)) state.main = await mainGate(this.gh, { base: state.base, sha: state.mainSha, config: this.config });
     return state;
   }
 

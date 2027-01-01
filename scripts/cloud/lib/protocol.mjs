@@ -62,7 +62,8 @@ export function claimOf(comment, owner) {
   const { body } = comment;
   const line = isCloudSession(comment, owner) && body.endsWith(CLOUD_FOOTER) ? body.slice(0, -CLOUD_FOOTER.length) : body.trim();
   const m = line.match(/^(認領|釋放)：([^\n]+)$/);
-  return m ? { claimed: m[1] === '認領', holder: m[2] } : undefined;
+  // 附註前那一行的行尾多了空白或 CR，也是多餘的內容：整則不認。
+  return m && m[2] === m[2].trimEnd() ? { claimed: m[1] === '認領', holder: m[2] } : undefined;
 }
 
 /** body 裡符合的整行（容許行尾空白）；回傳每個 match。 */

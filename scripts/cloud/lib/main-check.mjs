@@ -95,6 +95,27 @@ function trouble(kind, d, h) {
   return { kind, dispatch: d, result, comment, reason: reasonOf(kind, d.sha) };
 }
 
+/**
+ * 自動合併前主線算不算過：{ state, reason }，state 是 pass、fail、unproven、unclear 或 unread。state.main 是 main-verdict.mjs 的 mainGate 讀到的，沒有讀時當成讀不到。
+ * 每日主線檢查對同一個 commit 沒過就是沒過，停止的問題回答過也一樣；當天通過的，補得上「沒有檢查結果」，補不了失敗或看不出來。
+ */
+export function mainReady(state, h) {
+  const gate = state.main ?? { state: 'unread', reason: 'unreadable' };
+  const runs = daily(h).filter(d => d.sha === state.mainSha).map(d => ({ at: d.comment.at, result: mainResult(d, h)?.state })).filter(({ result }) => ['pass', 'fail'].includes(result));
+  if (runs.at(-1)?.result === 'fail') return { state: 'fail', reason: 'daily-failed' };
+  return gate.state === 'unproven' && runs.some(({ at, result }) => result === 'pass' && sameDay(at, state.now)) ? { state: 'pass', reason: 'daily-passed' } : gate;
+}
+const MAIN_TEXT = {
+  'main-check': path => `主線最新的 commit 有檢查沒過（${path}）`, 'main-failure': path => `主線有還沒處理好的失敗：${path} 最近一次真的跑過的結果是沒過`, 'daily-failed': () => '每日主線檢查對主線最新的 commit 沒過',
+  'not-cloud-merge': () => '主線最新的 commit 沒有完整檢查的結果，而且它不是剛合併的雲端 PR', 'tree-differs': () => '主線最新的 commit 沒有完整檢查的結果，內容也和剛合併的雲端 PR 不同', 'no-review-check': () => '主線最新的 commit 沒有完整檢查的結果，剛合併的雲端 PR 也找不到可信的完整檢查',
+  'history-unclear': path => `看不出 ${path} 最近一次真的跑過的結果`, 'main-moved': () => '主線剛前進，下次再看', unreadable: () => '暫時讀不到主線的檢查結果，下次再看',
+};
+/** mainReady 的原因寫成給人看的一句。 */
+export function mainText(reason) {
+  const [code, ...rest] = reason.split(' ');
+  return MAIN_TEXT[code]?.(rest.join(' ')) ?? `讀不到主線的檢查結果（${code}）`;
+}
+
 /** d 之前最近一次可信的每日檢查通過，沒有時 null。 */
 export function lastMainPass(h, d) {
   const found = daily(h).findLast(item => item.comment.at < d.comment.at && mainResult(item, h)?.state === 'pass');
