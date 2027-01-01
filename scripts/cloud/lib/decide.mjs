@@ -1,7 +1,7 @@
 // 總管的判斷：輸入 Store.load() 的狀態，輸出下一個動作。純函式，不呼叫 GitHub；每做完一個動作就重讀狀態再問一次。
 import { LABELS, LIMITS, TIMED_TICK, taipeiMidnight } from './config.mjs';
 import { answersMain, mainDue, mainPending, mainResult, mainTroubles, resumesOf, unreported } from './main-check.mjs';
-import { ON_CONTROL, checkPassed, codeMatches, drillAllowed, format as lineOf, isCloudSession, isCoordinator, isOwner, isWorker, parse, requestId, reviewCode } from './protocol.mjs';
+import { ON_CONTROL, checkPassed, claimOf, codeMatches, drillAllowed, format as lineOf, isCloudSession, isCoordinator, isOwner, isWorker, parse, requestId, reviewCode } from './protocol.mjs';
 
 const after = (a, b) => a.at > b.at || (a.at === b.at && a.id > b.id);
 
@@ -49,13 +49,13 @@ export function history(state) {
     merges: pick(bot, parse.merge),
     readies: pick(bot, parse.ready),
     auditBad: bot.flatMap(comment => { const sha = parse.marker(comment.body, 'CLOUD_AUDIT_BAD'); return sha ? [{ sha, comment }] : []; }),
-    // 雲端的認領只認總管寫的；擁有者帳號寫的是本機 session 的認領（ADR 0003），整則只有一行。依時間先後，最近一則說了算。
+    // 雲端的認領只認總管寫的；擁有者帳號寫的是本機 session 的認領（ADR 0003），整則只有一行（雲端貼的可以多一段固定附註）。依時間先後，最近一則說了算。
     claims: comments.flatMap(comment => {
-      const m = comment.body.trim().match(/^(認領|釋放)：([^\n]+)$/);
-      const format = m?.[2] === `cloud／issue-${comment.number}`;
+      const claim = claimOf(comment, owner);
+      const format = claim?.holder === `cloud／issue-${comment.number}`;
       const cloud = format && isCoordinator(comment, { owner, coordinator });
-      if (!m || (!cloud && !isOwner(comment, owner))) return [];
-      return [{ claimed: m[1] === '認領', cloud, left: format && !cloud, comment }];
+      if (!claim || (!cloud && !isOwner(comment, owner))) return [];
+      return [{ claimed: claim.claimed, cloud, left: format && !cloud, comment }];
     }),
   };
 }
