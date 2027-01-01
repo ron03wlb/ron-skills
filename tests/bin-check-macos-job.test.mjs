@@ -7,11 +7,12 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
+import { noDesktop } from '../skills/engineering/setup-workflow/templates/test/no-desktop.mjs';
 
 const root = new URL('..', import.meta.url).pathname;
 const SKIP = new Set(['NODE_OPTIONS', 'CHECK_LOCK_PID', 'HEAVY_SLOT_HELD', 'CI', 'CHECK_FULL', 'HEAVY_CHECK_REPO_SLOTS', 'HEAVY_SLOT_FALLBACK']);
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_') && !key.startsWith('NODE_TEST') && !SKIP.has(key)));
-const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+const realGit = spawnSync(...noDesktop('sh', ['-c', 'command -v git']), { encoding: 'utf8' }).stdout.trim();
 
 const FAKE_SLOT = `const args = process.argv.slice(2);
 if (args[0] === 'quota') { console.log('QUOTA ' + args[1] + ' 0'); process.exit(0); }

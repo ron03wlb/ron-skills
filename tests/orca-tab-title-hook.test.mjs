@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
+import { noDesktop } from '../skills/engineering/setup-workflow/templates/test/no-desktop.mjs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -17,7 +18,7 @@ test('orca-tab-title hook 回歸測試在沒有 Orca worktree 的環境實際執
   const env = { ...process.env, HOME: home };
   delete env.ORCA_TERMINAL_HANDLE;
   delete env.ORCA_CLI_COMMAND;
-  const r = spawnSync('sh', [script], { encoding: 'utf8', env, timeout: 300_000 });
+  const r = spawnSync(...noDesktop('sh', [script]), { encoding: 'utf8', env, timeout: 300_000 });
   const out = r.stdout + r.stderr;
   assert.doesNotMatch(out, /SKIP/, out);
   assert.doesNotMatch(out, /^FAIL /m, out);

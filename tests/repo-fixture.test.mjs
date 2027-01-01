@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
+import { noDesktop } from '../skills/engineering/setup-workflow/templates/test/no-desktop.mjs';
 import { repoFixture, stubMainScript } from '../skills/engineering/setup-workflow/templates/test/repo-fixture.mjs';
 
 // 真實腳本的樣子：主程式判定不 realpath（issue-queue.mjs:1502 的寫法），印 cwd 與參數，FAKE_EXIT 決定 exit code，FAKE_SIGNAL 讓自己被 signal 結束
@@ -57,7 +58,7 @@ test('stubMainScript：.sh 以 bash 轉呼叫；sourceDir 預設為範本 script
   const src = sourceDir(t);
   const { repo } = repoFixture(t);
   stubMainScript(repo, 'gate.sh', src);
-  const sh = spawnSync('bash', ['scripts/gate.sh', 'a', 'b'], { cwd: repo, encoding: 'utf8', env: { ...process.env, FAKE_EXIT: '4' } });
+  const sh = spawnSync(...noDesktop('bash', ['scripts/gate.sh', 'a', 'b']), { cwd: repo, encoding: 'utf8', env: { ...process.env, FAKE_EXIT: '4' } });
   assert.equal(sh.status, 4);
   assert.equal(sh.stdout, `sh cwd=${repo} args=a b\n`);
   stubMainScript(repo, 'adapter-line.mjs');

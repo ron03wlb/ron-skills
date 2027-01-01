@@ -7,6 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { realTmpdir } from './helpers/real-tmpdir.mjs';
+import { noDesktop } from '../skills/engineering/setup-workflow/templates/test/no-desktop.mjs';
 
 // HOOKS_DIR：拿別版的 hook 跑同一份測試（先證明舊版放行）。
 const hooks = process.env.HOOKS_DIR || new URL('../.githooks', import.meta.url).pathname;
@@ -69,7 +70,7 @@ test('照訊息的做法重建提交後推得上去', t => {
   const lines = f.git(f.clone, ['push', 'origin', 'retro/x']).stderr.split('\n');
   const script = lines.filter(line => /^\s+(export|2\. git rebase) /.test(line)).map(line => line.replace(/^\s+(2\. )?/, ''));
   assert.equal(script.length, 3, lines.join('\n'));
-  const rebuilt = spawnSync('bash', ['-ec', script.join('\n')], { cwd: f.clone, encoding: 'utf8', env });
+  const rebuilt = spawnSync(...noDesktop('bash', ['-ec', script.join('\n')]), { cwd: f.clone, encoding: 'utf8', env });
   assert.equal(rebuilt.status, 0, rebuilt.stderr);
   f.ok(f.clone, ['push', 'origin', 'retro/x']);
   assert.equal(f.ok(f.clone, ['log', '--format=%s', 'origin/main..retro/x']), 'two\none');
