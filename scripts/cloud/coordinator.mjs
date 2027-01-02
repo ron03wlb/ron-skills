@@ -25,7 +25,7 @@ import { Lock } from './lib/lock.mjs';
 import { lastMainPass } from './lib/main-check.mjs';
 import { cloudHeld, dailyFull, decide, history, mergeStep } from './lib/decide.mjs';
 import { ON_CONTROL, format, newDispatchId, parse } from './lib/protocol.mjs';
-import { MAIN_TITLES, checkRetryBody, dispatchBody, mainIssueBody, questionParts, readyBody, requestBody, settledBody, voidBody } from './lib/render.mjs';
+import { MAIN_TITLES, RETRY_WHY, checkRetryBody, dispatchBody, mainIssueBody, mergeBody, questionParts, readyBody, requestBody, settledBody, voidBody } from './lib/render.mjs';
 import { scrub } from './lib/public.mjs';
 import { readRole } from './lib/role-lock.mjs';
 import { sessionUsage, usageLines } from './lib/usage.mjs';
@@ -154,13 +154,13 @@ export class Coordinator {
   /** 這一版已經是 cloud-check 通過、又要重跑：叫醒寫狀態的流程檔，先把舊的通過改成 pending。只有它寫得了狀態；叫不醒時照樣重跑。 */
   async recheck({ pr, sha }) {
     try {
-      if ((await currentStatus(this.gh, sha))?.state === 'success') await this.gh.comment(pr, checkRetryBody(sha, '這個 commit 重新檢查中，先前的通過不再算數。'));
+      if ((await currentStatus(this.gh, sha))?.state === 'success') await this.gh.comment(pr, checkRetryBody(sha, RETRY_WHY.rerun));
     } catch (error) { this.log(`WARN recheck ${error.message}`); }
   }
 
   /** 審查通過了，cloud-check 還沒寫好：叫醒寫狀態的流程檔。 */
   async wakeStatus({ issue, pr, sha }) {
-    await this.gh.comment(pr, checkRetryBody(sha, '審查與檢查結果已經貼出，但 commit 狀態還沒寫好，重新觸發一次。'));
+    await this.gh.comment(pr, checkRetryBody(sha, RETRY_WHY.unwritten));
     this.log(`ACTION wake-status #${issue} PR #${pr} ${sha}`);
   }
 
@@ -201,7 +201,9 @@ export class Coordinator {
 
   async answer({ issue, request, option }, state) {
     // 先記下已回答再做後續：中斷後重跑不會把同一個回答套用兩次。
-    await this.gh.comment(issue, `${format.answered(request, option)}\n\n已收到擁有者的回答。`);
+    // 問題那一則之後會改寫成下一個問題，所以這次列過哪些抄在這裡。
+    const seen = format.seen(parse.seen(request.comment.body));
+    await this.gh.comment(issue, `${format.answered(request, option)}${seen && `\n${seen}`}\n\n已收到擁有者的回答。`);
     if (request.kind === 'stop') await this.gh.removeLabel(issue, LABELS.stop);
     else if (option === 'drop') {
       await this.gh.removeLabel(issue, LABELS.cloud);
@@ -340,7 +342,7 @@ export class Coordinator {
     if (problem) { this.log(`ACTION merge-skipped PR #${pr} ${problem}`); return problem; }
     // 重讀狀態要一段時間：鎖已被別人接手時不寫也不合併。
     if (!this.hold()) { this.log(`ACTION merge-skipped PR #${pr} lock-lost`); return 'lock-lost'; }
-    await this.gh.comment(pr, `${format.merge({ pr, sha, ...from })}\n\n檢查與獨立審查都通過，合併這一版。`);
+    await this.gh.comment(pr, mergeBody({ pr, sha, ...from }));
     try {
       // sha 讓 GitHub 拒絕在最後一次核對之後才推上去的內容。
       await this.gh.request('PUT', `/pulls/${pr}/merge`, { sha, merge_method: 'merge' });

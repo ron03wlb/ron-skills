@@ -45,7 +45,7 @@ export class World {
     this.shas = 0;
     this.required = ['checks'];
     /** main 上的檔案內容；測試沒寫的檔讀起來就是不存在。 */
-    this.files = new Map([['.github/workflows/checks.yml', 'on: pull_request\nrun: bin/check\n']]);
+    this.files = new Map([['.github/workflows/checks.yml', 'on: pull_request\njobs:\n  checks:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bin/check\n']]);
     this.runs = [];
     /** main 上的執行紀錄，舊的在前；主線判定用。 */
     this.mainRuns = [];
@@ -160,7 +160,7 @@ export class World {
   /** main 上的一次執行，預設是最新 commit 的完整檢查跑過而且通過。mainChecked 是 false 時，之後的合併不再自動跑。 */
   mainRun(fields = {}) {
     const conclusion = fields.conclusion === undefined ? 'success' : fields.conclusion;
-    const run = { id: this.ids += 1, workflow_id: 'checks', path: '.github/workflows/checks.yml', head_sha: this.mainSha, status: conclusion === null ? 'in_progress' : 'completed', conclusion, run_attempt: 1, event: 'push', head_repository: { full_name: REPO }, created_at: new Date(this.tick()).toISOString(), jobs: [{ status: conclusion === null ? 'in_progress' : 'completed', conclusion, steps: [{ name: 'x' }] }], ...fields };
+    const run = { id: this.ids += 1, workflow_id: 'checks', path: '.github/workflows/checks.yml', head_sha: this.mainSha, status: conclusion === null ? 'in_progress' : 'completed', conclusion, run_attempt: 1, event: 'push', head_repository: { full_name: REPO }, created_at: new Date(this.tick()).toISOString(), jobs: [{ name: 'checks', status: conclusion === null ? 'in_progress' : 'completed', conclusion, steps: [{ name: 'x' }] }], ...fields };
     this.mainRuns.push(run);
     return run;
   }
@@ -212,12 +212,12 @@ export class World {
     this.requests.push({ method, path, body: data });
     if (method !== 'GET') this.tick();
     const failure = this.failures.find(item => item.method === method && item.path.test(path));
-    if (failure) return this.reply(failure.status, {});
+    if (failure) return this.reply(failure.status, failure.body ?? {}, failure.headers);
     const result = await this.route(method, path, searchParams, data, inCloud);
     if (result === undefined) return this.reply(404, {});
     return this.reply(method === 'DELETE' ? 204 : 200, result);
   }
-  reply(status, data) { return { ok: status < 300, status, json: async () => structuredClone(data) }; }
+  reply(status, data, headers) { return { ok: status < 300, status, headers: new Headers(headers), json: async () => structuredClone(data) }; }
 
   route(method, path, query, data, inCloud) {
     const at = pattern => path.match(pattern);
@@ -266,7 +266,7 @@ export class World {
       if (path === '/actions/runs' && query.has('head_sha')) return { workflow_runs: page(this.mainRuns.filter(({ head_sha: sha }) => sha === query.get('head_sha'))) };
       if (path === '/actions/workflows') return { workflows: page([...new Set(this.mainRuns.map(({ workflow_id: id }) => id))].map(id => ({ id, path: `.github/workflows/${id}.yml` }))) };
       if ((m = at(/^\/actions\/workflows\/([\w-]+)\/runs$/))) return { workflow_runs: page(this.mainRuns.filter(({ workflow_id: id, conclusion }) => id === m[1] && (!query.get('status') || conclusion === query.get('status'))).toReversed()) };
-      if ((m = at(/^\/actions\/runs\/(\d+)\/jobs$/))) { const run = this.mainRuns.find(({ id }) => id === Number(m[1])); return { jobs: page(query.get('filter') === 'all' ? [...(run.earlier ?? []), ...run.jobs] : run.jobs) }; }
+      if ((m = at(/^\/actions\/runs\/(\d+)\/jobs$/))) { const run = this.mainRuns.find(({ id }) => id === Number(m[1])); return { jobs: page(query.get('filter') === 'all' ? [...(run.earlier ?? []).map(job => ({ ...job, run_attempt: run.run_attempt - 1 })), ...run.jobs.map(job => ({ run_attempt: run.run_attempt, ...job }))] : run.jobs) }; }
       if (path === '/actions/runs') return { workflow_runs: page(this.runs.filter(({ branch }) => branch === query.get('branch')).map(run => ({ path: run.path, head_sha: run.runSha, event: run.event }))) };
       if ((m = at(/^\/actions\/runs\/(\d+)$/))) { const run = this.runs.find(({ id }) => id === Number(m[1])); return { path: run.path, event: run.event, head_sha: run.runSha, head_repository: { full_name: REPO } }; }
     }

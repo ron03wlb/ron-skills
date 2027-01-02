@@ -455,20 +455,22 @@ test('擁有者同意後檢查重跑超過期限：重新請擁有者看一次�
   assert.ok(!w.labelsOf(7).includes('needs-owner'));
 });
 
-test('擁有者同意後審查作廢而重審：新的審查沒有疑慮就照原本的同意，有疑慮再問一次', async () => {
-  for (const owner of ['none', 'needed']) {
+test('擁有者同意後審查作廢而重審：新的審查沒有疑慮就照原本的同意；有疑慮，或舊的審查被編輯過，再問一次', async () => {
+  for (const [owner, gone] of [['none', true], ['needed', true], ['none', false]]) {
+    const same = owner === 'none' && gone;
     const { w, d, pr } = await ready({});
     w.review(d, 2, 'pass');
     await w.run();
     const first = w.request(7).id;
     w.answer(7, 'merge');
     await w.run();
-    w.comments.find(({ body }) => /^CLOUD_REVIEW/m.test(body)).edited = w.tick();
+    const old = w.comments.find(({ body }) => /^CLOUD_REVIEW/m.test(body));
+    if (gone) w.comments.splice(w.comments.indexOf(old), 1); else old.edited = w.tick();
     const again = await w.startReview(7, 3);
     w.review(again, 3, 'pass', { gates: format.ownerGate(owner, '新發現的疑慮') });
     await w.run();
-    assert.equal(pr.labels.has('ready-to-merge'), owner === 'none');
-    assert.equal(w.request(7).id === first, owner === 'none');
+    assert.equal(pr.labels.has('ready-to-merge'), same);
+    assert.equal(w.request(7).id === first, same);
   }
 });
 

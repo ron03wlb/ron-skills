@@ -15,6 +15,8 @@ export const LIMITS = {
   updates: 2,
   refines: 2,
   reviewsPerSha: 2,
+  /** 一個問題最多列幾項要擁有者決定的；沒列出來的不算看過，回答之後再問。 */
+  shownAsks: 50,
   timeoutMs: 3 * 3600_000,
   ackMs: 15 * 60_000,
   /** 檢查結果貼出後，等 GitHub 把它寫成狀態的時間。 */

@@ -33,7 +33,7 @@ const failedJob = job => job.status === 'completed' && Boolean(job.steps?.length
 
 /**
  * 一次執行的結果：good 通過、idle 沒有開始（一個步驟都沒跑）、bad 其他，還在跑的也算。重跑過的連之前每一次嘗試一起看。
- * gate（合併前用）：還在跑、也還沒有 job 真的失敗的是 running；總管自己的執行還沒開始就被取代的是 idle。
+ * gate（合併前用）：還沒結束（在跑或在排隊）、也還沒有 job 真的失敗的是 running；總管自己的執行還沒開始就被取代的是 idle。
  */
 async function outcome(gh, run, gate = false) {
   if (gate && run.status !== 'completed') return (await jobsOf(gh, run)).some(failedJob) ? 'bad' : 'running';
@@ -100,9 +100,9 @@ export async function mainVerdict(gh) {
 }
 
 /**
- * 自動合併前，主線算不算過：{ state, reason }。規則和 mainVerdict 相同，不同的只有：檢查真的跑過而且通過、或還在跑而沒有別的失敗，也算過。
+ * 自動合併前，主線算不算過：{ state, reason }。規則和 mainVerdict 相同，不同的只有：檢查真的跑過而且通過、或真的開始跑了而沒有別的失敗，也算過。
  * state：pass；fail 有還沒處理好的失敗；unproven 沒有失敗，但證明不了這個 commit 通過完整檢查（當天的每日主線檢查補得上，由 main-check.mjs 的 mainReady 看）；
- *   unclear 看不出來；unread 暫時讀不到，或讀的途中主線又前進，下次再看。
+ *   waiting 和 unproven 一樣，但檢查排著隊、還沒開始，下次再看；unclear 看不出來；unread 暫時讀不到，或讀的途中主線又前進，下次再看。
  */
 export async function mainGate(gh, { base, sha, config }) {
   try {
@@ -110,7 +110,7 @@ export async function mainGate(gh, { base, sha, config }) {
     return (await gh.get(`/branches/${encodeURIComponent(base)}`)).commit.sha === sha ? result : { state: 'unread', reason: 'main-moved' };
   } catch (error) {
     // 斷線、GitHub 忙不過來才是暫時的。沒有權限、東西不在、紀錄太多這些再等也不會好：停下來問，不是每次都安靜地等。
-    const passing = error.offline || error.status >= 500 || [408, 429].includes(error.status);
+    const passing = error.offline || error.limited || error.status >= 500 || error.status === 408;
     return passing ? { state: 'unread', reason: 'unreadable' } : { state: 'unclear', reason: `unreadable-${error.status ?? error.name}` };
   }
 }
@@ -133,19 +133,53 @@ async function judge(gh, { base, sha, config }) {
     unclear ??= `history-unclear ${workflow.path}`;
   }
   if (unclear) return { state: 'unclear', reason: unclear };
-  // 只有真的跑完整檢查的流程才算「檢查過了」或「檢查還在跑」：別的流程（例如部署）通過不代表什麼。
+  // 只有真的跑完整檢查的 job 才算「檢查過了」或「檢查還在跑」：別的流程（例如部署）或別的 job 不代表什麼。
+  let waiting = false;
   for (const { run, result } of runs) {
-    if ((result === 'running' || (result === 'good' && run.conclusion === 'success')) && await runsCheck(gh, run, { sha, config })) return { state: 'pass', reason: result === 'running' ? 'checks-running' : 'checks-passed' };
+    if (result !== 'running' && !(result === 'good' && run.conclusion === 'success')) continue;
+    const state = await checkState(gh, run, { sha, config });
+    if (['checks-running', 'checks-passed'].includes(state)) return { state: 'pass', reason: state };
+    waiting ||= state === 'waiting';
   }
   const proof = await cloudProof(gh, { sha, base, config });
-  return proof.reason ? { state: 'unproven', reason: proof.reason } : { state: 'pass', reason: 'cloud-proof' };
+  if (!proof.reason) return { state: 'pass', reason: 'cloud-proof' };
+  return waiting ? { state: 'waiting', reason: 'checks-waiting' } : { state: 'unproven', reason: proof.reason };
 }
 const contents = (path, sha) => `/contents/${path.split('@')[0].split('/').map(encodeURIComponent).join('/')}?ref=${sha}`;
-/** 這個流程檔有沒有跑設定檔的 check_command：要一模一樣，多了別的參數可能只檢查一部分，不算；註解和步驟名稱也不算。 */
-async function runsCheck(gh, run, { sha, config }) {
+/**
+ * 這次執行裡，跑完整檢查的 job 到哪裡了：checks-passed、checks-running（有步驟開始了）、waiting（執行還沒結束，但它在排隊），都不是時 null。
+ * 重跑時只看這一次嘗試：上一次跑過，不代表這一次開始了。
+ */
+async function checkState(gh, run, { sha, config }) {
+  const names = await checkJobs(gh, run, { sha, config });
+  if (!names.length) return null;
+  const jobs = (await jobsOf(gh, run)).filter(job => (job.run_attempt ?? run.run_attempt) === run.run_attempt && job.steps?.length && names.some(name => job.name === name || job.name?.startsWith(`${name} (`)));
+  if (jobs.some(job => job.status === 'completed' && job.conclusion === 'success')) return 'checks-passed';
+  if (run.status === 'completed') return null;
+  return jobs.some(job => job.status === 'in_progress') ? 'checks-running' : 'waiting';
+}
+/**
+ * 流程檔裡跑設定檔 check_command 的 job，在執行紀錄上的名字。指令要一模一樣，多了別的參數可能只檢查一部分，不算；註解和步驟名稱也不算。
+ * 只看縮排，不是完整的 YAML 解析：讀不懂的寫法（例如名字裡有運算式）對不上名字，當成沒有跑。
+ */
+async function checkJobs(gh, run, { sha, config }) {
   const file = run.path && await gh.find(contents(run.path, sha));
   const command = new RegExp(`(?<![\\w/.-])(?:\\./)?${config.check_command.join(' ').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w/.-]|[ \\t]+[^\\s&|;#])`);
-  return Boolean(file) && decodeContent(file).split('\n').some(line => !/^\s*(?:#|(?:- )?name:)/.test(line) && command.test(line));
+  const found = new Set();
+  let job = null;
+  let indent = null;
+  for (const line of file ? decodeContent(file).split('\n').filter(text => !/^\s*(?:#|$)/.test(text)) : []) {
+    const depth = line.search(/\S/);
+    if (depth === 0) { job = null; indent = /^jobs:/.test(line) ? 0 : null; continue; }
+    if (indent === null) continue;
+    indent ||= depth;
+    if (depth === indent) { job = { name: line.trim().replace(/:.*$/, ''), depth: 0 }; continue; }
+    if (!job) continue;
+    job.depth ||= depth;
+    const name = line.match(/^\s*(- )?name:\s*(?:"([^"]*)"|'([^']*)'|(.*?))\s*(?:\s#.*)?$/);
+    if (name) { if (depth === job.depth && !name[1]) job.name = name[2] ?? name[3] ?? name[4]; } else if (command.test(line)) found.add(job);
+  }
+  return [...found].map(item => item.name);
 }
 
 const LISTED = ['success', 'neutral', 'failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale'];

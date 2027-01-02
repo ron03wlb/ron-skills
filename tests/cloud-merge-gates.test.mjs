@@ -1,11 +1,16 @@
 // 自動合併的三道關（docs/cloud-flow.md 的「誰決定合併」）：審查寫過要問就跨次保留、主線要過、擁有者帳號寫的要修正與看不懂的東西。
 // 每一種都在兩個地方驗：派合併之前，以及合併工作核對完、真正送出之前。
 import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { GitHub } from '../scripts/cloud/lib/github.mjs';
+import { GitHub, ghFetch } from '../scripts/cloud/lib/github.mjs';
 import { format, parse } from '../scripts/cloud/lib/protocol.mjs';
+import { checkRetryBody, readyBody } from '../scripts/cloud/lib/render.mjs';
 import { mainGate } from '../scripts/cloud/main-verdict.mjs';
-import { CONTROL, HOUR, OWNER, REPO, VIA_CLOUD, World, session } from './helpers/fake-cloud-github.mjs';
+import { reviewComment } from '../scripts/cloud/session.mjs';
+import { CONTROL, FOOTER, HOUR, OWNER, REPO, VIA_CLOUD, World, session } from './helpers/fake-cloud-github.mjs';
+import { realTmpdir } from './helpers/real-tmpdir.mjs';
 
 const CONFIGS = {
   actions: { merge_mode: 'auto', start_mode: 'label' },
@@ -48,6 +53,33 @@ const gated = (w, pr, id, verdict, gate) => `${format.review(id, pr.sha, verdict
 const RED = [{ status: 'completed', conclusion: 'failure', steps: [{ name: 'x' }] }];
 const IDLE = { conclusion: 'failure', jobs: [{ status: 'completed', conclusion: 'failure', steps: [] }] };
 
+/** 主線最新的 commit 只有一次還沒開始的執行。 */
+const queued = (w, fields = {}) => { w.noMainRuns(); w.mainRun({ conclusion: null, status: 'queued', jobs: [], ...fields }); };
+/** 流程檔有兩個 job，只有 checks 跑完整檢查。 */
+const TWO_JOBS = 'jobs:\n  lint:\n    steps:\n      - run: lint\n  # 說明\n  checks:\n    name: "完整檢查" # 說明\n    steps:\n      - name: bin/check\n        run: |\n          bin/check\n';
+const from = { work: OTHER, workSession: session(1), review: OTHER, reviewSession: session(2) };
+const USAGE = 'CLOUD_USAGE d-20261228-0000feed role=review model=claude-opus-5-6 input=1 cache_read=2 cache_write=3 output=4\nCLOUD_USAGE d-20261228-0000feed role=review model=unknown input=unknown cache_read=unknown cache_write=unknown output=unknown';
+const mergeText = pr => `${format.merge({ pr: pr.number, sha: pr.sha, ...from })}\n\n檢查與獨立審查都通過，合併這一版。`;
+const readyText = (pr, state = 'open') => readyBody({ pr: pr.number, sha: pr.sha, ...from, by: 'auto', state });
+const checkedText = (w, pr, sha = pr.sha) => `## 雲端完整檢查\n\n${format.checked(OTHER, sha, session(8))}\n\n${w.passLine(sha)}\n\n${USAGE}`;
+const RETRIES = ['這個 commit 重新檢查中，先前的通過不再算數。', '審查與檢查結果已經貼出，但 commit 狀態還沒寫好，重新觸發一次。', '檢查結果已經貼出，但 commit 狀態還沒寫上去，重新觸發一次。'];
+const STOP_TEXT = '等一下，不要合併';
+/** 流程會在 PR 貼的固定格式，後面或中間多了一段字。 */
+const APPENDED = {
+  CLOUD_CHECK_RETRY: (w, pr) => `${format.checkRetry(pr.sha)}\n${STOP_TEXT}`,
+  '完整的 CLOUD_CHECK_RETRY 留言': (w, pr) => `${checkRetryBody(pr.sha, RETRIES[0])}\n\n${STOP_TEXT}`,
+  'CLOUD_CHECK_RETRY 的說明被換掉': (w, pr) => checkRetryBody(pr.sha, STOP_TEXT),
+  CLOUD_MERGE: (w, pr) => `${format.merge({ pr: pr.number, sha: pr.sha, ...from })}\n\n${STOP_TEXT}`,
+  'CLOUD_MERGE 同一行': (w, pr) => mergeText(pr).replace('\n', ` ${STOP_TEXT}\n`),
+  '完整的 CLOUD_MERGE 留言': (w, pr) => `${mergeText(pr)}\n${STOP_TEXT}`,
+  '完整的 CLOUD_READY 留言': (w, pr) => `${readyText(pr)}\n\n${STOP_TEXT}`,
+  CLOUD_CHECKED: (w, pr) => `${checkedText(w, pr)}\n\n${STOP_TEXT}`,
+  '別的 commit 的通過審查': (w, pr) => `${format.review(OTHER, 'd'.repeat(40), 'pass', session(8))}\n${STOP_TEXT}`,
+  '雲端附註前面': (w, pr) => `${checkRetryBody(pr.sha, RETRIES[0])}\n${STOP_TEXT}${FOOTER}`,
+  '雲端附註後面': (w, pr) => `${checkRetryBody(pr.sha, RETRIES[0])}${FOOTER}\n${STOP_TEXT}`,
+};
+/** 另一次審查的要不要問寫得不標準：都不能當成沒寫。 */
+const ODD_GATES = ['- owner_gate: needed 要先問', '**owner_gate:** needed 要先問', '  owner_gate: needed 要先問', 'owner_gate: Needed 要先問', 'owner_gate：needed 要先問', 'owner_gate：要先問', '`owner_gate`: unsure 看不出來', 'owner_gate: none', '結論是 owner_gate = needed', 'Owner_Gate needed', '- file_gate: loosened "docs/agents/a.md" 少一項', 'file_gate: loosened docs/agents/a.md 少一項'];
 /** 會擋下的情況：名稱 → [改變, 結果]。結果是問題內文要有的字；'fix' 是退回修正；'wait' 是安靜地等。 */
 const BLOCKS = {
   // 1. 同一版任何一次審查寫過要問
@@ -57,7 +89,17 @@ const BLOCKS = {
   '另一次審查的 file_gate 寫不確定': [(w, { pr }) => w.say(pr.number, gated(w, pr, OTHER, 'pass', `${format.ownerGate('none', 'x')}\n${format.fileGate('docs/agents/a.md', 'unsure', '看不出來')}`)), /另一次審查寫「不確定」/],
   '寫 needed 的那次被編輯過': [(w, { pr }) => { w.say(pr.number, gated(w, pr, OTHER, 'pass', format.ownerGate('needed', '要先問'))).edited = w.tick(); }, /要先問/],
   '另一次審查被編輯過，已經看不到寫什麼': [(w, { pr }) => { w.say(pr.number, gated(w, pr, OTHER, 'pass', format.ownerGate('none', 'x'))).edited = w.tick(); }, /被編輯過，看不出原本/],
+  ...Object.fromEntries(ODD_GATES.map(line => [`另一次審查寫得不標準：${line}`, [(w, { pr }) => w.say(pr.number, gated(w, pr, OTHER, 'pass', line)), /(?:owner_gate 或 file_gate 寫得不標準|這一版的另一次審查)/]])),
   // 2. 主線
+  ...Object.fromEntries(['queued', 'waiting', 'pending', 'requested'].map(status => [`主線的檢查還沒開始：${status}`, [w => queued(w, { status }), 'queued']])),
+  '主線的執行開始了，但沒有任何 job': [w => queued(w, { status: 'in_progress' }), 'queued'],
+  '主線的 job 在排隊，一個步驟都沒跑': [w => queued(w, { status: 'in_progress', jobs: [{ name: 'checks', status: 'queued', conclusion: null, steps: [] }] }), 'queued'],
+  '只有別的 job 開始跑，跑完整檢查的還在排隊': [w => { w.files.set('.github/workflows/checks.yml', TWO_JOBS); queued(w, { status: 'in_progress', jobs: [{ name: 'lint', status: 'in_progress', steps: [{ name: 'x' }] }, { name: '完整檢查', status: 'queued', steps: [] }] }); }, 'queued'],
+  '重跑在排隊，只有上一次嘗試跑過': [w => queued(w, { run_attempt: 2, earlier: [{ name: 'checks', status: 'completed', conclusion: 'success', steps: [{ name: 'x' }] }] }), 'queued'],
+  '檢查在排隊，別的流程有還沒處理好的失敗': [w => { queued(w); w.files.set('.github/workflows/weekly.yml', 'x'); w.mainRun({ workflow_id: 'weekly', path: '.github/workflows/weekly.yml', head_sha: 'd'.repeat(40), conclusion: 'failure', jobs: RED }); }, /還沒處理好的失敗/],
+  '只有不是檢查的流程在排隊': [w => { w.files.set('.github/workflows/deploy.yml', 'jobs:\n  deploy:\n    steps:\n      - run: deploy\n'); queued(w, { workflow_id: 'deploy', path: '.github/workflows/deploy.yml' }); }, /沒有完整檢查的結果/],
+  '執行算通過，但跑完整檢查的 job 被略過': [w => { w.files.set('.github/workflows/checks.yml', TWO_JOBS); w.noMainRuns(); w.mainRun({ jobs: [{ name: 'lint', status: 'completed', conclusion: 'success', steps: [{ name: 'x' }] }, { name: '完整檢查', status: 'completed', conclusion: 'skipped', steps: [] }] }); }, /沒有完整檢查的結果/],
+  'GitHub 用 403 說太頻繁': [w => { w.failures = [{ method: 'GET', path: /^\/actions\/workflows$/, status: 403, headers: { 'retry-after': '60' } }]; }, 'wait'],
   '主線最新的 commit 檢查沒過': [w => w.mainRun({ conclusion: 'failure', jobs: RED }), /主線最新的 commit 有檢查沒過/],
   '還在跑，但已經有 job 失敗': [w => w.mainRun({ conclusion: null, jobs: [...RED, { status: 'in_progress', conclusion: null, steps: [] }] }), /主線最新的 commit 有檢查沒過/],
   '主線之前的失敗還沒處理，最新的還在跑': [w => { w.mainRun({ head_sha: 'd'.repeat(40), conclusion: 'failure', jobs: RED }); w.mainRun({ conclusion: null }); }, /還沒處理好的失敗：.*checks\.yml/],
@@ -66,10 +108,11 @@ const BLOCKS = {
   '檢查沒有開始，也證明不了': [w => { w.noMainRuns(); w.mainRun(IDLE); }, /沒有完整檢查的結果，而且它不是剛合併的雲端 PR/],
   '合併後本來就不跑檢查，也證明不了': [w => w.noMainRuns(), /沒有完整檢查的結果/],
   '主線只有部署流程通過': [w => { w.files.set('.github/workflows/deploy.yml', '# bin/check 在別處跑\nrun: deploy\n'); w.noMainRuns(); w.mainRun({ workflow_id: 'deploy', path: '.github/workflows/deploy.yml' }); }, /沒有完整檢查的結果/],
-  '主線跑的是只檢查一部分的指令': [w => w.files.set('.github/workflows/checks.yml', 'steps:\n  - name: bin/check\n    run: bin/check --changed\n  - run: bin/check-links\n  - run: other/bin/check\n'), /沒有完整檢查的結果/],
+  '主線跑的是只檢查一部分的指令': [w => w.files.set('.github/workflows/checks.yml', 'jobs:\n  checks:\n    steps:\n      - name: bin/check\n        run: bin/check --changed\n      - run: bin/check-links\n      - run: other/bin/check\n'), /沒有完整檢查的結果/],
   '沒有權限讀主線的執行紀錄': [w => { w.failures = [{ method: 'GET', path: /^\/actions\/workflows$/, status: 403 }]; }, /讀不到主線的檢查結果（unreadable-403）/],
   '暫時讀不到主線的執行紀錄': [w => { w.failures = [{ method: 'GET', path: /^\/actions\/workflows$/, status: 502 }]; }, 'wait'],
   // 3. 擁有者帳號在 PR 上寫的
+  ...Object.fromEntries(Object.entries(APPENDED).map(([name, text]) => [`固定格式多了字：${name}`, [(w, { pr }) => local(w, pr, text(w, pr)), /程式看不懂意思/]])),
   '沒有 App 標記、不是總管派的要修正': [(w, { pr }) => local(w, pr, format.review(OTHER, pr.sha, 'fix', session(8))), 'fix'],
   '要修正被編輯過': [(w, { pr }) => { local(w, pr, format.review(OTHER, pr.sha, 'fix', session(8)), VIA_CLOUD).edited = w.tick(); }, 'fix'],
   '寫在 GitHub 審查裡的要修正': [(w, { pr }) => w.remark(pr, 'reviews', format.review(OTHER, pr.sha, 'fix', session(8))), 'fix'],
@@ -88,6 +131,7 @@ const check = (w, expected) => {
   assert.equal(w.merges().length, 0, '不合併');
   const request = w.request(7);
   if (expected === 'fix') assert.equal(w.active()[0]?.mode, 'fix', w.log.slice(-4).join(' | '));
+  else if (expected === 'queued') { assert.equal(request, undefined, '不問'); assert.match(w.log.join('\n'), /主線的完整檢查還沒開始跑，下次再看/); }
   else if (expected === 'wait') { assert.equal(request, undefined, '不問'); assert.match(w.log.join('\n'), /暫時讀不到主線的檢查結果，下次再看/); }
   else { assert.equal(request?.kind, 'merge', w.log.slice(-4).join(' | ')); assert.match(w.bodies(7).join('\n'), expected); assert.ok(w.labelsOf(7).includes('needs-owner')); }
 };
@@ -119,13 +163,19 @@ for (const [where, config] of Object.entries(CONFIGS)) for (const [name, [change
 const PASSES = {
   '主線的檢查通過': () => {},
   '主線的檢查還在跑，沒有別的失敗': w => { w.noMainRuns(); w.mainRun({ conclusion: null }); },
+  '跑完整檢查的 job 有自己的名字，正在跑': w => { w.files.set('.github/workflows/checks.yml', TWO_JOBS); w.noMainRuns(); w.mainRun({ conclusion: null, jobs: [{ name: 'lint', status: 'queued', steps: [] }, { name: '完整檢查', status: 'in_progress', steps: [{ name: 'x' }] }] }); },
+  '跑完整檢查的 job 是矩陣展開的': w => { w.noMainRuns(); w.mainRun({ jobs: [{ name: 'checks (24)', status: 'completed', conclusion: 'success', steps: [{ name: 'x' }] }] }); },
   '之前的失敗後來有新的一次通過': w => { w.mainRun({ head_sha: 'd'.repeat(40), conclusion: 'failure', jobs: RED }); w.mainRun(); },
   '別的流程只有略過的執行，多到看不完': w => { w.files.set('.github/workflows/busy.yml', 'x'); for (let i = 0; i < 1005; i += 1) w.mainRun({ workflow_id: 'busy', path: '.github/workflows/busy.yml', conclusion: 'skipped', jobs: [] }); },
   '失敗的流程檔已經從主線刪掉': w => w.mainRun({ workflow_id: 'gone', path: '.github/workflows/gone.yml', head_sha: 'd'.repeat(40), conclusion: 'failure', jobs: RED }),
   '外人寫的要修正、留言、審查、逐行留言': (w, { pr }) => { w.comment(pr.number, `${format.review(OTHER, pr.sha, 'fix', session(8))}\n${format.ownerGate('needed', 'x')}`, 'stranger'); w.comment(pr.number, '不要合併', 'stranger'); w.remark(pr, 'reviews', '不行', { login: 'stranger' }); w.remark(pr, 'lines', '不行', { login: 'stranger' }); },
   '最新 commit 之前寫的一般留言與逐行留言': (w, { pr }) => { local(w, pr, '舊的').at = 1; w.remark(pr, 'lines', '舊的', { at: 1, sha: 'd'.repeat(40) }); w.remark(pr, 'reviews', '舊的', { at: 1, sha: 'd'.repeat(40) }); },
   '別的 commit 的審查寫過 needed': (w, { pr }) => { w.say(pr.number, `${format.review(OTHER, 'd'.repeat(40), 'pass', session(8))}\n${format.ownerGate('needed', '舊版')}`).at = 1; },
-  '流程自己的固定格式': (w, { pr }) => { local(w, pr, `${format.checkRetry(pr.sha)}\n\n重新觸發一次。`); w.say(pr.number, `## 雲端完整檢查\n\n${format.checked(OTHER, pr.sha, session(8))}\n\n${w.passLine(pr.sha)}`); },
+  '只有一行的 CLOUD_CHECK_RETRY': (w, { pr }) => { local(w, pr, format.checkRetry(pr.sha)); },
+  ...Object.fromEntries(RETRIES.flatMap(why => [['本機', local], ['雲端', (w, pr, body) => w.say(pr.number, body)]].map(([who, write]) => [`${who}貼的 CLOUD_CHECK_RETRY：${why}`, (w, { pr }) => { write(w, pr, checkRetryBody(pr.sha, why)); }]))),
+  '作廢的 CLOUD_READY，帶附註、CRLF': (w, { pr }) => { w.say(pr.number, readyText(pr, 'void')); local(w, pr, readyText(pr, 'void').replaceAll('\n', '\r\n')); },
+  'session.mjs 貼的完整檢查結果，過的、沒過的、沒有用量的': (w, { pr }) => { w.say(pr.number, checkedText(w, pr)); w.say(pr.number, checkedText(w, pr, 'd'.repeat(40)).replace(/result=pass exit=0/, 'result=missing-tool exit=-').replace(/line=.*/, 'line=-')); w.say(pr.number, checkedText(w, pr).replace(USAGE, '')); },
+  'session.mjs 貼的另一次通過審查，內文提到欄位名稱': (w, { pr }) => { w.say(pr.number, reviewComment({ id: OTHER, sha: pr.sha, verdict: 'pass', session: session(8), body: '每個檔的 file_gate 都看過，owner_gate 欄位也有寫。', check: w.passLine(pr.sha), gates: [format.ownerGate('none', '看過'), format.fileGate('docs/agents/a.md', 'none', '沒有少')], usage: USAGE })); },
   '同意、只裝著逐行留言、還沒送出的審查': (w, { pr }) => { w.remark(pr, 'reviews', '', { state: 'APPROVED' }); w.remark(pr, 'reviews', ''); w.remark(pr, 'reviews', '草稿', { state: 'PENDING', at: NaN }); },
 };
 for (const [where, config] of Object.entries(CONFIGS)) for (const [name, change] of Object.entries(PASSES)) test(`${where}：照樣合併——${name}`, async () => {
@@ -295,12 +345,19 @@ test('主線判定：重跑、取消、總管自己的執行、列不完的紀�
   const cases = {
     重跑才通過仍算失敗: [w => w.mainRun({ run_attempt: 2, earlier: RED }), 'fail'],
     重跑中而之前真的失敗過: [w => w.mainRun({ conclusion: null, run_attempt: 2, earlier: RED }), 'fail'],
+    ...Object.fromEntries(['# run: bin/check', '- name: bin/check', '- run: bin/check --changed', '- run: bin/check-links', '- run: other/bin/check', '- run: lint'].map(line => [`流程檔只有：${line}`, [w => w.files.set('.github/workflows/checks.yml', `jobs:\n  checks:\n    steps:\n      ${line}\n`), 'unproven']])),
+    ...Object.fromEntries(['- run: ./bin/check', '- run: bin/check | tee log', '- run: bin/check # 完整'].map(line => [`流程檔有：${line}`, [w => w.files.set('.github/workflows/checks.yml', `jobs:\n    checks:\n        steps:\n          ${line}\n`), 'pass']])),
+    '指令寫在 jobs 以外': [w => w.files.set('.github/workflows/checks.yml', 'env:\n  checks:\n    X: bin/check\njobs:\n  checks:\n    steps:\n      - run: lint\n'), 'unproven'],
+    跑檢查的工作最後是略過: [w => { w.noMainRuns(); w.mainRun({ jobs: [{ name: 'checks', status: 'completed', conclusion: 'skipped', steps: [{ name: 'x' }] }] }); }, 'unproven'],
     檢查被取消: [w => w.mainRun({ conclusion: 'cancelled', jobs: [] }), 'fail'],
     總管的執行還沒開始就被取代: [w => { w.files.set(COORDINATOR.path, 'x'); w.mainRun({ ...COORDINATOR, conclusion: 'cancelled', jobs: [] }); }, 'pass'],
     總管的執行跑到一半被取消: [w => { w.files.set(COORDINATOR.path, 'x'); w.mainRun({ ...COORDINATOR, conclusion: 'cancelled', jobs: [{ status: 'completed', conclusion: 'cancelled', steps: [{ name: 'x' }] }] }); }, 'fail'],
     略過之前真的失敗過: [w => { w.files.set('.github/workflows/busy.yml', 'x'); const busy = { workflow_id: 'busy', path: '.github/workflows/busy.yml' }; w.mainRun({ ...busy, conclusion: 'failure', jobs: RED }); w.mainRuns.at(-1).head_sha = 'd'.repeat(40); for (let i = 0; i < 1005; i += 1) w.mainRun({ ...busy, conclusion: 'skipped', jobs: [] }); }, 'fail'],
     沒開始的執行多到列不完: [w => { w.files.set('.github/workflows/busy.yml', 'x'); for (let i = 0; i < 400; i += 1) w.mainRun({ workflow_id: 'busy', path: '.github/workflows/busy.yml', head_sha: 'd'.repeat(40), ...IDLE }); }, 'unclear'],
     斷線: [w => { const real = w.route.bind(w); w.route = (method, path, ...rest) => { if (path === '/actions/workflows') throw new TypeError('fetch failed'); return real(method, path, ...rest); }; }, 'unread'],
+    '403：剩餘次數是 0': [w => { w.failures = [{ method: 'GET', path: /^\/actions\/workflows$/, status: 403, headers: { 'x-ratelimit-remaining': '0' } }]; }, 'unread'],
+    '403：secondary rate limit': [w => { w.failures = [{ method: 'GET', path: /^\/actions\/workflows$/, status: 403, body: { message: 'You have exceeded a secondary rate limit.' } }]; }, 'unread'],
+    '403：沒有權限': [w => { w.failures = [{ method: 'GET', path: /^\/actions\/workflows$/, status: 403, headers: { 'x-ratelimit-remaining': '4999' }, body: { message: 'Resource not accessible by integration' } }]; }, 'unclear'],
     'GitHub 說太頻繁': [w => { w.failures = [{ method: 'GET', path: /^\/actions\/workflows$/, status: 429 }]; }, 'unread'],
     回應看不懂: [w => { const real = w.route.bind(w); w.route = (method, path, ...rest) => (path === '/actions/workflows' ? {} : real(method, path, ...rest)); }, 'unclear'],
     讀的途中主線前進: [w => { const real = w.route.bind(w); w.route = (method, path, ...rest) => { if (path === '/actions/workflows') w.land(w.otherPull()); return real(method, path, ...rest); }; }, 'unread'],
@@ -329,4 +386,208 @@ test('看不懂的留言：回答 merge 就照回答；回答之後又寫一則�
   assert.ok(!pr.labels.has('ready-to-merge'));
   assert.notEqual(w.request(7).id, id);
   assert.equal(w.merges().length, 0);
+});
+
+/** 問出第一個問題：擁有者帳號先寫一則看不懂的。回傳問題的代號。 */
+const askFirst = async config => {
+  const all = await reviewed(config);
+  const note = local(all.w, all.pr, '這段怪怪的');
+  await all.w.run();
+  return { ...all, note, id: all.w.request(7).id };
+};
+/** 問題沒有列過的內容：名稱 → 改變。 */
+const UNSEEN = {
+  '又一則留言': (w, { pr }) => local(w, pr, STOP_TEXT),
+  '另一次審查寫 needed': (w, { pr }) => w.say(pr.number, gated(w, pr, OTHER, 'pass', format.ownerGate('needed', '要先問'))),
+  '另一次審查寫 unsure': (w, { pr }) => w.say(pr.number, gated(w, pr, OTHER, 'pass', format.ownerGate('unsure', '看不出來'))),
+  '另一次審查寫 loosened': (w, { pr }) => w.say(pr.number, gated(w, pr, OTHER, 'pass', `${format.ownerGate('none', 'x')}\n${format.fileGate('docs/agents/a.md', 'loosened', '少一項')}`)),
+  '列過的留言改了內容': (w, { note }) => { note.body = STOP_TEXT; note.edited = w.tick(); },
+  'GitHub 審查': (w, { pr }) => w.remark(pr, 'reviews', STOP_TEXT),
+};
+for (const [where, config] of Object.entries(CONFIGS)) for (const [name, change] of Object.entries(UNSEEN)) {
+  test(`${where}：問題沒列過的都要再問——發問之後、回答之前：${name}`, async () => {
+    const all = await askFirst(config);
+    const { w, pr, id } = all;
+    change(w, all);
+    // 總管還沒看到新的內容，擁有者先回答了舊的問題。
+    w.answer(7, 'merge', { id });
+    for (let i = 0; i < 2; i += 1) await w.run();
+    assert.ok(!pr.labels.has('ready-to-merge'), w.log.slice(-4).join(' | '));
+    assert.deepEqual([w.request(7).state, w.request(7).id === id, w.merges().length], ['open', false, 0]);
+    w.answer(7, 'merge');
+    await w.run();
+    await w.run();
+    assert.ok(pr.labels.has('ready-to-merge'), '列給擁有者看過、回答了，就不再問');
+  });
+  test(`${where}：問題沒列過的都要再問——回答之後、總管記下之前：${name}`, async () => {
+    const all = await askFirst(config);
+    const { w, pr, id } = all;
+    w.answer(7, 'merge', { id });
+    change(w, all);
+    for (let i = 0; i < 2; i += 1) await w.run();
+    assert.ok(!pr.labels.has('ready-to-merge'));
+    assert.deepEqual([w.request(7).state, w.request(7).id === id, w.merges().length], ['open', false, 0]);
+  });
+  test(`${where}：問題開著時多了沒列過的：換代號重寫問題，舊代號的回答不算：${name}`, async () => {
+    const all = await askFirst(config);
+    const { w, pr, id } = all;
+    change(w, all);
+    await w.run();
+    const next = w.request(7).id;
+    assert.notEqual(next, id);
+    w.answer(7, 'merge', { id });
+    for (let i = 0; i < 2; i += 1) await w.run();
+    assert.equal(w.request(7).id, next, '同樣的內容不重複換代號');
+    assert.ok(!pr.labels.has('ready-to-merge'));
+  });
+  test(`${where}：標成可以合併之後才出現的，收回再問：${name}`, async () => {
+    const all = await askFirst(config);
+    const { w, pr } = all;
+    w.answer(7, 'merge');
+    await w.run();
+    assert.ok(pr.labels.has('ready-to-merge'));
+    change(w, all);
+    await w.run();
+    assert.ok(!pr.labels.has('ready-to-merge'));
+    assert.equal(w.request(7).state, 'open');
+    assert.equal(w.merges().length, 0);
+  });
+}
+test('因為主線問的問題沒有列出留言：問題開著時又有人寫，換成列得出來的問題；回答過主線的問題也不算看過留言', async () => {
+  for (const config of Object.values(CONFIGS)) {
+    const all = await reviewed(config);
+    const { w, pr } = all;
+    w.mainRun({ conclusion: 'failure', jobs: RED });
+    await w.run();
+    const { id } = w.request(7);
+    local(w, pr, STOP_TEXT);
+    w.answer(7, 'merge', { id });
+    await w.run();
+    await w.run();
+    assert.ok(!pr.labels.has('ready-to-merge'));
+    assert.notEqual(w.request(7).id, id);
+    assert.match(w.bodies(7).join('\n'), /程式看不懂意思/);
+  }
+});
+test('要問的超過一則問題列得下的：沒列出來的不算看過，回答之後接著問，問完才可以合併', async () => {
+  const all = await reviewed(CLOUD);
+  const { w, pr } = all;
+  for (let i = 0; i < 60; i += 1) local(w, pr, `第 ${i} 點`);
+  await w.run();
+  const first = w.request(7).id;
+  assert.match(w.bodies(7).join('\n'), /還有 10 項沒有列在這裡/);
+  await w.run();
+  assert.equal(w.request(7).id, first, '沒有新的就不換代號');
+  w.answer(7, 'merge');
+  for (let i = 0; i < 2; i += 1) await w.run();
+  assert.ok(!pr.labels.has('ready-to-merge'));
+  w.answer(7, 'merge');
+  for (let i = 0; i < 2; i += 1) await w.run();
+  assert.ok(pr.labels.has('ready-to-merge'), w.log.slice(-4).join(' | '));
+});
+test('這次採用的審查：欄位寫好了，內文又寫一行不標準的 owner_gate，停下來問', async () => {
+  for (const config of Object.values(CONFIGS)) {
+    const w = new World(config);
+    w.issue(7);
+    const pr = await w.implement(7);
+    const d = await w.startReview(7);
+    w.review(d, 2, 'pass', { check: w.passLine(pr.sha), gates: `${format.ownerGate('none', '看過')}\n\n**owner_gate:** needed 要先問` });
+    assert.equal(await decideMerge({ w }), false);
+    assert.match(w.bodies(7).join('\n'), /寫得不標準/);
+  }
+});
+test('主線的檢查在排隊：剛合併的雲端 PR 內容相同、或當天的每日主線檢查通過，就不必等', async () => {
+  const all = await reviewed(CLOUD);
+  const { w } = all;
+  queued(w);
+  assert.equal((await gateOf(w)).state, 'waiting');
+  await daily(w);
+  assert.equal(await decideMerge(all), true, w.log.slice(-4).join(' | '));
+  await send(w);
+  assert.equal(w.merges().length, 1);
+  w.trees = new Map([[w.mainSha, all.pr.sha]]);
+  queued(w);
+  assert.deepEqual(await gateOf(w), { state: 'pass', reason: 'cloud-proof' });
+});
+test('總管自己貼的 CLOUD_MERGE、CLOUD_READY：GitHub 拒絕合併之後照樣停在可以合併，不會把自己的留言當成看不懂', async () => {
+  for (const config of Object.values(CONFIGS)) {
+    const all = await reviewed(config);
+    const { w, pr } = all;
+    w.failures = [{ method: 'PUT', path: /\/merge$/, status: 405 }];
+    assert.equal(await decideMerge(all), true);
+    await send(w);
+    if (w.cloud) w.result(w.active()[0], 3, 'blocked');
+    w.role = null;
+    for (let i = 0; i < 3; i += 1) await w.run();
+    assert.match(w.bodies(pr.number).join('\n'), /^CLOUD_MERGE /m);
+    assert.match(w.bodies(pr.number).join('\n'), /^CLOUD_READY .*state=open$/m);
+    assert.ok(pr.labels.has('ready-to-merge'), w.log.slice(-4).join(' | '));
+    assert.equal(w.request(7), undefined);
+  }
+});
+test('標成可以合併之後，擁有者帳號在總管那一則 CLOUD_READY 後面加字：拿掉標籤再問，不蓋掉那段字；回答之後另外留一則', async () => {
+  const { w, pr } = await askFirst(CLOUD);
+  w.answer(7, 'merge');
+  await w.run();
+  const ready = w.comments.find(({ body }) => parse.ready(body));
+  Object.assign(ready, { body: `${ready.body}\n${STOP_TEXT}`, edited: w.tick() });
+  for (let i = 0; i < 2; i += 1) await w.run();
+  assert.ok(!pr.labels.has('ready-to-merge'));
+  assert.equal(w.request(7).state, 'open');
+  assert.ok(ready.body.includes(STOP_TEXT));
+  w.answer(7, 'merge');
+  for (let i = 0; i < 2; i += 1) await w.run();
+  assert.ok(pr.labels.has('ready-to-merge'), w.log.slice(-4).join(' | '));
+  assert.ok(ready.body.includes(STOP_TEXT));
+  assert.equal(w.bodies(pr.number).filter(body => parse.ready(body)).length, 2);
+});
+test('同意之後：同一句理由的重審，或列過的審查只改了別處，都算沒看過，再問一次', async () => {
+  for (const config of Object.values(CONFIGS)) {
+    const ask = async () => {
+      const w = new World(config);
+      w.issue(7);
+      const pr = await w.implement(7);
+      const d = await w.startReview(7);
+      return { w, pr, d, needed: { check: w.passLine(pr.sha), gates: format.ownerGate('needed', '同一句') } };
+    };
+    const again = await ask();
+    const old = again.w.review(again.d, 2, 'pass', again.needed);
+    await again.w.run();
+    again.w.answer(7, 'merge');
+    await again.w.run();
+    assert.ok(again.pr.labels.has('ready-to-merge'));
+    again.w.comments.splice(again.w.comments.indexOf(old), 1);
+    again.w.review(await again.w.startReview(7, 4), 4, 'pass', { ...again.needed, check: again.w.passLine(again.pr.sha) });
+    await again.w.run();
+    assert.ok(!again.pr.labels.has('ready-to-merge'));
+    assert.equal(again.w.request(7).state, 'open');
+
+    const edited = await reviewed(config);
+    const other = edited.w.say(edited.pr.number, gated(edited.w, edited.pr, OTHER, 'pass', format.ownerGate('needed', '同一句')));
+    await edited.w.run();
+    edited.w.answer(7, 'merge');
+    await edited.w.run();
+    assert.ok(edited.pr.labels.has('ready-to-merge'));
+    Object.assign(other, { body: other.body.replace('看過了。', STOP_TEXT), edited: edited.w.tick() });
+    await edited.w.run();
+    assert.ok(!edited.pr.labels.has('ready-to-merge'));
+  }
+});
+test('經 gh api 讀：403 帶限流標頭是太頻繁，沒有的是沒有權限；內容照樣讀得到', async () => {
+  const dir = mkdtempSync(join(realTmpdir(), 'cloud-gh-'));
+  try {
+    const gh = new GitHub({ repo: REPO, fetch: ghFetch({ PATH: `${dir}:/usr/bin:/bin` }), sleep: async () => {} });
+    const answer = (status, headers, body) => { writeFileSync(join(dir, 'gh'), `#!/bin/sh\nprintf 'HTTP/2.0 ${status} X\\r\\n${headers.map(line => `${line}\\r\\n`).join('')}\\r\\n${body}'\n`); chmodSync(join(dir, 'gh'), 0o755); };
+    const limited = async () => { try { await gh.get('/x'); } catch (error) { return [error.status, error.limited]; } };
+    answer(403, ['Content-Type: application/json', 'Retry-After: 60'], '{}');
+    assert.deepEqual(await limited(), [403, true]);
+    answer(403, ['X-Ratelimit-Remaining: 0'], '{}');
+    assert.deepEqual(await limited(), [403, true]);
+    answer(403, ['X-Ratelimit-Remaining: 40'], '{"message":"Resource not accessible"}');
+    assert.deepEqual(await limited(), [403, false]);
+    answer(403, [], 'not json');
+    assert.deepEqual(await limited(), [403, false]);
+    answer(200, ['X: y'], '{"a":1}');
+    assert.deepEqual(await gh.get('/x'), { a: 1 });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
