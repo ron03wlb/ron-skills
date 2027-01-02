@@ -127,8 +127,8 @@
     },
     "scripts/issue-pool.mjs": {
       "template": "skills/engineering/setup-workflow/templates/issue-pool.mjs",
-      "commit": "b75d6206c86282de443dfbf741e7f92634fccb1d",
-      "sha256": "d3126625ec0dbf3d8e1fd0c6711a2872ecc87560599b6296ab26bb6a3218039d"
+      "commit": "9f85bcb3b42c10ff80ea56eccb604f746319596f",
+      "sha256": "6c284f4fc8bba2a5650c46fdd9bc515ab930eb506b2bbe5a5360979d9ad8a525"
     },
     "scripts/land.mjs": {
       "template": "skills/engineering/setup-workflow/templates/land.mjs",

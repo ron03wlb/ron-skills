@@ -1,4 +1,5 @@
 // 總管留言的內文。第一行是固定格式，後面是給人看的說明；公開 repo 看得到，不放任何秘密。
+import { LIMITS } from './config.mjs';
 import { format } from './protocol.mjs';
 
 /** 引用雲端工作寫的文字：不讓它標註人、夾帶 HTML 或固定格式行。 */
@@ -41,6 +42,7 @@ const OPTION_TEXT = {
 const REASONS = [
   [/^merge$/, () => ['PR 的檢查與獨立審查都通過了。', '要不要合併這一版？', 'merge']],
   [/^owner-gate$/, () => ['PR 的檢查與獨立審查都通過了，但有下面這些要由擁有者決定的改動。', '要不要合併這一版？', undefined]],
+  [/^main-not-passed$/, (m, { main }) => [`PR 的檢查與獨立審查都通過了，但主線現在不算通過，所以不自動合併：${main}。`, '先看主線。主線算通過之後，不回答也會在總管下次執行時自己往下走。等不及，或這張就是修主線的，才需要回答要不要合併這一版。', undefined]],
   [/^gates-missing$/, () => ['審查做了兩次，都沒有照格式寫出有沒有放寬規則。', '要再試一輪，還是不交給雲端？', 'retry']],
   [/^question-/, () => ['雲端工作遇到只有擁有者能決定的事。', '見下面的提問。', undefined]],
   [/^fix-limit-(.*)$/, m => [`修正已達上限，PR 仍沒過（${m[1]}）。`, '要再試一輪，還是不交給雲端？', 'drop']],
@@ -72,7 +74,7 @@ export function requestBody(step) {
   const own = new Map(question?.options ?? []);
   const pr = facts.pr;
   const lines = [
-    format.request(step), '', '## 需要擁有者', '',
+    format.request(step), ...(facts.seen?.length ? [format.seen(facts.seen)] : []), '', '## 需要擁有者', '',
     `**發生什麼：** ${question?.happened ?? happened}`,
     `**要決定什麼：** ${question?.decide ?? decide}`,
     '**選項：**', ...step.options.map(option => `- \`${option}\`：${own.get(option) ?? OPTION_TEXT[option] ?? option}`),
@@ -86,8 +88,8 @@ export function requestBody(step) {
     lines.push('', '### 佐證', `- 實作 session：${facts.work}`, `- 審查 session：${review.session}`, `- 審查對的 SHA：${review.dispatch.sha}`, `- 審查留言：${review.url}`);
     if (pr.checks) lines.push(`- 檢查結果：${pr.checks.state === 'untrusted' ? '這個 PR 改了（或無法確認有沒有改）GitHub 流程檔或檢查入口，檢查跑的可能是它自己改過的版本，不能單獨當證據' : pr.checks.evidence.join('；')}`, '- 檢查紀錄 SHA-256：（GitHub Actions 的紀錄，見上面的連結）');
     else lines.push(`- 檢查結果：\`${review.check.raw.replaceAll('`', "'")}\``, `- 檢查紀錄 SHA-256：${review.check.log}`);
-    const list = items => items.slice(0, 50).map(text => `- \`${text.replaceAll('`', "'").replaceAll('\n', ' ')}\``);
-    if (facts.asks.length) lines.push('', '### 要由擁有者決定的改動', ...list(facts.asks));
+    const list = items => items.slice(0, LIMITS.shownAsks).map(text => `- \`${text.replaceAll('`', "'").replaceAll('\n', ' ')}\``);
+    if (facts.asks.length) lines.push('', '### 要由擁有者決定的改動', ...list(facts.asks), ...(facts.hidden ? ['', `還有 ${facts.hidden} 項沒有列在這裡，回答之後會接著問。`] : []));
     if (pr.protectedHits.length) lines.push('', '### 碰到的保護檔案', ...list(pr.protectedHits));
     lines.push('', 'session 連結是雲端工作自己報的，總管只核對了格式、先後與兩者不同。');
   }
@@ -95,6 +97,9 @@ export function requestBody(step) {
   return lines.join('\n');
 }
 
+// 下面三種留在 PR 上，owner-notes.mjs 逐字比對整則，才分得出是不是流程貼的：改字時兩邊一起變，改字之前貼的那些會被當成看不懂而多問一次。
+/** 送出合併之前留的紀錄。 */
+export const mergeBody = m => `${format.merge(m)}\n\n檢查與獨立審查都通過，合併這一版。`;
 /** PR 上的「可以合併」留言；state 是 void 時表示不可再合併。 */
 export const readyBody = r => `${format.ready(r)}\n\n${r.state === 'void' ? '這一則作廢：PR 有新版本、審查不再成立，或整條已停下。不要合併。'
   : `檢查與獨立審查都通過${r.by === 'owner' ? '，擁有者也同意了' : ''}。外部工具合併前要再核對：PR 最新的 commit 等於上面的 sha、總開關沒有 \`cloud-stop\`、設定的 \`enabled\` 還是 \`true\`。`}`;
@@ -103,7 +108,13 @@ export const voidBody = request => `${format.request({ ...request, state: 'void'
 
 const MODE = { new: '實作', fix: '修正', update: '跟上主線', short: '完整檢查（實測逾時）', drill: '【演練】每日主線檢查' };
 const ROLE = { refine: '整理需求', work: '實作', review: '獨立審查', retro: '回顧', merge: '合併', check: '完整檢查', main: '每日主線檢查' };
-/** 叫醒寫 cloud-check 狀態的流程檔；它看到就從頭重讀。 */
+/** 叫醒寫狀態的流程檔的原因。 */
+export const RETRY_WHY = {
+  rerun: '這個 commit 重新檢查中，先前的通過不再算數。',
+  unwritten: '審查與檢查結果已經貼出，但 commit 狀態還沒寫好，重新觸發一次。',
+  requested: '檢查結果已經貼出，但 commit 狀態還沒寫上去，重新觸發一次。',
+};
+/** 叫醒寫 cloud-check 狀態的流程檔；它看到就從頭重讀。why 是 RETRY_WHY 裡的一句。 */
 export const checkRetryBody = (sha, why) => `${format.checkRetry(sha)}\n\n${why}這一則不是檢查結果。`;
 export const dispatchBody = d => `${format.dispatch(d)}\n\n派工：${d.mode ? MODE[d.mode] : ROLE[d.role]}。規則在 \`scripts/cloud/roles/${d.role}.md\`。${d.reason ? `原因代碼：\`${d.reason}\`。` : ''}${d.files?.length ? `\n\n通過時每個檔都要寫一行 \`file_gate\`（共 ${d.files.length} 個）：\n\n${d.files.slice(0, 300).map(format.protectedFile).join('\n')}` : ''}`;
 export const settledBody = (id, outcome, reason) => `${format.settled(id, outcome, reason)}\n\n這次派工已結束（${{ ok: '完成', owner: '有事要問擁有者', failed: '失敗', lost: '沒有人接手', cancelled: '取消' }[outcome]}：${reason}）。`;

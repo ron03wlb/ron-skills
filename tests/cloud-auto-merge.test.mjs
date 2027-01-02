@@ -79,7 +79,7 @@ for (const [name, change] of Object.entries(CHANGED)) test(`合併 job 自己重
   assert.equal(all.w.merges().length, 0);
 });
 
-/** 判斷完、送出合併之前才發生的改變：在它讀 PR 檔案之後動手。 */
+/** 判斷完、送出合併之前才發生的改變：在它讀完主線的檢查結果之後動手。 */
 const LATE = {
   'config-changed': w => { w.config.enabled = false; },
   stopped: w => w.issues.get(CONTROL).labels.add('cloud-stop'),
@@ -98,10 +98,12 @@ for (const config of [LABEL, auto]) for (const [reason, change] of Object.entrie
   if (config === LABEL) await w.run();
   const real = w.route.bind(w);
   let armed = true;
+  let judging = false;
   w.route = (method, path, ...rest) => {
     const result = real(method, path, ...rest);
-    // Store.load() 最後讀的是這條分支的執行紀錄；api 模式要等審查結案後的那一次讀取。
-    if (armed && path === '/actions/runs' && !w.active().length) { armed = false; change(w, pr); }
+    // 每次讀狀態最後看的是主線的檢查結果，再確認一次主線的位置；api 模式要等審查結案後的那一次讀取。
+    if (path === '/actions/workflows' && !w.active().length) judging = true;
+    if (armed && judging && path === '/branches/main') { armed = false; change(w, pr); }
     return result;
   };
   await w.run(config === LABEL ? 'merge' : 'run');
@@ -367,7 +369,7 @@ test('symlink 的別名：一層、多層、資料夾裡面都解得到，繞圈
 });
 
 // ── 結論或檢查不再成立 ──
-test('同一則審查寫了兩種結論：那次派工作廢重審，之後補一則乾淨的通過也不算', async () => {
+test('同一則審查寫了兩種結論：那次派工作廢重審；重審通過後那一則還在，停下來問', async () => {
   for (const order of ['before', 'after', 'only']) {
     const { w, d, pr } = await ready();
     const both = () => w.say(pr.number, `${format.review(d.id, pr.sha, 'pass', session(2))}\n${format.review(d.id, pr.sha, 'fix', session(2))}\n${w.gates(pr.number)}`);
@@ -382,7 +384,9 @@ test('同一則審查寫了兩種結論：那次派工作廢重審，之後補�
     w.ack(again, 3);
     w.review(again, 3, 'pass');
     await w.cycle();
-    assert.equal(w.merges().length, 1, `${order}：重審通過後才合併`);
+    assert.equal(w.merges().length, 0, `${order}：裡面有一行要修正，不自動合併`);
+    assert.equal(w.request(7).kind, 'merge');
+    assert.match(w.bodies(7).join('\n'), /程式看不懂意思/);
   }
 });
 test('擁有者同意後，檢查重跑失敗或還沒跑完、審查變了：收回「可以合併」', async () => {
@@ -451,20 +455,22 @@ test('擁有者同意後檢查重跑超過期限：重新請擁有者看一次�
   assert.ok(!w.labelsOf(7).includes('needs-owner'));
 });
 
-test('擁有者同意後審查作廢而重審：新的審查沒有疑慮就照原本的同意，有疑慮再問一次', async () => {
-  for (const owner of ['none', 'needed']) {
+test('擁有者同意後審查作廢而重審：新的審查沒有疑慮就照原本的同意；有疑慮，或舊的審查被編輯過，再問一次', async () => {
+  for (const [owner, gone] of [['none', true], ['needed', true], ['none', false]]) {
+    const same = owner === 'none' && gone;
     const { w, d, pr } = await ready({});
     w.review(d, 2, 'pass');
     await w.run();
     const first = w.request(7).id;
     w.answer(7, 'merge');
     await w.run();
-    w.comments.find(({ body }) => /^CLOUD_REVIEW/m.test(body)).edited = w.tick();
+    const old = w.comments.find(({ body }) => /^CLOUD_REVIEW/m.test(body));
+    if (gone) w.comments.splice(w.comments.indexOf(old), 1); else old.edited = w.tick();
     const again = await w.startReview(7, 3);
     w.review(again, 3, 'pass', { gates: format.ownerGate(owner, '新發現的疑慮') });
     await w.run();
-    assert.equal(pr.labels.has('ready-to-merge'), owner === 'none');
-    assert.equal(w.request(7).id === first, owner === 'none');
+    assert.equal(pr.labels.has('ready-to-merge'), same);
+    assert.equal(w.request(7).id === first, same);
   }
 });
 

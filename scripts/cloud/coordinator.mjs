@@ -24,11 +24,12 @@ import { GitHub, HttpError, ghFetch } from './lib/github.mjs';
 import { Lock } from './lib/lock.mjs';
 import { lastMainPass } from './lib/main-check.mjs';
 import { cloudHeld, dailyFull, decide, history, mergeStep } from './lib/decide.mjs';
-import { ON_CONTROL, format, newDispatchId } from './lib/protocol.mjs';
-import { MAIN_TITLES, checkRetryBody, dispatchBody, mainIssueBody, questionParts, readyBody, requestBody, settledBody, voidBody } from './lib/render.mjs';
+import { ON_CONTROL, format, newDispatchId, parse } from './lib/protocol.mjs';
+import { MAIN_TITLES, RETRY_WHY, checkRetryBody, dispatchBody, mainIssueBody, mergeBody, questionParts, readyBody, requestBody, settledBody, voidBody } from './lib/render.mjs';
 import { scrub } from './lib/public.mjs';
 import { readRole } from './lib/role-lock.mjs';
 import { sessionUsage, usageLines } from './lib/usage.mjs';
+import { mainGate } from './main-verdict.mjs';
 import { sessionUrl } from './session.mjs';
 import { StartError, apiStarter, labelStarter } from './lib/start.mjs';
 import { Store, readConfigText } from './lib/state.mjs';
@@ -49,6 +50,9 @@ export class Coordinator {
   async load() {
     const state = await this.store.load();
     if (this.config.start_mode === 'label' && state.control.author !== state.owner) throw new Error('總開關 Issue 要由 repo 擁有者開，不然 routine 的作者過濾擋下回顧');
+    // 每次都重讀主線的檢查結果，派合併前和送出合併前看的就是同一份判斷。只有審查寫過通過的 PR 才可能走到合併，其他時候不讀。
+    const passed = pr => state.comments.some(({ number, body }) => number === pr.number && body.includes(pr.sha) && parse.review(body)?.verdict === 'pass');
+    if (this.config.merge_mode === 'auto' && [...state.prs.values()].some(passed)) state.main = await mainGate(this.gh, { base: state.base, sha: state.mainSha, config: this.config });
     return state;
   }
 
@@ -150,13 +154,13 @@ export class Coordinator {
   /** 這一版已經是 cloud-check 通過、又要重跑：叫醒寫狀態的流程檔，先把舊的通過改成 pending。只有它寫得了狀態；叫不醒時照樣重跑。 */
   async recheck({ pr, sha }) {
     try {
-      if ((await currentStatus(this.gh, sha))?.state === 'success') await this.gh.comment(pr, checkRetryBody(sha, '這個 commit 重新檢查中，先前的通過不再算數。'));
+      if ((await currentStatus(this.gh, sha))?.state === 'success') await this.gh.comment(pr, checkRetryBody(sha, RETRY_WHY.rerun));
     } catch (error) { this.log(`WARN recheck ${error.message}`); }
   }
 
   /** 審查通過了，cloud-check 還沒寫好：叫醒寫狀態的流程檔。 */
   async wakeStatus({ issue, pr, sha }) {
-    await this.gh.comment(pr, checkRetryBody(sha, '審查與檢查結果已經貼出，但 commit 狀態還沒寫好，重新觸發一次。'));
+    await this.gh.comment(pr, checkRetryBody(sha, RETRY_WHY.unwritten));
     this.log(`ACTION wake-status #${issue} PR #${pr} ${sha}`);
   }
 
@@ -197,7 +201,9 @@ export class Coordinator {
 
   async answer({ issue, request, option }, state) {
     // 先記下已回答再做後續：中斷後重跑不會把同一個回答套用兩次。
-    await this.gh.comment(issue, `${format.answered(request, option)}\n\n已收到擁有者的回答。`);
+    // 問題那一則之後會改寫成下一個問題，所以這次列過哪些抄在這裡。
+    const seen = format.seen(parse.seen(request.comment.body));
+    await this.gh.comment(issue, `${format.answered(request, option)}${seen && `\n${seen}`}\n\n已收到擁有者的回答。`);
     if (request.kind === 'stop') await this.gh.removeLabel(issue, LABELS.stop);
     else if (option === 'drop') {
       await this.gh.removeLabel(issue, LABELS.cloud);
@@ -314,29 +320,39 @@ export class Coordinator {
     return (await gh.get(`/compare/${main}...${sha}?per_page=1`)).behind_by === 0 ? null : 'behind';
   }
 
-  /** 重讀全部狀態再判斷一次，結論還是合併同一個 PR 的同一版：審查留言、檢查、草稿、認領都可能剛剛改變。 */
-  async stillMerges({ pr, sha }) {
-    const action = await this.nextMerge();
+  /** 照這份狀態，結論是不是還是合併同一個 PR 的同一版：審查留言、檢查、草稿、認領都可能剛剛改變。 */
+  stillMerges({ pr, sha }, state) {
+    const action = this.nextMerge(state);
     return action?.pr === pr && action.sha === sha;
   }
 
-  /** 重讀狀態後該合併的那一步，沒有時 null。雲端的合併工作只看派給它的那一個 PR 與版本，要合併誰看它接手的派工。 */
-  async nextMerge() {
+  /** 送出前最後一次：重讀這個 PR 的狀態與擁有者帳號寫的東西，用同一套規則再判斷。還能合併時 null，否則是原因；讀不到就不合併。 */
+  async lastLook(step, state) {
+    let fresh;
+    try { fresh = await this.store.reread(state, state.prs.get(step.issue)); } catch (error) { this.log(`WARN reread ${error.message}`); return 'reread-failed'; }
+    if (!fresh) return 'pr-changed';
+    return this.stillMerges(step, fresh) ? null : 'state-changed';
+  }
+
+  /** 照這份狀態該合併的那一步，沒有時 null。雲端的合併工作只看派給它的那一個 PR 與版本，要合併誰看它接手的派工。 */
+  nextMerge(state) {
     const role = this.config.coordinator === 'cloud' ? this.role() : null;
-    const state = await this.load();
     const step = role ? mergeStep(state, { issue: role.issue, self: role.id }) : decide(state, { secret: this.secret, merger: 'here', refused: this.refused }).action;
     return step?.type === 'merge' && (!role || (step.pr === role.pr && step.sha === role.sha)) ? step : null;
   }
 
-  /** 合併一個 PR：先留紀錄再合併，主線核對靠它認出自動合併。被拒時不重試，下一次判斷會改成交給外部工具。 */
+  /**
+   * 合併一個 PR。慢的先做：重讀全部狀態（含主線的檢查）、核對設定與停止標籤、確認鎖。最後才重讀這個 PR，之後只剩留紀錄與合併兩個請求，
+   * 這兩步之間不要再加別的：GitHub 只能用 sha 鎖住 commit，鎖不住留言，中間越久，剛寫的「不要合併」越容易漏掉。
+   * 先留紀錄再合併，主線核對靠它認出自動合併。被拒時不重試，下一次判斷會改成交給外部工具。 */
   async putMerge(step) {
     const { issue, pr, sha, from } = step;
-    const still = await this.stillMerges(step);
-    const problem = await this.mergeProblem(step) ?? (still ? null : 'state-changed');
+    const state = await this.load();
+    const problem = await this.mergeProblem(step) ?? (this.stillMerges(step, state) ? null : 'state-changed')
+      // 重讀狀態要一段時間：鎖已被別人接手時不寫也不合併。
+      ?? (this.hold() ? null : 'lock-lost') ?? await this.lastLook(step, state);
     if (problem) { this.log(`ACTION merge-skipped PR #${pr} ${problem}`); return problem; }
-    // 重讀狀態要一段時間：鎖已被別人接手時不寫也不合併。
-    if (!this.hold()) { this.log(`ACTION merge-skipped PR #${pr} lock-lost`); return 'lock-lost'; }
-    await this.gh.comment(pr, `${format.merge({ pr, sha, ...from })}\n\n檢查與獨立審查都通過，合併這一版。`);
+    await this.gh.comment(pr, mergeBody({ pr, sha, ...from }));
     try {
       // sha 讓 GitHub 拒絕在最後一次核對之後才推上去的內容。
       await this.gh.request('PUT', `/pulls/${pr}/merge`, { sha, merge_method: 'merge' });
@@ -363,7 +379,7 @@ export class Coordinator {
     const { merge_mode: merge, start_mode: start } = this.config;
     if (merge !== 'auto' || start !== 'label') { this.log(`MERGE_SKIPPED merge_mode=${merge} start_mode=${start}`); return; }
     if (this.config.coordinator === 'cloud' && this.role()?.role !== 'merge') { this.log('MERGE_SKIPPED 這個 session 接手的不是合併派工'); return; }
-    const action = await this.nextMerge();
+    const action = this.nextMerge(await this.load());
     if (!action) { this.log('MERGE_SKIPPED 重新核對後沒有可以合併的 PR'); return; }
     await this.putMerge(action);
   }

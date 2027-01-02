@@ -15,7 +15,7 @@ import { LABELS, LIMITS } from './lib/config.mjs';
 import { dailyFull, evaluate, history, startedToday, stopReason } from './lib/decide.mjs';
 import { GitHub, ghFetch } from './lib/github.mjs';
 import { isOwner, format } from './lib/protocol.mjs';
-import { checkRetryBody } from './lib/render.mjs';
+import { RETRY_WHY, checkRetryBody } from './lib/render.mjs';
 import { labelStarter } from './lib/start.mjs';
 
 /** { line, code }。 */
@@ -46,7 +46,7 @@ export async function requestCheck(gh, number, { again = false, short = false, l
     const retry = state.comments.findLast(comment => comment.number === number && isOwner(comment, state.owner) && comment.at > latest.at && comment.body.startsWith(format.checkRetry(sha)));
     if (state.now - (retry ?? latest).at <= LIMITS.statusMs) return say(`CHECK_WRITING ${latest.url}`);
     if (retry) return say(`CHECK_NOT_WRITTEN ${latest.url} 重新觸發後狀態仍然沒有寫上去，看 Actions 的 Cloud check status 執行紀錄；修好後在那裡重跑，或用 --again 重新檢查`, 3);
-    await gh.comment(number, checkRetryBody(sha, '檢查結果已經貼出，但 commit 狀態還沒寫上去，重新觸發一次。'));
+    await gh.comment(number, checkRetryBody(sha, RETRY_WHY.requested));
     return say(`CHECK_WRITING ${latest.url}`);
   }
   // 上一次派工結束了卻沒有結果：再派多半一樣，還會用掉名額、累積到整條停下，所以交給人。

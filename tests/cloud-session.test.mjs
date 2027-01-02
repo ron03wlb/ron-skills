@@ -1,7 +1,7 @@
 // 雲端工作自己用的三支：session.mjs（接手與回報）、verify.mjs（審查跑完整檢查）、claude-hook-protected.mjs（擋保護檔案）。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,7 @@ import { dispatchBody } from '../scripts/cloud/lib/render.mjs';
 import { sessionUsage, usageLines } from '../scripts/cloud/lib/usage.mjs';
 import { currentDispatch } from '../scripts/cloud/session.mjs';
 import { mergeReport, redact, scrub } from '../scripts/cloud/lib/public.mjs';
-import { DRILL, INSTALL_TIMEOUT_MS, REAPER, checkEnv, conclude, installTools, prepareTools, unexpectedSkips, usablePath, main as verifyMain, verify } from '../scripts/cloud/verify.mjs';
+import { CERT_VARS, DRILL, INSTALL_TIMEOUT_MS, REAPER, checkEnv, conclude, installTools, prepareTools, unexpectedSkips, shareCerts, usablePath, main as verifyMain, verify } from '../scripts/cloud/verify.mjs';
 import { env, git, write } from './helpers/git-fixture.mjs';
 
 const HOOK = fileURLToPath(new URL('../scripts/cloud/claude-hook-protected.mjs', import.meta.url));
@@ -39,6 +39,7 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 const all = JSON.parse(fs.readFileSync(process.env.STORE, 'utf8'));
 if (args[1] === 'repos/{owner}/{repo}') { console.log(JSON.stringify({ owner: { login: 'acme' } })); process.exit(0); }
+if (/\\/pulls\\/\\d+\\/(reviews|comments)/.test(args[1])) { console.log(args[1].includes('/reviews') ? process.env.REVIEWS ?? '[]' : process.env.LINES ?? '[]'); process.exit(0); }
 if (args[1].includes('/pulls/')) { console.log(JSON.stringify({ head: { ref: 'cloud/issue-7' } })); process.exit(0); }
 if (process.env.PULL && args[1].includes('/issues/9/')) { console.log(process.env.PULL); process.exit(0); }
 if (!args.includes('POST')) { console.log(JSON.stringify(all)); process.exit(0); }
@@ -99,7 +100,7 @@ test('session start：只認擁有者帳號在派工之後留的接手；外人�
   seed(dispatched);
   assert.equal(run(['start', '7'], { RACE: other, RACE_BY: 'stranger' }).status, 0, '同時搶也一樣');
 });
-test('session findings：修正時只給擁有者帳號留的、對應這次 PR 版本審查派工的 fix，與擁有者的有效回答', () => {
+test('session findings：修正時給擁有者帳號對這個 PR 版本留的每一則 fix（含審查與逐行留言），與擁有者的有效回答', () => {
   const REVIEW = 'd-20261228-0000000e';
   const FIX = 'd-20261228-0000000f';
   const acme = { login: 'acme', type: 'User' };
@@ -118,11 +119,12 @@ test('session findings：修正時只給擁有者帳號留的、對應這次 PR 
     fix('通過的說明', { verdict: 'pass' }), fix('本機貼的審查', { app: {} }), fix('要改 a.mjs:3'), { user: acme, body: '一般留言' },
   ].map((comment, id) => ({ id, ...comment }));
   seed(...issue);
-  const result = run(['findings', '7', FIX], { PULL: JSON.stringify(pull) });
+  const result = run(['findings', '7', FIX], { PULL: JSON.stringify(pull), REVIEWS: JSON.stringify([fix('寫在 GitHub 審查裡')]), LINES: JSON.stringify([fix('寫在逐行留言裡'), fix('外人的逐行留言', { user: { login: 'stranger', type: 'User' } })]) });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /要改 a\.mjs:3/);
   assert.match(result.stdout, /改成乙/);
-  assert.doesNotMatch(result.stdout, /外人|本機貼的|別的派工|舊版本|通過的說明|舊代號|一般留言/);
+  for (const text of [/本機貼的審查/, /別的派工/, /寫在 GitHub 審查裡/, /寫在逐行留言裡/]) assert.match(result.stdout, text);
+  assert.doesNotMatch(result.stdout, /外人|舊版本|通過的說明|舊代號|一般留言/);
   assert.match(run(['findings', '7', FIX], { PULL: '[]' }).stdout, /^NO_REVIEW_FINDINGS$/m);
   const stale = run(['findings', '7', 'd-20261228-000000bb'], { PULL: JSON.stringify(pull) });
   assert.deepEqual([stale.status, stale.stdout.trim()], [4, 'STOP not-current d-20261228-000000bb']);
@@ -546,6 +548,79 @@ test('verify：check_requires 缺任何一個就不是通過', async () => {
     } finally { if (tmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = tmp; }
   }
   assert.deepEqual(seen, [true, false].map(() => [['no-such-tool-c'], false, 'echo "CHECK_PASS main"\n']));
+});
+
+// ── 換帳號後讀不到的憑證 ──
+const pem = (label, text) => `-----BEGIN ${label}-----\n${Buffer.from(text).toString('base64')}\n-----END ${label}-----`;
+const CERTS = `# 公司內部的說明\n${pem('CERTIFICATE', '甲')}\nX509v3 Private Key Usage Period: 中間的文字\n${pem('CERTIFICATE', '乙')}\n`;
+const CLEAN = `${pem('CERTIFICATE', '甲')}\n${pem('CERTIFICATE', '乙')}\n`;
+const KEY = pem(['PRIVATE', 'KEY'].join(' '), '不是真的');
+/** 假的 runuser：拿掉自己的參數照跑；DENIED 列到的檔回答讀不到。 */
+const switched = join(temp, 'bin-switch');
+write(switched, { runuser: `#!/bin/sh\nshift 3\ncase "$*" in *"[ -r "*) shift 4; for f do case ":$DENIED:" in *":$f:"*) echo 0;; *) echo 1;; esac; done; exit 0;; esac\nexec "$@"\n` });
+chmodSync(join(switched, 'runuser'), 0o755);
+const as = command => [join(switched, 'runuser'), '-u', 'ubuntu', '--', ...command];
+/** 外層的憑證變數可能指到這個帳號進不去的目錄（雲端是 /root 底下），換帳號的測試只看自己放的憑證。 */
+const certless = Object.fromEntries(Object.entries(env).filter(([name]) => !CERT_VARS.includes(name)));
+let certDirs = 0;
+const certCase = (files, denied) => {
+  const from = join(temp, `cert-${certDirs += 1}`);
+  const dir = join(from, 'temp');
+  write(from, { ...files, 'temp/.keep': '' });
+  const at = name => join(from, name);
+  return { at, dir, share: vars => shareCerts({ PATH: env.PATH ?? process.env.PATH, DENIED: denied.map(at).join(':'), ...vars }, { as, dir }), written: () => readdirSync(dir).filter(name => name !== '.keep') };
+};
+test('憑證：那個帳號讀得到、檔案不存在、不是絕對路徑、不在清單上的變數都不變，也不複製', () => {
+  const { at, share, written } = certCase({ 'ca.crt': CERTS, 'other.crt': CERTS }, ['other.crt', 'temp']);
+  assert.deepEqual(share({ PIP_CERT: at('ca.crt'), SSL_CERT_FILE: at('none.crt'), CURL_CA_BUNDLE: 'ca.crt', REQUESTS_CA_BUNDLE: '', NODE_EXTRA_CA_CERTS: at('temp'), MY_FILE: at('other.crt') }), {});
+  assert.deepEqual(written(), []);
+});
+test('憑證：讀不到時只把公開憑證複製到暫存資料夾，改指到它的每個變數；原本的檔與權限不動', () => {
+  const { at, dir, share, written } = certCase({ 'ca.crt': CERTS, 'b.crt': CERTS, 'open.crt': CERTS }, ['ca.crt', 'b.crt']);
+  chmodSync(at('ca.crt'), 0o600);
+  const four = ['PIP_CERT', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE'];
+  const changed = share({ ...Object.fromEntries(four.map(name => [name, at('ca.crt')])), NODE_EXTRA_CA_CERTS: at('b.crt'), AWS_CA_BUNDLE: at('open.crt') });
+  assert.deepEqual(Object.keys(changed).sort(), [...four, 'NODE_EXTRA_CA_CERTS'].sort());
+  assert.equal(new Set(four.map(name => changed[name])).size, 1, '同一個檔只複製一次');
+  assert.notEqual(changed.PIP_CERT, changed.NODE_EXTRA_CA_CERTS);
+  for (const path of Object.values(changed)) {
+    assert.ok(path.startsWith(`${dir}/`));
+    assert.equal(readFileSync(path, 'utf8'), CLEAN, '只有憑證，沒有其他文字');
+    assert.equal(statSync(path).mode & 0o777, 0o644);
+  }
+  assert.equal(written().length, 2);
+  assert.equal(readFileSync(at('ca.crt'), 'utf8'), CERTS);
+  assert.equal(statSync(at('ca.crt')).mode & 0o777, 0o600);
+});
+test('憑證：檔案裡有私鑰、沒有憑證，或問不出讀不讀得到時停下，什麼都不寫', () => {
+  const bad = { 'key.pem': `${CERTS}${KEY}\n`, 'rsa.pem': `${CERTS}${KEY.replaceAll('PRIVATE', 'RSA PRIVATE')}`, 'text.pem': '密碼在這裡\n', 'ca.crt': CERTS };
+  const { at, share, written } = certCase(bad, Object.keys(bad));
+  for (const [name, why] of [['key.pem', /有私鑰/], ['rsa.pem', /有私鑰/], ['text.pem', /找不到憑證/]]) {
+    assert.throws(() => share({ SSL_CERT_FILE: at('ca.crt'), PIP_CERT: at(name) }), error => why.test(error.message) && error.message.startsWith('PIP_CERT ') && !error.message.includes(temp));
+    assert.deepEqual(written(), [], name);
+  }
+  assert.throws(() => shareCerts({ PIP_CERT: at('ca.crt') }, { as: () => ['false'], dir: temp }), /查不出/);
+});
+test('verify：換帳號時檢查真的拿到讀得到的憑證；有私鑰時沒有跑到檢查，不算沒過；沒換帳號時不動', async () => {
+  const { at } = certCase({ 'ca.crt': CERTS, 'key.pem': `${CERTS}${KEY}\n`, 'locked.crt': CERTS }, []);
+  chmodSync(at('locked.crt'), 0);
+  const from = join(temp, 'cert-origin');
+  git(temp, 'init', '-q', '-b', 'main', from);
+  write(from, { 'check.sh': 'echo "憑證 $PIP_CERT"\ncat "$PIP_CERT"\necho "CHECK_PASS x"\n', '.github/cloud-flow.json': config(['sh', 'check.sh']) });
+  git(from, 'add', '-A'); git(from, 'commit', '-qm', 'main');
+  const sha = git(from, 'rev-parse', 'HEAD');
+  const outcome = (file, me) => verify({ pr: null, sha, user, origin: from, me, env: { ...certless, PATH: `${switched}:${env.PATH ?? process.env.PATH}`, PIP_CERT: at(file), DENIED: `${at('ca.crt')}:${at('key.pem')}` } });
+  const root = { uid: 0, username: `${user}-root` };
+  const [good, bad, same, locked] = await Promise.all([outcome('ca.crt', root), outcome('key.pem', root), outcome('ca.crt', undefined), outcome('locked.crt', undefined)]);
+  assert.equal(good.result, 'pass', good.note);
+  const log = readFileSync(good.logPath, 'utf8');
+  assert.match(log, /憑證 .*cloud-verify-.*\/ca-1\.pem\n/);
+  assert.ok(log.includes(CLEAN));
+  assert.deepEqual([bad.result, bad.exit], ['setup-failed', undefined]);
+  assert.match(bad.note, /^PIP_CERT .*私鑰.*沒有跑到檢查$/);
+  assert.equal(same.result, 'pass');
+  assert.equal(locked.result, 'pass', '沒換帳號時連看都不看');
+  assert.ok(readFileSync(same.logPath, 'utf8').includes(`憑證 ${at('ca.crt')}\n`));
 });
 
 const CLOUD_ENV = { CLAUDE_CODE_REMOTE: 'true', PATH: '/evil', GITHUB_TOKEN: 't', https_proxy: 'http://proxy', APT_CONFIG: '/evil' };

@@ -45,16 +45,18 @@ export class World {
     this.shas = 0;
     this.required = ['checks'];
     /** main 上的檔案內容；測試沒寫的檔讀起來就是不存在。 */
-    this.files = new Map([['.github/workflows/checks.yml', 'on: pull_request\n']]);
+    this.files = new Map([['.github/workflows/checks.yml', 'on: pull_request\njobs:\n  checks:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bin/check\n']]);
     this.runs = [];
     /** main 上的執行紀錄，舊的在前；主線判定用。 */
     this.mainRuns = [];
     this.mainChecks = [];
+    this.mainChecked = true;
     this.mainTree = new Map([['README.md', { mode: '100644' }]]);
     this.failures = [];
     this.fireStatus = 200;
     this.random = () => (this.ids += 1).toString(16).padStart(8, '0');
     this.main = [this.commit({ message: 'init', login: 'web-flow', verified: true })];
+    this.mainRun();
     this.issue(CONTROL, { labels: [] });
     this.comment(CONTROL, `CLOUD_MAIN_AUDIT ${this.mainSha}`, BOT_LOGIN);
   }
@@ -67,7 +69,7 @@ export class World {
   tick(ms = 1000) { this.now += ms; return this.now; }
   sha() { this.shas += 1; return this.shas.toString(16).padStart(40, '0'); }
   commit({ message, login = OWNER, verified = false, parents = [], sha = this.sha() }) {
-    return { sha, parents: parents.map(parent => ({ sha: parent })), committer: { login }, commit: { message, tree: { sha }, verification: { verified } } };
+    return { sha, parents: parents.map(parent => ({ sha: parent })), committer: { login }, commit: { message, committer: { date: new Date(this.now).toISOString() }, tree: { sha }, verification: { verified } } };
   }
   issue(n, { labels = ['cloud', 'ready-for-agent'], author = OWNER, assignees = [], title = `第 ${n} 張`, children = 0, blocked = 0 } = {}) {
     this.issues.set(n, { number: n, title, author, labels: new Set(labels), assignees: new Set(assignees), state: 'open', created: this.tick(), children, blocked });
@@ -150,8 +152,25 @@ export class World {
   land(pr, { by = OWNER, login = 'web-flow', verified = true, merged = true, second = pr?.sha } = {}) {
     const commit = this.commit({ message: 'merge', login, verified, parents: [this.mainSha, ...(second ? [second] : [])] });
     this.main.push(commit);
+    if (this.mainChecked) this.mainRun();
     if (pr && merged) Object.assign(pr, { state: 'closed', merged: true, mergedBy: by, mergeSha: commit.sha, closedAt: this.tick() });
     return commit;
+  }
+
+  /** main 上的一次執行，預設是最新 commit 的完整檢查跑過而且通過。mainChecked 是 false 時，之後的合併不再自動跑。 */
+  mainRun(fields = {}) {
+    const conclusion = fields.conclusion === undefined ? 'success' : fields.conclusion;
+    const run = { id: this.ids += 1, workflow_id: 'checks', path: '.github/workflows/checks.yml', head_sha: this.mainSha, status: conclusion === null ? 'in_progress' : 'completed', conclusion, run_attempt: 1, event: 'push', head_repository: { full_name: REPO }, created_at: new Date(this.tick()).toISOString(), jobs: [{ name: 'checks', status: conclusion === null ? 'in_progress' : 'completed', conclusion, steps: [{ name: 'x' }] }], ...fields };
+    this.mainRuns.push(run);
+    return run;
+  }
+  /** 主線從現在起沒有跑過任何檢查（GitHub 分鐘用完，或這個 repo 合併後本來就不跑）。 */
+  noMainRuns() { this.mainRuns = []; this.mainChecked = false; }
+  /** PR 上的審查（reviews）或逐行留言（lines）。 */
+  remark(pr, kind, body, fields = {}) {
+    const entry = { id: this.ids += 1, login: OWNER, body, at: this.tick(), sha: pr.sha, state: 'COMMENTED', ...fields };
+    (pr[kind] ??= []).push(entry);
+    return entry;
   }
 
   // ── 總管 ──
@@ -193,12 +212,12 @@ export class World {
     this.requests.push({ method, path, body: data });
     if (method !== 'GET') this.tick();
     const failure = this.failures.find(item => item.method === method && item.path.test(path));
-    if (failure) return this.reply(failure.status, {});
+    if (failure) return this.reply(failure.status, failure.body ?? {}, failure.headers);
     const result = await this.route(method, path, searchParams, data, inCloud);
     if (result === undefined) return this.reply(404, {});
     return this.reply(method === 'DELETE' ? 204 : 200, result);
   }
-  reply(status, data) { return { ok: status < 300, status, json: async () => structuredClone(data) }; }
+  reply(status, data, headers) { return { ok: status < 300, status, headers: new Headers(headers), json: async () => structuredClone(data) }; }
 
   route(method, path, query, data, inCloud) {
     const at = pattern => path.match(pattern);
@@ -225,6 +244,8 @@ export class World {
       if ((m = at(/^\/pulls\/(\d+)$/))) return pullOf(this.pulls.get(Number(m[1])));
       if ((m = at(/^\/pulls\/(\d+)\/files$/))) return page(this.pulls.get(Number(m[1])).files);
       if ((m = at(/^\/pulls\/(\d+)\/commits$/))) return page(this.pulls.get(Number(m[1])).commits);
+      if ((m = at(/^\/pulls\/(\d+)\/reviews$/))) return page(this.pulls.get(Number(m[1])).reviews ?? []).map(r => ({ id: r.id, user: user(r.login), body: r.body, state: r.state, commit_id: r.sha, submitted_at: r.state === 'PENDING' ? undefined : iso(r.at), html_url: `https://github.com/${REPO}/pull/${m[1]}#pullrequestreview-${r.id}` }));
+      if ((m = at(/^\/pulls\/(\d+)\/comments$/))) return page(this.pulls.get(Number(m[1])).lines ?? []).map(r => ({ id: r.id, user: user(r.login), body: r.body, commit_id: r.sha, original_commit_id: r.sha, created_at: iso(r.at), updated_at: iso(r.edited ?? r.at), html_url: `https://github.com/${REPO}/pull/${m[1]}#discussion_r${r.id}` }));
       if ((m = at(/^\/compare\/(\w+)\.\.\.(\w+)$/))) {
         const [from, to] = [m[1], m[2]].map(sha => this.main.findIndex(commit => commit.sha === sha));
         if (to < 0) { const pr = [...this.pulls.values()].find(({ versions }) => versions.has(m[2])); return { behind_by: this.main.length - 1 - this.main.findIndex(commit => commit.sha === pr.base), merge_base_commit: { sha: pr.base } }; }
@@ -244,8 +265,8 @@ export class World {
       if ((m = at(/^\/actions\/jobs\/(\d+)$/))) { const run = this.runs.find(({ id }) => id === Number(m[1])); return run?.job ? { head_sha: run.sha, conclusion: run.conclusion, run_id: run.id, ...(run.steps ? { steps: run.steps } : {}) } : undefined; }
       if (path === '/actions/runs' && query.has('head_sha')) return { workflow_runs: page(this.mainRuns.filter(({ head_sha: sha }) => sha === query.get('head_sha'))) };
       if (path === '/actions/workflows') return { workflows: page([...new Set(this.mainRuns.map(({ workflow_id: id }) => id))].map(id => ({ id, path: `.github/workflows/${id}.yml` }))) };
-      if ((m = at(/^\/actions\/workflows\/(\w+)\/runs$/))) return { workflow_runs: page(this.mainRuns.filter(({ workflow_id: id }) => id === m[1]).toReversed()) };
-      if ((m = at(/^\/actions\/runs\/(\d+)\/jobs$/))) { const run = this.mainRuns.find(({ id }) => id === Number(m[1])); return { jobs: page(query.get('filter') === 'all' ? [...(run.earlier ?? []), ...run.jobs] : run.jobs) }; }
+      if ((m = at(/^\/actions\/workflows\/([\w-]+)\/runs$/))) return { workflow_runs: page(this.mainRuns.filter(({ workflow_id: id, conclusion }) => id === m[1] && (!query.get('status') || conclusion === query.get('status'))).toReversed()) };
+      if ((m = at(/^\/actions\/runs\/(\d+)\/jobs$/))) { const run = this.mainRuns.find(({ id }) => id === Number(m[1])); return { jobs: page(query.get('filter') === 'all' ? [...(run.earlier ?? []).map(job => ({ ...job, run_attempt: run.run_attempt - 1 })), ...run.jobs.map(job => ({ run_attempt: run.run_attempt, ...job }))] : run.jobs) }; }
       if (path === '/actions/runs') return { workflow_runs: page(this.runs.filter(({ branch }) => branch === query.get('branch')).map(run => ({ path: run.path, head_sha: run.runSha, event: run.event }))) };
       if ((m = at(/^\/actions\/runs\/(\d+)$/))) { const run = this.runs.find(({ id }) => id === Number(m[1])); return { path: run.path, event: run.event, head_sha: run.runSha, head_repository: { full_name: REPO } }; }
     }

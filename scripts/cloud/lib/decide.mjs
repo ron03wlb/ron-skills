@@ -1,7 +1,8 @@
 // 總管的判斷：輸入 Store.load() 的狀態，輸出下一個動作。純函式，不呼叫 GitHub；每做完一個動作就重讀狀態再問一次。
 import { LABELS, LIMITS, TIMED_TICK, taipeiMidnight } from './config.mjs';
-import { answersMain, mainDue, mainPending, mainResult, mainTroubles, resumesOf, unreported } from './main-check.mjs';
-import { ON_CONTROL, checkPassed, claimOf, codeMatches, drillAllowed, format as lineOf, isCloudSession, isCoordinator, isOwner, isWorker, parse, requestId, reviewCode } from './protocol.mjs';
+import { answersMain, mainDue, mainPending, mainReady, mainResult, mainText, mainTroubles, resumesOf, unreported } from './main-check.mjs';
+import { earlierGates, isFlow, ownerFixes, unclearNotes } from './owner-notes.mjs';
+import { ON_CONTROL, checkPassed, claimOf, codeMatches, drillAllowed, format as lineOf, isCloudSession, isCoordinator, isOwner, isWorker, parse, requestId, reviewCode, seenKey } from './protocol.mjs';
 
 const after = (a, b) => a.at > b.at || (a.at === b.at && a.id > b.id);
 
@@ -47,7 +48,8 @@ export function history(state) {
     ticks: pick(bot, parse.tick).filter(item => item.comment.number === state.control.number),
     left: { dispatches: pick(left, parse.dispatch).filter(d => d.issue === d.comment.number), ticks: pick(left, parse.tick).filter(item => item.comment.number === state.control.number), acks: pick(mine, parse.ack) },
     merges: pick(bot, parse.merge),
-    readies: pick(bot, parse.ready),
+    // 多了別的字的不當成總管那一則：總管會改寫自己那一則，會把別人寫的字蓋掉。
+    readies: pick(bot, parse.ready).filter(item => isFlow(item.comment.body)),
     auditBad: bot.flatMap(comment => { const sha = parse.marker(comment.body, 'CLOUD_AUDIT_BAD'); return sha ? [{ sha, comment }] : []; }),
     // 雲端的認領只認總管寫的；擁有者帳號寫的是本機 session 的認領（ADR 0003），整則只有一行（雲端貼的可以多一段固定附註）。依時間先後，最近一則說了算。
     claims: comments.flatMap(comment => {
@@ -117,7 +119,8 @@ export function gatesOf(body, protectedFiles) {
   return { valid, asks };
 }
 
-/** 這一版 PR 的審查結論：{ verdict, dispatch, session, check, gates }；沒有時 null。同一版審過多次時，任何一次的 fix 都算，pass 只看最近一次。 */
+/** 這一版 PR 的審查結論：{ verdict, dispatch, session, check, gates }；沒有時 null。同一版審過多次時，任何一次的 fix 都算，pass 只看最近一次。
+ * 擁有者帳號在 PR 上寫的 fix 也算，不管是誰派的；那時 dispatch 是 null。 */
 export function reviewOf(state, h, issue, pr, secret) {
   const workSessions = new Set(workOf(h, issue).flatMap(d => (d.ack ? [d.ack.session] : [])));
   const work = workOf(h, issue).findLast(d => d.result?.outcome === 'done');
@@ -125,9 +128,12 @@ export function reviewOf(state, h, issue, pr, secret) {
   const rounds = !work?.settled ? [] : h.dispatches
     .filter(d => d.issue === issue && d.role === 'review' && d.pr === pr.number && d.sha === pr.sha && after(d.comment, work.settled.comment))
     .map(dispatch => ({ dispatch, verdict: verdictOf(state, h, dispatch, secret) }));
-  const { dispatch, verdict } = rounds.findLast(round => round.verdict?.verdict === 'fix') ?? rounds.at(-1) ?? {};
+  const fixed = rounds.findLast(round => round.verdict?.verdict === 'fix');
+  const [outside] = fixed ? [] : ownerFixes(state, pr).slice(-1);
+  if (outside) return { verdict: 'fix', dispatch: null, session: null, gates: { valid: false, asks: [] }, check: null, at: outside.at, url: outside.url, comment: outside };
+  const { dispatch, verdict } = fixed ?? rounds.at(-1) ?? {};
   if (!verdict || (verdict.verdict === 'pass' && (workSessions.has(verdict.session) || dispatch.taint))) return null;
-  return { verdict: verdict.verdict, dispatch, session: verdict.session, gates: gatesOf(verdict.comment.body, pr.protectedFiles), check: parse.check(verdict.comment.body) ?? null, at: verdict.comment.at, url: verdict.comment.url };
+  return { verdict: verdict.verdict, dispatch, session: verdict.session, gates: gatesOf(verdict.comment.body, pr.protectedFiles), check: parse.check(verdict.comment.body) ?? null, at: verdict.comment.at, url: verdict.comment.url, comment: verdict.comment };
 }
 
 /** PR 的 commit 是不是都出自這張單的實作工作：head 等於最近一次實作回報的 SHA，每個非合併 commit 的 Claude-Session 是實作工作自己的。 */
@@ -161,17 +167,21 @@ export function mergeGate(state, h, issue, pr, secret) {
   else if (!review.gates.valid) missing.push('gates');
   if (state.config.checks_mode === 'github') {
     if (pr.checks?.state !== 'pass' && !(pr.checks?.state === 'untrusted' && pr.changesChecks)) missing.push('checks');
-  } else if (!review || !checkPassed(review.check, { sha: pr.sha, since: review.dispatch.comment.at, at: review.at })) missing.push('checks');
+  } else if (!review?.dispatch || !checkPassed(review.check, { sha: pr.sha, since: review.dispatch.comment.at, at: review.at })) missing.push('checks');
   // 審查附的檢查過了，GitHub 的必要檢查也要過：沒過時合併一定被拒。
   if (pr.required && pr.required.state !== 'pass') missing.push('required');
   return missing;
 }
 
-/** 檢查與審查都過了，為什麼還要問擁有者；空陣列表示可以自動合併。每項是給人看的一行。 */
-export function ownerAsks(state, review, pr) {
+/**
+ * 檢查與審查都過了，為什麼還要問擁有者；空陣列表示可以自動合併（主線另外看）。每項 { text, key }：text 給人看，key 是內容的摘要，用來認擁有者看過的是不是這一項。
+ * 程式和這次審查判斷出來的，換一次審查就算新的。
+ * reportedAt 是實作回報這一版的時刻。
+ */
+export function ownerAsks(state, review, pr, reportedAt) {
   const asks = [...pr.ownerReasons.map(({ path, why }) => `${path}：${why}`), ...review.gates.asks];
   if (pr.changesChecks && !checkPassed(review.check, { sha: pr.sha, since: review.dispatch.comment.at, at: review.at })) asks.push('改到流程檔或檢查入口，但審查沒有附上用主線版 verify.mjs 對這一版跑過的完整檢查');
-  return asks;
+  return [...asks.map(text => ({ text, key: seenKey([review.comment.id, text]) })), ...earlierGates(state, pr, review.comment), ...unclearNotes(state, pr, reportedAt)];
 }
 
 /** 進行中的派工該不該結束：{ outcome, reason }，還在跑時 null。 */
@@ -273,6 +283,9 @@ const dispatch = (issue, role, fields = {}) => ({ type: 'dispatch', issue, role,
 /** 必要檢查在這一版真的過了：還在跑、讀不到都不算。 */
 const requiredPassed = (state, pr) => (state.config.checks_mode === 'github' ? ['pass', 'untrusted'].includes(pr?.checks?.state) : pr?.required?.state === 'pass');
 
+/** keys 裡有沒有哪一項，是 body（問題或回答的紀錄）沒有列過的。 */
+const unseen = (keys, body) => { const seen = parse.seen(body); return keys.some(key => !seen.includes(key)); };
+
 /** reviewer 模式：審查附的完整檢查說這一版沒過。 */
 const reviewCheckFailed = (state, review, pr) => state.config.checks_mode === 'reviewer' && review?.check?.sha === pr.sha && review.check.result === 'fail';
 
@@ -297,6 +310,8 @@ function voidReason(state, h, issue, open, step, secret) {
     if (step.role === 'review') return '審查不再成立，要重審';
     // 次數用完時問題要換成「已達上限」：同意合併不等於同意再做一次。缺檢查結果的照樣留著等。
     if (step.type === 'request' && step.kind === 'decision' && step.reason !== 'checks-missing') return '要改問別的事';
+    if (is('main-not-passed') && mainReady(state, h).state === 'pass') return '主線算通過了';
+    if (step.type === 'request' && step.kind === 'merge' && unseen(step.facts.seen, open.comment.body)) return '有問題裡沒列過的內容';
     return is('merge') && state.config.merge_mode === 'auto' ? '設定改成自動合併' : null;
   }
   if (is('checks-missing')) return requiredPassed(state, pr) ? '必要檢查過了' : null;
@@ -342,9 +357,9 @@ function nextStep(state, h, issue, { secret, merger, self, patient, claimed, ope
   const attempts = h.dispatches.filter(d => d.issue === n && fresh(d));
   const count = predicate => attempts.filter(d => d.settled?.outcome !== 'lost' && predicate(d)).length;
   const ask = (kind, reason, { sha = null, options = ['retry', 'drop'], ...facts } = {}) => {
-    // 作廢過的代號不再用：同一版重問時換一個，舊回答就對不上。
+    // 作廢過的代號不再用：同一版重問時換一個，舊回答就對不上。開著的問題要多列東西時也一樣，才不會把舊的回答算到新列的上。
     const previous = on(h.requests).at(-1);
-    const gen = previous ? previous.gen + (previous.state === 'void' ? 1 : 0) : 0;
+    const gen = previous ? previous.gen + (previous.state === 'void' || (previous === open && facts.seen && unseen(facts.seen, open.comment.body)) ? 1 : 0) : 0;
     const id = requestId([n, kind, sha, reason, round, ...(gen ? [gen] : [])]);
     return { type: 'request', issue: n, id, kind, sha, reason, gen, options, comment: previous?.comment.id ?? null, facts };
   };
@@ -422,10 +437,19 @@ function nextStep(state, h, issue, { secret, merger, self, patient, claimed, ope
     if (missing.length) return awaitRequired();
     if (!claimed) return { type: 'claim', issue: n };
     if (pr.needsMac && !mac) return { type: 'mac-issue', issue: n, blocking: false };
-    const asks = ownerAsks(state, review, pr);
-    // 同意之後重審過、而新的審查還有要問的事時，再問一次。
-    if (approved && (!asks.length || after(lastAnswered.comment, review.dispatch.comment))) return ready('owner');
-    if (state.config.merge_mode !== 'auto' || asks.length) return ask('merge', state.config.merge_mode === 'auto' ? 'owner-gate' : 'merge', { sha: pr.sha, options: reviewOptions, pr, work: source.session, review, asks });
+    const asks = ownerAsks(state, review, pr, source.dispatch.result.comment.at);
+    // 同意只涵蓋那次問題真的列出來的：之後才出現、改過內容或重審過的，不論寫在回答之前或之後，都再問一次。
+    const covered = approved ? asks.filter(({ key }) => !unseen([key], lastAnswered.comment.body)) : [];
+    if (approved && covered.length === asks.length) return ready('owner');
+    // 沒列過的排前面；列不下的不記成看過，回答之後接著問。
+    const shown = [...asks.filter(item => !covered.includes(item)), ...covered].slice(0, LIMITS.shownAsks);
+    const listed = { asks: shown.map(({ text }) => text), hidden: asks.length - shown.length, seen: [...new Set([...shown, ...covered].map(({ key }) => key))] };
+    const question = (reason, extra = {}) => ask('merge', reason, { sha: pr.sha, options: reviewOptions, pr, work: source.session, review, ...listed, ...extra });
+    if (state.config.merge_mode !== 'auto' || asks.length) return question(state.config.merge_mode === 'auto' ? 'owner-gate' : 'merge');
+    // 從這裡往下都是自動合併：主線要過。暫時讀不到、或檢查還在排隊，就等下一次，不問。
+    const main = mainReady(state, h);
+    if (['unread', 'waiting'].includes(main.state)) return wait(mainText(main.reason));
+    if (main.state !== 'pass') return question('main-not-passed', { main: mainText(main.reason) });
     // 已經試過而 GitHub 拒絕：不重試，交給外部工具。
     if (h.merges.some(item => item.comment.number === pr.number && item.pr === pr.number && item.sha === pr.sha)) return ready('auto');
     // 合併工作自己報告做不到（例如雲端環境不准），或同一版已經試過兩次：也交給外部工具。
