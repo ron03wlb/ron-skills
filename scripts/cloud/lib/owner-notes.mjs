@@ -56,8 +56,11 @@ export function unclearNotes(state, pr, reportedAt) {
   });
 }
 
-/** 有沒有哪一行像是在寫要不要問擁有者（欄位名稱後面接冒號、等號或判定），但不是固定格式。只是提到欄位名稱的不算。 */
-const oddGates = body => plain(body).split('\n').some(line => /(?:owner|file)[_ -]?gate[^\p{L}\p{N}]*(?:[:：=]|none|needed|unsure|loosened)/iu.test(line) && !parse.ownerGate(line) && !parse.fileGates(line).length);
+/**
+ * 有沒有哪一行像是在寫要不要問擁有者，但不是固定格式：行首（可以有縮排、清單符號、編號、粗體、反引號）是欄位名稱，後面接冒號、等號或判定。
+ * 句子中間提到欄位名稱的不算。
+ */
+const oddGates = body => plain(body).split('\n').some(line => /^(?:[^\p{L}\p{N}]|\d+[.)])*(?:owner|file)[_ -]?gate[^\p{L}\p{N}]*(?:[:：=]|none|needed|unsure|loosened)/iu.test(line) && !parse.ownerGate(line) && !parse.fileGates(line).length);
 
 /**
  * 同一版任何一次審查寫過的「要問擁有者」，跨次保留：[{ text, key }]。審查沒附檢查結果、晚回報、被編輯過、派工作廢或格式不完整都不影響，只有新的 commit 才重新算。

@@ -173,6 +173,23 @@ export class Store {
     return { repo: gh.repo, owner, base, mainSha, now, config, control, issues, ignored, finished, prs, parked, closed, mac, comments };
   }
 
+  /**
+   * 送出合併前最後一次重讀：只換掉 state 裡這個 PR 自己的狀態、審查、逐行留言和留言，其他照舊。PR 已經不是 state 裡那一版時 null；讀不到就丟錯。
+   * 只用四個請求（留言超過 100 則時多翻頁），擁有者帳號最常寫的一般留言最後讀，讓它離送出最近。
+   */
+  async reread(state, pr) {
+    const { gh } = this;
+    const raw = await gh.get(`/pulls/${pr.number}`);
+    if (raw.state !== 'open' || raw.draft || raw.head.sha !== pr.sha || raw.base.ref !== state.base) return null;
+    const remarks = remarksOf(await gh.list(`/pulls/${pr.number}/reviews`), await gh.list(`/pulls/${pr.number}/comments`));
+    const comments = (await gh.list(`/issues/${pr.number}/comments`)).map(item => slimComment(item, pr.number));
+    const fresh = { ...pr, remarks, mergeable: raw.mergeable, labels: (raw.labels ?? []).map(({ name }) => name) };
+    return {
+      ...state, now: this.now(), prs: new Map([...state.prs].map(([n, item]) => [n, item === pr ? fresh : item])),
+      comments: [...state.comments.filter(({ number }) => number !== pr.number), ...comments].sort((a, b) => a.at - b.at || a.id - b.id),
+    };
+  }
+
   /** 這張單的雲端分支最近一個已關閉、目標是主線的 PR；沒有時 undefined。合進別的分支不算做完。 */
   async closedPull(n, owner, base) {
     const [last] = await this.gh.get(`/pulls?state=closed&head=${encodeURIComponent(`${owner}:cloud/issue-${n}`)}&base=${encodeURIComponent(base)}&sort=created&direction=desc&per_page=1`);

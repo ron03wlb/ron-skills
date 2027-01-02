@@ -79,7 +79,7 @@ const APPENDED = {
   '雲端附註後面': (w, pr) => `${checkRetryBody(pr.sha, RETRIES[0])}${FOOTER}\n${STOP_TEXT}`,
 };
 /** 另一次審查的要不要問寫得不標準：都不能當成沒寫。 */
-const ODD_GATES = ['- owner_gate: needed 要先問', '**owner_gate:** needed 要先問', '  owner_gate: needed 要先問', 'owner_gate: Needed 要先問', 'owner_gate：needed 要先問', 'owner_gate：要先問', '`owner_gate`: unsure 看不出來', 'owner_gate: none', '結論是 owner_gate = needed', 'Owner_Gate needed', '- file_gate: loosened "docs/agents/a.md" 少一項', 'file_gate: loosened docs/agents/a.md 少一項'];
+const ODD_GATES = ['- owner_gate: needed 要先問', '**owner_gate:** needed 要先問', '  owner_gate: needed 要先問', 'owner_gate: Needed 要先問', 'owner_gate：needed 要先問', 'owner_gate：要先問', '`owner_gate`: unsure 看不出來', 'owner_gate: none', '1. owner_gate: needed 要先問', 'Owner_Gate needed', '- file_gate: loosened "docs/agents/a.md" 少一項', 'file_gate: loosened docs/agents/a.md 少一項'];
 /** 會擋下的情況：名稱 → [改變, 結果]。結果是問題內文要有的字；'fix' 是退回修正；'wait' 是安靜地等。 */
 const BLOCKS = {
   // 1. 同一版任何一次審查寫過要問
@@ -171,6 +171,7 @@ const PASSES = {
   '外人寫的要修正、留言、審查、逐行留言': (w, { pr }) => { w.comment(pr.number, `${format.review(OTHER, pr.sha, 'fix', session(8))}\n${format.ownerGate('needed', 'x')}`, 'stranger'); w.comment(pr.number, '不要合併', 'stranger'); w.remark(pr, 'reviews', '不行', { login: 'stranger' }); w.remark(pr, 'lines', '不行', { login: 'stranger' }); },
   '最新 commit 之前寫的一般留言與逐行留言': (w, { pr }) => { local(w, pr, '舊的').at = 1; w.remark(pr, 'lines', '舊的', { at: 1, sha: 'd'.repeat(40) }); w.remark(pr, 'reviews', '舊的', { at: 1, sha: 'd'.repeat(40) }); },
   '別的 commit 的審查寫過 needed': (w, { pr }) => { w.say(pr.number, `${format.review(OTHER, 'd'.repeat(40), 'pass', session(8))}\n${format.ownerGate('needed', '舊版')}`).at = 1; },
+  '審查內文只是提到欄位名稱': (w, { pr }) => { for (const text of ['我寫 `owner_gate: none`，因為沒有動到規則。', '改到 `owner-gate`：分類邏輯沒有變。', '另外 file_gate: none 的理由寫在上面。', 'owner_gate 欄位也看過。']) w.say(pr.number, gated(w, pr, OTHER, 'pass', `${format.ownerGate('none', 'x')}\n\n${text}`)); },
   '只有一行的 CLOUD_CHECK_RETRY': (w, { pr }) => { local(w, pr, format.checkRetry(pr.sha)); },
   ...Object.fromEntries(RETRIES.flatMap(why => [['本機', local], ['雲端', (w, pr, body) => w.say(pr.number, body)]].map(([who, write]) => [`${who}貼的 CLOUD_CHECK_RETRY：${why}`, (w, { pr }) => { write(w, pr, checkRetryBody(pr.sha, why)); }]))),
   '作廢的 CLOUD_READY，帶附註、CRLF': (w, { pr }) => { w.say(pr.number, readyText(pr, 'void')); local(w, pr, readyText(pr, 'void').replaceAll('\n', '\r\n')); },
@@ -590,4 +591,106 @@ test('經 gh api 讀：403 帶限流標頭是太頻繁，沒有的是沒有權�
     answer(200, ['X: y'], '{"a":1}');
     assert.deepEqual(await gh.get('/x'), { a: 1 });
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── 真正送出前的最後一段 ──
+/** 這次送出會讀幾次 path；另外開一個一樣的世界量。 */
+const readsOf = async (config, path) => {
+  const all = await reviewed(config);
+  assert.equal(await decideMerge(all), true);
+  const from = all.w.requests.length;
+  await send(all.w);
+  assert.equal(all.w.merges().length, 1);
+  return { all, sent: all.w.requests.slice(from), count: all.w.requests.slice(from).filter(item => item.method === 'GET' && item.path === path).length };
+};
+/** 第 nth 次讀 path 之前做 change。 */
+const before = (w, path, nth, change) => {
+  const real = w.route.bind(w);
+  let reads = 0;
+  w.route = (method, at, ...rest) => {
+    if (method === 'GET' && at === path && (reads += 1) === nth) change();
+    return real(method, at, ...rest);
+  };
+};
+const LATE = {
+  '一般留言': [(w, { pr }) => local(w, pr, STOP_TEXT), /程式看不懂意思/],
+  'CLOUD_REVIEW fix': [(w, { pr }) => local(w, pr, format.review(OTHER, pr.sha, 'fix', session(8))), 'fix'],
+  'GitHub 審查按「要求修改」': [(w, { pr }) => w.remark(pr, 'reviews', '', { state: 'CHANGES_REQUESTED' }), /寫了審查，程式看不懂意思/],
+  '逐行留言': [(w, { pr }) => w.remark(pr, 'lines', STOP_TEXT), /寫了逐行留言/],
+};
+/** 送出那一輪最後一次讀主線、最後一次讀總開關：都在最後一次讀全部留言之後。 */
+const GAPS = { 讀主線的檢查時: '/actions/workflows', 核對總開關時: `/issues/${CONTROL}` };
+for (const [where, config] of Object.entries(CONFIGS)) {
+  for (const [gap, path] of Object.entries(GAPS)) for (const [name, [change, expected]] of Object.entries(LATE)) test(`${where}：送出前最後才寫的也擋下，不留 CLOUD_MERGE——${gap}：${name}`, async () => {
+    const { count } = await readsOf(config, path);
+    const all = await reviewed(config);
+    const { w, pr } = all;
+    assert.equal(await decideMerge(all), true);
+    let changed = false;
+    before(w, path, count, () => { changed = true; change(w, all); });
+    await send(w);
+    assert.ok(changed);
+    assert.equal(w.merges().length, 0);
+    assert.ok(!w.bodies(pr.number).some(body => parse.merge(body)), '沒有留下合併紀錄');
+    assert.ok(w.log.some(line => /^ACTION merge-skipped .*state-changed$/.test(line)), w.log.slice(-4).join(' | '));
+    if (w.cloud) w.result(w.active()[0], 3, 'done');
+    w.role = null;
+    await w.run();
+    check(w, expected);
+  });
+  test(`${where}：最後重讀之後到送出合併，只有貼 CLOUD_MERGE 一個請求；重讀也只有四個`, async () => {
+    const { all, sent } = await readsOf(config, '/x');
+    const n = all.pr.number;
+    const put = sent.findIndex(({ method }) => method === 'PUT');
+    assert.deepEqual(sent.slice(put - 5, put + 1).map(({ method, path }) => `${method} ${path}`), [
+      `GET /pulls/${n}`, `GET /pulls/${n}/reviews`, `GET /pulls/${n}/comments`, `GET /issues/${n}/comments`, `POST /issues/${n}/comments`, `PUT /pulls/${n}/merge`,
+    ]);
+  });
+  for (const suffix of ['', '/reviews', '/comments', 'issue']) test(`${where}：最後重讀讀不到就不合併，不留 CLOUD_MERGE——${suffix || 'PR'}`, async () => {
+    const path = ({ pr }) => (suffix === 'issue' ? `/issues/${pr.number}/comments` : `/pulls/${pr.number}${suffix}`);
+    const first = await readsOf(config, path({ pr: { number: 100 } }));
+    assert.equal(first.all.pr.number, 100);
+    const all = await reviewed(config);
+    const { w, pr } = all;
+    assert.equal(await decideMerge(all), true);
+    const real = w.route.bind(w);
+    let reads = 0;
+    w.route = (method, at, ...rest) => { if (method === 'GET' && at === path(all) && (reads += 1) >= first.count) throw new TypeError('fetch failed'); return real(method, at, ...rest); };
+    await send(w);
+    assert.ok(reads >= first.count);
+    assert.equal(w.merges().length, 0);
+    assert.ok(!w.bodies(pr.number).some(body => parse.merge(body)));
+    assert.ok(w.log.some(line => /^ACTION merge-skipped .*reread-failed$/.test(line)), w.log.slice(-4).join(' | '));
+  });
+  for (const [name, change] of Object.entries({ 轉成草稿: pr => { pr.draft = true; }, 關掉: pr => { pr.state = 'closed'; }, 有衝突: pr => { pr.mergeable = false; }, 還沒算出有沒有衝突: pr => { pr.mergeable = null; }, 改了目標分支: pr => { pr.target = 'other'; }, '推了新的 commit': pr => { pr.sha = 'e'.repeat(40); } })) test(`${where}：最後重讀時 PR ${name}就不合併`, async () => {
+    const { count } = await readsOf(config, '/pulls/100');
+    const all = await reviewed(config);
+    const { w, pr } = all;
+    assert.equal(await decideMerge(all), true);
+    before(w, '/pulls/100', count, () => change(pr));
+    await send(w);
+    assert.equal(w.merges().length, 0);
+    assert.ok(!w.bodies(pr.number).some(body => parse.merge(body)));
+  });
+}
+test('cloud：鎖在最後重讀之前確認；鎖沒了就不重讀也不合併', async () => {
+  const all = await reviewed(CLOUD);
+  const { w, pr } = all;
+  assert.equal(await decideMerge(all), true);
+  let at = -1;
+  w.lock.lost = () => { at = w.requests.length; return true; };
+  await send(w);
+  assert.ok(w.log.some(line => /merge-skipped .*lock-lost$/.test(line)), w.log.slice(-3).join(' | '));
+  assert.equal(w.merges().length, 0);
+  assert.ok(!w.bodies(pr.number).some(body => parse.merge(body)));
+  assert.equal(w.requests.length, at);
+});
+test('cloud：確認鎖的時候才寫的「不要合併」也擋下', async () => {
+  const all = await reviewed(CLOUD);
+  const { w, pr } = all;
+  assert.equal(await decideMerge(all), true);
+  w.lock.lost = () => { local(w, pr, STOP_TEXT); w.lock.lost = null; return false; };
+  await send(w);
+  assert.equal(w.merges().length, 0);
+  assert.ok(!w.bodies(pr.number).some(body => parse.merge(body)));
 });
