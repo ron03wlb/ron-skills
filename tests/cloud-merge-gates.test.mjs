@@ -79,7 +79,7 @@ const APPENDED = {
   '雲端附註後面': (w, pr) => `${checkRetryBody(pr.sha, RETRIES[0])}${FOOTER}\n${STOP_TEXT}`,
 };
 /** 另一次審查的要不要問寫得不標準：都不能當成沒寫。 */
-const ODD_GATES = ['- owner_gate: needed 要先問', '**owner_gate:** needed 要先問', '  owner_gate: needed 要先問', 'owner_gate: Needed 要先問', 'owner_gate：needed 要先問', 'owner_gate：要先問', '`owner_gate`: unsure 看不出來', 'owner_gate: none', '1. owner_gate: needed 要先問', 'Owner_Gate needed', '- file_gate: loosened "docs/agents/a.md" 少一項', 'file_gate: loosened docs/agents/a.md 少一項'];
+const ODD_GATES = ['- [x] owner_gate: needed', '1、owner_gate：needed', 'a) owner_gate: needed', '<b>owner_gate</b>: needed', '結論：owner_gate: needed', '## 判定 owner_gate: needed', '我認為 owner_gate: needed', '我認為 **owner_gate：** `unsure`', '結論：<b>file_gate</b>：<i>loosened</i>', '結論 `file_gate`: unsure', 'owner_gate: none 但上面的 file_gate: loosened 還在', '- owner_gate: needed 要先問', '**owner_gate:** needed 要先問', '  owner_gate: needed 要先問', 'owner_gate: Needed 要先問', 'owner_gate：needed 要先問', 'owner_gate：要先問', '`owner_gate`: unsure 看不出來', 'owner_gate: none', '1. owner_gate: needed 要先問', 'Owner_Gate needed', '- file_gate: loosened "docs/agents/a.md" 少一項', 'file_gate: loosened docs/agents/a.md 少一項'];
 /** 會擋下的情況：名稱 → [改變, 結果]。結果是問題內文要有的字；'fix' 是退回修正；'wait' 是安靜地等。 */
 const BLOCKS = {
   // 1. 同一版任何一次審查寫過要問
@@ -171,7 +171,7 @@ const PASSES = {
   '外人寫的要修正、留言、審查、逐行留言': (w, { pr }) => { w.comment(pr.number, `${format.review(OTHER, pr.sha, 'fix', session(8))}\n${format.ownerGate('needed', 'x')}`, 'stranger'); w.comment(pr.number, '不要合併', 'stranger'); w.remark(pr, 'reviews', '不行', { login: 'stranger' }); w.remark(pr, 'lines', '不行', { login: 'stranger' }); },
   '最新 commit 之前寫的一般留言與逐行留言': (w, { pr }) => { local(w, pr, '舊的').at = 1; w.remark(pr, 'lines', '舊的', { at: 1, sha: 'd'.repeat(40) }); w.remark(pr, 'reviews', '舊的', { at: 1, sha: 'd'.repeat(40) }); },
   '別的 commit 的審查寫過 needed': (w, { pr }) => { w.say(pr.number, `${format.review(OTHER, 'd'.repeat(40), 'pass', session(8))}\n${format.ownerGate('needed', '舊版')}`).at = 1; },
-  '審查內文只是提到欄位名稱': (w, { pr }) => { for (const text of ['我寫 `owner_gate: none`，因為沒有動到規則。', '改到 `owner-gate`：分類邏輯沒有變。', '另外 file_gate: none 的理由寫在上面。', 'owner_gate 欄位也看過。']) w.say(pr.number, gated(w, pr, OTHER, 'pass', `${format.ownerGate('none', 'x')}\n\n${text}`)); },
+  '審查內文只是提到欄位名稱': (w, { pr }) => { for (const text of ['我寫 `owner_gate: none`，因為沒有動到規則。', '改到 `owner-gate`：分類邏輯沒有變。', '另外 file_gate: none 的理由寫在上面。', 'owner_gate 欄位也看過。', '結論：<b>owner_gate</b>：none。', 'owner_gate 寫 needed 才會問，file_gate 不用 loosened。']) w.say(pr.number, gated(w, pr, OTHER, 'pass', `${format.ownerGate('none', 'x')}\n\n${text}`)); },
   '只有一行的 CLOUD_CHECK_RETRY': (w, { pr }) => { local(w, pr, format.checkRetry(pr.sha)); },
   ...Object.fromEntries(RETRIES.flatMap(why => [['本機', local], ['雲端', (w, pr, body) => w.say(pr.number, body)]].map(([who, write]) => [`${who}貼的 CLOUD_CHECK_RETRY：${why}`, (w, { pr }) => { write(w, pr, checkRetryBody(pr.sha, why)); }]))),
   '作廢的 CLOUD_READY，帶附註、CRLF': (w, { pr }) => { w.say(pr.number, readyText(pr, 'void')); local(w, pr, readyText(pr, 'void').replaceAll('\n', '\r\n')); },
@@ -673,6 +673,17 @@ for (const [where, config] of Object.entries(CONFIGS)) {
     assert.ok(!w.bodies(pr.number).some(body => parse.merge(body)));
   });
 }
+for (const [where, config] of Object.entries(CONFIGS)) test(`${where}：留言超過 100 則時，最後重讀讀到最後一頁`, async () => {
+  const { count } = await readsOf(config, `/issues/${CONTROL}`);
+  const all = await reviewed(config);
+  const { w, pr } = all;
+  for (let i = 0; i < 130; i += 1) local(w, pr, format.checkRetry(pr.sha));
+  assert.equal(await decideMerge(all), true);
+  before(w, `/issues/${CONTROL}`, count, () => local(w, pr, STOP_TEXT));
+  await send(w);
+  assert.equal(w.merges().length, 0);
+  assert.ok(w.log.some(line => /^ACTION merge-skipped .*state-changed$/.test(line)), w.log.slice(-4).join(' | '));
+});
 test('cloud：鎖在最後重讀之前確認；鎖沒了就不重讀也不合併', async () => {
   const all = await reviewed(CLOUD);
   const { w, pr } = all;

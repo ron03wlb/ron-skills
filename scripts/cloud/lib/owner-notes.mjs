@@ -56,11 +56,17 @@ export function unclearNotes(state, pr, reportedAt) {
   });
 }
 
-/**
- * 有沒有哪一行像是在寫要不要問擁有者，但不是固定格式：行首（可以有縮排、清單符號、編號、粗體、反引號）是欄位名稱，後面接冒號、等號或判定。
- * 句子中間提到欄位名稱的不算。
- */
-const oddGates = body => plain(body).split('\n').some(line => /^(?:[^\p{L}\p{N}]|\d+[.)])*(?:owner|file)[_ -]?gate[^\p{L}\p{N}]*(?:[:：=]|none|needed|unsure|loosened)/iu.test(line) && !parse.ownerGate(line) && !parse.fileGates(line).length);
+/** 欄位名稱與判定之間可以夾的：HTML 標籤，和字母數字以外的符號（粗體、反引號、空白）。 */
+const GAP = '(?:<[^>]*>|[^\\p{L}\\p{N}<])*';
+/** 行首（可以有縮排、清單符號、編號、粗體、反引號）是欄位名稱，後面接冒號、等號或判定。 */
+const FIELD = /^(?:[^\p{L}\p{N}]|\d+[.)])*(?:owner|file)[_ -]?gate[^\p{L}\p{N}]*(?:[:：=]|none|needed|unsure|loosened)/iu;
+/** 行內任何位置：欄位名稱、冒號、要問的判定。 */
+const ASKING = new RegExp(`(?:owner[_ -]?gate${GAP}[:：]${GAP}(?:needed|unsure)|file[_ -]?gate${GAP}[:：]${GAP}(?:loosened|unsure))`, 'iu');
+/** 有沒有哪一行像是在寫要不要問擁有者，但不是固定格式。句子中間只提到欄位名稱、或寫 none 的不算；固定格式的那一行只看它後面的理由。 */
+const oddGates = body => plain(body).split('\n').some(line => {
+  const clean = parse.ownerGate(line) || parse.fileGates(line).length;
+  return clean ? ASKING.test(line.replace(/^\w+:/, '')) : FIELD.test(line) || ASKING.test(line);
+});
 
 /**
  * 同一版任何一次審查寫過的「要問擁有者」，跨次保留：[{ text, key }]。審查沒附檢查結果、晚回報、被編輯過、派工作廢或格式不完整都不影響，只有新的 commit 才重新算。
