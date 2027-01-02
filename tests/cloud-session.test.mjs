@@ -15,7 +15,7 @@ import { dispatchBody } from '../scripts/cloud/lib/render.mjs';
 import { sessionUsage, usageLines } from '../scripts/cloud/lib/usage.mjs';
 import { currentDispatch } from '../scripts/cloud/session.mjs';
 import { mergeReport, redact, scrub } from '../scripts/cloud/lib/public.mjs';
-import { DRILL, INSTALL_TIMEOUT_MS, REAPER, checkEnv, conclude, installTools, prepareTools, unexpectedSkips, shareCerts, usablePath, main as verifyMain, verify } from '../scripts/cloud/verify.mjs';
+import { CERT_VARS, DRILL, INSTALL_TIMEOUT_MS, REAPER, checkEnv, conclude, installTools, prepareTools, unexpectedSkips, shareCerts, usablePath, main as verifyMain, verify } from '../scripts/cloud/verify.mjs';
 import { env, git, write } from './helpers/git-fixture.mjs';
 
 const HOOK = fileURLToPath(new URL('../scripts/cloud/claude-hook-protected.mjs', import.meta.url));
@@ -560,6 +560,8 @@ const switched = join(temp, 'bin-switch');
 write(switched, { runuser: `#!/bin/sh\nshift 3\ncase "$*" in *"[ -r "*) shift 4; for f do case ":$DENIED:" in *":$f:"*) echo 0;; *) echo 1;; esac; done; exit 0;; esac\nexec "$@"\n` });
 chmodSync(join(switched, 'runuser'), 0o755);
 const as = command => [join(switched, 'runuser'), '-u', 'ubuntu', '--', ...command];
+/** 外層的憑證變數可能指到這個帳號進不去的目錄（雲端是 /root 底下），換帳號的測試只看自己放的憑證。 */
+const certless = Object.fromEntries(Object.entries(env).filter(([name]) => !CERT_VARS.includes(name)));
 let certDirs = 0;
 const certCase = (files, denied) => {
   const from = join(temp, `cert-${certDirs += 1}`);
@@ -607,7 +609,7 @@ test('verify：換帳號時檢查真的拿到讀得到的憑證；有私鑰時�
   write(from, { 'check.sh': 'echo "憑證 $PIP_CERT"\ncat "$PIP_CERT"\necho "CHECK_PASS x"\n', '.github/cloud-flow.json': config(['sh', 'check.sh']) });
   git(from, 'add', '-A'); git(from, 'commit', '-qm', 'main');
   const sha = git(from, 'rev-parse', 'HEAD');
-  const outcome = (file, me) => verify({ pr: null, sha, user, origin: from, me, env: { ...env, PATH: `${switched}:${env.PATH ?? process.env.PATH}`, PIP_CERT: at(file), DENIED: `${at('ca.crt')}:${at('key.pem')}` } });
+  const outcome = (file, me) => verify({ pr: null, sha, user, origin: from, me, env: { ...certless, PATH: `${switched}:${env.PATH ?? process.env.PATH}`, PIP_CERT: at(file), DENIED: `${at('ca.crt')}:${at('key.pem')}` } });
   const root = { uid: 0, username: `${user}-root` };
   const [good, bad, same, locked] = await Promise.all([outcome('ca.crt', root), outcome('key.pem', root), outcome('ca.crt', undefined), outcome('locked.crt', undefined)]);
   assert.equal(good.result, 'pass', good.note);
